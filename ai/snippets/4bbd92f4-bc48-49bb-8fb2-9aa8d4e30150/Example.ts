@@ -1,0 +1,1 @@
+import {getMemberInitials,getMemberAvatarColorClass} from './memberAvatar'; export const initials=getMemberInitials('alice@example.test');export const className=getMemberAvatarColorClass('alice@example.test');

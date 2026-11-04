@@ -1,0 +1,2 @@
+import React, { useState } from 'react'; import { Tabs as C } from './Tabs';
+ export default function Demo(){const [text,setText]=useState('');const [page,setPage]=useState(1);const [open,setOpen]=useState(false);return <div className="space-y-4"><C defaultValue="overview"><C.List tabs={[{value:'overview',label:'概要'},{value:'details',label:'詳細'}]}/><C.Panel value="overview"><p className="p-4">概要の内容です。</p></C.Panel><C.Panel value="details"><p className="p-4">詳細の内容です。</p></C.Panel></C></div>}

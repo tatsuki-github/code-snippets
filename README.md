@@ -40,3 +40,13 @@ export default function Preview() {
 TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、Tailwind CSSに対応します。外部依存はReact、React DOM、prism-react-renderer、react-icons/fi・io5を使用できます。その他の依存やコンパイルエラーは画面に表示します。型の正しさはプレビュー時の変換とは別に確認してください。
 
 プレビューはsandbox付きiframeで実行し、親画面のDOM・ストレージへのアクセスと外部通信を制限しています。APIアクセス・Cookie・外部画像・ポップアップを必要とする例はこのプレビューでは動作しません。CPUやメモリの消費を制限する実行環境ではないため、信頼するコードで利用してください。UIを持たないユーティリティには案内を表示します。
+
+## AIによる別アプリへの導入
+
+全64件に環境・依存・使用例・導入手順を付けています。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。
+
+```sh
+npm run build            # WebとMCPをビルド
+npm run catalog:generate # AI向けファイルを生成
+npm run catalog:check    # 正本との一致を確認
+```

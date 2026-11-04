@@ -1,0 +1,2 @@
+import React, { useState } from 'react'; import { Table as C } from './Table';
+ export default function Demo(){const [text,setText]=useState('');const [page,setPage]=useState(1);const [open,setOpen]=useState(false);return <div className="space-y-4"><C columns={[{key:'name',header:'名前',cell:r=>r.name},{key:'status',header:'状態',cell:r=>r.status}]} rows={[{id:1,name:'サンプル A',status:'公開中'},{id:2,name:'サンプル B',status:'下書き'}]} getRowKey={r=>r.id} striped/></div>}

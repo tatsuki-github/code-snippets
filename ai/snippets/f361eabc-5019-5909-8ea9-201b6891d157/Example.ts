@@ -1,0 +1,1 @@
+import type {Request,Response} from 'express';import {applySseResponseHeaders,startSseKeepAlive} from './sseKeepAlive';export async function example(req:Request,res:Response,work:()=>Promise<void>){applySseResponseHeaders(res);const keepAlive=startSseKeepAlive(req,res);try{await work();res.end()}finally{keepAlive.stop()}}

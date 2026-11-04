@@ -1,0 +1,1 @@
+import {registerAudioBlob,revokeAudioBlobsByOwner} from './audioAttachmentPlaybackRegistry'; export function example(file:File){const url=registerAudioBlob('editor','audio-1',file);return {url,dispose:()=>revokeAudioBlobsByOwner('editor')};}

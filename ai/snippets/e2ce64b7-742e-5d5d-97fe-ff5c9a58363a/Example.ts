@@ -1,0 +1,1 @@
+import {createDedupeInFlightRunner} from './dedupeInFlightAsync';export const loadOnce=createDedupeInFlightRunner(async()=>({value:1}));export async function example(){return Promise.all([loadOnce(),loadOnce()]);}

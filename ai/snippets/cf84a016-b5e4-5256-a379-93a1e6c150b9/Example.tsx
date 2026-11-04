@@ -1,0 +1,2 @@
+import React, { useState } from 'react'; import { EmptyState as C } from './EmptyState';
+ export default function Demo(){const [text,setText]=useState('');const [page,setPage]=useState(1);const [open,setOpen]=useState(false);return <div className="space-y-4"><><C title="まだデータがありません" description="最初のデータを追加してください。" action={<button onClick={()=>setText('追加ボタンを押しました')} className="text-blue-600">追加する</button>}/><p>{text}</p></></div>}

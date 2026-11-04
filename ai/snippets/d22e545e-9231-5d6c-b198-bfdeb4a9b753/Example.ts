@@ -1,0 +1,1 @@
+import {wrapWithMarkdownFence,closeUnclosedMarkdownFences} from './markdownFenceSafety'; export const fenced=wrapWithMarkdownFence('const a = 1;','ts');export const repaired=closeUnclosedMarkdownFences('~~~ts\nconst a = 1;');

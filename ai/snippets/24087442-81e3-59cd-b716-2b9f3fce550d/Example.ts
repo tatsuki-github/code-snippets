@@ -1,0 +1,1 @@
+import {upsertPendingNavigationLock,hasActivePendingNavigationLocks,removePendingNavigationLock} from './pendingNavigationRegistry'; const registry=upsertPendingNavigationLock(new Map(),{id:'editor',message:'未保存の変更があります',active:true});export const shouldConfirm=hasActivePendingNavigationLocks(registry);export const cleared=removePendingNavigationLock(registry,'editor');

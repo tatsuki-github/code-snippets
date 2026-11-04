@@ -1,0 +1,1 @@
+import {readUpstreamUntilDisconnect} from './upstreamStreamAbort'; export async function example(response:Response,signal:AbortSignal){const reader=response.body!.getReader();return readUpstreamUntilDisconnect({read:()=>reader.read(),cancel:()=>reader.cancel(),isClientDisconnected:()=>signal.aborted,onChunk:value=>{console.log(value)}})}

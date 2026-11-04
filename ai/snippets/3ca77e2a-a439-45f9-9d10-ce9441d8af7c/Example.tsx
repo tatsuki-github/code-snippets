@@ -1,0 +1,1 @@
+import {useRef} from 'react';import {useNeedsVerticalScroll} from './useNeedsVerticalScroll';export default function Example(){const ref=useRef<HTMLDivElement>(null);const needed=useNeedsVerticalScroll(ref,1);return <><div ref={ref} style={{height:50,overflow:'auto'}}><p>内容</p><p>内容</p><p>内容</p></div><p>スクロール: {String(needed)}</p></>}

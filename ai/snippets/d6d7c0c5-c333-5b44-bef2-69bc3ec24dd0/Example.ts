@@ -1,0 +1,1 @@
+import {parseMarkdownCodeLanguage,isMarkdownFencedCode} from './markdownCodeFence'; export const language=parseMarkdownCodeLanguage('language-typescript');export const block=isMarkdownFencedCode({'data-md-code':'block'});

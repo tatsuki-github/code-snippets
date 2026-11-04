@@ -1,0 +1,2 @@
+import React, { useState } from 'react'; import { FloatingSelectMenu as C } from './FloatingSelectMenu';
+ export default function Demo(){const [text,setText]=useState('');const [page,setPage]=useState(1);const [open,setOpen]=useState(false);return <div className="space-y-4"><><C value={text||'a'} onChange={setText} items={[{value:'a',label:'選択肢 A'},{value:'b',label:'選択肢 B'}]}/><p>選択値: {text||'a'}</p></></div>}

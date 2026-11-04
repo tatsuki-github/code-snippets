@@ -1,0 +1,1 @@
+import {useRef,useState} from 'react';import useOutsideClick from './useOutsideClick';export default function Example(){const ref=useRef<HTMLDivElement>(null);const [open,setOpen]=useState(true);useOutsideClick(ref,()=>setOpen(false));return <div ref={ref}><button onClick={()=>setOpen(true)}>開く</button>{open&&<p>外側クリックで閉じます</p>}</div>}

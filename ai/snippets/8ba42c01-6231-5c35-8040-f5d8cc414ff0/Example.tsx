@@ -1,0 +1,2 @@
+import React, { useState } from 'react'; import { Modal as C } from './Modal';
+ export default function Demo(){const [text,setText]=useState('');const [page,setPage]=useState(1);const [open,setOpen]=useState(false);return <div className="space-y-4"><><button className="rounded bg-blue-600 px-4 py-2 text-white" onClick={()=>setOpen(true)}>モーダルを開く</button><C open={open} onClose={()=>setOpen(false)} title="確認"><p>モーダルの内容です。</p><button onClick={()=>setOpen(false)}>閉じる</button></C></></div>}

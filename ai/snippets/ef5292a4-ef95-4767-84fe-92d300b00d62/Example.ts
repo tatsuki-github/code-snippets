@@ -1,0 +1,1 @@
+import {validateVectorFileName,buildRenamedFileName} from './vectorFileName';export const result=validateVectorFileName('report.pdf');export const renamed=buildRenamedFileName('new-report','report.pdf');

@@ -2,22 +2,18 @@ import { build, type Plugin } from 'esbuild';
 import postcss from 'postcss';
 import tailwindcss from 'tailwindcss';
 import { createRequire } from 'node:module';
-import { demos } from './preview-demos';
-export type PreviewFile = { name: string; language: string; code: string };
+export type PreviewFile = { name: string; language: string; code: string; role?: string };
 const require = createRequire(import.meta.url);
 const packages = new Set(['react', 'react-dom', 'react-dom/client', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'prism-react-renderer', 'react-icons/fi', 'react-icons/io5']);
 
 export function previewEntry(files: PreviewFile[]): string {
  const custom = files.find(f=>f.name==='Preview.tsx'||f.name==='Preview.jsx');
  if(custom) return `export { default } from './${custom.name}';`;
- const component=files.find(f=>/\.(tsx|jsx)$/.test(f.name));
- if(!component) throw Error('このスニペットにはUIがありません。Preview.tsxで使用例を追加すると表示できます。');
- const demo=demos[component.name];
- if(!demo) return `export { default } from './${component.name}';`;
- const exportName=component.name.replace(/\.(tsx|jsx)$/,'');
- const imported=exportName==='JSONViewer'?`import C from './${component.name}';`:`import { ${exportName} as C } from './${component.name}';`;
- return `import React, { useState } from 'react'; ${imported}
- export default function Demo(){const [text,setText]=useState('');const [page,setPage]=useState(1);const [open,setOpen]=useState(false);return <div className="space-y-4">${demo}</div>}`;
+ const example=files.find(f=>f.role==='example'&&/\.[jt]sx$/.test(f.name));
+ if(example)return `export {default} from './${example.name}';`;
+ const component=files.find(f=>/\.[jt]sx$/.test(f.name)&&f.role!=='test');
+ if(!component)throw Error('このスニペットにはUIがありません。Preview.tsxで使用例を追加すると表示できます。');
+ return `export {default} from './${component.name}';`;
 }
 
 export async function buildPreview(files: PreviewFile[]): Promise<string> {
@@ -40,7 +36,7 @@ export async function buildPreview(files: PreviewFile[]): Promise<string> {
    return {path:require.resolve(args.path)};
   });
   b.onResolve({filter:/^__entry.tsx$/},()=>({path:'__entry.tsx',namespace:'snippet'}));
-  b.onLoad({filter:/.*/,namespace:'snippet'},args=>({contents:modules.get(args.path)!,loader:args.path.endsWith('.json')?'json':args.path.endsWith('.css')?'css':'tsx',resolveDir:process.cwd()}));
+  b.onLoad({filter:/.*/,namespace:'snippet'},args=>({contents:modules.get(args.path)!,loader:args.path.endsWith('.json')?'json':args.path.endsWith('.css')?'css':args.path.endsWith('.tsx')?'tsx':args.path.endsWith('.ts')?'ts':args.path.endsWith('.jsx')?'jsx':'js',resolveDir:process.cwd()}));
  }};
  const result=await build({entryPoints:['__entry.tsx'],bundle:true,write:false,outdir:'out',plugins:[plugin],jsx:'automatic',platform:'browser',format:'iife',define:{'process.env.NODE_ENV':'"production"'},logLevel:'silent'});
  const js=result.outputFiles.find(f=>f.path.endsWith('.js'))?.text||'';

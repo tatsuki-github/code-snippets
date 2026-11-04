@@ -1,0 +1,1 @@
+import {useState} from 'react';import {useDebounce} from './useDebounce';export default function Example(){const [value,setValue]=useState('');const result=useDebounce(value,300);return <><input value={value} onChange={e=>setValue(e.target.value)}/><p>{result}</p></>}

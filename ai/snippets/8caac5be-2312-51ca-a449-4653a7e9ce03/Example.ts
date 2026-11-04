@@ -1,0 +1,1 @@
+import {tryHandleCodeBlockCopyClick} from './codeBlockCopy'; export function attach(container:HTMLElement){const listener=(event:Event)=>{tryHandleCodeBlockCopyClick(container,event)};container.addEventListener('click',listener);return ()=>container.removeEventListener('click',listener);}

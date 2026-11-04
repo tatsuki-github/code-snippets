@@ -1,0 +1,17 @@
+/** Curated search vocabulary and per-family integration guidance. */
+import { CatalogStore } from '../../backend/src/catalog/store';
+const aliases:Record<string,string[]>={
+ Button:['ボタン','送信','クリック'],Input:['入力欄','フォーム','バリデーション'],Select:['選択肢','プルダウン'],SearchInput:['検索入力','検索窓','キーワード'],Card:['カード','レイアウト'],Table:['表','一覧表示','データグリッド'],Modal:['ダイアログ','確認画面'],Tabs:['タブ','切り替え'],Badge:['バッジ','状態表示'],Alert:['警告','エラー表示','通知'],EmptyState:['空状態','データなし'],Skeleton:['読み込み中','ローディング'],Pagination:['ページ送り','ページ番号'],Collapsible:['アコーディオン','折りたたみ'],FloatingSelectMenu:['ドロップダウン','ポップオーバー'],JSONViewer:['JSON表示','ツリー'],AppTooltipProvider:['ヒント','ツールチップ'],
+ useDebounce:['デバウンス','入力待ち','検索リクエスト抑制'],useOutsideClick:['外側クリック','メニューを閉じる'],useAutoScroll:['自動スクロール','最下部','チャット'],useNeedsVerticalScroll:['はみ出し','スクロール要否','高さ計測'],
+ dedupeInFlightAsync:['二重送信','重複防止','リクエスト共有'],concurrency:['並列数','同時実行','並列処理','順序保持'],dialogEscapeStack:['Escape','最上位モーダル'],dialogBodyScrollLock:['スクロール停止','背景固定'],decodeTextBytes:['文字化け','Shift_JIS','文字コード'],decodeMultipartFilename:['日本語ファイル名','アップロード'],bomUtils:['CSV出力','Excel文字化け'],bomBuffer:['CSVダウンロード','Excel文字化け'],csvCell:['CSVエスケープ','引用符'],formatRelativeTimeJa:['相対時刻','何分前'],jstCalendar:['日本時間','日付境界'],cookie:['設定保存','Cookie'],maskSensitiveData:['ログマスク','機密情報','個人情報'],isUuid:['UUID検証','IDチェック'],isValidEmail:['メールチェック','メール形式'],escapeHtml:['HTMLエスケープ'],allowedOriginMatch:['CORS','Origin','許可リスト'],lazyWithRetry:['チャンク読み込み','再読み込み'],eventBus:['イベント通知','購読解除'],sseKeepAlive:['SSE','ストリーミング','接続維持'],upstreamStreamAbort:['通信切断','キャンセル'],pendingNavigationRegistry:['未保存','画面離脱'],audioAttachmentPlaybackRegistry:['音声再生','Blob解放'],fileUtils:['Base64','ファイル変換'],'file-utils':['ファイルサイズ','テキスト結合'],vectorFileName:['ファイル名検証','リネーム'],localDateTime:['日時入力','存在しない日付'],markdownFenceSafety:['コードフェンス','Markdown補完'],markdownCodeFence:['コード言語','Markdown判定'],memberAvatar:['イニシャル','アバター'],userDisplayUtils:['表示名','ユーザー名'],documentFileTypeInfo:['拡張子','MIME判定'],detectDisplayMode:['表示形式','HTML判定'],eraserUtils:['当たり判定','交差判定'],mergeFileReorder:['ドラッグ並び替え','配列順序'],colorPalette:['グラフの色','カラーパレット'],codeBlockCopy:['コードコピー','クリップボード'],csvNumeric:['数値変換','CSVセル'],taxUtils:['消費税','税込計算'],appendSpeechTranscript:['音声入力','文字列追記'],isDefined:['null除外','型ガード']};
+const store=new CatalogStore();for(const s of await store.list()){
+ const family=s.files[0].name.replace(/\.[^.]+$/,'');const words=aliases[family]||[];
+ const before=JSON.stringify(s.reuse);s.reuse.aliases=[...new Set([...s.reuse.aliases,...words])];s.reuse.useCases=words.length?[`${words.slice(0,2).join('・')}を実装するとき。`,s.reuse.purpose]:[s.reuse.purpose];
+ // Browser primitives in otherwise pure files are annotated without claiming tested support.
+ if(s.files[0].name==='codeBlockCopy.ts')s.reuse.requirements.push('Clipboard APIを許可するHTTPSまたはlocalhost環境。対象DOMに.static-code-blockと.code-copy-btnを付ける。');
+ if(s.files[0].name==='AppTooltipProvider.tsx')s.reuse.requirements.push('アプリルートに一度だけ配置し、対象要素にdata-title属性を指定する。');
+ if(s.files[0].name==='useNeedsVerticalScroll.ts')s.reuse.invariants.push('elementNeedsVerticalScroll.tsも同じフォルダへ配置する。内容の構造変化時はobserveKeyを更新する。');
+ if(s.files[0].name==='sseKeepAlive.ts')s.reuse.invariants.push('長いawaitの前にapplySseResponseHeadersを呼び、finallyでstopする。');
+ s.reuse.requirements=[...new Set(s.reuse.requirements)];s.reuse.invariants=[...new Set(s.reuse.invariants)];
+ if(before!==JSON.stringify(s.reuse)){s.revision++;s.updatedAt=new Date().toISOString();await store.write(s)}
+}
