@@ -7,9 +7,9 @@ npm install
 npm run dev
 ```
 
-http://127.0.0.1:10080 を開いてください。データは `data/snippets/` に保存されます。画面のエクスポートから JSON のバックアップを取得できます。フロントエンドと API はローカルホストのみで待ち受けます。
+http://127.0.0.1:10081 を開いてください。データは `data/snippets/` に保存されます。画面のエクスポートから JSON のバックアップを取得できます。フロントエンドと API はローカルホストのみで待ち受けます。
 
-`npm run build` で型検査とフロントエンドのビルドを実行します。保存したコードはアプリ上で実行されません。
+`npm run build` で型検査とフロントエンドのビルドを実行します。保存したコードは「プレビュー」を開いたときだけ、分離したiframe内で実行します。
 
 ## 抽出した共通パーツ
 
@@ -21,3 +21,22 @@ Tailwind CSSを使うUIをコピーする場合、利用先でTailwindを設定�
 npm run check:snippets  # JSONの整合性と、抽出コードを含む全スニペットの型チェック
 npm test               # 非同期処理・文字コード・UI描画などの振る舞いを確認
 ```
+
+
+## コード／プレビュー
+
+スニペットを選び、詳細画面の「プレビュー」を押すとUIを確認できます。登録済みの共通UI17種類には操作用のサンプルを用意しています。「コード」でソース表示に戻れます。
+
+独自のコンポーネントやHookの使用例は、同じスニペットに `Preview.tsx` を追加してdefault exportしてください。このファイルが組み込みサンプルより優先されます。
+
+```tsx
+// Preview.tsx
+import { Button } from './Button';
+export default function Preview() {
+  return <Button onClick={() => console.log('clicked')}>クリック</Button>;
+}
+```
+
+TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、Tailwind CSSに対応します。外部依存はReact、React DOM、prism-react-renderer、react-icons/fi・io5を使用できます。その他の依存やコンパイルエラーは画面に表示します。型の正しさはプレビュー時の変換とは別に確認してください。
+
+プレビューはsandbox付きiframeで実行し、親画面のDOM・ストレージへのアクセスと外部通信を制限しています。APIアクセス・Cookie・外部画像・ポップアップを必要とする例はこのプレビューでは動作しません。CPUやメモリの消費を制限する実行環境ではないため、信頼するコードで利用してください。UIを持たないユーティリティには案内を表示します。

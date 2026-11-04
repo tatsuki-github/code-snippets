@@ -1,3 +1,4 @@
+import { buildPreview, validPreviewFiles } from './preview';
 import express from 'express';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
@@ -6,7 +7,7 @@ const app = express();
 const dir = resolve(process.env.SNIPPETS_DIR || 'data/snippets');
 await mkdir(dir, { recursive: true });
 app.use(express.json({limit:'5mb'}));
-app.use((req,res,next) => { const origin=req.get('origin'); if(origin && origin !== 'http://127.0.0.1:10080' && origin !== 'http://localhost:10080') { res.status(403).json({error:'Invalid origin'}); return; } next(); });
+app.use((req,res,next) => { const origin=req.get('origin'); if(origin && origin !== 'http://127.0.0.1:10081' && origin !== 'http://localhost:10081') { res.status(403).json({error:'Invalid origin'}); return; } next(); });
 type FileItem={name:string; language:string; code:string};
 type Snippet={id:string; title:string; description:string; technologies:string[]; category:string; tags:string[]; files:FileItem[]; favorite:boolean; createdAt:string; updatedAt:string; revision:number};
 const idValid=(id:string)=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
@@ -16,6 +17,7 @@ function validate(v:Snippet){return v && typeof v.title==='string' && !!v.title.
 async function save(s:Snippet){const target=join(dir,`${s.id}.json`);const temp=join(dir,`.${s.id}.${randomUUID()}.tmp`);try{await writeFile(temp,JSON.stringify(s,null,2)+'\n');await rename(temp,target);}finally{await unlink(temp).catch(()=>{});}}
 let queue=Promise.resolve();
 function locked(fn:()=>Promise<void>){const job=queue.then(fn,fn);queue=job.catch(()=>{});return job;}
+app.post('/api/preview',async(req,res)=>{if(!validPreviewFiles(req.body?.files)){res.status(400).json({error:'プレビューファイルの形式を確認してください'});return;}try{res.json({html:await buildPreview(req.body.files)});}catch(e){const error=e as {message?:string;errors?:{text:string}[]};res.status(422).json({error:error.errors?.map(x=>x.text).join('\n')||error.message||'プレビューの生成に失敗しました'});}});
 app.get('/api/snippets',async (_req,res)=>{try{res.json(await all());}catch{res.status(500).json({error:'読み込みに失敗しました'});}});
 app.get('/api/export',async (_req,res)=>{try{res.setHeader('Content-Disposition','attachment; filename="snippets.json"');res.json({version:1,snippets:await all()});}catch{res.status(500).json({error:'エクスポートに失敗しました'});}});
 app.post('/api/snippets',async (req,res)=>{if(!validate(req.body)){res.status(400).json({error:'タイトルとファイルを確認してください'});return;} const now=new Date().toISOString();const s={...req.body,id:randomUUID(),createdAt:now,updatedAt:now,revision:1};try{await locked(async()=>save(s));res.status(201).json(s);}catch{res.status(500).json({error:'保存に失敗しました'});}});
