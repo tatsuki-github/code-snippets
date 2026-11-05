@@ -1,0 +1,2 @@
+-- 例: publishGuardTrigger.sql の内容を対象環境に合わせて調整し、マイグレーションとして適用する。
+-- knowledge スキーマ・versions/sources テーブルが前提。

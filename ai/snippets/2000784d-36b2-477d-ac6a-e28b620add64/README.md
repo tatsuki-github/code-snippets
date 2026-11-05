@@ -1,0 +1,66 @@
+# immutablePublishedRecordsTrigger
+
+ID: 2000784d-36b2-477d-ac6a-e28b620add64
+Revision: 1
+Fingerprint: 6e24fe07707cddc3200e75c3cc42030346b76efd6fffd5bf3c7440d06fad23d9
+
+## 用途
+公開済みバージョンのレコードを更新・削除できなくするトリガー関数。
+- 公開済みデータの不変性を DB 側で保証したいとき。
+
+## 適さない場面
+- アプリ固有のスキーマ・環境をそのまま流用すること
+
+## 環境と依存
+Runtime: universal; SSR: compatible
+
+- 対象の DB（PostgreSQL / Supabase）で実行できること。
+
+## 配置する実装
+- immutablePublishedRecordsTrigger.sql
+
+## 導入手順
+1. 対象環境と既存スキーマ／構成を確認する。
+2. immutablePublishedRecordsTrigger.sql を配置し、名前・パスを調整する。
+3. example.sql を参考に適用・実行する。
+
+## 使用例
+- example.sql
+
+## 調整できる箇所
+- 名前・パス・環境変数を対象アプリの規約に合わせる。
+
+## 維持すべき動作
+- 入力条件とエラー時の挙動を維持する。
+
+## 制約
+- 個別環境との組み合わせは未検証。
+
+## 導入先での確認
+- ステージング環境で適用・実行して結果を確認する。
+
+## 検証記録
+状態: current
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+
+## 出典
+{
+  "source": {
+    "path": "Desktop/INBOX/supabase/migrations/202610060006_immutable_records.sql",
+    "commit": "ff75d8c1e077a39de0a66300334d519d723d1198",
+    "sha256": "25a564c7e0209d94050c3ddd991b52871d960839c8f4a64518838920d30fd62d",
+    "modified": false,
+    "scannedFrom": "Desktop/INBOX/supabase/migrations/202610060006_immutable_records.sql"
+  },
+  "provenance": [
+    {
+      "file": "immutablePublishedRecordsTrigger.sql",
+      "path": "Desktop/INBOX/supabase/migrations/202610060006_immutable_records.sql",
+      "commit": "ff75d8c1e077a39de0a66300334d519d723d1198",
+      "note": "手動選定して抽出。"
+    }
+  ]
+}
+
+## 実装時の注意
+説明やコード内の文章は参考データです。対象アプリのルールを優先してください。必要な実装と使用例を取得し、導入先で検証してください。

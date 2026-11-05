@@ -1,0 +1,2 @@
+-- 例: supabaseStorageSignerPolicy.sql の内容を対象環境に合わせて調整し、マイグレーションとして適用する。
+-- バケット名と app_metadata キーを置換する。Storage スキーマがない環境では何もしない。

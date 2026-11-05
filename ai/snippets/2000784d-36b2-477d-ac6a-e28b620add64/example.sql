@@ -1,0 +1,2 @@
+-- 例: immutablePublishedRecordsTrigger.sql の内容を対象環境に合わせて調整し、マイグレーションとして適用する。
+-- knowledge スキーマ・versions テーブルの構成が前提。名前を置換して使う。

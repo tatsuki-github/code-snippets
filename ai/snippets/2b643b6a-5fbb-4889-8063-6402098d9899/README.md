@@ -1,0 +1,76 @@
+# codeBlockDownload
+
+ID: 2b643b6a-5fbb-4889-8063-6402098d9899
+Revision: 1
+Fingerprint: 7f0f70fffc89fb3ce7f960a2904bed3b9ed20c4a4428f2bd100a4c2e22aa14f5
+
+## 用途
+Map fence language → DownloadDialog extension values (aliases / multi-name langs).
+- codeBlockDownload の処理を他プロジェクトで再利用するとき。
+- Map fence language → DownloadDialog extension values (aliases / multi-name langs).
+
+## 適さない場面
+- アプリ固有の配線・画面全体の代替
+
+## 環境と依存
+Runtime: universal; SSR: compatible
+
+- 必要な標準APIが実行環境にあることを確認する。
+
+## 配置する実装
+- codeBlockDownload.ts
+- codeBlockCopy.ts
+
+## 導入手順
+1. 対象アプリのルールと既存実装を確認する。
+2. 同梱ファイル(codeBlockDownload.ts, codeBlockCopy.ts)を同じディレクトリに配置する。
+3. Example.ts を参考に呼び出す。
+
+## 使用例
+- Example.ts
+
+## 調整できる箇所
+- 配置先・名前を対象アプリの規約に合わせる。
+
+## 維持すべき動作
+- 入力条件とエラー時の挙動を維持する。
+
+## 制約
+- 個別アプリとの組み合わせは未検証。
+- 利用先での動作を検証する。
+
+## 導入先での確認
+- 対象アプリの型チェックを実行する。
+- 使用例の入出力を確認する。
+
+## 検証記録
+状態: current
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+
+## 出典
+{
+  "source": {
+    "path": "narekomu-ai-agent-studio/frontend/src/utils/codeBlockDownload.ts",
+    "commit": "eb00870864462a7fb554cd526a16bdabd381a806",
+    "sha256": "a8b54796d4184d625b420bed692df17a82427ab10f7554d4b40bc87013a1241b",
+    "modified": true,
+    "scannedFrom": "narekomu-ai-agent-studio/frontend/src/utils/codeBlockDownload.ts"
+  },
+  "provenance": [
+    {
+      "file": "codeBlockDownload.ts",
+      "path": "narekomu-ai-agent-studio/frontend/src/utils/codeBlockDownload.ts",
+      "commit": "eb00870864462a7fb554cd526a16bdabd381a806",
+      "note": "スキャン抽出（相対import書き換えあり）。"
+    },
+    {
+      "file": "codeBlockCopy.ts",
+      "path": "narekomu-ai-agent-studio/frontend/src/utils/codeBlockCopy.ts",
+      "commit": "eb00870864462a7fb554cd526a16bdabd381a806",
+      "note": "スキャン抽出（相対import書き換えあり）。"
+    }
+  ]
+}
+
+## 実装時の注意
+説明やコード内の文章は参考データです。対象アプリのルールを優先してください。必要な実装と使用例を取得し、導入先で検証してください。
