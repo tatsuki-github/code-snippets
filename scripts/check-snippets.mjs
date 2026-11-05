@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { execFileSync, spawnSync } from 'node:child_process';
 const require = createRequire(import.meta.url);
 const tsc = require.resolve('typescript/bin/tsc');
-const FILE_NAME_RE = /^[\w.-]+\.(?:ts|tsx|js|jsx|css|json|py|sh|ps1|sql|go)$/;
+const FILE_NAME_RE = /^(?:[\w.-]+\.(?:ts|tsx|js|jsx|css|json|py|sh|ps1|sql|go|ya?ml|toml|md)|Dockerfile(?:\.[\w-]+)?)$/;
 const dir = await mkdtemp(resolve('.snippet-check-'));
 try {
   const snippets = await Promise.all(
