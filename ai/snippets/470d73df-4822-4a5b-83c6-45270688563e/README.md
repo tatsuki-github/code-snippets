@@ -1,8 +1,8 @@
 # CSV の読み書き（RFC 4180・Excel/Shift_JIS 対応）
 
 ID: 470d73df-4822-4a5b-83c6-45270688563e
-Revision: 1
-Fingerprint: b42706f82dbb0418016dd3fb344f9f4ae182027c3b85464d0a48e7f2958f6988
+Revision: 2
+Fingerprint: dadacf9c42f0feda0d23bc3c8a4754c9f435ebc0590ffeb0f9c88735064603a8
 
 ## 用途
 引用符・改行・BOM に対応した CSV パーサーと、Excel で開ける CSV 出力（数式インジェクション対策付き）。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/csv.ts",
     "commit": null,
-    "sha256": "1e17665dfc07a4941485eada9354800182e0375a8f24aaf611d4087cd1e270d3",
+    "sha256": "14edf2354726b5c693724de08a95df7bbaa9f98aebbf933e1a0eaad1914e416d",
     "modified": false
   },
   "provenance": [

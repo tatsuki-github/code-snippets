@@ -7,7 +7,7 @@ import { fromWareki, toWareki } from '../scripts/catalog/biz-library/wareki';
 import { halfKanaToFull, hiraganaToKatakana, isKatakana, katakanaToHiragana, normalizeForSearch, toFullWidthAscii, toHalfWidthAscii } from '../scripts/catalog/biz-library/kana';
 import { formatPostalCode, isValidPostalCode, lookupAddress, normalizePostalCode } from '../scripts/catalog/biz-library/postalCode';
 import { isMobilePhone, normalizePhone, parsePhone, toE164 } from '../scripts/catalog/biz-library/jpPhone';
-import { decodeShiftJis, parseCsv, parseCsvObjects, stringifyCsv } from '../scripts/catalog/biz-library/csv';
+import { decodeShiftJis, encodeShiftJis, parseCsv, parseCsvObjects, stringifyCsv } from '../scripts/catalog/biz-library/csv';
 
 describe('money', () => {
   it('整数の最小単位で計算し、浮動小数の誤差が出ない', () => {
@@ -292,5 +292,9 @@ describe('csv', () => {
   });
   it('Shift_JIS のデコード', () => {
     expect(decodeShiftJis(Uint8Array.from([0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea]))).toBe('日本語');
+    expect([...encodeShiftJis('日本語')]).toEqual([0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea]);
+    expect(decodeShiftJis(encodeShiftJis('社員番号,氏名\r\n001,ｱｲｳ 髙橋〜太郎−1\r\n'))).toBe('社員番号,氏名\r\n001,ｱｲｳ 髙橋～太郎－1\r\n'); // 往復。〜 と − は Windows の字形に寄せる
+    expect(() => encodeShiftJis('😀')).toThrow(RangeError);
+    expect([...encodeShiftJis('a😀b', { onUnmappable: 'replace' })]).toEqual([0x61, 0x3f, 0x62]);
   });
 });

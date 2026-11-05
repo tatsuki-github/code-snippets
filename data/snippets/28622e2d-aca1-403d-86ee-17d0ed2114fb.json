@@ -1,0 +1,292 @@
+{
+  "schemaVersion": 2,
+  "id": "28622e2d-aca1-403d-86ee-17d0ed2114fb",
+  "title": "労働時間の集計（休憩・深夜・法定外残業・週40時間・法定休日・締め日）",
+  "description": "打刻列から勤務を組み立て、日ごとの労働時間・休憩・深夜（22時〜5時）・法定外残業・法定休日労働を計算し、週40時間・月60時間超を加えて期間集計する。締め日の期間計算、打刻漏れ・順序の乱れの検出付き。\n前提・注意: 労働基準法の一般的な考え方（1日8時間・週40時間・休憩45/60分・深夜22〜5時・法定休日）による計算で、法令適合や給与計算の正しさを保証するものではない（法定休日の暦日またぎ、変形労働時間制、みなし労働、フレックス、管理監督者は未対応）。丸め（roundUnitMin）は労働者に不利になり得るので、既定は丸めなし。最終的な賃金計算は社労士・給与担当の確認を受ける。日本（JST 固定）専用。\n動作環境: Web 標準 API のみ使用（Node.js 20 以上 / Cloudflare Workers / Deno / Bun）。外部ライブラリ不要。\n検証: tests/scaffold-workhours.test.ts で、日またぎ・深夜帯の休憩・法定休日・週40時間と日の残業の二重計上防止・60時間超・締め日（20日/末日/年またぎ）・打刻漏れの扱いを確認済み。\n出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "バックエンド",
+    "attendance",
+    "kintai",
+    "overtime",
+    "payroll",
+    "japan",
+    "authored",
+    "scaffold"
+  ],
+  "files": [
+    {
+      "name": "workHours.ts",
+      "language": "typescript",
+      "code": "import { fromJst, jstDateOf, jstWeekday, type DateStr } from './bookingSlots';\n\n/**\n * 労働時間の集計（日本の労働基準法の考え方）: 打刻列 → 勤務（出勤〜退勤）→ 日ごとの労働時間・休憩・深夜・法定外残業・法定休日労働 → 期間集計（週40時間・月60時間超）。\n * 日付は JST。入力はすべて UTC の Date。純粋関数で DB に依存しない。\n */\nexport type PunchKind = 'in' | 'out' | 'break_start' | 'break_end';\nexport type Punch = { kind: PunchKind; at: Date };\nexport type HoursRule = {\n  /** 丸め単位（分）。1=丸めなし（原則）。2以上は出勤を切り上げ・退勤を切り捨てる。端数の切り捨ては労働者に不利なため、労使で定めた場合に限ること。 */\n  roundUnitMin?: number;\n  /** 休憩の打刻がない日に差し引く休憩（分）と、その適用条件（拘束がこの分数を超える日）。 */\n  breakMinutes?: number;\n  breakAfterMin?: number;\n  /** 法定休日の曜日（0=日 … 6=土、-1=なし）。この日の労働は時間外とは別に集計する。 */\n  legalHolidayWeekday?: number;\n};\nexport type Issue = 'missing_out' | 'orphan_out' | 'orphan_break' | 'break_unclosed' | 'too_long' | 'break_short' | 'crosses_legal_holiday';\nexport type Shift = { workDate: DateStr; start: Date; end: Date | null; breaks: { start: Date; end: Date }[]; issues: Issue[] };\n\nconst MIN = 60_000;\nexport const DAILY_LEGAL_MIN = 8 * 60;\nexport const WEEKLY_LEGAL_MIN = 40 * 60;\nexport const MONTHLY_OVER_60H_MIN = 60 * 60;\n\nexport function roundTo(d: Date, unitMin: number, dir: 'up' | 'down'): Date {\n  if (unitMin <= 1) return d;\n  const u = unitMin * MIN;\n  const t = d.getTime();\n  return new Date(dir === 'up' ? Math.ceil(t / u) * u : Math.floor(t / u) * u); // JST は UTC+9 で 15 分の倍数だけずれるので、UTC 基準でも分の区切りは一致する\n}\n\n/** 打刻列を勤務に組み立てる。打刻漏れ・順序の乱れは issues に記録し、集計では end が null の勤務を除外する。 */\nexport function buildShifts(punches: readonly Punch[]): Shift[] {\n  const sorted = [...punches].sort((a, b) => a.at.getTime() - b.at.getTime() || order(a.kind) - order(b.kind));\n  const shifts: Shift[] = [];\n  let cur: Shift | null = null;\n  let openBreak: Date | null = null;\n  const close = (s: Shift, end: Date | null) => {\n    if (openBreak) { s.issues.push('break_unclosed'); openBreak = null; }\n    s.end = end;\n    if (!end) s.issues.push('missing_out');\n    else if (end.getTime() - s.start.getTime() > 24 * 60 * MIN) s.issues.push('too_long');\n    shifts.push(s);\n  };\n  const orphans: Shift[] = [];\n  for (const p of sorted) {\n    if (p.kind === 'in') {\n      if (cur) close(cur, null);\n      cur = { workDate: jstDateOf(p.at), start: p.at, end: null, breaks: [], issues: [] };\n    } else if (p.kind === 'out') {\n      if (!cur) orphans.push({ workDate: jstDateOf(p.at), start: p.at, end: null, breaks: [], issues: ['orphan_out'] });\n      else { close(cur, p.at); cur = null; }\n    } else if (p.kind === 'break_start') {\n      if (!cur || openBreak) (cur ?? orphans[orphans.push({ workDate: jstDateOf(p.at), start: p.at, end: null, breaks: [], issues: [] }) - 1]!).issues.push('orphan_break');\n      else openBreak = p.at;\n    } else if (!cur || !openBreak) (cur ?? orphans[orphans.push({ workDate: jstDateOf(p.at), start: p.at, end: null, breaks: [], issues: [] }) - 1]!).issues.push('orphan_break');\n    else { cur.breaks.push({ start: openBreak, end: p.at }); openBreak = null; }\n  }\n  if (cur) close(cur, null);\n  return [...shifts, ...orphans].sort((a, b) => a.start.getTime() - b.start.getTime());\n}\nconst order = (k: PunchKind) => ({ in: 0, break_start: 1, break_end: 2, out: 3 })[k];\n\n/** 次に打刻できる種別（画面のボタン制御と、サーバーでの不正な打刻の拒否に使う）。 */\nexport function allowedNext(punches: readonly Punch[]): PunchKind[] {\n  const sorted = [...punches].sort((a, b) => a.at.getTime() - b.at.getTime() || order(a.kind) - order(b.kind));\n  let state: 'out' | 'working' | 'break' = 'out';\n  for (const p of sorted) state = p.kind === 'in' ? 'working' : p.kind === 'out' ? 'out' : p.kind === 'break_start' ? 'break' : 'working';\n  return state === 'out' ? ['in'] : state === 'working' ? ['break_start', 'out'] : ['break_end'];\n}\n\nconst overlap = (aS: number, aE: number, bS: number, bE: number) => Math.max(0, Math.min(aE, bE) - Math.max(aS, bS));\n\n/** 深夜（22:00〜翌5:00 JST）に含まれる区間の分数。 */\nexport function nightMinutesIn(start: Date, end: Date): number {\n  let total = 0;\n  const first = new Date(start.getTime() - 24 * 60 * MIN);\n  for (let d = jstDateOf(first); ; d = nextDate(d)) {\n    const day0 = fromJst(d, '00:00').getTime();\n    if (day0 > end.getTime()) break;\n    total += overlap(start.getTime(), end.getTime(), day0, day0 + 5 * 60 * MIN) + overlap(start.getTime(), end.getTime(), day0 + 22 * 60 * MIN, day0 + 24 * 60 * MIN);\n  }\n  return total / MIN;\n}\nconst nextDate = (d: DateStr) => jstDateOf(new Date(fromJst(d, '00:00').getTime() + 36 * 60 * MIN));\nconst addDate = (d: DateStr, n: number) => jstDateOf(new Date(fromJst(d, '12:00').getTime() + n * 24 * 60 * MIN));\n\nexport type DayResult = {\n  workDate: DateStr; start: Date; end: Date | null; issues: Issue[];\n  workMinutes: number; breakMinutes: number; nightMinutes: number;\n  /** 法定外残業（1日8時間超、週40時間超）。法定休日の労働は含めない。 */\n  overtimeMinutes: number;\n  /** 法定休日の労働時間。 */\n  legalHolidayMinutes: number;\n};\n\n/** 勤務 1 件の労働時間。週40時間の判定は summarizeDays で行う。 */\nexport function calcShift(shift: Shift, rule: HoursRule = {}): DayResult {\n  const base = { workDate: shift.workDate, start: shift.start, end: shift.end, issues: [...shift.issues], workMinutes: 0, breakMinutes: 0, nightMinutes: 0, overtimeMinutes: 0, legalHolidayMinutes: 0 };\n  if (!shift.end) return base;\n  const unit = rule.roundUnitMin ?? 1;\n  const start = roundTo(shift.start, unit, 'up');\n  const end = roundTo(shift.end, unit, 'down');\n  if (end <= start) return base;\n  const gross = (end.getTime() - start.getTime()) / MIN;\n  const explicit = shift.breaks.reduce((a, b) => a + overlap(start.getTime(), end.getTime(), b.start.getTime(), b.end.getTime()) / MIN, 0);\n  const auto = shift.breaks.length === 0 && gross > (rule.breakAfterMin ?? 360) ? Math.min(rule.breakMinutes ?? 60, gross) : 0;\n  const brk = explicit + auto;\n  const work = Math.max(0, gross - brk);\n  const night = Math.max(0, nightMinutesIn(start, end) - shift.breaks.reduce((a, b) => a + nightMinutesIn(new Date(Math.max(b.start.getTime(), start.getTime())), new Date(Math.min(b.end.getTime(), end.getTime()))) , 0));\n  // 休憩の法定下限（6時間超で45分、8時間超で60分）。打刻・自動控除いずれでも足りなければ警告\n  if ((work > 480 && brk < 60) || (work > 360 && brk < 45)) base.issues.push('break_short');\n  const holiday = (rule.legalHolidayWeekday ?? 0) >= 0 && jstWeekday(shift.workDate) === (rule.legalHolidayWeekday ?? 0);\n  if (holiday && jstDateOf(end) !== shift.workDate && end.getTime() - fromJst(nextDate(shift.workDate), '00:00').getTime() > 0) base.issues.push('crosses_legal_holiday');\n  return { ...base, workMinutes: work, breakMinutes: brk, nightMinutes: night, legalHolidayMinutes: holiday ? work : 0, overtimeMinutes: holiday ? 0 : Math.max(0, work - DAILY_LEGAL_MIN) };\n}\n\n/**\n * 日ごとの結果に週40時間の判定を加え、期間 [from, to]（JST の日付）の行だけを返す。\n * 週の途中から期間が始まる場合の週40時間判定のため、days には期間の前の週の初め（月曜）からのデータを含めること。\n */\nexport function applyWeeklyLimit(days: readonly DayResult[], opts: { legalHolidayWeekday?: number } = {}): DayResult[] {\n  const sorted = [...days].sort((a, b) => a.start.getTime() - b.start.getTime());\n  const out: DayResult[] = [];\n  let weekKey = '';\n  let regular = 0;\n  for (const d of sorted) {\n    const wd = jstWeekday(d.workDate);\n    const key = addDate(d.workDate, -((wd + 6) % 7)); // その週の月曜\n    if (key !== weekKey) { weekKey = key; regular = 0; }\n    if (d.legalHolidayMinutes > 0) { out.push(d); continue; } // 法定休日の労働は週40時間の計算に入れない\n    const dayRegular = Math.min(d.workMinutes, DAILY_LEGAL_MIN);\n    const weeklyOver = Math.max(0, dayRegular - Math.max(0, WEEKLY_LEGAL_MIN - regular));\n    regular += dayRegular - weeklyOver;\n    out.push({ ...d, overtimeMinutes: d.overtimeMinutes + weeklyOver });\n  }\n  void opts;\n  return out;\n}\n\nexport type PeriodSummary = { workDays: number; workMinutes: number; breakMinutes: number; nightMinutes: number; overtimeMinutes: number; overtimeOver60Minutes: number; legalHolidayMinutes: number; issueDays: number };\nexport function summarizePeriod(days: readonly DayResult[], from: DateStr, to: DateStr): PeriodSummary {\n  const inRange = days.filter((d) => d.workDate >= from && d.workDate <= to);\n  const sum = (f: (d: DayResult) => number) => inRange.reduce((a, d) => a + f(d), 0);\n  const overtime = sum((d) => d.overtimeMinutes);\n  return {\n    workDays: new Set(inRange.filter((d) => d.workMinutes > 0).map((d) => d.workDate)).size,\n    workMinutes: sum((d) => d.workMinutes), breakMinutes: sum((d) => d.breakMinutes), nightMinutes: sum((d) => d.nightMinutes),\n    overtimeMinutes: overtime, overtimeOver60Minutes: Math.max(0, overtime - MONTHLY_OVER_60H_MIN), legalHolidayMinutes: sum((d) => d.legalHolidayMinutes),\n    issueDays: inRange.filter((d) => d.issues.length > 0).length,\n  };\n}\n\n/** 締め日から集計期間を求める。closingDay=0 は月末締め。例: 20日締めの 2030-03 は 2030-02-21〜2030-03-20。 */\nexport function closingPeriod(month: string, closingDay: number): { from: DateStr; to: DateStr } {\n  const m = /^(\\d{4})-(\\d{2})$/.exec(month);\n  if (!m || +m[2]! < 1 || +m[2]! > 12) throw new RangeError('month must be YYYY-MM');\n  const y = +m[1]!, mo = +m[2]!;\n  const last = new Date(Date.UTC(y, mo, 0)).getUTCDate();\n  const pad = (n: number) => String(n).padStart(2, '0');\n  if (closingDay <= 0 || closingDay >= last) return { from: `${month}-01`, to: `${month}-${pad(last)}` };\n  const prev = new Date(Date.UTC(y, mo - 2, 1));\n  return { from: addDate(`${prev.getUTCFullYear()}-${pad(prev.getUTCMonth() + 1)}-${pad(closingDay)}`, 1), to: `${month}-${pad(closingDay)}` };\n}\nexport const weekStartOf = (d: DateStr): DateStr => addDate(d, -((jstWeekday(d) + 6) % 7));\nexport const addDays = addDate;\n/** 分 → \"H:MM\"（給与ソフトの取り込みや目視確認向け）。 */\nexport const hhmm = (min: number) => `${Math.floor(min / 60)}:${String(Math.round(min % 60)).padStart(2, '0')}`;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "bookingSlots.ts",
+      "language": "typescript",
+      "code": "/**\n * 予約枠の計算（営業時間・刻み・所要時間・同時対応数・既存予約・受付締切）。DB に依存しない純粋関数。日本国内（JST, +09:00 固定）向け。\n * 時刻は UTC の Date／ISO 文字列で受け渡し、営業時間 \"HH:MM\" と日付 \"YYYY-MM-DD\" だけを JST として解釈する。\n */\nexport const JST_OFFSET_MS = 9 * 60 * 60 * 1000;\nexport type DateStr = string;\n\n/** UTC の時刻 → JST の日付（YYYY-MM-DD）。 */\nexport const jstDateOf = (d: Date): DateStr => new Date(d.getTime() + JST_OFFSET_MS).toISOString().slice(0, 10);\n/** JST の日付と \"HH:MM\" → UTC の Date。 */\nexport function fromJst(date: DateStr, hhmm: string): Date {\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(date) || !/^([01]\\d|2[0-3]):[0-5]\\d$/.test(hhmm)) throw new RangeError('invalid JST date or time');\n  const d = new Date(`${date}T${hhmm}:00.000+09:00`);\n  if (Number.isNaN(d.getTime()) || jstDateOf(d) !== date) throw new RangeError('non-existent date'); // 2/30 のような日付を拒否\n  return d;\n}\n/** JST の曜日（0=日 … 6=土）。 */\nexport const jstWeekday = (date: DateStr): number => new Date(`${date}T00:00:00.000Z`).getUTCDay();\n/** UTC の時刻 → JST の \"HH:MM\"。 */\nexport const jstTimeOf = (d: Date): string => new Date(d.getTime() + JST_OFFSET_MS).toISOString().slice(11, 16);\n\nexport type Interval = { start: Date; end: Date };\nexport type SlotRule = {\n  openTime: string;\n  closeTime: string;\n  /** 開始時刻の刻み（分）。 */\n  slotMinutes: number;\n  /** 同じ時間帯に受けられる数（施術者・ベッド数）。 */\n  capacity: number;\n  /** 受付締切: now からこの分数以降の枠だけ出す。 */\n  minLeadMinutes?: number;\n  /** 何日先まで受け付けるか（既定 60）。 */\n  maxAdvanceDays?: number;\n};\nexport type Slot = { time: string; startsAt: string; remaining: number };\n\n/**\n * その日の空き枠を返す。booked は占有中の区間（後片付け時間を含めた終了時刻にしておく）。\n * 営業日の判定（定休日・祝日・臨時休業）は呼び出し側で行い、休業なら呼ばない。\n */\nexport function availableSlots(date: DateStr, rule: SlotRule, durationMin: number, bufferMin: number, booked: readonly Interval[], now: Date): Slot[] {\n  if (!Number.isInteger(rule.slotMinutes) || rule.slotMinutes < 1 || !Number.isInteger(rule.capacity) || rule.capacity < 1) throw new RangeError('invalid slot rule');\n  if (!Number.isInteger(durationMin) || durationMin < 1 || durationMin > 24 * 60) throw new RangeError('invalid duration');\n  const open = fromJst(date, rule.openTime);\n  const close = fromJst(date, rule.closeTime);\n  const earliest = now.getTime() + (rule.minLeadMinutes ?? 0) * 60_000;\n  const latest = now.getTime() + (rule.maxAdvanceDays ?? 60) * 86_400_000;\n  const out: Slot[] = [];\n  for (let t = open.getTime(); t + durationMin * 60_000 <= close.getTime(); t += rule.slotMinutes * 60_000) {\n    if (t < earliest || t > latest) continue;\n    const blockedUntil = t + (durationMin + bufferMin) * 60_000;\n    const used = booked.filter((b) => b.start.getTime() < blockedUntil && b.end.getTime() > t).length;\n    const remaining = rule.capacity - used;\n    if (remaining > 0) out.push({ time: jstTimeOf(new Date(t)), startsAt: new Date(t).toISOString(), remaining });\n  }\n  return out;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { applyWeeklyLimit, buildShifts, calcShift, closingPeriod, hhmm, summarizePeriod, type Punch } from './workHours';\n\nconst punches: Punch[] = [\n  { kind: 'in', at: new Date('2030-03-04T09:00:00+09:00') },\n  { kind: 'break_start', at: new Date('2030-03-04T12:00:00+09:00') },\n  { kind: 'break_end', at: new Date('2030-03-04T13:00:00+09:00') },\n  { kind: 'out', at: new Date('2030-03-04T23:00:00+09:00') },\n];\nconst rule = { breakMinutes: 60, legalHolidayWeekday: 0 }; // 丸めなし・休憩打刻がない日は 60 分控除・日曜が法定休日\nconst { from, to } = closingPeriod('2030-03', 20); // 20 日締め: 2030-02-21〜2030-03-20\n// 週40時間の判定のため、期間の前の週の月曜からの打刻を含めて渡し、期間内の日だけを集計する\nconst days = applyWeeklyLimit(buildShifts(punches).map((s) => calcShift(s, rule)));\nconst sum = summarizePeriod(days, from, to);\nconsole.log(hhmm(sum.workMinutes), hhmm(sum.overtimeMinutes), hhmm(sum.nightMinutes)); // 12:00 4:00 1:00\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T11:57:20.936Z",
+  "updatedAt": "2026-11-05T12:03:14.374Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "打刻列から勤務を組み立て、日ごとの労働時間・休憩・深夜（22時〜5時）・法定外残業・法定休日労働を計算し、週40時間・月60時間超を加えて期間集計する。締め日の期間計算、打刻漏れ・順序の乱れの検出付き。",
+    "useCases": [
+      "労働時間の集計（休憩・深夜・法定外残業・週40時間・法定休日・締め日）が必要な案件の立ち上げで。",
+      "打刻列から勤務を組み立て、日ごとの労働時間・休憩・深夜（22時〜5時）・法定外残業・法定休日労働を計算し、週40時間・月60時間超を加えて期間集計する。締め日の期間計算、打刻漏れ・順序の乱れの検出付き。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え"
+    ],
+    "aliases": [
+      "workHours.ts",
+      "バックエンド",
+      "勤怠",
+      "勤怠管理",
+      "残業計算",
+      "労働時間",
+      "深夜割増",
+      "タイムカード",
+      "打刻",
+      "attendance",
+      "kintai",
+      "overtime",
+      "payroll",
+      "japan"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "対象プロジェクトに合わせて配置する。",
+      "TypeScript（strict）。"
+    ],
+    "exports": [
+      {
+        "file": "workHours.ts",
+        "name": "PunchKind",
+        "declaration": "export type PunchKind = 'in' | 'out' | 'break_start' | 'break_end';"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "Punch",
+        "declaration": "export type Punch = { kind: PunchKind; at: Date };"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "HoursRule",
+        "declaration": "export type HoursRule = {\n  /** 丸め単位（分）。1=丸めなし（原則）。2以上は出勤を切り上げ・退勤を切り捨てる。端数の切り捨ては労働者に不利なため、労使で定めた場合に限ること。 */\n  roundUnitMin?: number;\n  /** 休憩の打刻がない日に差し引く休憩（分）と、その適用条件（拘束がこの分数を超える日）。 */\n  breakMinutes?: number;\n  breakAfterMin?: number;\n  /** 法定休日の曜日（0=日 … 6=土、-1=なし）。この日の労働は時間外とは別に集計する。 */\n  legalHolidayWeekday?: number;\n};"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "Issue",
+        "declaration": "export type Issue = 'missing_out' | 'orphan_out' | 'orphan_break' | 'break_unclosed' | 'too_long' | 'break_short' | 'crosses_legal_holiday';"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "Shift",
+        "declaration": "export type Shift = { workDate: DateStr; start: Date; end: Date | null; breaks: { start: Date; end: Date }[]; issues: Issue[] };"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "DAILY_LEGAL_MIN",
+        "declaration": "export const DAILY_LEGAL_MIN"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "WEEKLY_LEGAL_MIN",
+        "declaration": "export const WEEKLY_LEGAL_MIN"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "MONTHLY_OVER_60H_MIN",
+        "declaration": "export const MONTHLY_OVER_60H_MIN"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "roundTo",
+        "declaration": "export function roundTo(d: Date, unitMin: number, dir: 'up' | 'down'): Date;"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "buildShifts",
+        "declaration": "export function buildShifts(punches: readonly Punch[]): Shift[];"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "allowedNext",
+        "declaration": "export function allowedNext(punches: readonly Punch[]): PunchKind[];"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "nightMinutesIn",
+        "declaration": "export function nightMinutesIn(start: Date, end: Date): number;"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "DayResult",
+        "declaration": "export type DayResult = {\n  workDate: DateStr; start: Date; end: Date | null; issues: Issue[];\n  workMinutes: number; breakMinutes: number; nightMinutes: number;\n  /** 法定外残業（1日8時間超、週40時間超）。法定休日の労働は含めない。 */\n  overtimeMinutes: number;\n  /** 法定休日の労働時間。 */\n  legalHolidayMinutes: number;\n};"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "calcShift",
+        "declaration": "export function calcShift(shift: Shift, rule: HoursRule = {}): DayResult;"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "applyWeeklyLimit",
+        "declaration": "export function applyWeeklyLimit(days: readonly DayResult[], opts: { legalHolidayWeekday?: number } = {}): DayResult[];"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "PeriodSummary",
+        "declaration": "export type PeriodSummary = { workDays: number; workMinutes: number; breakMinutes: number; nightMinutes: number; overtimeMinutes: number; overtimeOver60Minutes: number; legalHolidayMinutes: number; issueDays: number };"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "summarizePeriod",
+        "declaration": "export function summarizePeriod(days: readonly DayResult[], from: DateStr, to: DateStr): PeriodSummary;"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "closingPeriod",
+        "declaration": "export function closingPeriod(month: string, closingDay: number): { from: DateStr; to: DateStr };"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "weekStartOf",
+        "declaration": "export const weekStartOf"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "addDays",
+        "declaration": "export const addDays"
+      },
+      {
+        "file": "workHours.ts",
+        "name": "hhmm",
+        "declaration": "export const hhmm"
+      },
+      {
+        "file": "bookingSlots.ts",
+        "name": "JST_OFFSET_MS",
+        "declaration": "export const JST_OFFSET_MS"
+      },
+      {
+        "file": "bookingSlots.ts",
+        "name": "DateStr",
+        "declaration": "export type DateStr = string;"
+      },
+      {
+        "file": "bookingSlots.ts",
+        "name": "jstDateOf",
+        "declaration": "export const jstDateOf"
+      },
+      {
+        "file": "bookingSlots.ts",
+        "name": "fromJst",
+        "declaration": "export function fromJst(date: DateStr, hhmm: string): Date;"
+      },
+      {
+        "file": "bookingSlots.ts",
+        "name": "jstWeekday",
+        "declaration": "export const jstWeekday"
+      },
+      {
+        "file": "bookingSlots.ts",
+        "name": "jstTimeOf",
+        "declaration": "export const jstTimeOf"
+      },
+      {
+        "file": "bookingSlots.ts",
+        "name": "Interval",
+        "declaration": "export type Interval = { start: Date; end: Date };"
+      },
+      {
+        "file": "bookingSlots.ts",
+        "name": "SlotRule",
+        "declaration": "export type SlotRule = {\n  openTime: string;\n  closeTime: string;\n  /** 開始時刻の刻み（分）。 */\n  slotMinutes: number;\n  /** 同じ時間帯に受けられる数（施術者・ベッド数）。 */\n  capacity: number;\n  /** 受付締切: now からこの分数以降の枠だけ出す。 */\n  minLeadMinutes?: number;\n  /** 何日先まで受け付けるか（既定 60）。 */\n  maxAdvanceDays?: number;\n};"
+      },
+      {
+        "file": "bookingSlots.ts",
+        "name": "Slot",
+        "declaration": "export type Slot = { time: string; startsAt: string; remaining: number };"
+      },
+      {
+        "file": "bookingSlots.ts",
+        "name": "availableSlots",
+        "declaration": "export function availableSlots(date: DateStr, rule: SlotRule, durationMin: number, bufferMin: number, booked: readonly Interval[], now: Date): Slot[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの規約・既存の構成を確認する。",
+      "実装ファイル workHours.ts、bookingSlots.ts を配置する。",
+      "example.ts を参考に組み込む。",
+      "前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。"
+    ],
+    "adaptations": [
+      "名前・パス・ポート・バージョンを対象プロジェクトに合わせる。",
+      "ログ・環境変数・認証の方式を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。"
+    ],
+    "limitations": [
+      "労働基準法の一般的な考え方（1日8時間・週40時間・休憩45/60分・深夜22〜5時・法定休日）による計算で、法令適合や給与計算の正しさを保証するものではない（法定休日の暦日またぎ、変形労働時間制、みなし労働、フレックス、管理監督者は未対応）。丸め（roundUnitMin）は労働者に不利になり得るので、既定は丸めなし。最終的な賃金計算は社労士・給与担当の確認を受ける。日本（JST 固定）専用。",
+      "tests/scaffold-workhours.test.ts で、日またぎ・深夜帯の休憩・法定休日・週40時間と日の残業の二重計上防止・60時間超・締め日（20日/末日/年またぎ）・打刻漏れの扱いを確認済み。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド・型検査・テストを実行する。",
+      "example.ts の内容を実際に試す。",
+      "本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/scaffold-library/workHours.ts",
+    "commit": null,
+    "sha256": "8f7503874947faf427d48261c0f80e1f7acd8e3d20bb97f5ecff6211c07d02a3",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "workHours.ts",
+      "path": "scripts/catalog/scaffold-library/workHours.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "bookingSlots.ts",
+      "path": "scripts/catalog/scaffold-library/bookingSlots.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "3875acedadfbcfedccd991464dd1d87624ed9463f1854377c30190a89f8db46e",
+    "checkedAt": "2026-11-05T12:03:31.616Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}
