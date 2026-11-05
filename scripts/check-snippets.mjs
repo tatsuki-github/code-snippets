@@ -70,17 +70,60 @@ try {
   }
   let pyChecked = 0;
   if (pyFiles.length) {
-    const run = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8' });
-    for (const p of pyFiles) {
-      let one = run('python', ['-m', 'py_compile', p]);
-      if (one.error && one.error.code === 'ENOENT') one = run('py', ['-3', '-m', 'py_compile', p]);
-      if (one.error && one.error.code === 'ENOENT') {
-        console.warn('Python not available; skipping Python syntax check');
+    const run = (cmd, args) =>
+      spawnSync(cmd, args, {
+        encoding: 'utf8',
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+      });
+    const looksLikeStub = (r) =>
+      r.status === 9009 ||
+      /not recognized|用語|was not found|No pyvenv|Microsoft Store/i.test(
+        `${r.stderr || ''}${r.stdout || ''}${r.error?.message || ''}`,
+      );
+    const which = spawnSync(process.platform === 'win32' ? 'where.exe' : 'which', ['python'], {
+      encoding: 'utf8',
+    });
+    const fromPath = (which.status === 0 ? which.stdout : '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .filter((p) => !/WindowsApps/i.test(p));
+    const home = process.env.USERPROFILE || process.env.HOME || '';
+    const candidates = [
+      process.env.PYTHON,
+      process.env.CONDA_PREFIX ? join(process.env.CONDA_PREFIX, process.platform === 'win32' ? 'python.exe' : 'bin/python') : null,
+      home ? join(home, 'miniconda3', 'python.exe') : null,
+      home ? join(home, 'anaconda3', 'python.exe') : null,
+      ...fromPath,
+      'python3',
+      'python',
+      'py',
+    ].filter(Boolean);
+    let pythonCmd = null;
+    let pythonArgsPrefix = ['-m', 'py_compile'];
+    for (const cmd of candidates) {
+      if (cmd === 'py') {
+        const probe = run(cmd, ['-3', '-c', 'import sys; print(sys.executable)']);
+        if (!probe.error && probe.status === 0 && !looksLikeStub(probe)) {
+          pythonCmd = cmd;
+          pythonArgsPrefix = ['-3', '-m', 'py_compile'];
+          break;
+        }
+        continue;
+      }
+      const probe = run(cmd, ['-c', 'import sys; print(sys.executable)']);
+      if (!probe.error && probe.status === 0 && !looksLikeStub(probe) && !/WindowsApps/i.test(probe.stdout || '')) {
+        pythonCmd = cmd;
         break;
       }
+    }
+    if (!pythonCmd) {
+      throw Error('Python not available; install a real interpreter (Windows Store stub is not enough)');
+    }
+    for (const p of pyFiles) {
+      const one = run(pythonCmd, [...pythonArgsPrefix, p]);
       if (one.status !== 0) {
-        console.warn(`Python py_compile warning for ${p}: ${one.stderr || one.stdout || one.status}`);
-        continue;
+        throw Error(`Python py_compile failed for ${p}: ${one.stderr || one.stdout || one.status}`);
       }
       pyChecked += 1;
     }

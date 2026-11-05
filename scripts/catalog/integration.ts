@@ -1,7 +1,7 @@
 /** Fresh Vite/Next/Node consumers, populated through the public stdio MCP tools. */
 import { mkdtemp,mkdir,writeFile,readFile,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join,resolve } from 'node:path';
+import { dirname,join,resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
@@ -16,11 +16,12 @@ const transport=new StdioClientTransport({command:process.execPath,args:[join(pr
 async function tool(name:string,args:Record<string,unknown>){const r=await client.callTool({name,arguments:args});if(r.isError)throw Error(JSON.stringify(r));const c=r.content as {type:string;text:string}[];return JSON.parse(c.find(x=>x.type==='text')!.text)}
 const all=await new CatalogStore().list();const selected=all.filter(s=>['バリアント付きボタン','ラベル・エラー付き入力','型付きデータテーブル','useOutsideClick','useNeedsVerticalScroll','同時実行数を制限したmap'].includes(s.title));
 const run=(command:string,args:string[])=>execFileSync(command,args,{cwd:dir,stdio:'inherit',env:{...process.env,NEXT_TELEMETRY_DISABLED:'1'},timeout:180000});
+const npmCli=join(dirname(process.execPath),'node_modules/npm/bin/npm-cli.js');
 try{
  await client.connect(transport);await tool('search_snippets',{query:'フォーム'});const bundle=await tool('get_integration_bundle',{ids:selected.map(s=>s.id),target:{framework:'vite',runtime:'browser'}});
  for(const s of selected){const detail=await tool('get_snippet',{id:s.id});const target=join(dir,'src/library',s.id);await mkdir(target,{recursive:true});for(const f of detail.files){const content=await tool('get_snippet_file',{id:s.id,filename:f.name});await writeFile(join(target,f.name),content.code)}}
  await writeFile(join(dir,'package.json'),JSON.stringify({name:'snippet-consumer',private:true,type:'module',dependencies:{...dependencies,next:'16.3.8'}}));
- run('npm',['install','--ignore-scripts','--no-audit','--no-fund']);
+ run(process.execPath,[npmCli,'install','--ignore-scripts','--no-audit','--no-fund']);
  await writeFile(join(dir,'tsconfig.json'),JSON.stringify({compilerOptions:{target:'ES2022',lib:['DOM','ES2022'],module:'ESNext',moduleResolution:'bundler',jsx:'react-jsx',esModuleInterop:true,strict:true,skipLibCheck:true,noEmit:true},include:['src']}));
  const ui=selected.filter(s=>s.category==='Components'||s.category==='Hooks');
  const demo=`import React from 'react';${ui.map((s,i)=>`import Example${i} from './library/${s.id}/Example';`).join('\n')}export default function Demo(){return <main className="space-y-6 p-8">${ui.map((s,i)=>`<section><h2>${s.title}</h2><Example${i}/></section>`).join('')}</main>}`;
