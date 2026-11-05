@@ -1,0 +1,156 @@
+{
+  "schemaVersion": 2,
+  "id": "7edfb4c6-5c60-4d0d-843d-8376cb6b44f0",
+  "title": "個人情報の項目暗号化（AES-256-GCM・鍵ローテーション・ブラインドインデックス）",
+  "description": "受給者証番号・住所・マイナンバーなどを列単位で暗号化して保存し、暗号化したまま完全一致で検索する（HMAC の索引値）。鍵 ID を暗号文に含め、鍵の追加・入れ替えに対応する。\n前提・注意: 鍵は環境変数やシークレット管理で渡し、DB・リポジトリに置かない（鍵を失うとデータを復元できない。バックアップも別管理）。aad に表名:列名:行ID を渡して貼り替えを防ぐ。ブラインドインデックスは完全一致のみで、値の種類が少ない項目（性別など）は総当たりで推測される。aad に行 ID を使う場合、INSERT 前は ID が決まらないため、同じトランザクションで「行を作る → ID を使って暗号化して UPDATE」するか、アプリ側で採番した UUID を主キーにする。暗号化は DB の漏えい対策であり、アプリが乗っ取られた場合は守れない。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "encryption",
+    "aes-gcm",
+    "pii",
+    "key-rotation",
+    "blind-index",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "fieldCrypto.ts",
+      "language": "typescript",
+      "code": "import { createCipheriv, createDecipheriv, createHmac, randomBytes } from 'node:crypto';\n\n/**\n * 個人情報の項目単位の暗号化（AES-256-GCM）と、暗号化したまま完全一致で検索するためのブラインドインデックス（HMAC）。\n * DB のバックアップや SQL ダンプが漏れても、受給者証番号・マイナンバー・住所などを読めないようにする。\n * 保存形式 `v1.<鍵ID>.<iv>.<暗号文+タグ>` に鍵 ID を含めるので、鍵を追加しても古いデータを読め、順次入れ替えられる（ローテーション）。\n * 鍵そのものは環境変数やシークレット管理で渡し、DB やリポジトリに置かないこと。\n */\nexport type KeyEntry = { id: string; key: Uint8Array | string }; // string は base64（32 バイト）\nconst b64u = (b: Uint8Array) => Buffer.from(b).toString('base64url');\nconst fromB64u = (s: string) => Buffer.from(s, 'base64url');\n\nfunction toKey(k: Uint8Array | string): Buffer {\n  const b = typeof k === 'string' ? Buffer.from(k, 'base64') : Buffer.from(k);\n  if (b.length !== 32) throw new RangeError('encryption key must be 32 bytes (AES-256)');\n  return b;\n}\n\nexport class FieldCryptoError extends Error {\n  constructor(message: string, public readonly code: 'malformed' | 'unknown_key' | 'auth_failed') {\n    super(message);\n    this.name = 'FieldCryptoError';\n  }\n}\n\n/** 暗号化・復号を行う。keys に過去の鍵を残したまま activeId を新しい鍵にすると、新規の書き込みだけが新しい鍵になる。 */\nexport function createFieldCipher(keys: readonly KeyEntry[], activeId: string) {\n  const map = new Map<string, Buffer>();\n  for (const k of keys) {\n    if (!/^[A-Za-z0-9_-]{1,32}$/.test(k.id) || map.has(k.id)) throw new RangeError('invalid or duplicate key id');\n    map.set(k.id, toKey(k.key));\n  }\n  if (!map.has(activeId)) throw new RangeError('activeId is not in keys');\n\n  return {\n    /** aad（関連データ）に行 ID や列名を渡すと、暗号文を別の行・列へ貼り替えても復号に失敗する。 */\n    encrypt(plain: string, aad = ''): string {\n      const iv = randomBytes(12);\n      const c = createCipheriv('aes-256-gcm', map.get(activeId)!, iv);\n      c.setAAD(Buffer.from(aad));\n      const ct = Buffer.concat([c.update(plain, 'utf8'), c.final(), c.getAuthTag()]);\n      return `v1.${activeId}.${b64u(iv)}.${b64u(ct)}`;\n    },\n    decrypt(token: string, aad = ''): string {\n      const parts = token.split('.');\n      if (parts.length !== 4 || parts[0] !== 'v1') throw new FieldCryptoError('malformed token', 'malformed');\n      const key = map.get(parts[1]!);\n      if (!key) throw new FieldCryptoError(`unknown key id: ${parts[1]}`, 'unknown_key');\n      const iv = fromB64u(parts[2]!);\n      const data = fromB64u(parts[3]!);\n      if (iv.length !== 12 || data.length < 16) throw new FieldCryptoError('malformed token', 'malformed');\n      try {\n        const d = createDecipheriv('aes-256-gcm', key, iv);\n        d.setAAD(Buffer.from(aad));\n        d.setAuthTag(data.subarray(data.length - 16));\n        return Buffer.concat([d.update(data.subarray(0, data.length - 16)), d.final()]).toString('utf8');\n      } catch {\n        throw new FieldCryptoError('decryption failed (wrong key, wrong aad, or tampered data)', 'auth_failed');\n      }\n    },\n    /** 古い鍵で暗号化されたデータか（バッチで再暗号化する対象の判定）。 */\n    needsRotation: (token: string) => token.split('.')[1] !== activeId,\n  };\n}\n\n/**\n * 暗号化した列を「完全一致」で検索するための索引値（HMAC-SHA256）。暗号文は毎回変わるので検索に使えない。\n * 値は検索前に正規化（全角→半角・空白除去など）して渡す。秘密は暗号鍵とは別のものを使う。前方一致・部分一致はできない。\n */\nexport const blindIndex = (secret: string | Uint8Array, value: string): string => {\n  if (typeof secret === 'string' ? secret.length < 16 : secret.length < 16) throw new RangeError('secret is too short');\n  return createHmac('sha256', secret).update(value.normalize('NFKC')).digest('hex');\n};\n\n/** 表示用に末尾 keep 文字だけ残してマスクする（例: ******7890）。短い値は全部マスクする。 */\nexport function maskTail(value: string, keep = 4): string {\n  const chars = [...value];\n  if (chars.length <= keep) return '*'.repeat(chars.length);\n  return '*'.repeat(chars.length - keep) + chars.slice(-keep).join('');\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { randomBytes } from 'node:crypto';\nimport { blindIndex, createFieldCipher, maskTail } from './fieldCrypto';\n\n// 鍵は環境変数などから渡す（ここでは例として生成）。openssl rand -base64 32 で作れる\nconst cipher = createFieldCipher([{ id: 'k2025', key: randomBytes(32).toString('base64') }], 'k2025');\nconst INDEX_SECRET = process.env.INDEX_SECRET ?? 'change-me-to-another-long-secret';\n\n// 保存: 暗号文 + 検索用の索引値。aad に「表名:列名:行ID」を入れて、別の行への貼り替えを防ぐ\nconst stored = { enc: cipher.encrypt('0123456789', 'recipients:cert_no:42'), idx: blindIndex(INDEX_SECRET, '0123456789') };\n// 検索: 入力値の索引値で完全一致検索 → ヒットした行の暗号文を復号\nconsole.log(blindIndex(INDEX_SECRET, '０１２３４５６７８９') === stored.idx); // true（全角でも同じ）\nconsole.log(maskTail(cipher.decrypt(stored.enc, 'recipients:cert_no:42'))); // ******6789\n\n// aad に行 ID を使うなら、行を作ってから暗号化する（同じトランザクション内で）:\n//   const id = insert({ cert_idx: blindIndex(INDEX_SECRET, cert), cert_enc: '' });\n//   update(id, { cert_enc: cipher.encrypt(cert, `recipients:cert_no:${id}`) });\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T23:25:54.496Z",
+  "updatedAt": "2026-11-05T23:31:54.842Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "受給者証番号・住所・マイナンバーなどを列単位で暗号化して保存し、暗号化したまま完全一致で検索する（HMAC の索引値）。鍵 ID を暗号文に含め、鍵の追加・入れ替えに対応する。",
+    "useCases": [
+      "個人情報の項目暗号化（AES-256-GCM・鍵ローテーション・ブラインドインデックス）が必要な案件の実装で。",
+      "受給者証番号・住所・マイナンバーなどを列単位で暗号化して保存し、暗号化したまま完全一致で検索する（HMAC の索引値）。鍵 ID を暗号文に含め、鍵の追加・入れ替えに対応する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "fieldCrypto",
+      "認証・セキュリティ",
+      "暗号化",
+      "個人情報保護",
+      "機微情報",
+      "DB暗号化",
+      "カラム暗号化",
+      "鍵管理",
+      "encryption",
+      "aes-gcm",
+      "pii",
+      "key-rotation",
+      "blind-index"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "crypto",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "fieldCrypto.ts",
+        "name": "KeyEntry",
+        "declaration": "export type KeyEntry = { id: string; key: Uint8Array | string };"
+      },
+      {
+        "file": "fieldCrypto.ts",
+        "name": "FieldCryptoError",
+        "declaration": "export class FieldCryptoError"
+      },
+      {
+        "file": "fieldCrypto.ts",
+        "name": "createFieldCipher",
+        "declaration": "export function createFieldCipher(keys: readonly KeyEntry[], activeId: string);"
+      },
+      {
+        "file": "fieldCrypto.ts",
+        "name": "blindIndex",
+        "declaration": "export const blindIndex"
+      },
+      {
+        "file": "fieldCrypto.ts",
+        "name": "maskTail",
+        "declaration": "export function maskTail(value: string, keep = 4): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル fieldCrypto.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "鍵は環境変数やシークレット管理で渡し、DB・リポジトリに置かない（鍵を失うとデータを復元できない。バックアップも別管理）。aad に表名:列名:行ID を渡して貼り替えを防ぐ。ブラインドインデックスは完全一致のみで、値の種類が少ない項目（性別など）は総当たりで推測される。aad に行 ID を使う場合、INSERT 前は ID が決まらないため、同じトランザクションで「行を作る → ID を使って暗号化して UPDATE」するか、アプリ側で採番した UUID を主キーにする。暗号化は DB の漏えい対策であり、アプリが乗っ取られた場合は守れない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/fieldCrypto.ts",
+    "commit": null,
+    "sha256": "1861bd499452341ce314bfa4b2faafba47b3f5c2a0d01af99178602181065d7d",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "fieldCrypto.ts",
+      "path": "scripts/catalog/biz-library/fieldCrypto.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "fa461b9c427adff0768f539d6e79394a0d1e6d95aaf589ce32cbf0a3e4c7dbc2",
+    "checkedAt": "2026-11-05T23:34:17.674Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

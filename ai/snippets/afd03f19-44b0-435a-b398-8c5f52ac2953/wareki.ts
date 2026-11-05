@@ -27,7 +27,8 @@ export function toWareki(date: string): Wareki {
 }
 
 const ZEN = '０１２３４５６７８９';
-const normalize = (s: string) => s.replace(/[０-９]/g, (c) => String(ZEN.indexOf(c))).replace(/\s/g, '');
+// 全角の英数字・記号（Ｒ３．４．１ など）は NFKC で半角にそろえる
+const normalize = (s: string) => s.normalize('NFKC').replace(/[０-９]/g, (c) => String(ZEN.indexOf(c))).replace(/\s/g, '');
 /** "令和6年5月1日" / "R6.5.1" / "平成元年1月8日" / "H1/1/8" を 'YYYY-MM-DD' に変換する。存在しない日付・元号範囲外は例外。 */
 export function fromWareki(text: string): string {
   const s = normalize(text);
@@ -43,4 +44,21 @@ export function fromWareki(text: string): string {
   const next = idx > 0 ? ERAS[idx - 1] : undefined;
   if (date < era.start || (next && date >= next.start)) throw new RangeError(`${text} is outside the era range`);
   return date;
+}
+
+/**
+ * 人が入力した日付の表記ゆれを 'YYYY-MM-DD' にそろえる（Excel・CSV・フォームの取り込み用）。
+ * 対応: 2024-05-01 / 2024/5/1 / 2024.5.1 / 2024年5月1日 / 20240501 / 令和6年5月1日 / R6.5.1 / 全角 / 末尾の曜日「(水)」「（水）」。
+ * 存在しない日付（2月30日）・曖昧な形式（5/1 のように年がない、2桁の西暦）は例外。
+ */
+export function parseJpDate(text: string): string {
+  const s = text.normalize('NFKC').replace(/\s/g, '').replace(/[(（][日月火水木金土][)）]?$/, '').replace(/(?<=[\d日])[日月火水木金土]曜日?$/, '');
+  let m = /^(\d{4})(?:年|[./-])(\d{1,2})(?:月|[./-])(\d{1,2})日?$/.exec(s) ?? /^(\d{4})(\d{2})(\d{2})$/.exec(s);
+  if (m) {
+    const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+    validate(y, mo, d);
+    return iso(y, mo, d);
+  }
+  m = null;
+  return fromWareki(s);
 }

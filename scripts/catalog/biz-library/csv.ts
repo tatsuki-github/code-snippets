@@ -107,3 +107,18 @@ export function encodeShiftJis(text: string, o: { onUnmappable?: 'throw' | 'repl
   }
   return Uint8Array.from(out);
 }
+
+/**
+ * バイト列の文字コードを判定して文字列にする。BOM 付き UTF-8 / UTF-16、BOM なし UTF-8、それ以外は Shift_JIS（Windows 版 Excel の CSV）とみなす。
+ * 判定は「UTF-8 として厳密に読めるか」で行う（Shift_JIS のバイト列は、ほぼ必ず UTF-8 として不正になる）。ASCII だけの短い入力は UTF-8 と判定する。
+ */
+export function decodeCsvBytes(bytes: Uint8Array): { text: string; encoding: 'utf-8' | 'utf-16le' | 'utf-16be' | 'shift_jis' } {
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return { text: new TextDecoder('utf-8').decode(bytes.subarray(3)), encoding: 'utf-8' };
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return { text: new TextDecoder('utf-16le').decode(bytes.subarray(2)), encoding: 'utf-16le' };
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return { text: new TextDecoder('utf-16be').decode(bytes.subarray(2)), encoding: 'utf-16be' };
+  try {
+    return { text: new TextDecoder('utf-8', { fatal: true }).decode(bytes), encoding: 'utf-8' };
+  } catch {
+    return { text: new TextDecoder('shift_jis').decode(bytes), encoding: 'shift_jis' };
+  }
+}

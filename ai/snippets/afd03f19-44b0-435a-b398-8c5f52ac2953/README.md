@@ -1,8 +1,8 @@
 # 和暦と西暦の相互変換
 
 ID: afd03f19-44b0-435a-b398-8c5f52ac2953
-Revision: 1
-Fingerprint: 3d81e51fe7f5b185316c4721b62e8c4255fe1ed8503224b0e764d037529feefc
+Revision: 2
+Fingerprint: 30ea9dd16823ac951f8822fa18459db372804467c91f4836374e4b32b054a772
 
 ## 用途
 令和・平成・昭和・大正・明治（1873 年以降）の和暦と西暦を変換する。元年・表記ゆれ対応。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/wareki.ts",
     "commit": null,
-    "sha256": "de76446fac999e628a3147925ca482f244137ebafe73ec67081320bb5a62a901",
+    "sha256": "c31a3754e3b5d51053dc84a74ffd0d9e0d44c2b1d2aef4cf5fef52167324ed9f",
     "modified": false
   },
   "provenance": [

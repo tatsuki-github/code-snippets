@@ -298,3 +298,24 @@ describe('csv', () => {
     expect([...encodeShiftJis('a😀b', { onUnmappable: 'replace' })]).toEqual([0x61, 0x3f, 0x62]);
   });
 });
+
+describe('parseJpDate / decodeCsvBytes（実案件で見つかった不足）', () => {
+  it('Excel・手入力の日付表記ゆれを ISO にそろえる', async () => {
+    const { parseJpDate, fromWareki } = await import('../scripts/catalog/biz-library/wareki');
+    const ok: [string, string][] = [['2024-05-01', '2024-05-01'], ['2024/5/1', '2024-05-01'], ['2024.5.1', '2024-05-01'], ['2024年5月1日', '2024-05-01'], ['20240501', '2024-05-01'], ['令和6年5月1日', '2024-05-01'], ['R6.5.1', '2024-05-01'], ['Ｒ６．５．１', '2024-05-01'], ['２０２４／５／１', '2024-05-01'], ['令和6年5月1日(水)', '2024-05-01'], ['令和6年5月1日（水）', '2024-05-01'], ['2024/5/1 水曜日', '2024-05-01'], ['平成31年4月30日', '2019-04-30'], ['令和元年5月1日', '2019-05-01']];
+    for (const [i, o] of ok) expect(parseJpDate(i), i).toBe(o);
+    for (const bad of ['', '5/1', '24/5/1', '2024-02-30', '令和6年13月1日', '2024年5月', 'あした', '20241301']) expect(() => parseJpDate(bad), bad).toThrow(RangeError);
+    expect(fromWareki('Ｒ３．４．１')).toBe('2021-04-01'); // 全角の元号・記号も読める
+  });
+  it('CSV の文字コードを判定する（UTF-8 BOM / BOM なし / Shift_JIS / UTF-16）', async () => {
+    const { decodeCsvBytes, encodeShiftJis } = await import('../scripts/catalog/biz-library/csv');
+    const text = '氏名,番号\r\n山田 太郎,0012\r\n';
+    expect(decodeCsvBytes(new TextEncoder().encode('\uFEFF' + text))).toEqual({ text, encoding: 'utf-8' });
+    expect(decodeCsvBytes(new TextEncoder().encode(text))).toEqual({ text, encoding: 'utf-8' });
+    expect(decodeCsvBytes(encodeShiftJis(text))).toEqual({ text, encoding: 'shift_jis' });
+    expect(decodeCsvBytes(new TextEncoder().encode('a,b\n1,2\n')).encoding).toBe('utf-8');
+    const u16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]);
+    expect(decodeCsvBytes(u16)).toEqual({ text, encoding: 'utf-16le' });
+    expect(decodeCsvBytes(new Uint8Array(0)).text).toBe('');
+  });
+});

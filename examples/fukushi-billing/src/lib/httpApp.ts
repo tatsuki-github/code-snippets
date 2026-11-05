@@ -1,0 +1,119 @@
+/** Web 標準の Request/Response だけで動く最小の HTTP フレームワーク（ルーティング・ミドルウェア・エラー処理）。Cloudflare Workers / Deno / Bun / Node 20+（nodeServer.ts 経由）で共通。 */
+export class HttpError extends Error {
+  constructor(public readonly status: number, message: string, public readonly code = 'error', public readonly details?: unknown) {
+    super(message);
+    this.name = 'HttpError';
+  }
+}
+
+export type Ctx = { req: Request; url: URL; params: Record<string, string>; state: Record<string, unknown> };
+export type Handler = (c: Ctx) => Response | Promise<Response>;
+export type Middleware = (c: Ctx, next: () => Promise<Response>) => Promise<Response>;
+type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+
+export const json = (data: unknown, init: ResponseInit & { status?: number } = {}): Response => {
+  const headers = new Headers(init.headers);
+  if (!headers.has('content-type')) headers.set('content-type', 'application/json; charset=utf-8');
+  return new Response(data === undefined ? null : JSON.stringify(data), { ...init, headers });
+};
+/** 既存レスポンスにヘッダーを足した新しいレスポンスを返す（fetch 由来の Response はヘッダーが不変のため）。 */
+export const withHeaders = (res: Response, extra: Record<string, string>): Response => {
+  const headers = new Headers(res.headers);
+  for (const [k, v] of Object.entries(extra)) headers.set(k, v);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+};
+
+/** JSON ボディを読む。Content-Type・サイズ上限・構文エラーを 415/413/400 で返す。 */
+export async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown> {
+  if (!/^application\/(?:[\w.+-]+\+)?json\b/i.test(req.headers.get('content-type') ?? '')) throw new HttpError(415, 'Content-Type は application/json にしてください', 'unsupported_media_type');
+  const declared = Number(req.headers.get('content-length') ?? 0);
+  if (declared > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');
+  const text = await req.text();
+  if (new TextEncoder().encode(text).byteLength > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, 'JSON の形式が正しくありません', 'invalid_json');
+  }
+}
+
+type Route = { method: Method; segments: string[]; handler: Handler };
+const split = (path: string) => path.split('/').filter(Boolean);
+
+export function createApp(options: { onError?: (err: unknown, c: Ctx) => void } = {}) {
+  const routes: Route[] = [];
+  const middlewares: Middleware[] = [];
+
+  function match(method: string, pathname: string): { handler?: Handler; params: Record<string, string>; pathMatched: Method[] } {
+    const parts = split(pathname);
+    const allowed = new Set<Method>();
+    for (const r of routes) {
+      if (r.segments.length !== parts.length) continue;
+      const params: Record<string, string> = Object.create(null);
+      let ok = true;
+      for (let i = 0; i < parts.length && ok; i++) {
+        const seg = r.segments[i]!;
+        if (seg.startsWith(':')) {
+          try {
+            params[seg.slice(1)] = decodeURIComponent(parts[i]!);
+          } catch {
+            ok = false;
+          }
+        } else ok = seg === parts[i];
+      }
+      if (!ok) continue;
+      allowed.add(r.method);
+      if (r.method === method || (method === 'HEAD' && r.method === 'GET')) return { handler: r.handler, params, pathMatched: [...allowed] };
+    }
+    return { params: {}, pathMatched: [...allowed] };
+  }
+
+  const toResponse = (err: unknown, c: Ctx): Response => {
+    // HttpError は投げた側が利用者向けに書いたメッセージなのでそのまま返す。5xx（外部サービス障害の 502/503 など）はログにも残す
+    if (err instanceof HttpError) {
+      if (err.status >= 500) options.onError?.(err, c);
+      return json({ error: { code: err.code, message: err.message, details: err.status < 500 ? err.details : undefined, requestId: c.state.requestId } }, { status: err.status });
+    }
+    options.onError?.(err, c);
+    return json({ error: { code: 'internal', message: 'サーバーエラーが発生しました', requestId: c.state.requestId } }, { status: 500 });
+  };
+
+  const app = {
+    use(mw: Middleware) {
+      middlewares.push(mw);
+      return app;
+    },
+    route(method: Method, path: string, handler: Handler) {
+      routes.push({ method, segments: split(path), handler });
+      return app;
+    },
+    get: (p: string, h: Handler) => app.route('GET', p, h),
+    post: (p: string, h: Handler) => app.route('POST', p, h),
+    put: (p: string, h: Handler) => app.route('PUT', p, h),
+    patch: (p: string, h: Handler) => app.route('PATCH', p, h),
+    delete: (p: string, h: Handler) => app.route('DELETE', p, h),
+    /** Workers の `export default { fetch }` にそのまま渡せる。 */
+    async fetch(req: Request): Promise<Response> {
+      const url = new URL(req.url);
+      const c: Ctx = { req, url, params: {}, state: {} };
+      const dispatch = async (): Promise<Response> => {
+        const m = match(req.method, url.pathname);
+        if (!m.handler) {
+          if (m.pathMatched.length) return json({ error: { code: 'method_not_allowed', message: 'このメソッドは使えません' } }, { status: 405, headers: { allow: m.pathMatched.join(', ') } });
+          return json({ error: { code: 'not_found', message: 'リソースが見つかりません' } }, { status: 404 });
+        }
+        c.params = m.params;
+        return m.handler(c);
+      };
+      // 下流で投げられた例外は、その場でエラー応答に変換して上流のミドルウェアへ返す（アクセスログ・リクエスト ID が失敗時にも働く）
+      const run = (i: number): Promise<Response> => (i < middlewares.length ? middlewares[i]!(c, () => run(i + 1).catch((e) => toResponse(e, c))) : dispatch());
+      try {
+        return await run(0);
+      } catch (err) {
+        return toResponse(err, c);
+      }
+    },
+  };
+  return app;
+}
+export type App = ReturnType<typeof createApp>;
