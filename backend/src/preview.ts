@@ -49,5 +49,6 @@ export async function buildPreview(files: PreviewFile[]): Promise<string> {
 export function validPreviewFiles(value: unknown): value is PreviewFile[] {
  if(!Array.isArray(value)||value.length===0||value.length>30)return false;
  const names=new Set<string>();
+ // Preview sandbox only runs TS/JSX/CSS/JSON. Other languages may exist in the catalog but cannot be previewed here.
  return value.every(f=>{if(!f||typeof f.name!=='string'||!/^[-\w.]+\.(tsx?|jsx?|css|json)$/.test(f.name)||names.has(f.name)||typeof f.code!=='string'||typeof f.language!=='string')return false;names.add(f.name);return true});
 }

@@ -1,0 +1,4 @@
+from inline_description_files import collect_referenced_files
+
+# 利用例: collect_referenced_files の入出力を対象アプリで確認する
+print(collect_referenced_files)

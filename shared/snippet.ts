@@ -1,7 +1,10 @@
 import { z } from 'zod';
 import semver from 'semver';
+/** Implementation/example file names. Preview remains limited to TS/JSX/CSS/JSON in preview.ts. */
+export const SNIPPET_FILE_EXT = '(?:tsx?|jsx?|css|json|py|sh|ps1|sql|go)';
+export const snippetFileNameRe = new RegExp(`^[\\w.-]+\\.${SNIPPET_FILE_EXT}$`);
 export const fileSchema = z.object({
- name:z.string().regex(/^[\w.-]+\.(?:tsx?|jsx?|css|json)$/), language:z.string(), code:z.string(),
+ name:z.string().regex(snippetFileNameRe), language:z.string(), code:z.string(),
  role:z.enum(['implementation','example','preview','test']).default('implementation'),
 });
 export const dependencySchema = z.object({name:z.string().min(1),range:z.string().refine(v=>semver.validRange(v)!==null,'バージョン範囲が不正です').nullable(),kind:z.enum(['runtime','peer','style','builtin']),notes:z.string()});

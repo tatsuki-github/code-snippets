@@ -1,0 +1,9 @@
+/** Prepended to auth cookie names when set (e.g. `dev.` → `dev.sid_console`). */
+export function getAuthCookiePrefix(): string {
+  return (process.env.AUTH_COOKIE_PREFIX ?? '').trim();
+}
+
+export function withAuthCookiePrefix(cookieName: string): string {
+  const prefix = getAuthCookiePrefix();
+  return prefix ? `${prefix}${cookieName}` : cookieName;
+}

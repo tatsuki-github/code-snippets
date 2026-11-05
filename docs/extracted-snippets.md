@@ -2,6 +2,8 @@
 
 元実装を用途別に登録しています。依存条件・利用上の制約は各スニペットの説明を確認してください。型チェックは全件、振る舞いテストは代表的な処理とUIが対象です。
 
+`Documents/t-tsuchiyama` 全体スキャンで追加した自己完結ユーティリティは [スキャン抽出パーツ](scanned-snippets.md) を参照してください。
+
 | パーツ | 元ファイル |
 | --- | --- |
 | [BOM付きCSVバッファ](../data/snippets/e630ed61-b461-549b-9678-8dcdd7804627.json) | narekomu-ai-admin/backend/src/utils/bomBuffer.ts |
