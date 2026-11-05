@@ -1,6 +1,9 @@
 import { readdir, readFile, mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
+import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
+const require = createRequire(import.meta.url);
+const tsc = require.resolve('typescript/bin/tsc');
 const dir = await mkdtemp(resolve('.snippet-check-'));
 try {
  const snippets=await Promise.all((await readdir('data/snippets')).filter(f=>f.endsWith('.json')).map(async f=>({filename:f,...JSON.parse(await readFile(join('data/snippets',f),'utf8'))})));
@@ -13,6 +16,6 @@ try {
    names.add(f.name);const p=join(dir,String(i),f.name);await writeFile(p,f.code);if(/\.tsx?$/.test(f.name))files.push(p);
   }
  }
- execFileSync('./node_modules/.bin/tsc',['--noEmit','--resolveJsonModule','--allowJs','--strict','--skipLibCheck','--esModuleInterop','--target','ES2022','--moduleResolution','bundler','--module','esnext','--jsx','react-jsx',...files],{stdio:'inherit'});
+ execFileSync(process.execPath,[tsc,'--noEmit','--resolveJsonModule','--allowJs','--strict','--skipLibCheck','--esModuleInterop','--target','ES2022','--moduleResolution','bundler','--module','esnext','--jsx','react-jsx',...files],{stdio:'inherit'});
  console.log(`${snippets.length} snippets: metadata and extracted TypeScript checked`);
 } finally {await rm(dir,{recursive:true,force:true})}

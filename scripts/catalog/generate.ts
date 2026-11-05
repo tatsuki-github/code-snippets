@@ -9,8 +9,9 @@ expected.set('README.md',`# AI向けスニペットカタログ\n\nこのディ�
 for(const s of snippets){expected.set(`snippets/${s.id}/README.md`,guide(s));for(const f of s.files)expected.set(`snippets/${s.id}/${f.name}`,f.code)}
 const out=join(projectRoot,'ai');
 async function inventory(dir:string):Promise<string[]>{try{const entries=await readdir(dir,{withFileTypes:true});return (await Promise.all(entries.map(e=>e.isDirectory()?inventory(join(dir,e.name)):Promise.resolve([join(dir,e.name)])))).flat()}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return [];throw e}}
+const toPosix=(p:string)=>p.split('\\').join('/');
 const existing=await inventory(out);const stale:string[]=[];
 for(const [name,value] of expected){const p=join(out,name);if(process.argv.includes('--check')){if(await readFile(p,'utf8').catch(()=>null)!==value)stale.push(name)}else{await mkdir(dirname(p),{recursive:true});await writeFile(p,value)}}
-for(const p of existing)if(!expected.has(relative(out,p))){if(process.argv.includes('--check'))stale.push(relative(out,p));else await rm(p)}
+for(const p of existing){const key=toPosix(relative(out,p));if(!expected.has(key)){if(process.argv.includes('--check'))stale.push(key);else await rm(p)}}
 if(stale.length)throw Error(`生成物が古いか余分です: ${stale.join(', ')}。npm run catalog:generateを実行してください`);
 console.log(`${snippets.length} guides ${process.argv.includes('--check')?'checked':'generated'}`);

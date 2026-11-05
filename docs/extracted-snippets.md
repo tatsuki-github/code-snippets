@@ -58,3 +58,18 @@
 | [表示名とユーザーイニシャル](../data/snippets/126ba84e-4dde-5d6b-95f6-4b16a7ca8b8d.json) | narekomu-ai-agent-studio/frontend/src/utils/userDisplayUtils.ts |
 | [複合カード](../data/snippets/d26ddc0d-bb58-57d4-8bb1-22070860174f.json) | narekomu-ai-admin/frontend/src/components/ui/Card.tsx |
 | [未保存変更の離脱ロック管理](../data/snippets/24087442-81e3-59cd-b716-2b9f3fce550d.json) | narekomu-ai-chatbot/frontend/src/utils/pendingNavigationRegistry.ts |
+| [OData文字列のエスケープ](../data/snippets/6be74854-c9cd-4d32-8d77-5459582bf338.json) | narekomu-ai-chatbot/backend/src/utils/odataEscape.ts |
+| [外部URLのSSRF検査](../data/snippets/08f1d095-60ec-4d49-b165-4698305c2bd4.json) | narekomu-ai-chatbot/backend/src/utils/outboundUrlSafety.ts |
+| [HTTPヘッダーのログマスキング](../data/snippets/8c8e679d-7b82-46b1-95e6-137883c0f91e.json) | narekomu-ai-chatbot/backend/src/utils/httpLogRedaction.ts |
+| [Cosmosシステムプロパティ除去](../data/snippets/852c79b9-ac7b-4711-9eda-06f12755decf.json) | narekomu-ai-chatbot/backend/src/utils/cosmosSystemProperties.ts |
+| [JSON内の巨大Base64除去](../data/snippets/28fb08e0-c387-4742-83b8-b99cddd341a0.json) | narekomu-ai-agent-studio/backend/src/utils/jsonTextCleanse.ts |
+| [Azure OpenAI URLの安全な組み立て](../data/snippets/99c45333-387f-457d-93c2-33658b2e2b93.json) | narekomu-ai-chatbot/backend/src/utils/azureOpenAiUrl.ts |
+| [SAML returnToの安全な解決](../data/snippets/4f05dfdb-a760-4fb2-b19f-96eb139f748b.json) | narekomu-ai-chatbot/backend/src/utils/samlReturnToValidation.ts |
+| [メッセージタイムスタンプの正規化](../data/snippets/24ace4f3-a944-4b37-b651-336598f89657.json) | narekomu-ai-chatbot/backend/src/utils/messageTimestamp.ts |
+| [Entraパスワードポリシー判定](../data/snippets/66b213b8-7d5d-438d-af1e-e00d0e9bd44a.json) | narekomu-ai-auth/backend/src/utils/passwordPolicy.ts |
+| [ログ表示用の値リダクション](../data/snippets/e56d7270-c446-41ed-b866-8ed87982957f.json) | narekomu-ai-agent-studio/frontend/src/utils/redactForLogDisplay.ts |
+| [プロンプトテンプレート変数の抽出と置換](../data/snippets/3335f32a-1698-4ae2-8663-7bffd382adae.json) | narekomu-ai-chatbot/frontend/src/utils/promptTemplateRender.ts |
+| [multipart合計サイズの早期拒否](../data/snippets/66e0bd84-1d89-41ee-a741-e80dc23c2986.json) | narekomu-ai-chatbot/backend/src/utils/multipartContentLengthGuard.ts |
+| [粗利率の正規化と販売価格計算](../data/snippets/f85746e9-1199-4a6e-bd6b-4e9142f23b1c.json) | narekomu-ai-chatbot/backend/src/utils/grossProfitMargin.ts |
+| [Claude sampling温度の非推奨判定](../data/snippets/61f18371-cf9a-431f-99ea-6f1d65391d0b.json) | narekomu-ai-chatbot/backend/src/utils/menuTemperatureSupport.ts |
+| [同一オリジンreturnToのサニタイズ](../data/snippets/6fb813b6-edc7-4ce6-985d-ffbf5793ab94.json) | narekomu-ai-chatbot/frontend/src/utils/authReturnTo.ts |

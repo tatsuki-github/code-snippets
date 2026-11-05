@@ -1,0 +1,185 @@
+{
+  "schemaVersion": 2,
+  "id": "08f1d095-60ec-4d49-b165-4698305c2bd4",
+  "title": "外部URLのSSRF検査",
+  "description": "ユーザー指定の外部URLをホスト文字列とDNS解決後IPで検査し、プライベート帯へのアクセスを拒否する。\n前提・注意: http/https のみ。難読化 IPv4・IPv4-mapped IPv6・userinfo 付きURLを拒否。設定固定ホストへの呼び出しには使わない。\n出典: narekomu-ai-chatbot/backend/src/utils/outboundUrlSafety.ts (commit 1af081ca97ae3e2f52b2b1e19566064f5f05e5e5)\n抽出時の変更: 変更なし。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "node",
+    "security",
+    "ssrf",
+    "http"
+  ],
+  "files": [
+    {
+      "name": "outboundUrlSafety.ts",
+      "language": "typescript",
+      "code": "/**\r\n * 任意の外部 URL への fetch（スクレイピング等）向け SSRF 対策。\r\n * Azure OpenAI など設定固定ホストへの呼び出しは {@link ./azureOpenAiUrl} を使う。\r\n */\r\n\r\nimport { lookup as defaultDnsLookup } from 'dns/promises';\r\nimport net from 'net';\r\n\r\nconst BLOCKED_HOSTNAMES = new Set([\r\n  'localhost',\r\n  'metadata.google.internal',\r\n  'metadata.google',\r\n]);\r\n\r\nexport type DnsLookupFn = (\r\n  hostname: string,\r\n  options: { all: true; verbatim?: boolean },\r\n) => Promise<Array<{ address: string; family: number }>>;\r\n\r\nfunction stripIpv6Brackets(hostname: string): string {\r\n  if (hostname.startsWith('[') && hostname.endsWith(']')) {\r\n    return hostname.slice(1, -1);\r\n  }\r\n  return hostname;\r\n}\r\n\r\nfunction parseDecimalOrHexUint(token: string): number | null {\r\n  const t = token.trim().toLowerCase();\r\n  if (!t) return null;\r\n  // 先頭ゼロ付き十進は曖昧（八進解釈の余地）のため拒否\r\n  if (/^0\\d+$/.test(t)) return null;\r\n  if (/^0x[0-9a-f]+$/.test(t)) {\r\n    const n = Number.parseInt(t.slice(2), 16);\r\n    return Number.isFinite(n) ? n : null;\r\n  }\r\n  if (!/^\\d+$/.test(t)) return null;\r\n  const n = Number.parseInt(t, 10);\r\n  return Number.isFinite(n) ? n : null;\r\n}\r\n\r\n/**\r\n * ドット区切り・dword・省略形・十六進など、難読化された IPv4 リテラルを 4 オクテットへ正規化する。\r\n * IP リテラルに見えてパース不能なら null（呼び出し側で拒否）。\r\n * ホスト名（非 IP）なら undefined。\r\n */\r\nexport function tryParseIpv4Literal(hostname: string): number[] | null | undefined {\r\n  const host = stripIpv6Brackets(hostname).toLowerCase().replace(/\\.$/, '');\r\n  if (!host || host.includes(':')) return undefined;\r\n\r\n  // 単一 dword / hex dword（例: 2130706433, 0x7f000001）\r\n  if (/^(0x[0-9a-f]+|\\d+)$/.test(host)) {\r\n    const n = parseDecimalOrHexUint(host);\r\n    if (n == null || n < 0 || n > 0xffffffff) return null;\r\n    return [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];\r\n  }\r\n\r\n  if (!host.includes('.')) return undefined;\r\n\r\n  const parts = host.split('.');\r\n  if (parts.length < 2 || parts.length > 4) {\r\n    // 見た目が数値ドットなら拒否、それ以外はホスト名\r\n    if (parts.every((p) => /^(0x[0-9a-f]+|\\d+)$/i.test(p))) return null;\r\n    return undefined;\r\n  }\r\n\r\n  if (!parts.every((p) => /^(0x[0-9a-f]+|\\d+)$/i.test(p))) {\r\n    return undefined;\r\n  }\r\n\r\n  const nums = parts.map(parseDecimalOrHexUint);\r\n  if (nums.some((n) => n == null)) return null;\r\n  const values = nums as number[];\r\n\r\n  // a.b.c.d\r\n  if (values.length === 4) {\r\n    if (values.some((n) => n < 0 || n > 255)) return null;\r\n    return values;\r\n  }\r\n  // a.b.c → a.b.(c>>8).(c&255) は使わず、末尾を 16bit として展開（従来の inet_aton）\r\n  if (values.length === 3) {\r\n    const [a, b, c] = values;\r\n    if (a > 255 || b > 255 || c > 0xffff) return null;\r\n    return [a, b, (c >>> 8) & 255, c & 255];\r\n  }\r\n  // a.b → a.(b>>16).((b>>8)&255).(b&255)\r\n  if (values.length === 2) {\r\n    const [a, b] = values;\r\n    if (a > 255 || b > 0xffffff) return null;\r\n    return [a, (b >>> 16) & 255, (b >>> 8) & 255, b & 255];\r\n  }\r\n\r\n  return null;\r\n}\r\n\r\nfunction octetsBlocked(parts: number[]): boolean {\r\n  const [a, b] = parts;\r\n  if (a === 10) return true;\r\n  if (a === 127) return true;\r\n  if (a === 0) return true;\r\n  if (a === 169 && b === 254) return true;\r\n  if (a === 172 && b >= 16 && b <= 31) return true;\r\n  if (a === 192 && b === 168) return true;\r\n  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT\r\n  return false;\r\n}\r\n\r\n/** ループバック・リンクローカル・プライベート・クラウドメタデータ帯（ドット十進） */\r\nexport function isBlockedIpv4(hostname: string): boolean {\r\n  const parsed = tryParseIpv4Literal(hostname);\r\n  if (!parsed) return false;\r\n  return octetsBlocked(parsed);\r\n}\r\n\r\n/**\r\n * IPv4 / IPv6 リテラル（解決済みアドレス含む）がプライベート等なら true。\r\n */\r\nexport function isBlockedIpAddress(address: string): boolean {\r\n  const addr = stripIpv6Brackets(address).toLowerCase();\r\n  if (!addr) return true;\r\n\r\n  if (net.isIPv4(addr)) {\r\n    return octetsBlocked(addr.split('.').map((p) => Number(p)));\r\n  }\r\n\r\n  const ipv4Lit = tryParseIpv4Literal(addr);\r\n  if (ipv4Lit) {\r\n    return octetsBlocked(ipv4Lit);\r\n  }\r\n\r\n  if (net.isIPv6(addr) || addr.includes(':')) {\r\n    return isBlockedIpv6(addr);\r\n  }\r\n\r\n  return false;\r\n}\r\n\r\nfunction isBlockedIpv6(addr: string): boolean {\r\n  const normalized = addr.toLowerCase();\r\n  if (normalized === '::1') return true;\r\n\r\n  // IPv4-mapped / IPv4-compatible\r\n  const mapped = normalized.match(/^(?:(?:::ffff:)|(?:::))(\\d{1,3}(?:\\.\\d{1,3}){3})$/i);\r\n  if (mapped) {\r\n    return isBlockedIpv4(mapped[1]);\r\n  }\r\n  const mappedHex = normalized.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);\r\n  if (mappedHex) {\r\n    const hi = Number.parseInt(mappedHex[1], 16);\r\n    const lo = Number.parseInt(mappedHex[2], 16);\r\n    const octets = [(hi >>> 8) & 255, hi & 255, (lo >>> 8) & 255, lo & 255];\r\n    return octetsBlocked(octets);\r\n  }\r\n\r\n  // 簡易: リンクローカル fe80::/10、ユニークローカル fc00::/7、未指定 ::\r\n  if (normalized === '::' || normalized === '0:0:0:0:0:0:0:0') return true;\r\n  if (/^fe[89ab][0-9a-f]:/i.test(normalized) || normalized.startsWith('fe80:')) return true;\r\n  if (/^f[cd][0-9a-f]{2}:/i.test(normalized)) return true;\r\n\r\n  return false;\r\n}\r\n\r\nfunction isBlockedHostname(hostname: string): boolean {\r\n  const host = stripIpv6Brackets(hostname).toLowerCase().replace(/\\.$/, '');\r\n  if (BLOCKED_HOSTNAMES.has(host)) return true;\r\n  if (host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {\r\n    return true;\r\n  }\r\n  if (host === '::1') return true;\r\n\r\n  const ipv4 = tryParseIpv4Literal(host);\r\n  if (ipv4 === null) {\r\n    // 曖昧・不正な IP リテラル風は拒否\r\n    return true;\r\n  }\r\n  if (ipv4) {\r\n    return octetsBlocked(ipv4);\r\n  }\r\n\r\n  if (host.includes(':') && isBlockedIpv6(host)) {\r\n    return true;\r\n  }\r\n\r\n  return false;\r\n}\r\n\r\nexport type OutboundUrlSafetyResult =\r\n  | { ok: true; url: URL }\r\n  | { ok: false; reason: string };\r\n\r\n/**\r\n * スクレイピング等で許可する URL か判定する（ホスト文字列レベル）。\r\n * - https のみ（本番想定）。開発用に http の公開ホストは許可するがプライベート帯は拒否。\r\n * - userinfo 付き URL は拒否\r\n * - 難読化 IPv4 / IPv4-mapped IPv6 を拒否\r\n * - DNS 解決後の検査は {@link assessOutboundUrlResolved} を使う\r\n */\r\nexport function assessOutboundUrl(raw: string): OutboundUrlSafetyResult {\r\n  const trimmed = (raw ?? '').trim();\r\n  if (!trimmed) {\r\n    return { ok: false, reason: 'URL が空です' };\r\n  }\r\n\r\n  let url: URL;\r\n  try {\r\n    url = new URL(trimmed);\r\n  } catch {\r\n    return { ok: false, reason: 'URL の形式が無効です' };\r\n  }\r\n\r\n  if (url.protocol !== 'https:' && url.protocol !== 'http:') {\r\n    return { ok: false, reason: 'http/https 以外のスキームは許可されません' };\r\n  }\r\n\r\n  if (url.username || url.password) {\r\n    return { ok: false, reason: '認証情報付き URL は許可されません' };\r\n  }\r\n\r\n  if (isBlockedHostname(url.hostname)) {\r\n    return { ok: false, reason: 'プライベートまたは予約ホストへのアクセスは許可されません' };\r\n  }\r\n\r\n  return { ok: true, url };\r\n}\r\n\r\nexport function assertSafeOutboundUrl(raw: string): URL {\r\n  const result = assessOutboundUrl(raw);\r\n  if (!result.ok) {\r\n    throw new Error(`Unsafe outbound URL: ${result.reason}`);\r\n  }\r\n  return result.url;\r\n}\r\n\r\nexport function isSafeOutboundUrl(raw: string): boolean {\r\n  return assessOutboundUrl(raw).ok;\r\n}\r\n\r\nexport type OutboundUrlResolvedResult =\r\n  | { ok: true; url: URL; addresses: string[] }\r\n  | { ok: false; reason: string };\r\n\r\n/**\r\n * ホスト名を DNS 解決し、解決先 IP がプライベート等でないことを確認する。\r\n * リテラル IP の場合は追加 lookup せず文字列検査のみ。\r\n * 成功時は接続ピン留め用の addresses を返す。\r\n */\r\nexport async function assessOutboundUrlResolved(\r\n  raw: string,\r\n  dnsLookup: DnsLookupFn = defaultDnsLookup as DnsLookupFn,\r\n): Promise<OutboundUrlResolvedResult> {\r\n  const base = assessOutboundUrl(raw);\r\n  if (!base.ok) return base;\r\n\r\n  const host = stripIpv6Brackets(base.url.hostname).toLowerCase().replace(/\\.$/, '');\r\n\r\n  const asLiteral = tryParseIpv4Literal(host);\r\n  if (net.isIP(host) || asLiteral) {\r\n    if (isBlockedIpAddress(host) || (asLiteral && octetsBlocked(asLiteral))) {\r\n      return { ok: false, reason: 'プライベートまたは予約ホストへのアクセスは許可されません' };\r\n    }\r\n    const address = asLiteral ? asLiteral.join('.') : host;\r\n    return { ok: true, url: base.url, addresses: [address] };\r\n  }\r\n\r\n  let records: Array<{ address: string; family: number }>;\r\n  try {\r\n    records = await dnsLookup(host, { all: true, verbatim: true });\r\n  } catch {\r\n    return { ok: false, reason: 'ホスト名を解決できません' };\r\n  }\r\n\r\n  if (!records.length) {\r\n    return { ok: false, reason: 'ホスト名を解決できません' };\r\n  }\r\n\r\n  const addresses: string[] = [];\r\n  for (const rec of records) {\r\n    if (isBlockedIpAddress(rec.address)) {\r\n      return { ok: false, reason: '解決先がプライベートまたは予約アドレスです' };\r\n    }\r\n    addresses.push(rec.address);\r\n  }\r\n\r\n  return { ok: true, url: base.url, addresses };\r\n}\r\n\r\nexport async function assertSafeOutboundUrlResolved(\r\n  raw: string,\r\n  dnsLookup?: DnsLookupFn,\r\n): Promise<{ url: URL; addresses: string[] }> {\r\n  const result = await assessOutboundUrlResolved(raw, dnsLookup);\r\n  if (!result.ok) {\r\n    throw new Error(`Unsafe outbound URL: ${result.reason}`);\r\n  }\r\n  return { url: result.url, addresses: result.addresses };\r\n}\r\n",
+      "role": "implementation"
+    },
+    {
+      "name": "Example.ts",
+      "language": "typescript",
+      "code": "import {assessOutboundUrl,assertSafeOutboundUrlResolved} from './outboundUrlSafety';\nexport const sync=assessOutboundUrl('https://example.test/path');\nexport async function example(raw:string){return assertSafeOutboundUrlResolved(raw);}\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T00:39:33.233Z",
+  "updatedAt": "2026-11-05T00:44:38.847Z",
+  "revision": 4,
+  "reuse": {
+    "status": "ready",
+    "purpose": "ユーザー指定の外部URLをホスト文字列とDNS解決後IPで検査し、プライベート帯へのアクセスを拒否する。",
+    "useCases": [
+      "SSRF・アウトバウンドURLを実装するとき。",
+      "ユーザー指定の外部URLをホスト文字列とDNS解決後IPで検査し、プライベート帯へのアクセスを拒否する。"
+    ],
+    "notFor": [
+      "Azure OpenAI など設定固定ホストへの呼び出し",
+      "ブラウザへ直接配布する用途"
+    ],
+    "aliases": [
+      "outboundUrlSafety",
+      "node",
+      "security",
+      "ssrf",
+      "http",
+      "SSRF",
+      "アウトバウンドURL",
+      "プライベートIP拒否",
+      "スクレイピング安全",
+      "共通処理",
+      "関数"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "dns",
+        "range": null,
+        "kind": "builtin",
+        "notes": "dns/promises の lookup に使用。"
+      },
+      {
+        "name": "net",
+        "range": null,
+        "kind": "builtin",
+        "notes": "IPv4/IPv6 判定に使用。"
+      }
+    ],
+    "requirements": [
+      "Node.js環境で使用する。"
+    ],
+    "exports": [
+      {
+        "file": "outboundUrlSafety.ts",
+        "name": "DnsLookupFn",
+        "declaration": "export type DnsLookupFn = (\r\n  hostname: string,\r\n  options: { all: true; verbatim?: boolean },\r\n) => Promise<Array<{ address: string; family: number }>>;"
+      },
+      {
+        "file": "outboundUrlSafety.ts",
+        "name": "tryParseIpv4Literal",
+        "declaration": "export function tryParseIpv4Literal(hostname: string): number[] | null | undefined;"
+      },
+      {
+        "file": "outboundUrlSafety.ts",
+        "name": "isBlockedIpv4",
+        "declaration": "export function isBlockedIpv4(hostname: string): boolean;"
+      },
+      {
+        "file": "outboundUrlSafety.ts",
+        "name": "isBlockedIpAddress",
+        "declaration": "export function isBlockedIpAddress(address: string): boolean;"
+      },
+      {
+        "file": "outboundUrlSafety.ts",
+        "name": "OutboundUrlSafetyResult",
+        "declaration": "export type OutboundUrlSafetyResult =\r\n  | { ok: true; url: URL }\r\n  | { ok: false; reason: string };"
+      },
+      {
+        "file": "outboundUrlSafety.ts",
+        "name": "assessOutboundUrl",
+        "declaration": "export function assessOutboundUrl(raw: string): OutboundUrlSafetyResult;"
+      },
+      {
+        "file": "outboundUrlSafety.ts",
+        "name": "assertSafeOutboundUrl",
+        "declaration": "export function assertSafeOutboundUrl(raw: string): URL;"
+      },
+      {
+        "file": "outboundUrlSafety.ts",
+        "name": "isSafeOutboundUrl",
+        "declaration": "export function isSafeOutboundUrl(raw: string): boolean;"
+      },
+      {
+        "file": "outboundUrlSafety.ts",
+        "name": "OutboundUrlResolvedResult",
+        "declaration": "export type OutboundUrlResolvedResult =\r\n  | { ok: true; url: URL; addresses: string[] }\r\n  | { ok: false; reason: string };"
+      },
+      {
+        "file": "outboundUrlSafety.ts",
+        "name": "assessOutboundUrlResolved",
+        "declaration": "export async function assessOutboundUrlResolved(\r\n  raw: string,\r\n  dnsLookup: DnsLookupFn = defaultDnsLookup as DnsLookupFn,\r\n): Promise<OutboundUrlResolvedResult>;"
+      },
+      {
+        "file": "outboundUrlSafety.ts",
+        "name": "assertSafeOutboundUrlResolved",
+        "declaration": "export async function assertSafeOutboundUrlResolved(\r\n  raw: string,\r\n  dnsLookup?: DnsLookupFn,\r\n): Promise<{ url: URL; addresses: string[] }>;"
+      }
+    ],
+    "exampleFiles": [
+      "Example.ts"
+    ],
+    "steps": [
+      "対象アプリのAGENTS.md、既存実装、package.json、スタイル方式を確認する。",
+      "実装ファイル outboundUrlSafety.ts を同じフォルダへ配置し、利用先のimportパスを調整する。",
+      "必要な依存を確認し、既存バージョンを優先して互換性を確認する。",
+      "Example.tsを参考に呼び出しを組み込む。使用例自体は実装ファイルへ混ぜない。"
+    ],
+    "adaptations": [
+      "配置先・importパス・名前を対象アプリの規約に合わせる。",
+      "関数の入力と戻り値を利用先の型に合わせ、不要な機能を削る場合は動作を確認する。"
+    ],
+    "invariants": [
+      "fetch の前に assessOutboundUrl または assessOutboundUrlResolved を通す。",
+      "リダイレクト先も再検査する。"
+    ],
+    "limitations": [
+      "前提・注意: http/https のみ。難読化 IPv4・IPv4-mapped IPv6・userinfo 付きURLを拒否。設定固定ホストへの呼び出しには使わない。",
+      "利用先での動作を検証する。対応バージョンの推定は行わない。"
+    ],
+    "checks": [
+      "対象アプリの型チェック・ビルドを実行する。",
+      "使用例の入力・空値・境界値・エラー時の結果を確認する。"
+    ]
+  },
+  "source": {
+    "path": "narekomu-ai-chatbot/backend/src/utils/outboundUrlSafety.ts",
+    "commit": "1af081ca97ae3e2f52b2b1e19566064f5f05e5e5",
+    "sha256": "e861fcd66878ba47fed2e0405fd869f7762be0eb0ba1f9f3be763df27423e5ef",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "outboundUrlSafety.ts",
+      "path": "narekomu-ai-chatbot/backend/src/utils/outboundUrlSafety.ts",
+      "commit": "1af081ca97ae3e2f52b2b1e19566064f5f05e5e5",
+      "note": "元メタデータを保持。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "6a2bc1af7d4b2018fe34365ca560f4bcf623442eb70ab521cf4494b6fb6c43a1",
+    "checkedAt": "2026-11-05T00:44:42.595Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.22.1; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

@@ -70,4 +70,43 @@ describe('smaller extracted functions',()=>{
  it('checks email shape without accepting whitespace',()=>{
   const {isValidEmail}=load('isValidEmail.ts');expect(isValidEmail('user@example.test')).toBe(true);expect(isValidEmail('user name@example.test')).toBe(false);
  });
+ it('escapes OData string literals and builds equality filters',()=>{
+  const {escapeODataString,oDataEquals,buildFindUserByEmailFilter}=load('odataEscape.ts');
+  expect(escapeODataString("O'Brien")).toBe("O''Brien");
+  expect(oDataEquals('displayName',"O'Brien")).toBe("displayName eq 'O''Brien'");
+  expect(buildFindUserByEmailFilter("a'b@example.test")).toContain("mail eq 'a''b@example.test'");
+ });
+ it('strips Cosmos system properties recursively',()=>{
+  const {stripCosmosSystemProperties}=load('cosmosSystemProperties.ts');
+  expect(stripCosmosSystemProperties({id:'1',_etag:'x',nested:{_ts:1,ok:true}})).toEqual({id:'1',nested:{ok:true}});
+ });
+ it('rejects private outbound hosts at URL assessment',()=>{
+  const {assessOutboundUrl}=load('outboundUrlSafety.ts');
+  expect(assessOutboundUrl('https://127.0.0.1/').ok).toBe(false);
+  expect(assessOutboundUrl('https://example.test/path').ok).toBe(true);
+ });
+ it('masks sensitive HTTP headers for logs',()=>{
+  const {redactIncomingHttpHeadersForLog}=load('httpLogRedaction.ts');
+  expect(redactIncomingHttpHeadersForLog({authorization:'Bearer x','content-type':'application/json'})).toEqual({authorization:'[REDACTED]','content-type':'application/json'});
+ });
+ it('applies gross profit margin to cost',()=>{
+  const {applyGrossProfitMarginUsd,normalizeMarginPct}=load('grossProfitMarginMath.ts');
+  expect(normalizeMarginPct('35')).toBe(35);
+  expect(applyGrossProfitMarginUsd(65,35)).toBeCloseTo(100);
+ });
+ it('detects Claude sampling temperature deprecation',()=>{
+  const {isClaudeSamplingTemperatureDeprecated}=load('claudeSamplingTemperature.ts');
+  expect(isClaudeSamplingTemperatureDeprecated('claude-sonnet-5-5')).toBe(true);
+  expect(isClaudeSamplingTemperatureDeprecated('claude-sonnet-4-5')).toBe(false);
+ });
+ it('sanitizes same-origin return paths only',()=>{
+  const {sanitizeReturnPath}=load('sanitizeReturnPath.ts');
+  expect(sanitizeReturnPath('/home?x=1','https://app.example.test')).toBe('/home?x=1');
+  expect(sanitizeReturnPath('https://evil.example.test/','https://app.example.test')).toBe(null);
+ });
+ it('renders prompt template variables',()=>{
+  const {extractVariableKeys,renderTemplate}=load('promptTemplateRender.ts');
+  expect(extractVariableKeys('hi {{名前}}')).toEqual(['名前']);
+  expect(renderTemplate('hi {{名前}}',{名前:'太郎'})).toBe('hi 太郎');
+ });
 });
