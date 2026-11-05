@@ -4,6 +4,10 @@ import { parseOrThrow, queryObject, v, type Schema } from './validateInput';
 /** リソース 1 種類ぶんの CRUD API（一覧・取得・作成・更新・削除）を登録する。楽観ロック（version）・ページング・並び替え・認可フック付き。 */
 export type Entity = { id: string; version: number };
 export type ListQuery = { limit: number; offset: number; sort: { field: string; desc: boolean } | null; filter: Record<string, string> };
+/**
+ * DB 実装では、一意制約違反・外部キー違反などを HttpError(409, ...) に変換して投げること（そのままでは 500 になる）。
+ * list の filter は完全一致のみ。部分一致・全文検索が必要なら Repository 側で独自のクエリ条件を追加する。
+ */
 export interface Repository<T extends Entity> {
   list(q: ListQuery): Promise<{ items: T[]; total: number }>;
   get(id: string): Promise<T | null>;

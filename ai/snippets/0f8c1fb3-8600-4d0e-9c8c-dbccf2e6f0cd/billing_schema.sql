@@ -5,6 +5,7 @@ CREATE TABLE customers (
   id                 INTEGER PRIMARY KEY,
   email              TEXT NOT NULL UNIQUE,
   name               TEXT NOT NULL,
+  version            INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),  -- 楽観ロック用（crudResource の Repository が要求する）
   invoice_reg_number TEXT CHECK (invoice_reg_number IS NULL OR invoice_reg_number GLOB 'T[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]')
 );
 CREATE TABLE plans (

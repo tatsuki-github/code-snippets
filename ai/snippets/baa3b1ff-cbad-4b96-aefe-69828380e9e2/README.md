@@ -1,8 +1,8 @@
 # 認証状態の Context とログイン必須ガード
 
 ID: baa3b1ff-cbad-4b96-aefe-69828380e9e2
-Revision: 1
-Fingerprint: bf0eb106e10f63fdb3472e7e3b75a788113c30fd8e90b2cae10f58be4e584761
+Revision: 2
+Fingerprint: 5f9fdb0ee1bfcfc87db07d6ce401d5d43d11e7dcc3dc4e4d94bc0e6cd2fcc157
 
 ## 用途
 AuthProvider / useAuth / RequireAuth。セッション復元・ログイン・ログアウト・ロール別の表示ガード。

@@ -1,8 +1,8 @@
 # API テストキット（HTTP サーバー不要のテストクライアント）
 
 ID: 112361d3-c17a-4a82-a898-fc4710bbebdc
-Revision: 1
-Fingerprint: 0835a0a22768afa9add8ddebcc9999c732102b7643dedcc0543e220d34b1f0d9
+Revision: 2
+Fingerprint: a01d492f1daecaafdba9cb20f89db2e2e7d7c9a246946c02eef40961de19c5ae
 
 ## 用途
 app.fetch を直接呼ぶ JSON クライアント。Cookie の引き継ぎ・Bearer トークン・エラー形式の検証ヘルパー。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/apiTestKit.ts",
     "commit": null,
-    "sha256": "3b459e1fe098601d65c433f273f71d4bce545d1b8fc847910789308a2e8025d5",
+    "sha256": "021ff0af9c9801ba03745c7338e9daffc84d75968c41ef3a6b0840a352cf62db",
     "modified": false
   },
   "provenance": [

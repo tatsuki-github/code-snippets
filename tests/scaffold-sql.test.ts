@@ -157,6 +157,11 @@ d('billing_schema.sql', () => {
     fails(() => db.exec("INSERT INTO invoices (number, customer_id) VALUES ('INV-2026-0001', 1)"), /UNIQUE/);
     fails(() => db.exec('DELETE FROM customers WHERE id = 1'), /FOREIGN KEY/);
   });
+  it('顧客に楽観ロック用の version 列がある（既定 1・0 以下は拒否）', () => {
+    const db = seed();
+    expect(db.prepare('SELECT version FROM customers WHERE id = 1').get()).toEqual({ version: 1 });
+    fails(() => db.exec('UPDATE customers SET version = 0'), /CHECK/);
+  });
   it('請求書を消すと明細も消える', () => {
     const db = seed();
     db.exec("DELETE FROM payment_events; DELETE FROM invoices WHERE id = 1");

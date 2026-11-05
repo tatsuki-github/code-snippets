@@ -23,6 +23,14 @@ export type DataTableProps<T> = {
   emptyText?: string;
   initialSort?: { key: string; dir: "asc" | "desc" };
   className?: string;
+  /**
+   * サーバー側ページング: onPageChange を渡すと、rows は「現在のページの行」とみなし、
+   * 総件数(total)と現在ページ(page, 0 始まり)は親が管理する。並び替えは表示中の行に対してのみ行う。
+   * 行選択はページをまたいで保持される（行が入れ替わっても選択は自動では外れない）。
+   */
+  total?: number;
+  page?: number;
+  onPageChange?: (page: number) => void;
 };
 
 const collator = new Intl.Collator("ja", { numeric: true, sensitivity: "base" });
@@ -33,7 +41,8 @@ function compare(a: string | number | null | undefined, b: string | number | nul
   return typeof a === "number" && typeof b === "number" ? a - b : collator.compare(String(a), String(b));
 }
 
-export function DataTable<T>({ columns, rows, getRowId, caption, pageSize = 10, selectable = false, onSelectionChange, loading = false, emptyText = "データがありません", initialSort, className = "" }: DataTableProps<T>) {
+export function DataTable<T>({ columns, rows, getRowId, caption, pageSize = 10, selectable = false, onSelectionChange, loading = false, emptyText = "データがありません", initialSort, className = "", total, page: controlledPage, onPageChange }: DataTableProps<T>) {
+  const manual = onPageChange !== undefined;
   const [sort, setSort] = useState<SortState>(initialSort ?? null);
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -55,13 +64,16 @@ export function DataTable<T>({ columns, rows, getRowId, caption, pageSize = 10, 
     }).map((x) => x.r);
   }, [rows, columns, sort]);
 
-  const pageCount = Math.max(1, Math.ceil(sorted.length / pageSize));
-  const safePage = Math.min(page, pageCount - 1);
-  useEffect(() => { if (page !== safePage) setPage(safePage); }, [page, safePage]);
-  const visible = sorted.slice(safePage * pageSize, safePage * pageSize + pageSize);
+  const totalCount = manual ? (total ?? rows.length) : sorted.length;
+  const pageCount = Math.max(1, Math.ceil(totalCount / pageSize));
+  const safePage = Math.min(manual ? (controlledPage ?? 0) : page, pageCount - 1);
+  useEffect(() => { if (!manual && page !== safePage) setPage(safePage); }, [manual, page, safePage]);
+  const goTo = (p: number) => (manual ? onPageChange(p) : setPage(p));
+  const visible = manual ? sorted : sorted.slice(safePage * pageSize, safePage * pageSize + pageSize);
 
   // 行が入れ替わったとき、存在しなくなった ID の選択を外す
   useEffect(() => {
+    if (manual) return; // サーバー側ページングでは他のページの行が rows に無いため、選択を外さない
     const ids = new Set(rows.map(getRowId));
     setSelected((prev) => {
       const next = new Set([...prev].filter((id) => ids.has(id)));
@@ -69,7 +81,7 @@ export function DataTable<T>({ columns, rows, getRowId, caption, pageSize = 10, 
       onSel.current?.([...next]);
       return next;
     });
-  }, [rows, getRowId]);
+  }, [manual, rows, getRowId]);
 
   const commit = (next: Set<string>) => { setSelected(next); onSel.current?.([...next]); };
   const pageIds = visible.map(getRowId);
@@ -79,8 +91,8 @@ export function DataTable<T>({ columns, rows, getRowId, caption, pageSize = 10, 
   useEffect(() => { if (headerCheck.current) headerCheck.current.indeterminate = selectedOnPage > 0 && !allOnPage; }, [selectedOnPage, allOnPage]);
 
   const cycleSort = (key: string) => setSort((s) => (s?.key !== key ? { key, dir: "asc" } : s.dir === "asc" ? { key, dir: "desc" } : null));
-  const from = sorted.length === 0 ? 0 : safePage * pageSize + 1;
-  const to = Math.min(sorted.length, (safePage + 1) * pageSize);
+  const from = visible.length === 0 ? 0 : safePage * pageSize + 1;
+  const to = from === 0 ? 0 : from - 1 + visible.length;
 
   return (
     <div className={`w-full ${className}`}>
@@ -132,11 +144,11 @@ export function DataTable<T>({ columns, rows, getRowId, caption, pageSize = 10, 
         </table>
       </div>
       <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-sm text-slate-600">
-        <p id={headId} aria-live="polite">{loading ? "読み込み中…" : `${from}–${to} / ${sorted.length}件${selectable && selected.size ? `（${selected.size}件選択中）` : ""}`}</p>
+        <p id={headId} aria-live="polite">{loading ? "読み込み中…" : `${from}–${to} / ${totalCount}件${selectable && selected.size ? `（${selected.size}件選択中）` : ""}`}</p>
         <div className="flex items-center gap-2">
-          <button type="button" className="rounded border border-slate-300 px-3 py-1 disabled:opacity-40" disabled={safePage === 0} onClick={() => setPage(safePage - 1)}>前へ</button>
+          <button type="button" className="rounded border border-slate-300 px-3 py-1 disabled:opacity-40" disabled={safePage === 0 || loading} onClick={() => goTo(safePage - 1)}>前へ</button>
           <span aria-label={`${pageCount}ページ中 ${safePage + 1}ページ目`}>{safePage + 1} / {pageCount}</span>
-          <button type="button" className="rounded border border-slate-300 px-3 py-1 disabled:opacity-40" disabled={safePage >= pageCount - 1} onClick={() => setPage(safePage + 1)}>次へ</button>
+          <button type="button" className="rounded border border-slate-300 px-3 py-1 disabled:opacity-40" disabled={safePage >= pageCount - 1 || loading} onClick={() => goTo(safePage + 1)}>次へ</button>
         </div>
       </div>
     </div>

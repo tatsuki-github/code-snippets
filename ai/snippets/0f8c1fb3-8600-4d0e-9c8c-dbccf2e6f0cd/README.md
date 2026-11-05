@@ -1,8 +1,8 @@
 # 請求・サブスクリプションのスキーマ（SQL）
 
 ID: 0f8c1fb3-8600-4d0e-9c8c-dbccf2e6f0cd
-Revision: 1
-Fingerprint: 2cfd9139c5504d083dae7bc5341de3cd934beb4dbe76a252c58f4cba0904f875
+Revision: 2
+Fingerprint: 09105543b0fc32f152334d6ecb4f57dfab58852b6b2f080b55633728f64c1ad7
 
 ## 用途
 顧客・プラン・サブスク・請求書・明細・決済イベント。有効サブスクは顧客あたり 1 つ、決済 Webhook の冪等処理、税率別集計ビュー。
@@ -40,7 +40,7 @@ Runtime: universal; SSR: compatible
 
 ## 制約
 - 金額は最小通貨単位の整数。税額の端数処理方法（切り捨て等）は取引条件に合わせる。PostgreSQL へは移植メモ参照。
-- SQLite（node:sqlite）で制約・一意性・冪等挿入・集計を実行して確認済み。PostgreSQL では未実行。
+- SQLite（node:sqlite）で制約・一意性・冪等挿入・集計を実行して確認済み。ダミー案件（請求書管理）の本体スキーマとして通し検証済み。PostgreSQL では未実行。
 
 ## 導入先での確認
 - 対象プロジェクトのビルド・型検査・テストを実行する。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/billing_schema.sql",
     "commit": null,
-    "sha256": "dc98cb6b60565ed156b630f065023effc712af590e770a8f45f5c7009d72d6e1",
+    "sha256": "72afb6c56e864b2e20ca8f909780ea176eca8c0b4a6c831d0b8ea36ea7980dc8",
     "modified": false
   },
   "provenance": [

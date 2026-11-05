@@ -1,13 +1,13 @@
 # データテーブル（並び替え・ページング・選択）
 
 ID: 4b13e9c2-b091-4abd-abc5-b3bbc6e1e043
-Revision: 1
-Fingerprint: bd6adca89ecf894ce65c8ba15219b36dd817c0ddfa951bdb144908e5e92a4c6e
+Revision: 2
+Fingerprint: d81a1dd8e5ccdfc7cb53147d7ac1b7e7184813b585c6eb3b7c5235e00b26d144
 
 ## 用途
-並び替え・ページング・行選択・読み込み/空表示に対応したアクセシブルなデータテーブル。
+並び替え・ページング（クライアント側/サーバー側）・行選択・読み込み/空表示に対応したアクセシブルなデータテーブル。
 - データテーブル（並び替え・ページング・選択）が必要な画面を実装するとき。
-- 並び替え・ページング・行選択・読み込み/空表示に対応したアクセシブルなデータテーブル。
+- 並び替え・ページング（クライアント側/サーバー側）・行選択・読み込み/空表示に対応したアクセシブルなデータテーブル。
 
 ## 適さない場面
 - サーバー処理だけで完結させる用途
@@ -57,7 +57,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/DataTable.tsx",
     "commit": null,
-    "sha256": "79acbce62d2f297d6537c09841fc024a6953ff0ecf0edf6c54b13cd38fa2abf5",
+    "sha256": "1dc6d1e9b5b3cfec7a5c6f03b2a6bde63adbc1df744869aa1ff65c890207a4c3",
     "modified": false
   },
   "provenance": [

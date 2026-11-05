@@ -391,3 +391,36 @@ describe("DashboardLayout", () => {
     expect(document.querySelectorAll("a[data-router]").length).toBe(2);
   });
 });
+
+describe("DataTable サーバー側ページング", () => {
+  const pageRows = (page: number): Row[] => Array.from({ length: 5 }, (_, i) => ({ id: `r${page * 5 + i + 1}`, name: `item${page * 5 + i + 1}`, n: i }));
+  it("total と page を親が管理し、前へ/次へで onPageChange を呼ぶ（rows は現在ページのみ）", async () => {
+    const user = userEvent.setup();
+    const onPageChange = vi.fn();
+    const { rerender } = render(<DataTable caption="c" columns={cols} rows={pageRows(0)} getRowId={(r) => r.id} pageSize={5} total={23} page={0} onPageChange={onPageChange} />);
+    expect(screen.getByText("1–5 / 23件")).toBeTruthy();
+    expect(screen.getByText("1 / 5")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "前へ" }) as HTMLButtonElement).disabled).toBe(true);
+    await user.click(screen.getByRole("button", { name: "次へ" }));
+    expect(onPageChange).toHaveBeenCalledWith(1);
+    rerender(<DataTable caption="c" columns={cols} rows={pageRows(1)} getRowId={(r) => r.id} pageSize={5} total={23} page={1} onPageChange={onPageChange} />);
+    expect(screen.getByText("6–10 / 23件")).toBeTruthy();
+    expect(names()).toEqual(["item6", "item7", "item8", "item9", "item10"]);
+    rerender(<DataTable caption="c" columns={cols} rows={pageRows(4).slice(0, 3)} getRowId={(r) => r.id} pageSize={5} total={23} page={4} onPageChange={onPageChange} />);
+    expect(screen.getByText("21–23 / 23件")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "次へ" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+  it("ページを移動しても他ページの選択を保持し、読み込み中は移動できない。範囲外の page は最終ページに丸める", async () => {
+    const user = userEvent.setup();
+    const onSel = vi.fn();
+    const { rerender } = render(<DataTable caption="c" columns={cols} rows={pageRows(0)} getRowId={(r) => r.id} pageSize={5} total={12} page={0} onPageChange={() => undefined} selectable onSelectionChange={onSel} />);
+    await user.click(screen.getByLabelText("行 r1 を選択"));
+    rerender(<DataTable caption="c" columns={cols} rows={pageRows(1)} getRowId={(r) => r.id} pageSize={5} total={12} page={1} onPageChange={() => undefined} selectable onSelectionChange={onSel} />);
+    await user.click(screen.getByLabelText("行 r6 を選択"));
+    expect(onSel).toHaveBeenLastCalledWith(["r1", "r6"]);
+    rerender(<DataTable caption="c" columns={cols} rows={pageRows(1)} getRowId={(r) => r.id} pageSize={5} total={12} page={1} onPageChange={() => undefined} selectable loading />);
+    expect((screen.getByRole("button", { name: "次へ" }) as HTMLButtonElement).disabled).toBe(true);
+    rerender(<DataTable caption="c" columns={cols} rows={pageRows(2).slice(0, 2)} getRowId={(r) => r.id} pageSize={5} total={12} page={99} onPageChange={() => undefined} />);
+    expect(screen.getByText("3 / 3")).toBeTruthy();
+  });
+});

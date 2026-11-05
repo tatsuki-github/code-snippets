@@ -1,8 +1,8 @@
 # Dockerfile（Node.js 本番用・マルチステージ・非 root）
 
 ID: 76a63c1e-37e7-4016-b3c9-4ab0f5400906
-Revision: 1
-Fingerprint: 2c442529c0b0dc7cb87a1a76068a5fdb9b7e1af4ed06942359e36f17c6e76901
+Revision: 2
+Fingerprint: 40eb485e4361c147ae0bb8c84c264be791daf42efc7a090728b24ccdaab6e28d
 
 ## 用途
 Node.js アプリの本番イメージ。マルチステージ・非 root・tini・ヘルスチェック・本番依存のみ。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/Dockerfile.node",
     "commit": null,
-    "sha256": "300e727be527c50fe62ee2fc2f2f2348591a66a5d327ed964adb29db5ce9aa19",
+    "sha256": "5b767e3d17f201b9fecb171598448d87818206f1e04f3764bbacae9436856cc7",
     "modified": false
   },
   "provenance": [

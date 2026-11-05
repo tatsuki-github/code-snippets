@@ -1,6 +1,7 @@
 import type { App } from './httpApp';
 
 /** httpApp のアプリを HTTP サーバーなしでテストするクライアント。JSON の送受信・認証ヘッダー・Cookie の引き継ぎを簡略化する。 */
+/** body は Response#text() の結果（UTF-8 の BOM は取り除かれる）。BOM などバイト列の確認は raw.clone().arrayBuffer() を使う。 */
 export type TestResponse<T = unknown> = { status: number; headers: Headers; body: T; raw: Response };
 export type TestClient = {
   request<T = any>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<TestResponse<T>>;

@@ -7,6 +7,9 @@ import { parse, parseOrThrow, queryObject, v } from '../scripts/catalog/scaffold
 import { createMemoryRepository, registerCrud, type Entity } from '../scripts/catalog/scaffold-library/crudResource';
 import { createAuth, createMemoryUserStore } from '../scripts/catalog/scaffold-library/authApi';
 import { serve } from '../scripts/catalog/scaffold-library/nodeServer';
+import { serveStatic } from '../scripts/catalog/scaffold-library/staticFiles';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
 const req = (path: string, init: RequestInit = {}) => new Request(`http://localhost${path}`, init);
 const jsonReq = (path: string, method: string, body: unknown, headers: Record<string, string> = {}) => req(path, { method, headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
@@ -372,5 +375,61 @@ describe('nodeServer', () => {
     } finally {
       await s.close();
     }
+  });
+});
+
+describe('staticFiles', () => {
+  const base = mkdtempSync(join(tmpdir(), 'static-'));
+  const root = join(base, 'public');
+  mkdirSync(join(root, 'assets'), { recursive: true });
+  writeFileSync(join(root, 'index.html'), '<!doctype html><title>app</title>');
+  writeFileSync(join(root, 'assets', 'app-abc123.js'), 'console.log(1)');
+  writeFileSync(join(root, 'style.css'), 'body{}');
+  writeFileSync(join(base, 'secret.txt'), 'TOP SECRET');
+  const app = createApp();
+  app.use(serveStatic(root));
+  app.get('/healthz', () => json({ ok: true }));
+  app.get('/api/x', () => json({ api: true }));
+  const get = (p: string, init?: RequestInit) => app.fetch(new Request(`http://localhost${p}`, init));
+
+  it('ファイル配信・Content-Type・キャッシュ制御・Content-Length', async () => {
+    const js = await get('/assets/app-abc123.js');
+    expect([js.status, js.headers.get('content-type')]).toEqual([200, 'text/javascript; charset=utf-8']);
+    expect(js.headers.get('cache-control')).toContain('immutable');
+    expect(js.headers.get('content-length')).toBe('14');
+    const css = await get('/style.css');
+    expect(css.headers.get('cache-control')).toBe('no-cache');
+    expect(await (await get('/')).text()).toContain('<title>app</title>');
+  });
+  it('SPA フォールバック: 画面パスは index.html、拡張子付きの未存在ファイルは 404（HTML を返さない）', async () => {
+    expect(await (await get('/customers/42')).text()).toContain('<title>app</title>');
+    expect((await get('/assets/missing.js')).status).toBe(404);
+    expect((await get('/favicon.ico')).status).toBe(404);
+  });
+  it('/api と /healthz は配信せず後続のルートへ渡す。POST は対象外', async () => {
+    expect(await (await get('/api/x')).json()).toEqual({ api: true });
+    expect(await (await get('/healthz')).json()).toEqual({ ok: true });
+    expect((await get('/api/missing')).status).toBe(404);
+    expect((await get('/', { method: 'POST' })).status).toBe(404); // POST は静的配信の対象外（ルートが無いので 404）
+  });
+  it('HEAD は本文なし。ディレクトリトラバーサル（%2e%2e・%2f・NUL・不正エンコード）を拒否し、親ディレクトリの内容を返さない', async () => {
+    const head = await get('/style.css', { method: 'HEAD' });
+    expect([head.status, await head.text()]).toEqual([200, '']);
+    for (const p of ['/..%2fsecret.txt', '/%2e%2e%2fsecret.txt', '/assets/..%2f..%2fsecret.txt', '/%2e%2e/secret.txt', '/..%5csecret.txt', '/%00', '/%E0%A4%A']) {
+      const r = await get(p);
+      expect(await r.text(), p).not.toContain('TOP SECRET');
+      expect([400, 404, 200], p).toContain(r.status);
+    }
+    expect((await get('/..%2fsecret.txt')).status).toBe(404);
+    expect((await get('/%E0%A4%A')).status).toBe(400);
+    expect((await get('/%00')).status).toBe(400);
+  });
+  it('spa:false では未存在パスを後続へ渡し、skip を差し替えられる', async () => {
+    const a = createApp();
+    a.use(serveStatic(root, { spa: false, skip: (p) => p.startsWith('/v1/') }));
+    a.get('/v1/ping', () => json({ pong: true }));
+    expect((await a.fetch(new Request('http://x/unknown'))).status).toBe(404);
+    expect((await a.fetch(new Request('http://x/style.css'))).status).toBe(200);
+    expect(await (await a.fetch(new Request('http://x/v1/ping'))).json()).toEqual({ pong: true });
   });
 });

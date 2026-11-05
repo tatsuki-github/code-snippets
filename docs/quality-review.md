@@ -82,6 +82,24 @@
 - **未検証**: GitHub Actions の実行（YAML 構造と安全設定は静的に検証）、Cloudflare への実デプロイ、PostgreSQL での SQL 実行、Playwright のブラウザ実行（型検査のみ）。
 - **同期**: `scaffold-library/jwt.ts`・`passwordHash.ts` は `biz-library` の複製で、完全一致をテストで強制している。
 
+## 4.7 通し検証（ダミー案件 `examples/invoice-admin`）
+
+MCP サーバー経由でスニペットを取得し、「会員登録・ログイン → 顧客管理 → 請求書発行 → CSV → Docker」を組み立てて、コンテナとブラウザで動作確認した。個別のテストでは見つからなかったつなぎ目の問題:
+
+| 見つかった問題 | 対応 |
+|---|---|
+| SPA とAPI を 1 プロセスで配信するスニペットが無かった（SPA フォールバック・トラバーサル対策を自作） | `staticFiles.ts` を追加（トラバーサル・HEAD・拡張子付き未存在は 404 のテスト付き） |
+| `DataTable` がクライアント側ページングのみで、API が 100 件上限だと 101 件目以降を閲覧できない | サーバー側ページング（`total` / `page` / `onPageChange`）を追加 |
+| `billing_schema.sql` の `customers` に `version` 列が無く、CRUD スニペットの楽観ロックと組み合わせられない | `version` 列を追加 |
+| 支払期日（翌月末払い）が 12/31（銀行休業日）になる | 例に `yearEnd: true` を追記し、注意書きを更新 |
+| DB の一意制約・外部キー違反がそのままだと 500 になる | `crudResource` に「Repository で `HttpError(409)` に変換する」注記を追加 |
+| 非 root コンテナで SQLite ファイルを書くための永続ディレクトリが Dockerfile に無かった | `Dockerfile.node` に `/data` + `VOLUME` の例を追記 |
+| `apiTestKit` の `body` は UTF-8 BOM を取り除くため BOM を検証できない | 型コメントに `raw.arrayBuffer()` での確認方法を追記 |
+| アクセストークン失効後の画面の扱いが不明 | `AuthProvider` の例に 401 → `refresh()` のパターンを追記 |
+| （ダミー案件側）Tailwind の `content` と設定ファイルの場所（`vite build web` では作業ディレクトリが異なる） | 案件側で `postcss.config.js` に config パスを明示（スニペットの問題ではない） |
+
+未確認: PostgreSQL・GitHub Actions・実クラウドへのデプロイ。リフレッシュトークン／HttpOnly Cookie 認証は未実装（`authApi` の制限として記載済み）。
+
 ## 5. 再実行
 
 ```bash

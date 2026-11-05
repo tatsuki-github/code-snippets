@@ -1,7 +1,9 @@
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
+    // examples/ は独立したプロジェクト（自前の依存が必要）なので、ルートのテストからは除外する
+    exclude: [...configDefaults.exclude, 'examples/**'],
     // UI テストは各ファイル先頭の `// @vitest-environment jsdom` で jsdom を使う
     setupFiles: ['tests/ui/setup.ts'],
     // Kotlin / Swift などのコンパイルを伴う言語別テストは、負荷の高い CI でも 5 秒を超えることがある

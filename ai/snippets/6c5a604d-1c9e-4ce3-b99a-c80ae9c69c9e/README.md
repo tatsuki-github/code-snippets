@@ -1,8 +1,8 @@
 # CRUD API 一式（ページング・並び替え・楽観ロック・認可フック）
 
 ID: 6c5a604d-1c9e-4ce3-b99a-c80ae9c69c9e
-Revision: 1
-Fingerprint: 890bb19cf6359544160c94071c29d04b4af6b6853d7971e53865f1cb9da90771
+Revision: 2
+Fingerprint: 7ced09e475ac80defc5956d7158177472f5d078f47b785ec565be0ab36a9e23a
 
 ## 用途
 1 リソース分の一覧・取得・作成・更新・削除 API を登録する。version による楽観ロック（409）、ページング、許可リスト方式のソート、認可フック付き。
@@ -41,7 +41,7 @@ Runtime: universal; SSR: compatible
 - セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。
 
 ## 制約
-- Repository を DB 実装（ORM / SQL）に差し替えて使う。メモリ実装はテスト用。テナント分離は Repository 側のクエリ条件で必ず担保すること。
+- Repository を DB 実装（ORM / SQL）に差し替えて使う。メモリ実装はテスト用。DB の一意制約・外部キー違反は Repository 内で HttpError(409) に変換する（そのままでは 500）。filter は完全一致のみ（部分一致検索は Repository 側で追加）。テナント分離は Repository 側のクエリ条件で必ず担保すること。
 - 単体テスト（tests/scaffold-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。同時更新で片方だけ成功することも確認。
 
 ## 導入先での確認
@@ -58,7 +58,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/crudResource.ts",
     "commit": null,
-    "sha256": "96a6cf3e36c15720f3343912b250acf7676292621a3357250c0ed6a005f25101",
+    "sha256": "915e3042bc64d2e17b5be590fa387155fc5eb1b59ccf086eadd273f838c8d301",
     "modified": false
   },
   "provenance": [
