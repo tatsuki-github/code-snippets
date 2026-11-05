@@ -1,0 +1,223 @@
+{
+  "schemaVersion": 2,
+  "id": "1d8e95cf-a9f1-4ecd-b2cf-06148db74785",
+  "title": "API ミドルウェア集（リクエストID・CORS・レート制限・セキュリティヘッダー・Bearer 認証）",
+  "description": "requestId / securityHeaders / cors / bodyLimit / rateLimit / bearerAuth / accessLog。\n前提・注意: レート制限はメモリ内の固定窓（複数台構成では Redis / Durable Objects / API Gateway で行う）。X-Forwarded-For は信頼できるプロキシ経由でのみ使うこと。\n動作環境: Web 標準 API のみ使用（Node.js 20 以上 / Cloudflare Workers / Deno / Bun）。外部ライブラリ不要。\n検証: 単体テスト（tests/scaffold-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。\n出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "バックエンド",
+    "middleware",
+    "cors",
+    "rate-limit",
+    "security-headers",
+    "authored",
+    "scaffold"
+  ],
+  "files": [
+    {
+      "name": "middleware.ts",
+      "language": "typescript",
+      "code": "import { HttpError, json, withHeaders, type Ctx, type Middleware } from './httpApp';\n\n/** リクエスト ID の付与（受け取った値は形式が正しい場合のみ引き継ぐ）。ログとエラー応答の突き合わせ用。 */\nexport const requestId = (): Middleware => async (c, next) => {\n  const incoming = c.req.headers.get('x-request-id');\n  const id = incoming && /^[\\w-]{8,64}$/.test(incoming) ? incoming : crypto.randomUUID();\n  c.state.requestId = id;\n  return withHeaders(await next(), { 'x-request-id': id });\n};\n\n/** 基本的なセキュリティヘッダー。CSP は画面を配信するアプリで必要に応じて指定する。 */\nexport const securityHeaders = (o: { hsts?: boolean; csp?: string } = {}): Middleware => async (_c, next) => {\n  const h: Record<string, string> = { 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'strict-origin-when-cross-origin', 'cross-origin-opener-policy': 'same-origin' };\n  if (o.hsts) h['strict-transport-security'] = 'max-age=31536000; includeSubDomains';\n  if (o.csp) h['content-security-policy'] = o.csp;\n  return withHeaders(await next(), h);\n};\n\nexport type CorsOptions = { origins: readonly string[]; methods?: string[]; headers?: string[]; credentials?: boolean; maxAgeSec?: number };\n/** 許可リスト方式の CORS。'*' と credentials の併用は禁止。許可外のオリジンには CORS ヘッダーを付けない（プリフライトは 403）。 */\nexport const cors = (o: CorsOptions): Middleware => {\n  if (o.credentials && o.origins.includes('*')) throw new Error('credentials と \"*\" は併用できません');\n  const methods = (o.methods ?? ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).join(', ');\n  const headers = (o.headers ?? ['content-type', 'authorization']).join(', ');\n  return async (c, next) => {\n    const origin = c.req.headers.get('origin');\n    const allowed = origin !== null && (o.origins.includes('*') || o.origins.includes(origin));\n    const base: Record<string, string> = { vary: 'Origin' };\n    if (allowed) {\n      base['access-control-allow-origin'] = o.origins.includes('*') ? '*' : origin;\n      if (o.credentials) base['access-control-allow-credentials'] = 'true';\n    }\n    if (c.req.method === 'OPTIONS' && c.req.headers.has('access-control-request-method')) {\n      if (!allowed) return new Response(null, { status: 403, headers: base });\n      return new Response(null, { status: 204, headers: { ...base, 'access-control-allow-methods': methods, 'access-control-allow-headers': headers, 'access-control-max-age': String(o.maxAgeSec ?? 600) } });\n    }\n    return withHeaders(await next(), base);\n  };\n};\n\n/** Content-Length が上限を超える場合に 413 を返す（実際の読み取り上限は readJson 側でも確認する）。 */\nexport const bodyLimit = (maxBytes: number): Middleware => async (c, next) => {\n  if (Number(c.req.headers.get('content-length') ?? 0) > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');\n  return next();\n};\n\nexport type RateLimitOptions = { limit: number; windowMs: number; key?: (c: Ctx) => string; now?: () => number; maxKeys?: number };\n/** 固定窓のレート制限（メモリ内）。複数台構成では Redis / Durable Objects / API Gateway 側で行うこと。 */\nexport const rateLimit = (o: RateLimitOptions): Middleware => {\n  const now = o.now ?? Date.now;\n  const buckets = new Map<string, { count: number; resetAt: number }>();\n  const maxKeys = o.maxKeys ?? 10_000;\n  return async (c, next) => {\n    const t = now();\n    const key = (o.key ?? ((x) => x.req.headers.get('cf-connecting-ip') ?? x.req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown'))(c);\n    if (buckets.size >= maxKeys) for (const [k, b] of buckets) if (b.resetAt <= t) buckets.delete(k);\n    if (buckets.size >= maxKeys) buckets.delete(buckets.keys().next().value as string);\n    let b = buckets.get(key);\n    if (!b || b.resetAt <= t) buckets.set(key, (b = { count: 0, resetAt: t + o.windowMs }));\n    b.count++;\n    const remaining = Math.max(0, o.limit - b.count);\n    if (b.count > o.limit) {\n      const retry = Math.ceil((b.resetAt - t) / 1000);\n      return json({ error: { code: 'rate_limited', message: 'リクエストが多すぎます。しばらくしてからお試しください' } }, { status: 429, headers: { 'retry-after': String(retry), 'x-ratelimit-remaining': '0' } });\n    }\n    return withHeaders(await next(), { 'x-ratelimit-limit': String(o.limit), 'x-ratelimit-remaining': String(remaining) });\n  };\n};\n\n/** Authorization: Bearer を検証し、c.state.user に格納する。verify は無効なら null を返す。 */\nexport const bearerAuth = <U>(verify: (token: string) => Promise<U | null>, o: { optional?: boolean } = {}): Middleware => async (c, next) => {\n  const m = /^Bearer ([\\w.~+/=-]+)$/.exec(c.req.headers.get('authorization') ?? '');\n  const user = m ? await verify(m[1]!) : null;\n  if (!user && !o.optional) return json({ error: { code: 'unauthorized', message: '認証が必要です' } }, { status: 401, headers: { 'www-authenticate': 'Bearer' } });\n  if (user) c.state.user = user;\n  return next();\n};\n\n/** アクセスログ（メソッド・パス・ステータス・所要時間）。クエリ文字列はトークン混入を避けるため出力しない。 */\nexport const accessLog = (log: (line: Record<string, unknown>) => void = (l) => console.log(JSON.stringify(l))): Middleware => async (c, next) => {\n  const t0 = performance.now();\n  const res = await next();\n  log({ requestId: c.state.requestId, method: c.req.method, path: c.url.pathname, status: res.status, ms: Math.round(performance.now() - t0) });\n  return res;\n};\n",
+      "role": "implementation"
+    },
+    {
+      "name": "httpApp.ts",
+      "language": "typescript",
+      "code": "/** Web 標準の Request/Response だけで動く最小の HTTP フレームワーク（ルーティング・ミドルウェア・エラー処理）。Cloudflare Workers / Deno / Bun / Node 20+（nodeServer.ts 経由）で共通。 */\nexport class HttpError extends Error {\n  constructor(public readonly status: number, message: string, public readonly code = 'error', public readonly details?: unknown) {\n    super(message);\n    this.name = 'HttpError';\n  }\n}\n\nexport type Ctx = { req: Request; url: URL; params: Record<string, string>; state: Record<string, unknown> };\nexport type Handler = (c: Ctx) => Response | Promise<Response>;\nexport type Middleware = (c: Ctx, next: () => Promise<Response>) => Promise<Response>;\ntype Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';\n\nexport const json = (data: unknown, init: ResponseInit & { status?: number } = {}): Response => {\n  const headers = new Headers(init.headers);\n  if (!headers.has('content-type')) headers.set('content-type', 'application/json; charset=utf-8');\n  return new Response(data === undefined ? null : JSON.stringify(data), { ...init, headers });\n};\n/** 既存レスポンスにヘッダーを足した新しいレスポンスを返す（fetch 由来の Response はヘッダーが不変のため）。 */\nexport const withHeaders = (res: Response, extra: Record<string, string>): Response => {\n  const headers = new Headers(res.headers);\n  for (const [k, v] of Object.entries(extra)) headers.set(k, v);\n  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });\n};\n\n/** JSON ボディを読む。Content-Type・サイズ上限・構文エラーを 415/413/400 で返す。 */\nexport async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown> {\n  if (!/^application\\/(?:[\\w.+-]+\\+)?json\\b/i.test(req.headers.get('content-type') ?? '')) throw new HttpError(415, 'Content-Type は application/json にしてください', 'unsupported_media_type');\n  const declared = Number(req.headers.get('content-length') ?? 0);\n  if (declared > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');\n  const text = await req.text();\n  if (new TextEncoder().encode(text).byteLength > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');\n  try {\n    return JSON.parse(text);\n  } catch {\n    throw new HttpError(400, 'JSON の形式が正しくありません', 'invalid_json');\n  }\n}\n\ntype Route = { method: Method; segments: string[]; handler: Handler };\nconst split = (path: string) => path.split('/').filter(Boolean);\n\nexport function createApp(options: { onError?: (err: unknown, c: Ctx) => void } = {}) {\n  const routes: Route[] = [];\n  const middlewares: Middleware[] = [];\n\n  function match(method: string, pathname: string): { handler?: Handler; params: Record<string, string>; pathMatched: Method[] } {\n    const parts = split(pathname);\n    const allowed = new Set<Method>();\n    for (const r of routes) {\n      if (r.segments.length !== parts.length) continue;\n      const params: Record<string, string> = Object.create(null);\n      let ok = true;\n      for (let i = 0; i < parts.length && ok; i++) {\n        const seg = r.segments[i]!;\n        if (seg.startsWith(':')) {\n          try {\n            params[seg.slice(1)] = decodeURIComponent(parts[i]!);\n          } catch {\n            ok = false;\n          }\n        } else ok = seg === parts[i];\n      }\n      if (!ok) continue;\n      allowed.add(r.method);\n      if (r.method === method || (method === 'HEAD' && r.method === 'GET')) return { handler: r.handler, params, pathMatched: [...allowed] };\n    }\n    return { params: {}, pathMatched: [...allowed] };\n  }\n\n  const toResponse = (err: unknown, c: Ctx): Response => {\n    if (err instanceof HttpError && err.status < 500) return json({ error: { code: err.code, message: err.message, details: err.details, requestId: c.state.requestId } }, { status: err.status });\n    options.onError?.(err, c);\n    return json({ error: { code: 'internal', message: 'サーバーエラーが発生しました', requestId: c.state.requestId } }, { status: 500 });\n  };\n\n  const app = {\n    use(mw: Middleware) {\n      middlewares.push(mw);\n      return app;\n    },\n    route(method: Method, path: string, handler: Handler) {\n      routes.push({ method, segments: split(path), handler });\n      return app;\n    },\n    get: (p: string, h: Handler) => app.route('GET', p, h),\n    post: (p: string, h: Handler) => app.route('POST', p, h),\n    put: (p: string, h: Handler) => app.route('PUT', p, h),\n    patch: (p: string, h: Handler) => app.route('PATCH', p, h),\n    delete: (p: string, h: Handler) => app.route('DELETE', p, h),\n    /** Workers の `export default { fetch }` にそのまま渡せる。 */\n    async fetch(req: Request): Promise<Response> {\n      const url = new URL(req.url);\n      const c: Ctx = { req, url, params: {}, state: {} };\n      const dispatch = async (): Promise<Response> => {\n        const m = match(req.method, url.pathname);\n        if (!m.handler) {\n          if (m.pathMatched.length) return json({ error: { code: 'method_not_allowed', message: 'このメソッドは使えません' } }, { status: 405, headers: { allow: m.pathMatched.join(', ') } });\n          return json({ error: { code: 'not_found', message: 'リソースが見つかりません' } }, { status: 404 });\n        }\n        c.params = m.params;\n        return m.handler(c);\n      };\n      // 下流で投げられた例外は、その場でエラー応答に変換して上流のミドルウェアへ返す（アクセスログ・リクエスト ID が失敗時にも働く）\n      const run = (i: number): Promise<Response> => (i < middlewares.length ? middlewares[i]!(c, () => run(i + 1).catch((e) => toResponse(e, c))) : dispatch());\n      try {\n        return await run(0);\n      } catch (err) {\n        return toResponse(err, c);\n      }\n    },\n  };\n  return app;\n}\nexport type App = ReturnType<typeof createApp>;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createApp, json } from './httpApp';\nimport { accessLog, bearerAuth, cors, rateLimit, requestId, securityHeaders } from './middleware';\n\nconst app = createApp();\napp\n  .use(requestId())\n  .use(accessLog())\n  .use(securityHeaders({ hsts: true }))\n  .use(cors({ origins: ['https://app.example.com'], credentials: true }))\n  .use(rateLimit({ limit: 100, windowMs: 60_000 }));\n\napp.get('/public', () => json({ ok: true }));\n\nconst secured = createApp();\nsecured.use(bearerAuth(async (token) => (token === 'secret' ? { id: 'u1' } : null)));\nsecured.get('/me', (c) => json(c.state.user));\nconsole.log((await secured.fetch(new Request('http://x/me', { headers: { authorization: 'Bearer secret' } }))).status);\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T10:15:55.424Z",
+  "updatedAt": "2026-11-05T10:15:55.424Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "requestId / securityHeaders / cors / bodyLimit / rateLimit / bearerAuth / accessLog。",
+    "useCases": [
+      "API ミドルウェア集（リクエストID・CORS・レート制限・セキュリティヘッダー・Bearer 認証）が必要な案件の立ち上げで。",
+      "requestId / securityHeaders / cors / bodyLimit / rateLimit / bearerAuth / accessLog。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え"
+    ],
+    "aliases": [
+      "middleware.ts",
+      "バックエンド",
+      "CORS",
+      "レート制限",
+      "セキュリティヘッダー",
+      "アクセスログ",
+      "API保護",
+      "middleware",
+      "cors",
+      "rate-limit",
+      "security-headers"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "対象プロジェクトに合わせて配置する。",
+      "TypeScript（strict）。"
+    ],
+    "exports": [
+      {
+        "file": "middleware.ts",
+        "name": "requestId",
+        "declaration": "export const requestId"
+      },
+      {
+        "file": "middleware.ts",
+        "name": "securityHeaders",
+        "declaration": "export const securityHeaders"
+      },
+      {
+        "file": "middleware.ts",
+        "name": "CorsOptions",
+        "declaration": "export type CorsOptions = { origins: readonly string[]; methods?: string[]; headers?: string[]; credentials?: boolean; maxAgeSec?: number };"
+      },
+      {
+        "file": "middleware.ts",
+        "name": "cors",
+        "declaration": "export const cors"
+      },
+      {
+        "file": "middleware.ts",
+        "name": "bodyLimit",
+        "declaration": "export const bodyLimit"
+      },
+      {
+        "file": "middleware.ts",
+        "name": "RateLimitOptions",
+        "declaration": "export type RateLimitOptions = { limit: number; windowMs: number; key?: (c: Ctx) => string; now?: () => number; maxKeys?: number };"
+      },
+      {
+        "file": "middleware.ts",
+        "name": "rateLimit",
+        "declaration": "export const rateLimit"
+      },
+      {
+        "file": "middleware.ts",
+        "name": "bearerAuth",
+        "declaration": "export const bearerAuth"
+      },
+      {
+        "file": "middleware.ts",
+        "name": "accessLog",
+        "declaration": "export const accessLog"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "HttpError",
+        "declaration": "export class HttpError"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Ctx",
+        "declaration": "export type Ctx = { req: Request; url: URL; params: Record<string, string>; state: Record<string, unknown> };"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Handler",
+        "declaration": "export type Handler = (c: Ctx) => Response | Promise<Response>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Middleware",
+        "declaration": "export type Middleware = (c: Ctx, next: () => Promise<Response>) => Promise<Response>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "json",
+        "declaration": "export const json"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "withHeaders",
+        "declaration": "export const withHeaders"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "readJson",
+        "declaration": "export async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "createApp",
+        "declaration": "export function createApp(options: { onError?: (err: unknown, c: Ctx) => void } = {});"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "App",
+        "declaration": "export type App = ReturnType<typeof createApp>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの規約・既存の構成を確認する。",
+      "実装ファイル middleware.ts、httpApp.ts を配置する。",
+      "example.ts を参考に組み込む。",
+      "前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。"
+    ],
+    "adaptations": [
+      "名前・パス・ポート・バージョンを対象プロジェクトに合わせる。",
+      "ログ・環境変数・認証の方式を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。"
+    ],
+    "limitations": [
+      "レート制限はメモリ内の固定窓（複数台構成では Redis / Durable Objects / API Gateway で行う）。X-Forwarded-For は信頼できるプロキシ経由でのみ使うこと。",
+      "単体テスト（tests/scaffold-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド・型検査・テストを実行する。",
+      "example.ts の内容を実際に試す。",
+      "本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/scaffold-library/middleware.ts",
+    "commit": null,
+    "sha256": "8c49f3fa2eb7ba2ee781bb64d1854e2287db2c0b862501c7d91f0beb227ddb9c",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "middleware.ts",
+      "path": "scripts/catalog/scaffold-library/middleware.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "httpApp.ts",
+      "path": "scripts/catalog/scaffold-library/httpApp.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "80a798382eea6cc22c1aa27be8016e3430291faeee2aa04026a4aad6913960c5",
+    "checkedAt": "2026-11-05T10:16:24.502Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

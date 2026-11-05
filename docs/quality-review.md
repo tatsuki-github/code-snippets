@@ -72,6 +72,16 @@
 - **セキュリティ観点**: JWT は alg 固定（none／HS512 拒否）、Cookie 属性インジェクション拒否、Webhook 署名は定数時間比較＋再送期限、SSRF 対策として Slack Webhook は `hooks.slack.com` 以外へ送らない、ORDER BY は許可リスト、アップロードは拡張子ではなくマジックバイトで判定。
 - **未検証**: Stripe／LINE／Slack／Resend／zipcloud／R2／GAS との**実接続**（fetch モックと GAS スタブで検証）。Claude API は公式ドキュメントのリクエスト／イベント形式に基づくモック検証であり、実 API での動作確認は利用先で行う。
 
+## 4.6 案件の雛形（バックエンド・SQL・画面・インフラ・テスト・納品文書）34 件
+
+`scripts/catalog/scaffold-library`（＋ `ui-library` の画面部品 6 件）。テストは `tests/scaffold-*.test.ts`・`tests/ui/screens.test.tsx` など約 170 件。
+
+- **実際に動かして確認**: Dockerfile（Node / Python）は `docker build` → 起動 → ヘルスチェック healthy → 非 root → SIGTERM 停止まで確認。docker-compose は `docker compose config`。SQL 5 本は SQLite（node:sqlite）で制約・トリガー・集計の期待値を実行して確認。pytest テンプレートは pytest で fixture を実行。Node サーバーは実際に listen して HTTP で確認。S3 署名・RFC ベクトルは前節。
+- **テストで見つかり修正した不具合**: ミドルウェア内で投げた例外が外側のミドルウェア（アクセスログ・リクエスト ID）を素通りする、`useQuery` が `staleMs` の短い設定で再取得を繰り返す、ログアウト通信の失敗で未処理の例外が出る。
+- **文書テンプレート**: 見積もりの表は 3 点見積もりの計算式と一致することをテストで検算。チェックリストは節・項目数・主要な脅威（IDOR・SSRF・CSRF・CSP・ReDoS ほか）の網羅を確認。ただし内容の十分性（法務・税務・セキュリティ診断の代替になるか）は保証しない。
+- **未検証**: GitHub Actions の実行（YAML 構造と安全設定は静的に検証）、Cloudflare への実デプロイ、PostgreSQL での SQL 実行、Playwright のブラウザ実行（型検査のみ）。
+- **同期**: `scaffold-library/jwt.ts`・`passwordHash.ts` は `biz-library` の複製で、完全一致をテストで強制している。
+
 ## 5. 再実行
 
 ```bash
@@ -83,6 +93,7 @@ npm run catalog:dedupe        # 重複の整理（冪等）
 npm run catalog:register-ui   # ui-library の変更をスニペットへ反映
 npm run catalog:register-lang # lang-library の変更をスニペットへ反映
 npm run catalog:register-biz  # biz-library（認証・決済・日本向け・生成AI）の変更を反映
+npm run catalog:register-scaffold # scaffold-library（雛形・SQL・インフラ・テスト・文書）の変更を反映
 ```
 
-ソース（`scripts/catalog/ui-library`・`lang-library`・`biz-library`）を直したら `catalog:register-*` → `catalog:verify` → `catalog:generate` の順に実行する。反映し忘れは `tests/authored-sync.test.ts` が検出する。
+ソース（`scripts/catalog/ui-library`・`lang-library`・`biz-library`・`scaffold-library`）を直したら `catalog:register-*` → `catalog:verify` → `catalog:generate` の順に実行する。反映し忘れは `tests/authored-sync.test.ts` が検出する。

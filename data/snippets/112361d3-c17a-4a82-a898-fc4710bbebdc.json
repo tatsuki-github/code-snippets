@@ -1,0 +1,195 @@
+{
+  "schemaVersion": 2,
+  "id": "112361d3-c17a-4a82-a898-fc4710bbebdc",
+  "title": "API テストキット（HTTP サーバー不要のテストクライアント）",
+  "description": "app.fetch を直接呼ぶ JSON クライアント。Cookie の引き継ぎ・Bearer トークン・エラー形式の検証ヘルパー。\n前提・注意: ネットワーク層（TLS・プロキシ・CORS のブラウザ挙動）は対象外。httpApp 形式の app 向け（fetch メソッドを持つ任意のアプリでも使える）。\n動作環境: Web 標準 API のみ使用（Node.js 20 以上 / Cloudflare Workers / Deno / Bun）。外部ライブラリ不要。\n検証: 単体テスト（tests/scaffold-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。\n出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。",
+  "technologies": [
+    "TypeScript",
+    "Vitest"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "テスト",
+    "testing",
+    "api",
+    "vitest",
+    "authored",
+    "scaffold"
+  ],
+  "files": [
+    {
+      "name": "apiTestKit.ts",
+      "language": "typescript",
+      "code": "import type { App } from './httpApp';\n\n/** httpApp のアプリを HTTP サーバーなしでテストするクライアント。JSON の送受信・認証ヘッダー・Cookie の引き継ぎを簡略化する。 */\nexport type TestResponse<T = unknown> = { status: number; headers: Headers; body: T; raw: Response };\nexport type TestClient = {\n  request<T = any>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<TestResponse<T>>;\n  get<T = any>(path: string, headers?: Record<string, string>): Promise<TestResponse<T>>;\n  post<T = any>(path: string, body?: unknown, headers?: Record<string, string>): Promise<TestResponse<T>>;\n  patch<T = any>(path: string, body?: unknown, headers?: Record<string, string>): Promise<TestResponse<T>>;\n  delete<T = any>(path: string, headers?: Record<string, string>): Promise<TestResponse<T>>;\n  /** 以後のリクエストに Authorization: Bearer を付ける（null で解除）。 */\n  setToken(token: string | null): void;\n};\n\nexport function createTestClient(app: Pick<App, 'fetch'>, baseUrl = 'http://test.local'): TestClient {\n  let token: string | null = null;\n  const cookies = new Map<string, string>();\n\n  async function request<T>(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<TestResponse<T>> {\n    const h = new Headers(headers);\n    if (token && !h.has('authorization')) h.set('authorization', `Bearer ${token}`);\n    if (cookies.size && !h.has('cookie')) h.set('cookie', [...cookies].map(([k, v]) => `${k}=${v}`).join('; '));\n    let payload: string | undefined;\n    if (body !== undefined) {\n      payload = JSON.stringify(body);\n      if (!h.has('content-type')) h.set('content-type', 'application/json');\n    }\n    const raw = await app.fetch(new Request(`${baseUrl}${path}`, { method, headers: h, body: payload }));\n    for (const c of raw.headers.getSetCookie()) {\n      const [pair = '', ...attrs] = c.split(';');\n      const eq = pair.indexOf('=');\n      const name = pair.slice(0, eq).trim();\n      const expired = attrs.some((a) => /^\\s*max-age=0\\s*$/i.test(a));\n      if (expired || pair.slice(eq + 1) === '') cookies.delete(name);\n      else cookies.set(name, pair.slice(eq + 1).trim());\n    }\n    const text = await raw.clone().text();\n    let parsed: unknown = text;\n    if (/json/.test(raw.headers.get('content-type') ?? '') && text) parsed = JSON.parse(text);\n    return { status: raw.status, headers: raw.headers, body: parsed as T, raw };\n  }\n\n  return {\n    request,\n    get: (p, h) => request('GET', p, undefined, h),\n    post: (p, b, h) => request('POST', p, b, h),\n    patch: (p, b, h) => request('PATCH', p, b, h),\n    delete: (p, h) => request('DELETE', p, undefined, h),\n    setToken: (t) => void (token = t),\n  };\n}\n\n/** エラー応答の形式（{ error: { code, message } }）を検証する。 */\nexport function expectApiError(res: TestResponse<any>, status: number, code?: string): void {\n  if (res.status !== status) throw new Error(`expected status ${status} but got ${res.status}: ${JSON.stringify(res.body)}`);\n  const err = res.body?.error;\n  if (!err || typeof err.message !== 'string') throw new Error(`error body is malformed: ${JSON.stringify(res.body)}`);\n  if (code !== undefined && err.code !== code) throw new Error(`expected error code \"${code}\" but got \"${err.code}\"`);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "httpApp.ts",
+      "language": "typescript",
+      "code": "/** Web 標準の Request/Response だけで動く最小の HTTP フレームワーク（ルーティング・ミドルウェア・エラー処理）。Cloudflare Workers / Deno / Bun / Node 20+（nodeServer.ts 経由）で共通。 */\nexport class HttpError extends Error {\n  constructor(public readonly status: number, message: string, public readonly code = 'error', public readonly details?: unknown) {\n    super(message);\n    this.name = 'HttpError';\n  }\n}\n\nexport type Ctx = { req: Request; url: URL; params: Record<string, string>; state: Record<string, unknown> };\nexport type Handler = (c: Ctx) => Response | Promise<Response>;\nexport type Middleware = (c: Ctx, next: () => Promise<Response>) => Promise<Response>;\ntype Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';\n\nexport const json = (data: unknown, init: ResponseInit & { status?: number } = {}): Response => {\n  const headers = new Headers(init.headers);\n  if (!headers.has('content-type')) headers.set('content-type', 'application/json; charset=utf-8');\n  return new Response(data === undefined ? null : JSON.stringify(data), { ...init, headers });\n};\n/** 既存レスポンスにヘッダーを足した新しいレスポンスを返す（fetch 由来の Response はヘッダーが不変のため）。 */\nexport const withHeaders = (res: Response, extra: Record<string, string>): Response => {\n  const headers = new Headers(res.headers);\n  for (const [k, v] of Object.entries(extra)) headers.set(k, v);\n  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });\n};\n\n/** JSON ボディを読む。Content-Type・サイズ上限・構文エラーを 415/413/400 で返す。 */\nexport async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown> {\n  if (!/^application\\/(?:[\\w.+-]+\\+)?json\\b/i.test(req.headers.get('content-type') ?? '')) throw new HttpError(415, 'Content-Type は application/json にしてください', 'unsupported_media_type');\n  const declared = Number(req.headers.get('content-length') ?? 0);\n  if (declared > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');\n  const text = await req.text();\n  if (new TextEncoder().encode(text).byteLength > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');\n  try {\n    return JSON.parse(text);\n  } catch {\n    throw new HttpError(400, 'JSON の形式が正しくありません', 'invalid_json');\n  }\n}\n\ntype Route = { method: Method; segments: string[]; handler: Handler };\nconst split = (path: string) => path.split('/').filter(Boolean);\n\nexport function createApp(options: { onError?: (err: unknown, c: Ctx) => void } = {}) {\n  const routes: Route[] = [];\n  const middlewares: Middleware[] = [];\n\n  function match(method: string, pathname: string): { handler?: Handler; params: Record<string, string>; pathMatched: Method[] } {\n    const parts = split(pathname);\n    const allowed = new Set<Method>();\n    for (const r of routes) {\n      if (r.segments.length !== parts.length) continue;\n      const params: Record<string, string> = Object.create(null);\n      let ok = true;\n      for (let i = 0; i < parts.length && ok; i++) {\n        const seg = r.segments[i]!;\n        if (seg.startsWith(':')) {\n          try {\n            params[seg.slice(1)] = decodeURIComponent(parts[i]!);\n          } catch {\n            ok = false;\n          }\n        } else ok = seg === parts[i];\n      }\n      if (!ok) continue;\n      allowed.add(r.method);\n      if (r.method === method || (method === 'HEAD' && r.method === 'GET')) return { handler: r.handler, params, pathMatched: [...allowed] };\n    }\n    return { params: {}, pathMatched: [...allowed] };\n  }\n\n  const toResponse = (err: unknown, c: Ctx): Response => {\n    if (err instanceof HttpError && err.status < 500) return json({ error: { code: err.code, message: err.message, details: err.details, requestId: c.state.requestId } }, { status: err.status });\n    options.onError?.(err, c);\n    return json({ error: { code: 'internal', message: 'サーバーエラーが発生しました', requestId: c.state.requestId } }, { status: 500 });\n  };\n\n  const app = {\n    use(mw: Middleware) {\n      middlewares.push(mw);\n      return app;\n    },\n    route(method: Method, path: string, handler: Handler) {\n      routes.push({ method, segments: split(path), handler });\n      return app;\n    },\n    get: (p: string, h: Handler) => app.route('GET', p, h),\n    post: (p: string, h: Handler) => app.route('POST', p, h),\n    put: (p: string, h: Handler) => app.route('PUT', p, h),\n    patch: (p: string, h: Handler) => app.route('PATCH', p, h),\n    delete: (p: string, h: Handler) => app.route('DELETE', p, h),\n    /** Workers の `export default { fetch }` にそのまま渡せる。 */\n    async fetch(req: Request): Promise<Response> {\n      const url = new URL(req.url);\n      const c: Ctx = { req, url, params: {}, state: {} };\n      const dispatch = async (): Promise<Response> => {\n        const m = match(req.method, url.pathname);\n        if (!m.handler) {\n          if (m.pathMatched.length) return json({ error: { code: 'method_not_allowed', message: 'このメソッドは使えません' } }, { status: 405, headers: { allow: m.pathMatched.join(', ') } });\n          return json({ error: { code: 'not_found', message: 'リソースが見つかりません' } }, { status: 404 });\n        }\n        c.params = m.params;\n        return m.handler(c);\n      };\n      // 下流で投げられた例外は、その場でエラー応答に変換して上流のミドルウェアへ返す（アクセスログ・リクエスト ID が失敗時にも働く）\n      const run = (i: number): Promise<Response> => (i < middlewares.length ? middlewares[i]!(c, () => run(i + 1).catch((e) => toResponse(e, c))) : dispatch());\n      try {\n        return await run(0);\n      } catch (err) {\n        return toResponse(err, c);\n      }\n    },\n  };\n  return app;\n}\nexport type App = ReturnType<typeof createApp>;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// Vitest の例: API を HTTP サーバーなしでテストする（tests/api.test.ts）\nimport { describe, expect, it } from 'vitest';\nimport { createApp, json } from './httpApp';\nimport { createTestClient, expectApiError } from './apiTestKit';\n\nconst app = createApp();\napp.get('/health', () => json({ ok: true }));\napp.post('/items', async (c) => {\n  const body = (await c.req.json()) as { name?: string };\n  if (!body.name) return json({ error: { code: 'validation_error', message: 'name は必須です' } }, { status: 422 });\n  return json({ id: 1, name: body.name }, { status: 201 });\n});\n\ndescribe('items API', () => {\n  const client = createTestClient(app);\n\n  it('作成できる', async () => {\n    const res = await client.post('/items', { name: 'りんご' });\n    expect(res.status).toBe(201);\n    expect(res.body).toEqual({ id: 1, name: 'りんご' });\n  });\n\n  it('name が無ければ 422', async () => {\n    expectApiError(await client.post('/items', {}), 422, 'validation_error');\n  });\n});\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T10:16:03.050Z",
+  "updatedAt": "2026-11-05T10:16:03.050Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "app.fetch を直接呼ぶ JSON クライアント。Cookie の引き継ぎ・Bearer トークン・エラー形式の検証ヘルパー。",
+    "useCases": [
+      "API テストキット（HTTP サーバー不要のテストクライアント）が必要な案件の立ち上げで。",
+      "app.fetch を直接呼ぶ JSON クライアント。Cookie の引き継ぎ・Bearer トークン・エラー形式の検証ヘルパー。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え"
+    ],
+    "aliases": [
+      "apiTestKit.ts",
+      "テスト",
+      "APIテスト",
+      "結合テスト",
+      "テストクライアント",
+      "testing",
+      "api",
+      "vitest"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "対象プロジェクトに合わせて配置する。",
+      "TypeScript（strict）。"
+    ],
+    "exports": [
+      {
+        "file": "apiTestKit.ts",
+        "name": "TestResponse",
+        "declaration": "export type TestResponse<T = unknown> = { status: number; headers: Headers; body: T; raw: Response };"
+      },
+      {
+        "file": "apiTestKit.ts",
+        "name": "TestClient",
+        "declaration": "export type TestClient = {\n  request<T = any>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<TestResponse<T>>;\n  get<T = any>(path: string, headers?: Record<string, string>): Promise<TestResponse<T>>;\n  post<T = any>(path: string, body?: unknown, headers?: Record<string, string>): Promise<TestResponse<T>>;\n  patch<T = any>(path: string, body?: unknown, headers?: Record<string, string>): Promise<TestResponse<T>>;\n  delete<T = any>(path: string, headers?: Record<string, string>): Promise<TestResponse<T>>;\n  /** 以後のリクエストに Authorization: Bearer を付ける（null で解除）。 */\n  setToken(token: string | null): void;\n};"
+      },
+      {
+        "file": "apiTestKit.ts",
+        "name": "createTestClient",
+        "declaration": "export function createTestClient(app: Pick<App, 'fetch'>, baseUrl = 'http://test.local'): TestClient;"
+      },
+      {
+        "file": "apiTestKit.ts",
+        "name": "expectApiError",
+        "declaration": "export function expectApiError(res: TestResponse<any>, status: number, code?: string): void;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "HttpError",
+        "declaration": "export class HttpError"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Ctx",
+        "declaration": "export type Ctx = { req: Request; url: URL; params: Record<string, string>; state: Record<string, unknown> };"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Handler",
+        "declaration": "export type Handler = (c: Ctx) => Response | Promise<Response>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Middleware",
+        "declaration": "export type Middleware = (c: Ctx, next: () => Promise<Response>) => Promise<Response>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "json",
+        "declaration": "export const json"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "withHeaders",
+        "declaration": "export const withHeaders"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "readJson",
+        "declaration": "export async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "createApp",
+        "declaration": "export function createApp(options: { onError?: (err: unknown, c: Ctx) => void } = {});"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "App",
+        "declaration": "export type App = ReturnType<typeof createApp>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの規約・既存の構成を確認する。",
+      "実装ファイル apiTestKit.ts、httpApp.ts を配置する。",
+      "example.ts を参考に組み込む。",
+      "前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。"
+    ],
+    "adaptations": [
+      "名前・パス・ポート・バージョンを対象プロジェクトに合わせる。",
+      "ログ・環境変数・認証の方式を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。"
+    ],
+    "limitations": [
+      "ネットワーク層（TLS・プロキシ・CORS のブラウザ挙動）は対象外。httpApp 形式の app 向け（fetch メソッドを持つ任意のアプリでも使える）。",
+      "単体テスト（tests/scaffold-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド・型検査・テストを実行する。",
+      "example.ts の内容を実際に試す。",
+      "本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/scaffold-library/apiTestKit.ts",
+    "commit": null,
+    "sha256": "3b459e1fe098601d65c433f273f71d4bce545d1b8fc847910789308a2e8025d5",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "apiTestKit.ts",
+      "path": "scripts/catalog/scaffold-library/apiTestKit.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "httpApp.ts",
+      "path": "scripts/catalog/scaffold-library/httpApp.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "0835a0a22768afa9add8ddebcc9999c732102b7643dedcc0543e220d34b1f0d9",
+    "checkedAt": "2026-11-05T10:16:24.298Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

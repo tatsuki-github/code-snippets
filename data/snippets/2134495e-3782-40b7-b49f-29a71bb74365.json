@@ -1,0 +1,203 @@
+{
+  "schemaVersion": 2,
+  "id": "2134495e-3782-40b7-b49f-29a71bb74365",
+  "title": "Node.js で fetch ハンドラーを動かすサーバー（グレースフルシャットダウン）",
+  "description": "app.fetch を node:http で配信する。ボディ上限・Set-Cookie 複数・ストリーミング・SIGTERM での停止待ち。\n前提・注意: HTTP/2・WebSocket は未対応。リバースプロキシ配下では trustProxy を指定し、X-Forwarded-* を信頼できる経路に限定する。\n動作環境: Node.js 20 以上。\n検証: 単体テスト（tests/scaffold-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。実際に listen して応答を確認。\n出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "バックエンド",
+    "node",
+    "server",
+    "graceful-shutdown",
+    "docker",
+    "authored",
+    "scaffold"
+  ],
+  "files": [
+    {
+      "name": "nodeServer.ts",
+      "language": "typescript",
+      "code": "import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';\n\n/** fetch 形式のハンドラー（httpApp の app.fetch）を Node.js の http サーバーで動かす。ボディ上限・SIGTERM でのグレースフルシャットダウン付き。 */\nexport type FetchHandler = { fetch(req: Request): Promise<Response> | Response };\nexport type ServeOptions = { port?: number; hostname?: string; maxBodyBytes?: number; shutdownTimeoutMs?: number; trustProxy?: boolean };\n\nasync function readBody(req: IncomingMessage, max: number): Promise<Buffer | null> {\n  const chunks: Buffer[] = [];\n  let size = 0;\n  for await (const chunk of req) {\n    size += (chunk as Buffer).length;\n    if (size > max) return null;\n    chunks.push(chunk as Buffer);\n  }\n  return Buffer.concat(chunks);\n}\n\nasync function handle(app: FetchHandler, req: IncomingMessage, res: ServerResponse, o: ServeOptions) {\n  try {\n    const host = req.headers.host ?? 'localhost';\n    const proto = o.trustProxy && req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';\n    const headers = new Headers();\n    for (const [k, val] of Object.entries(req.headers)) if (val !== undefined) headers.set(k, Array.isArray(val) ? val.join(', ') : val);\n    const hasBody = req.method !== 'GET' && req.method !== 'HEAD';\n    const body = hasBody ? await readBody(req, o.maxBodyBytes ?? 1_000_000) : undefined;\n    if (body === null) {\n      res.writeHead(413, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { code: 'payload_too_large', message: 'リクエストが大きすぎます' } }));\n      return;\n    }\n    const response = await app.fetch(new Request(`${proto}://${host}${req.url ?? '/'}`, { method: req.method, headers, body: body && body.length ? new Uint8Array(body) : undefined }));\n    const out: Record<string, string | string[]> = {};\n    response.headers.forEach((val, k) => {\n      if (k !== 'set-cookie') out[k] = val;\n    });\n    const cookies = response.headers.getSetCookie();\n    if (cookies.length) out['set-cookie'] = cookies;\n    res.writeHead(response.status, out);\n    if (!response.body || req.method === 'HEAD') return void res.end();\n    const reader = response.body.getReader();\n    req.on('close', () => void reader.cancel().catch(() => undefined));\n    for (;;) {\n      const { done, value } = await reader.read();\n      if (done) break;\n      res.write(value);\n    }\n    res.end();\n  } catch (err) {\n    console.error(err);\n    if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json' });\n    res.end(JSON.stringify({ error: { code: 'internal', message: 'サーバーエラーが発生しました' } }));\n  }\n}\n\nexport function serve(app: FetchHandler, o: ServeOptions = {}): Promise<{ server: Server; port: number; close: () => Promise<void> }> {\n  const server = createServer((req, res) => void handle(app, req, res, o));\n  server.requestTimeout = 30_000;\n  server.headersTimeout = 15_000;\n  const sockets = new Set<import('node:net').Socket>();\n  server.on('connection', (s) => (sockets.add(s), s.on('close', () => sockets.delete(s))));\n  const close = () =>\n    new Promise<void>((resolve) => {\n      const force = setTimeout(() => sockets.forEach((s) => s.destroy()), o.shutdownTimeoutMs ?? 10_000);\n      server.close(() => (clearTimeout(force), resolve()));\n      server.closeIdleConnections();\n    });\n  return new Promise((resolve, reject) => {\n    server.once('error', reject);\n    server.listen(o.port ?? 3000, o.hostname ?? '0.0.0.0', () => resolve({ server, port: (server.address() as { port: number }).port, close }));\n  });\n}\n\n/** SIGTERM / SIGINT で新規接続を止め、処理中のリクエストの完了を待ってから終了する（コンテナの停止に対応）。 */\nexport function shutdownOnSignal(close: () => Promise<void>, signals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT']): void {\n  let closing = false;\n  for (const s of signals) process.on(s, () => void (!closing && ((closing = true), close().then(() => process.exit(0)))));\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "httpApp.ts",
+      "language": "typescript",
+      "code": "/** Web 標準の Request/Response だけで動く最小の HTTP フレームワーク（ルーティング・ミドルウェア・エラー処理）。Cloudflare Workers / Deno / Bun / Node 20+（nodeServer.ts 経由）で共通。 */\nexport class HttpError extends Error {\n  constructor(public readonly status: number, message: string, public readonly code = 'error', public readonly details?: unknown) {\n    super(message);\n    this.name = 'HttpError';\n  }\n}\n\nexport type Ctx = { req: Request; url: URL; params: Record<string, string>; state: Record<string, unknown> };\nexport type Handler = (c: Ctx) => Response | Promise<Response>;\nexport type Middleware = (c: Ctx, next: () => Promise<Response>) => Promise<Response>;\ntype Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';\n\nexport const json = (data: unknown, init: ResponseInit & { status?: number } = {}): Response => {\n  const headers = new Headers(init.headers);\n  if (!headers.has('content-type')) headers.set('content-type', 'application/json; charset=utf-8');\n  return new Response(data === undefined ? null : JSON.stringify(data), { ...init, headers });\n};\n/** 既存レスポンスにヘッダーを足した新しいレスポンスを返す（fetch 由来の Response はヘッダーが不変のため）。 */\nexport const withHeaders = (res: Response, extra: Record<string, string>): Response => {\n  const headers = new Headers(res.headers);\n  for (const [k, v] of Object.entries(extra)) headers.set(k, v);\n  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });\n};\n\n/** JSON ボディを読む。Content-Type・サイズ上限・構文エラーを 415/413/400 で返す。 */\nexport async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown> {\n  if (!/^application\\/(?:[\\w.+-]+\\+)?json\\b/i.test(req.headers.get('content-type') ?? '')) throw new HttpError(415, 'Content-Type は application/json にしてください', 'unsupported_media_type');\n  const declared = Number(req.headers.get('content-length') ?? 0);\n  if (declared > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');\n  const text = await req.text();\n  if (new TextEncoder().encode(text).byteLength > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');\n  try {\n    return JSON.parse(text);\n  } catch {\n    throw new HttpError(400, 'JSON の形式が正しくありません', 'invalid_json');\n  }\n}\n\ntype Route = { method: Method; segments: string[]; handler: Handler };\nconst split = (path: string) => path.split('/').filter(Boolean);\n\nexport function createApp(options: { onError?: (err: unknown, c: Ctx) => void } = {}) {\n  const routes: Route[] = [];\n  const middlewares: Middleware[] = [];\n\n  function match(method: string, pathname: string): { handler?: Handler; params: Record<string, string>; pathMatched: Method[] } {\n    const parts = split(pathname);\n    const allowed = new Set<Method>();\n    for (const r of routes) {\n      if (r.segments.length !== parts.length) continue;\n      const params: Record<string, string> = Object.create(null);\n      let ok = true;\n      for (let i = 0; i < parts.length && ok; i++) {\n        const seg = r.segments[i]!;\n        if (seg.startsWith(':')) {\n          try {\n            params[seg.slice(1)] = decodeURIComponent(parts[i]!);\n          } catch {\n            ok = false;\n          }\n        } else ok = seg === parts[i];\n      }\n      if (!ok) continue;\n      allowed.add(r.method);\n      if (r.method === method || (method === 'HEAD' && r.method === 'GET')) return { handler: r.handler, params, pathMatched: [...allowed] };\n    }\n    return { params: {}, pathMatched: [...allowed] };\n  }\n\n  const toResponse = (err: unknown, c: Ctx): Response => {\n    if (err instanceof HttpError && err.status < 500) return json({ error: { code: err.code, message: err.message, details: err.details, requestId: c.state.requestId } }, { status: err.status });\n    options.onError?.(err, c);\n    return json({ error: { code: 'internal', message: 'サーバーエラーが発生しました', requestId: c.state.requestId } }, { status: 500 });\n  };\n\n  const app = {\n    use(mw: Middleware) {\n      middlewares.push(mw);\n      return app;\n    },\n    route(method: Method, path: string, handler: Handler) {\n      routes.push({ method, segments: split(path), handler });\n      return app;\n    },\n    get: (p: string, h: Handler) => app.route('GET', p, h),\n    post: (p: string, h: Handler) => app.route('POST', p, h),\n    put: (p: string, h: Handler) => app.route('PUT', p, h),\n    patch: (p: string, h: Handler) => app.route('PATCH', p, h),\n    delete: (p: string, h: Handler) => app.route('DELETE', p, h),\n    /** Workers の `export default { fetch }` にそのまま渡せる。 */\n    async fetch(req: Request): Promise<Response> {\n      const url = new URL(req.url);\n      const c: Ctx = { req, url, params: {}, state: {} };\n      const dispatch = async (): Promise<Response> => {\n        const m = match(req.method, url.pathname);\n        if (!m.handler) {\n          if (m.pathMatched.length) return json({ error: { code: 'method_not_allowed', message: 'このメソッドは使えません' } }, { status: 405, headers: { allow: m.pathMatched.join(', ') } });\n          return json({ error: { code: 'not_found', message: 'リソースが見つかりません' } }, { status: 404 });\n        }\n        c.params = m.params;\n        return m.handler(c);\n      };\n      // 下流で投げられた例外は、その場でエラー応答に変換して上流のミドルウェアへ返す（アクセスログ・リクエスト ID が失敗時にも働く）\n      const run = (i: number): Promise<Response> => (i < middlewares.length ? middlewares[i]!(c, () => run(i + 1).catch((e) => toResponse(e, c))) : dispatch());\n      try {\n        return await run(0);\n      } catch (err) {\n        return toResponse(err, c);\n      }\n    },\n  };\n  return app;\n}\nexport type App = ReturnType<typeof createApp>;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createApp, json } from './httpApp';\nimport { serve, shutdownOnSignal } from './nodeServer';\n\nconst app = createApp();\napp.get('/healthz', () => json({ status: 'ok' })); // コンテナの HEALTHCHECK / ロードバランサー用\n\nconst { port, close } = await serve(app, { port: Number(process.env.PORT ?? 3000), trustProxy: true });\nshutdownOnSignal(close);\nconsole.log(`listening on ${port}`);\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T10:15:55.424Z",
+  "updatedAt": "2026-11-05T10:15:55.424Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "app.fetch を node:http で配信する。ボディ上限・Set-Cookie 複数・ストリーミング・SIGTERM での停止待ち。",
+    "useCases": [
+      "Node.js で fetch ハンドラーを動かすサーバー（グレースフルシャットダウン）が必要な案件の立ち上げで。",
+      "app.fetch を node:http で配信する。ボディ上限・Set-Cookie 複数・ストリーミング・SIGTERM での停止待ち。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え"
+    ],
+    "aliases": [
+      "nodeServer.ts",
+      "バックエンド",
+      "Nodeサーバー",
+      "グレースフルシャットダウン",
+      "コンテナ起動",
+      "node",
+      "server",
+      "graceful-shutdown",
+      "docker"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "http",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "対象プロジェクトに合わせて配置する。",
+      "TypeScript（strict）。"
+    ],
+    "exports": [
+      {
+        "file": "nodeServer.ts",
+        "name": "FetchHandler",
+        "declaration": "export type FetchHandler = { fetch(req: Request): Promise<Response> | Response };"
+      },
+      {
+        "file": "nodeServer.ts",
+        "name": "ServeOptions",
+        "declaration": "export type ServeOptions = { port?: number; hostname?: string; maxBodyBytes?: number; shutdownTimeoutMs?: number; trustProxy?: boolean };"
+      },
+      {
+        "file": "nodeServer.ts",
+        "name": "serve",
+        "declaration": "export function serve(app: FetchHandler, o: ServeOptions = {}): Promise<{ server: Server; port: number; close: () => Promise<void> }>;"
+      },
+      {
+        "file": "nodeServer.ts",
+        "name": "shutdownOnSignal",
+        "declaration": "export function shutdownOnSignal(close: () => Promise<void>, signals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT']): void;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "HttpError",
+        "declaration": "export class HttpError"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Ctx",
+        "declaration": "export type Ctx = { req: Request; url: URL; params: Record<string, string>; state: Record<string, unknown> };"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Handler",
+        "declaration": "export type Handler = (c: Ctx) => Response | Promise<Response>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Middleware",
+        "declaration": "export type Middleware = (c: Ctx, next: () => Promise<Response>) => Promise<Response>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "json",
+        "declaration": "export const json"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "withHeaders",
+        "declaration": "export const withHeaders"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "readJson",
+        "declaration": "export async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "createApp",
+        "declaration": "export function createApp(options: { onError?: (err: unknown, c: Ctx) => void } = {});"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "App",
+        "declaration": "export type App = ReturnType<typeof createApp>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの規約・既存の構成を確認する。",
+      "実装ファイル nodeServer.ts、httpApp.ts を配置する。",
+      "example.ts を参考に組み込む。",
+      "前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。"
+    ],
+    "adaptations": [
+      "名前・パス・ポート・バージョンを対象プロジェクトに合わせる。",
+      "ログ・環境変数・認証の方式を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。"
+    ],
+    "limitations": [
+      "HTTP/2・WebSocket は未対応。リバースプロキシ配下では trustProxy を指定し、X-Forwarded-* を信頼できる経路に限定する。",
+      "単体テスト（tests/scaffold-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。実際に listen して応答を確認。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド・型検査・テストを実行する。",
+      "example.ts の内容を実際に試す。",
+      "本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/scaffold-library/nodeServer.ts",
+    "commit": null,
+    "sha256": "e28dee2829fec186bc82fd8e6f482752bc495abb4289da1dccf86cd95c144784",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "nodeServer.ts",
+      "path": "scripts/catalog/scaffold-library/nodeServer.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "httpApp.ts",
+      "path": "scripts/catalog/scaffold-library/httpApp.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "0f231338c9c520989e7f14f86f891226aa36c52d8dc8e1cfea99748f19329a9d",
+    "checkedAt": "2026-11-05T10:16:24.509Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

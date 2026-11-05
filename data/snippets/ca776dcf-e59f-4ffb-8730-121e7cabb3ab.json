@@ -1,0 +1,340 @@
+{
+  "schemaVersion": 2,
+  "id": "ca776dcf-e59f-4ffb-8730-121e7cabb3ab",
+  "title": "認証 API（登録・ログイン・本人情報・ロール確認）",
+  "description": "メール+パスワードの登録/ログイン、短命 JWT、ログイン試行のロック、ユーザー不在でも同じ応答・同程度の処理時間、ロール確認ミドルウェア。\n前提・注意: パスワードハッシュに node:crypto（scrypt）を使うため Node.js 向け（Workers では jwt のみ流用し、ハッシュは別実装にする）。リフレッシュトークン・メール確認・パスワードリセットは含まない（biz-library の passwordReset を併用）。ロックはメモリ内のため複数台構成では共有ストアが必要。\n動作環境: Node.js 20 以上。\n検証: 単体テスト（tests/scaffold-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。\n出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "バックエンド",
+    "auth",
+    "login",
+    "jwt",
+    "api",
+    "authored",
+    "scaffold"
+  ],
+  "files": [
+    {
+      "name": "authApi.ts",
+      "language": "typescript",
+      "code": "import { HttpError, json, readJson, type App, type Ctx, type Middleware } from './httpApp';\nimport { signJwt, verifyJwt } from './jwt';\nimport { hashPassword, verifyPassword } from './passwordHash';\nimport { parseOrThrow, v } from './validateInput';\n\n/** メール+パスワードの認証 API（登録・ログイン・本人情報）と、認証/ロール確認ミドルウェア。アクセストークンは短命の JWT。 */\nexport type Role = 'member' | 'admin';\nexport type User = { id: string; email: string; passwordHash: string; role: Role };\nexport interface UserStore {\n  findByEmail(email: string): Promise<User | null>;\n  findById(id: string): Promise<User | null>;\n  /** メールが既に使われていれば 'email_taken'（DB の一意制約で保証すること）。 */\n  create(u: { email: string; passwordHash: string; role: Role }): Promise<User | 'email_taken'>;\n}\nexport type AuthOptions = { users: UserStore; jwtSecret: string; accessTtlSec?: number; issuer?: string; maxFailures?: number; lockMs?: number; now?: () => number };\n\nconst publicUser = (u: User) => ({ id: u.id, email: u.email, role: u.role });\nconst normalizeEmail = (e: string) => e.normalize('NFKC').trim().toLowerCase();\n\nexport function createAuth(o: AuthOptions) {\n  const ttl = o.accessTtlSec ?? 900;\n  const now = o.now ?? Date.now;\n  const maxFailures = o.maxFailures ?? 5;\n  const lockMs = o.lockMs ?? 15 * 60_000;\n  const failures = new Map<string, { count: number; until: number }>();\n  let dummyHash: Promise<string> | null = null; // ユーザーが存在しない場合も同程度の時間をかけ、存在有無を推測されにくくする\n\n  const authenticate = (optional = false): Middleware => async (c, next) => {\n    const m = /^Bearer ([\\w.-]+)$/.exec(c.req.headers.get('authorization') ?? '');\n    let user: User | null = null;\n    if (m) {\n      try {\n        const claims = await verifyJwt(m[1]!, o.jwtSecret, { issuer: o.issuer, requireExp: true, now: now() });\n        user = claims.sub ? await o.users.findById(claims.sub) : null; // 削除・権限変更を即時に反映するため毎回取得する\n      } catch {\n        user = null;\n      }\n    }\n    if (!user && !optional) return json({ error: { code: 'unauthorized', message: '認証が必要です' } }, { status: 401, headers: { 'www-authenticate': 'Bearer' } });\n    if (user) c.state.user = publicUser(user);\n    return next();\n  };\n  const requireRole = (...roles: Role[]): Middleware => async (c, next) => {\n    const user = c.state.user as { role: Role } | undefined;\n    if (!user) return json({ error: { code: 'unauthorized', message: '認証が必要です' } }, { status: 401 });\n    if (!roles.includes(user.role)) return json({ error: { code: 'forbidden', message: '権限がありません' } }, { status: 403 });\n    return next();\n  };\n\n  const credentials = v.object({ email: v.string({ email: true, max: 254 }), password: v.string({ min: 10, max: 128, trim: false }) });\n  const loginBody = v.object({ email: v.string({ max: 254 }), password: v.string({ max: 128, trim: false }) });\n\n  function register(app: App, base = '/auth') {\n    app.post(`${base}/register`, async (c) => {\n      const body = parseOrThrow(credentials, await readJson(c.req));\n      const created = await o.users.create({ email: normalizeEmail(body.email), passwordHash: await hashPassword(body.password), role: 'member' });\n      if (created === 'email_taken') throw new HttpError(409, 'このメールアドレスは登録できません', 'email_taken');\n      return json({ user: publicUser(created) }, { status: 201 });\n    });\n\n    app.post(`${base}/login`, async (c) => {\n      const body = parseOrThrow(loginBody, await readJson(c.req));\n      const email = normalizeEmail(body.email);\n      const f = failures.get(email);\n      if (f && f.until > now() && f.count >= maxFailures) throw new HttpError(429, 'ログインの試行回数が上限に達しました。しばらくしてからお試しください', 'locked');\n      const user = await o.users.findByEmail(email);\n      dummyHash ??= hashPassword('dummy-password-for-timing');\n      const ok = await verifyPassword(body.password, user ? user.passwordHash : await dummyHash);\n      if (!user || !ok) {\n        const cur = f && f.until > now() ? f : { count: 0, until: now() + lockMs };\n        failures.set(email, { count: cur.count + 1, until: cur.until });\n        if (failures.size > 10_000) failures.delete(failures.keys().next().value as string);\n        throw new HttpError(401, 'メールアドレスまたはパスワードが正しくありません', 'invalid_credentials');\n      }\n      failures.delete(email);\n      const accessToken = await signJwt({ sub: user.id, role: user.role, iss: o.issuer }, o.jwtSecret, { expiresInSec: ttl, now: now() });\n      return json({ accessToken, tokenType: 'Bearer', expiresIn: ttl, user: publicUser(user) });\n    });\n\n    app.get(`${base}/me`, (c: Ctx) => json({ user: c.state.user }));\n  }\n  return { register, authenticate, requireRole };\n}\n\n/** テスト・プロトタイプ用のメモリ実装。 */\nexport function createMemoryUserStore(): UserStore {\n  const byId = new Map<string, User>();\n  return {\n    async findByEmail(email) {\n      return [...byId.values()].find((u) => u.email === email) ?? null;\n    },\n    async findById(id) {\n      return byId.get(id) ?? null;\n    },\n    async create(u) {\n      if ([...byId.values()].some((x) => x.email === u.email)) return 'email_taken';\n      const user = { ...u, id: crypto.randomUUID() };\n      byId.set(user.id, user);\n      return user;\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "httpApp.ts",
+      "language": "typescript",
+      "code": "/** Web 標準の Request/Response だけで動く最小の HTTP フレームワーク（ルーティング・ミドルウェア・エラー処理）。Cloudflare Workers / Deno / Bun / Node 20+（nodeServer.ts 経由）で共通。 */\nexport class HttpError extends Error {\n  constructor(public readonly status: number, message: string, public readonly code = 'error', public readonly details?: unknown) {\n    super(message);\n    this.name = 'HttpError';\n  }\n}\n\nexport type Ctx = { req: Request; url: URL; params: Record<string, string>; state: Record<string, unknown> };\nexport type Handler = (c: Ctx) => Response | Promise<Response>;\nexport type Middleware = (c: Ctx, next: () => Promise<Response>) => Promise<Response>;\ntype Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';\n\nexport const json = (data: unknown, init: ResponseInit & { status?: number } = {}): Response => {\n  const headers = new Headers(init.headers);\n  if (!headers.has('content-type')) headers.set('content-type', 'application/json; charset=utf-8');\n  return new Response(data === undefined ? null : JSON.stringify(data), { ...init, headers });\n};\n/** 既存レスポンスにヘッダーを足した新しいレスポンスを返す（fetch 由来の Response はヘッダーが不変のため）。 */\nexport const withHeaders = (res: Response, extra: Record<string, string>): Response => {\n  const headers = new Headers(res.headers);\n  for (const [k, v] of Object.entries(extra)) headers.set(k, v);\n  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });\n};\n\n/** JSON ボディを読む。Content-Type・サイズ上限・構文エラーを 415/413/400 で返す。 */\nexport async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown> {\n  if (!/^application\\/(?:[\\w.+-]+\\+)?json\\b/i.test(req.headers.get('content-type') ?? '')) throw new HttpError(415, 'Content-Type は application/json にしてください', 'unsupported_media_type');\n  const declared = Number(req.headers.get('content-length') ?? 0);\n  if (declared > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');\n  const text = await req.text();\n  if (new TextEncoder().encode(text).byteLength > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');\n  try {\n    return JSON.parse(text);\n  } catch {\n    throw new HttpError(400, 'JSON の形式が正しくありません', 'invalid_json');\n  }\n}\n\ntype Route = { method: Method; segments: string[]; handler: Handler };\nconst split = (path: string) => path.split('/').filter(Boolean);\n\nexport function createApp(options: { onError?: (err: unknown, c: Ctx) => void } = {}) {\n  const routes: Route[] = [];\n  const middlewares: Middleware[] = [];\n\n  function match(method: string, pathname: string): { handler?: Handler; params: Record<string, string>; pathMatched: Method[] } {\n    const parts = split(pathname);\n    const allowed = new Set<Method>();\n    for (const r of routes) {\n      if (r.segments.length !== parts.length) continue;\n      const params: Record<string, string> = Object.create(null);\n      let ok = true;\n      for (let i = 0; i < parts.length && ok; i++) {\n        const seg = r.segments[i]!;\n        if (seg.startsWith(':')) {\n          try {\n            params[seg.slice(1)] = decodeURIComponent(parts[i]!);\n          } catch {\n            ok = false;\n          }\n        } else ok = seg === parts[i];\n      }\n      if (!ok) continue;\n      allowed.add(r.method);\n      if (r.method === method || (method === 'HEAD' && r.method === 'GET')) return { handler: r.handler, params, pathMatched: [...allowed] };\n    }\n    return { params: {}, pathMatched: [...allowed] };\n  }\n\n  const toResponse = (err: unknown, c: Ctx): Response => {\n    if (err instanceof HttpError && err.status < 500) return json({ error: { code: err.code, message: err.message, details: err.details, requestId: c.state.requestId } }, { status: err.status });\n    options.onError?.(err, c);\n    return json({ error: { code: 'internal', message: 'サーバーエラーが発生しました', requestId: c.state.requestId } }, { status: 500 });\n  };\n\n  const app = {\n    use(mw: Middleware) {\n      middlewares.push(mw);\n      return app;\n    },\n    route(method: Method, path: string, handler: Handler) {\n      routes.push({ method, segments: split(path), handler });\n      return app;\n    },\n    get: (p: string, h: Handler) => app.route('GET', p, h),\n    post: (p: string, h: Handler) => app.route('POST', p, h),\n    put: (p: string, h: Handler) => app.route('PUT', p, h),\n    patch: (p: string, h: Handler) => app.route('PATCH', p, h),\n    delete: (p: string, h: Handler) => app.route('DELETE', p, h),\n    /** Workers の `export default { fetch }` にそのまま渡せる。 */\n    async fetch(req: Request): Promise<Response> {\n      const url = new URL(req.url);\n      const c: Ctx = { req, url, params: {}, state: {} };\n      const dispatch = async (): Promise<Response> => {\n        const m = match(req.method, url.pathname);\n        if (!m.handler) {\n          if (m.pathMatched.length) return json({ error: { code: 'method_not_allowed', message: 'このメソッドは使えません' } }, { status: 405, headers: { allow: m.pathMatched.join(', ') } });\n          return json({ error: { code: 'not_found', message: 'リソースが見つかりません' } }, { status: 404 });\n        }\n        c.params = m.params;\n        return m.handler(c);\n      };\n      // 下流で投げられた例外は、その場でエラー応答に変換して上流のミドルウェアへ返す（アクセスログ・リクエスト ID が失敗時にも働く）\n      const run = (i: number): Promise<Response> => (i < middlewares.length ? middlewares[i]!(c, () => run(i + 1).catch((e) => toResponse(e, c))) : dispatch());\n      try {\n        return await run(0);\n      } catch (err) {\n        return toResponse(err, c);\n      }\n    },\n  };\n  return app;\n}\nexport type App = ReturnType<typeof createApp>;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "validateInput.ts",
+      "language": "typescript",
+      "code": "import { HttpError } from './httpApp';\n\n/** 外部入力（JSON ボディ・クエリ）の検証と型付け。未定義のキーは捨てる（過剰なプロパティの混入 = マスアサインメント対策）。 */\nexport type Issue = { path: string; message: string };\nexport interface Schema<T> {\n  _parse(input: unknown, path: string, issues: Issue[]): T | undefined;\n  optional(): Schema<T | undefined>;\n  default(value: T): Schema<T>;\n}\nexport type Infer<S> = S extends Schema<infer T> ? T : never;\n\nfunction make<T>(parse: (input: unknown, path: string, issues: Issue[]) => T | undefined): Schema<T> {\n  const s: Schema<T> = {\n    _parse: parse,\n    optional: () => make<T | undefined>((i, p, is) => (i === undefined || i === null || i === '' ? undefined : parse(i, p, is))),\n    default: (d) => make<T>((i, p, is) => (i === undefined || i === null || i === '' ? d : parse(i, p, is))),\n  };\n  return s;\n}\nconst fail = (issues: Issue[], path: string, message: string): undefined => (issues.push({ path: path || '(root)', message }), undefined);\n\nexport const v = {\n  string: (o: { min?: number; max?: number; pattern?: RegExp; trim?: boolean; email?: boolean } = {}) =>\n    make<string>((i, p, is) => {\n      if (typeof i !== 'string') return fail(is, p, '文字列で指定してください');\n      const s = o.trim === false ? i : i.trim();\n      if ([...s].length < (o.min ?? 1)) return fail(is, p, o.min && o.min > 1 ? `${o.min}文字以上で入力してください` : '必須です');\n      if (o.max !== undefined && [...s].length > o.max) return fail(is, p, `${o.max}文字以内で入力してください`);\n      if (o.pattern && !o.pattern.test(s)) return fail(is, p, '形式が正しくありません');\n      if (o.email && !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/.test(s)) return fail(is, p, 'メールアドレスの形式が正しくありません');\n      return s;\n    }),\n  number: (o: { int?: boolean; min?: number; max?: number; coerce?: boolean } = {}) =>\n    make<number>((i, p, is) => {\n      const n = o.coerce && typeof i === 'string' && i.trim() !== '' ? Number(i) : i;\n      if (typeof n !== 'number' || !Number.isFinite(n)) return fail(is, p, '数値で指定してください');\n      if (o.int && !Number.isInteger(n)) return fail(is, p, '整数で指定してください');\n      if (o.min !== undefined && n < o.min) return fail(is, p, `${o.min}以上で指定してください`);\n      if (o.max !== undefined && n > o.max) return fail(is, p, `${o.max}以下で指定してください`);\n      return n;\n    }),\n  boolean: (o: { coerce?: boolean } = {}) =>\n    make<boolean>((i, p, is) => {\n      if (typeof i === 'boolean') return i;\n      if (o.coerce && (i === 'true' || i === '1')) return true;\n      if (o.coerce && (i === 'false' || i === '0')) return false;\n      return fail(is, p, 'true または false で指定してください');\n    }),\n  enum: <const T extends readonly string[]>(values: T) =>\n    make<T[number]>((i, p, is) => (typeof i === 'string' && values.includes(i) ? (i as T[number]) : fail(is, p, `${values.join(' / ')} のいずれかを指定してください`))),\n  array: <T>(item: Schema<T>, o: { min?: number; max?: number } = {}) =>\n    make<T[]>((i, p, is) => {\n      if (!Array.isArray(i)) return fail(is, p, '配列で指定してください');\n      if (i.length < (o.min ?? 0)) return fail(is, p, `${o.min}件以上必要です`);\n      if (i.length > (o.max ?? 1000)) return fail(is, p, `${o.max ?? 1000}件以内にしてください`);\n      const before = is.length;\n      const out = i.map((x, idx) => item._parse(x, `${p}[${idx}]`, is) as T);\n      return is.length > before ? undefined : out;\n    }),\n  object: <S extends Record<string, Schema<unknown>>>(shape: S) =>\n    make<{ [K in keyof S]: Infer<S[K]> }>((i, p, is) => {\n      if (typeof i !== 'object' || i === null || Array.isArray(i)) return fail(is, p, 'オブジェクトで指定してください');\n      const out: Record<string, unknown> = {};\n      const before = is.length;\n      for (const [k, s] of Object.entries(shape)) {\n        const val = s._parse(Object.hasOwn(i, k) ? (i as Record<string, unknown>)[k] : undefined, p ? `${p}.${k}` : k, is);\n        if (val !== undefined) out[k] = val;\n      }\n      return is.length > before ? undefined : (out as { [K in keyof S]: Infer<S[K]> });\n    }),\n};\n\nexport type ParseResult<T> = { ok: true; value: T } | { ok: false; issues: Issue[] };\nexport function parse<T>(schema: Schema<T>, input: unknown): ParseResult<T> {\n  const issues: Issue[] = [];\n  const value = schema._parse(input, '', issues);\n  return issues.length === 0 ? { ok: true, value: value as T } : { ok: false, issues };\n}\n/** 検証に失敗したら 422（項目別のエラー付き）を投げる。 */\nexport function parseOrThrow<T>(schema: Schema<T>, input: unknown): T {\n  const r = parse(schema, input);\n  if (!r.ok) throw new HttpError(422, '入力内容を確認してください', 'validation_error', r.issues);\n  return r.value;\n}\n/** URLSearchParams を { key: 最初の値 } に変換する（クエリ検証用）。 */\nexport const queryObject = (u: URL): Record<string, string> => Object.fromEntries([...u.searchParams].filter(([k], i, a) => a.findIndex(([x]) => x === k) === i));\n",
+      "role": "implementation"
+    },
+    {
+      "name": "jwt.ts",
+      "language": "typescript",
+      "code": "/** HS256 の JWT 署名・検証（Web Crypto のみ。Node 20+/Workers/Deno/ブラウザで動作）。alg は HS256 に固定し、\"none\" や他アルゴリズムは拒否する。 */\nexport type JwtPayload = {\n  iss?: string;\n  sub?: string;\n  aud?: string | string[];\n  exp?: number;\n  nbf?: number;\n  iat?: number;\n  [claim: string]: unknown;\n};\n\nexport type JwtErrorCode = 'malformed' | 'bad_algorithm' | 'bad_signature' | 'expired' | 'not_yet_valid' | 'bad_issuer' | 'bad_audience' | 'weak_secret';\nexport class JwtError extends Error {\n  constructor(public readonly code: JwtErrorCode, message: string) {\n    super(message);\n    this.name = 'JwtError';\n  }\n}\n\nconst enc = new TextEncoder();\nconst dec = new TextDecoder();\nconst MIN_SECRET_BYTES = 32;\n\nfunction toB64u(bytes: Uint8Array): string {\n  let bin = '';\n  for (const b of bytes) bin += String.fromCharCode(b);\n  return btoa(bin).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');\n}\nfunction fromB64u(s: string): Uint8Array {\n  if (!/^[A-Za-z0-9_-]*$/.test(s) || s.length % 4 === 1) throw new JwtError('malformed', 'invalid base64url');\n  const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4));\n  return Uint8Array.from(bin, (c) => c.charCodeAt(0));\n}\nasync function hmacKey(secret: string, usage: 'sign' | 'verify'): Promise<CryptoKey> {\n  const raw = enc.encode(secret);\n  if (raw.byteLength < MIN_SECRET_BYTES) throw new JwtError('weak_secret', `secret must be at least ${MIN_SECRET_BYTES} bytes`);\n  return crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, [usage]);\n}\n\nexport type SignOptions = { expiresInSec?: number; notBeforeSec?: number; now?: number };\nexport async function signJwt(payload: JwtPayload, secret: string, options: SignOptions = {}): Promise<string> {\n  const nowSec = Math.floor((options.now ?? Date.now()) / 1000);\n  const body: JwtPayload = { iat: nowSec, ...payload };\n  if (options.expiresInSec !== undefined) body.exp = nowSec + options.expiresInSec;\n  if (options.notBeforeSec !== undefined) body.nbf = nowSec + options.notBeforeSec;\n  const head = toB64u(enc.encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));\n  const data = `${head}.${toB64u(enc.encode(JSON.stringify(body)))}`;\n  const sig = await crypto.subtle.sign('HMAC', await hmacKey(secret, 'sign'), enc.encode(data));\n  return `${data}.${toB64u(new Uint8Array(sig))}`;\n}\n\nexport type VerifyOptions = { issuer?: string; audience?: string; clockToleranceSec?: number; now?: number; requireExp?: boolean };\nexport async function verifyJwt<T extends JwtPayload = JwtPayload>(token: string, secret: string, options: VerifyOptions = {}): Promise<T> {\n  const parts = typeof token === 'string' ? token.split('.') : [];\n  if (parts.length !== 3 || parts.some((p) => !p)) throw new JwtError('malformed', 'token must have three parts');\n  const [h, p, s] = parts as [string, string, string];\n  let header: { alg?: unknown };\n  let payload: T;\n  try {\n    header = JSON.parse(dec.decode(fromB64u(h)));\n    payload = JSON.parse(dec.decode(fromB64u(p)));\n  } catch (e) {\n    if (e instanceof JwtError) throw e;\n    throw new JwtError('malformed', 'invalid JSON');\n  }\n  if (!header || header.alg !== 'HS256') throw new JwtError('bad_algorithm', 'only HS256 is accepted');\n  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new JwtError('malformed', 'payload must be an object');\n  // subtle.verify は定数時間比較。署名を先に検証してから claim を信用する。\n  const ok = await crypto.subtle.verify('HMAC', await hmacKey(secret, 'verify'), fromB64u(s) as BufferSource, enc.encode(`${h}.${p}`));\n  if (!ok) throw new JwtError('bad_signature', 'signature mismatch');\n  const now = Math.floor((options.now ?? Date.now()) / 1000);\n  const tol = options.clockToleranceSec ?? 0;\n  if (payload.exp === undefined && options.requireExp) throw new JwtError('expired', 'exp claim is required');\n  if (payload.exp !== undefined && (typeof payload.exp !== 'number' || now >= payload.exp + tol)) throw new JwtError('expired', 'token expired');\n  if (payload.nbf !== undefined && (typeof payload.nbf !== 'number' || now < payload.nbf - tol)) throw new JwtError('not_yet_valid', 'token not yet valid');\n  if (options.issuer !== undefined && payload.iss !== options.issuer) throw new JwtError('bad_issuer', 'unexpected issuer');\n  if (options.audience !== undefined) {\n    const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];\n    if (!aud.includes(options.audience)) throw new JwtError('bad_audience', 'unexpected audience');\n  }\n  return payload;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "passwordHash.ts",
+      "language": "typescript",
+      "code": "import { randomBytes, scrypt, timingSafeEqual, type ScryptOptions } from 'node:crypto';\n\n/** scrypt によるパスワードハッシュ（Node 標準のみ）。保存形式: scrypt$N$r$p$salt(b64)$hash(b64)。 */\nconst DEFAULTS = { N: 2 ** 15, r: 8, p: 1, keyLen: 32, saltLen: 16 };\nconst MAX_PASSWORD_CHARS = 1024; // 巨大入力による CPU/メモリ消費の防止\nconst MAX_N = 2 ** 20;\n\nfunction derive(password: string, salt: Buffer, keyLen: number, o: ScryptOptions): Promise<Buffer> {\n  return new Promise((resolve, reject) =>\n    scrypt(password.normalize('NFKC'), salt, keyLen, { ...o, maxmem: 256 * (o.N as number) * (o.r as number) }, (err, key) => (err ? reject(err) : resolve(key))),\n  );\n}\n\nexport async function hashPassword(password: string, params: Partial<typeof DEFAULTS> = {}): Promise<string> {\n  if (typeof password !== 'string' || password.length === 0 || password.length > MAX_PASSWORD_CHARS) throw new RangeError('invalid password length');\n  const { N, r, p, keyLen, saltLen } = { ...DEFAULTS, ...params };\n  const salt = randomBytes(saltLen);\n  const key = await derive(password, salt, keyLen, { N, r, p });\n  return ['scrypt', N, r, p, salt.toString('base64'), key.toString('base64')].join('$');\n}\n\ntype Parsed = { N: number; r: number; p: number; salt: Buffer; key: Buffer };\nfunction parse(stored: string): Parsed | null {\n  const m = /^scrypt\\$(\\d+)\\$(\\d+)\\$(\\d+)\\$([A-Za-z0-9+/]+=*)\\$([A-Za-z0-9+/]+=*)$/.exec(stored);\n  if (!m) return null;\n  const N = Number(m[1]), r = Number(m[2]), p = Number(m[3]);\n  const salt = Buffer.from(m[4]!, 'base64'), key = Buffer.from(m[5]!, 'base64');\n  const powerOfTwo = N >= 2 && (N & (N - 1)) === 0;\n  if (!powerOfTwo || N > MAX_N || r < 1 || r > 32 || p < 1 || p > 16 || salt.length < 8 || key.length < 16) return null;\n  return { N, r, p, salt, key };\n}\n\n/** 保存値が壊れている・形式不明の場合も例外にせず false を返す。 */\nexport async function verifyPassword(password: string, stored: string): Promise<boolean> {\n  if (typeof password !== 'string' || password.length === 0 || password.length > MAX_PASSWORD_CHARS) return false;\n  const parsed = parse(stored);\n  if (!parsed) return false;\n  const key = await derive(password, parsed.salt, parsed.key.length, { N: parsed.N, r: parsed.r, p: parsed.p });\n  return key.length === parsed.key.length && timingSafeEqual(key, parsed.key);\n}\n\n/** ログイン成功時に呼び、true なら新しいパラメーターで再ハッシュして保存する。 */\nexport function needsRehash(stored: string, target: Partial<typeof DEFAULTS> = {}): boolean {\n  const parsed = parse(stored);\n  const t = { ...DEFAULTS, ...target };\n  return !parsed || parsed.N < t.N || parsed.r < t.r || parsed.p < t.p;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createAuth, createMemoryUserStore } from './authApi';\nimport { createApp, json } from './httpApp';\n\nconst auth = createAuth({ users: createMemoryUserStore(), jwtSecret: process.env.JWT_SECRET ?? 'change-me-to-a-random-string-of-32-bytes-or-more', issuer: 'my-app' });\n\nconst app = createApp();\nauth.register(app); // POST /auth/register, POST /auth/login, GET /auth/me\napp.use(async (c, next) => (c.url.pathname.startsWith('/auth/me') || c.url.pathname.startsWith('/admin') ? auth.authenticate()(c, next) : next()));\napp.use(async (c, next) => (c.url.pathname.startsWith('/admin') ? auth.requireRole('admin')(c, next) : next()));\napp.get('/admin/stats', () => json({ users: 1 }));\nconsole.log(typeof app.fetch);\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T10:15:55.424Z",
+  "updatedAt": "2026-11-05T10:15:55.424Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "メール+パスワードの登録/ログイン、短命 JWT、ログイン試行のロック、ユーザー不在でも同じ応答・同程度の処理時間、ロール確認ミドルウェア。",
+    "useCases": [
+      "認証 API（登録・ログイン・本人情報・ロール確認）が必要な案件の立ち上げで。",
+      "メール+パスワードの登録/ログイン、短命 JWT、ログイン試行のロック、ユーザー不在でも同じ応答・同程度の処理時間、ロール確認ミドルウェア。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え"
+    ],
+    "aliases": [
+      "authApi.ts",
+      "バックエンド",
+      "ログインAPI",
+      "会員登録API",
+      "認証基盤",
+      "JWT認証",
+      "auth",
+      "login",
+      "jwt",
+      "api"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "crypto",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "対象プロジェクトに合わせて配置する。",
+      "TypeScript（strict）。"
+    ],
+    "exports": [
+      {
+        "file": "authApi.ts",
+        "name": "Role",
+        "declaration": "export type Role = 'member' | 'admin';"
+      },
+      {
+        "file": "authApi.ts",
+        "name": "User",
+        "declaration": "export type User = { id: string; email: string; passwordHash: string; role: Role };"
+      },
+      {
+        "file": "authApi.ts",
+        "name": "UserStore",
+        "declaration": "export interface UserStore {\n  findByEmail(email: string): Promise<User | null>;\n  findById(id: string): Promise<User | null>;\n  /** メールが既に使われていれば 'email_taken'（DB の一意制約で保証すること）。 */\n  create(u: { email: string; passwordHash: string; role: Role }): Promise<User | 'email_taken'>;\n}"
+      },
+      {
+        "file": "authApi.ts",
+        "name": "AuthOptions",
+        "declaration": "export type AuthOptions = { users: UserStore; jwtSecret: string; accessTtlSec?: number; issuer?: string; maxFailures?: number; lockMs?: number; now?: () => number };"
+      },
+      {
+        "file": "authApi.ts",
+        "name": "createAuth",
+        "declaration": "export function createAuth(o: AuthOptions);"
+      },
+      {
+        "file": "authApi.ts",
+        "name": "createMemoryUserStore",
+        "declaration": "export function createMemoryUserStore(): UserStore;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "HttpError",
+        "declaration": "export class HttpError"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Ctx",
+        "declaration": "export type Ctx = { req: Request; url: URL; params: Record<string, string>; state: Record<string, unknown> };"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Handler",
+        "declaration": "export type Handler = (c: Ctx) => Response | Promise<Response>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Middleware",
+        "declaration": "export type Middleware = (c: Ctx, next: () => Promise<Response>) => Promise<Response>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "json",
+        "declaration": "export const json"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "withHeaders",
+        "declaration": "export const withHeaders"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "readJson",
+        "declaration": "export async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "createApp",
+        "declaration": "export function createApp(options: { onError?: (err: unknown, c: Ctx) => void } = {});"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "App",
+        "declaration": "export type App = ReturnType<typeof createApp>;"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "Issue",
+        "declaration": "export type Issue = { path: string; message: string };"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "Schema",
+        "declaration": "export interface Schema<T> {\n  _parse(input: unknown, path: string, issues: Issue[]): T | undefined;\n  optional(): Schema<T | undefined>;\n  default(value: T): Schema<T>;\n}"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "Infer",
+        "declaration": "export type Infer<S> = S extends Schema<infer T> ? T : never;"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "v",
+        "declaration": "export const v"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "ParseResult",
+        "declaration": "export type ParseResult<T> = { ok: true; value: T } | { ok: false; issues: Issue[] };"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "parse",
+        "declaration": "export function parse<T>(schema: Schema<T>, input: unknown): ParseResult<T>;"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "parseOrThrow",
+        "declaration": "export function parseOrThrow<T>(schema: Schema<T>, input: unknown): T;"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "queryObject",
+        "declaration": "export const queryObject"
+      },
+      {
+        "file": "jwt.ts",
+        "name": "JwtPayload",
+        "declaration": "export type JwtPayload = {\n  iss?: string;\n  sub?: string;\n  aud?: string | string[];\n  exp?: number;\n  nbf?: number;\n  iat?: number;\n  [claim: string]: unknown;\n};"
+      },
+      {
+        "file": "jwt.ts",
+        "name": "JwtErrorCode",
+        "declaration": "export type JwtErrorCode = 'malformed' | 'bad_algorithm' | 'bad_signature' | 'expired' | 'not_yet_valid' | 'bad_issuer' | 'bad_audience' | 'weak_secret';"
+      },
+      {
+        "file": "jwt.ts",
+        "name": "JwtError",
+        "declaration": "export class JwtError"
+      },
+      {
+        "file": "jwt.ts",
+        "name": "SignOptions",
+        "declaration": "export type SignOptions = { expiresInSec?: number; notBeforeSec?: number; now?: number };"
+      },
+      {
+        "file": "jwt.ts",
+        "name": "signJwt",
+        "declaration": "export async function signJwt(payload: JwtPayload, secret: string, options: SignOptions = {}): Promise<string>;"
+      },
+      {
+        "file": "jwt.ts",
+        "name": "VerifyOptions",
+        "declaration": "export type VerifyOptions = { issuer?: string; audience?: string; clockToleranceSec?: number; now?: number; requireExp?: boolean };"
+      },
+      {
+        "file": "jwt.ts",
+        "name": "verifyJwt",
+        "declaration": "export async function verifyJwt<T extends JwtPayload = JwtPayload>(token: string, secret: string, options: VerifyOptions = {}): Promise<T>;"
+      },
+      {
+        "file": "passwordHash.ts",
+        "name": "hashPassword",
+        "declaration": "export async function hashPassword(password: string, params: Partial<typeof DEFAULTS> = {}): Promise<string>;"
+      },
+      {
+        "file": "passwordHash.ts",
+        "name": "verifyPassword",
+        "declaration": "export async function verifyPassword(password: string, stored: string): Promise<boolean>;"
+      },
+      {
+        "file": "passwordHash.ts",
+        "name": "needsRehash",
+        "declaration": "export function needsRehash(stored: string, target: Partial<typeof DEFAULTS> = {}): boolean;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの規約・既存の構成を確認する。",
+      "実装ファイル authApi.ts、httpApp.ts、validateInput.ts、jwt.ts、passwordHash.ts を配置する。",
+      "example.ts を参考に組み込む。",
+      "前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。"
+    ],
+    "adaptations": [
+      "名前・パス・ポート・バージョンを対象プロジェクトに合わせる。",
+      "ログ・環境変数・認証の方式を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。"
+    ],
+    "limitations": [
+      "パスワードハッシュに node:crypto（scrypt）を使うため Node.js 向け（Workers では jwt のみ流用し、ハッシュは別実装にする）。リフレッシュトークン・メール確認・パスワードリセットは含まない（biz-library の passwordReset を併用）。ロックはメモリ内のため複数台構成では共有ストアが必要。",
+      "単体テスト（tests/scaffold-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド・型検査・テストを実行する。",
+      "example.ts の内容を実際に試す。",
+      "本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/scaffold-library/authApi.ts",
+    "commit": null,
+    "sha256": "f7896fee4c3c484594289136f55939d0b62945eb2363ce449579dc67d6762a29",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "authApi.ts",
+      "path": "scripts/catalog/scaffold-library/authApi.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "httpApp.ts",
+      "path": "scripts/catalog/scaffold-library/httpApp.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "validateInput.ts",
+      "path": "scripts/catalog/scaffold-library/validateInput.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "jwt.ts",
+      "path": "scripts/catalog/scaffold-library/jwt.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "passwordHash.ts",
+      "path": "scripts/catalog/scaffold-library/passwordHash.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "db72c2e2e9dd834556b61c32e010f5b1194754b7d00cd619e64443bdd69a27d9",
+    "checkedAt": "2026-11-05T10:16:24.722Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}
