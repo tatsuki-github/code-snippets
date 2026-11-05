@@ -1,0 +1,161 @@
+{
+  "schemaVersion": 2,
+  "id": "67504b5a-d319-4498-b1cd-b8ef846209a2",
+  "title": "日本語の全文検索（文字 2-gram + BM25）",
+  "description": "形態素解析器や埋め込み API なしで、社内マニュアル・FAQ を日本語で検索する。語の途中の一致や言い換え（返金の手順 → 返金手続き）も拾い、RAG の資料取得に使える。\n前提・注意: メモリ上の索引（再起動で作り直す。数万件程度まで）。意味の近さ（同義語・言い換え）までは捉えないので、精度が足りない場合は埋め込みによるベクトル検索（vectorSearch）と併用する。語彙のずれが大きい質問は取りこぼす。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "search",
+    "bm25",
+    "ngram",
+    "rag",
+    "japanese",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "textSearch.ts",
+      "language": "typescript",
+      "code": "/**\n * 日本語対応の全文検索（文字 2-gram + BM25）。形態素解析器や埋め込み API なしで、社内マニュアル・FAQ 程度（数千〜数万件）の検索に使える。\n * 英数字は単語単位、日本語は連続する 2 文字の組で索引化するので、語の途中の一致（「返金」→「返金手続き」）も拾える。メモリ上の索引で、再起動時に作り直す。\n */\nexport type SearchHit<M> = { id: string; score: number; meta: M };\n\n/** 全角半角・大文字小文字をそろえ、検索に使う語（英数字の単語 + 日本語などの 2-gram。1 文字だけの連なりは 1-gram）に分ける。 */\nexport function tokenize(text: string): string[] {\n  const t = text.normalize('NFKC').toLowerCase();\n  const out: string[] = [];\n  for (const m of t.matchAll(/[a-z0-9_]+|[^\\sa-z0-9_\\p{P}\\p{S}]+/gu)) {\n    const run = m[0];\n    if (/^[a-z0-9_]+$/.test(run)) {\n      out.push(run);\n      continue;\n    }\n    const chars = [...run];\n    if (chars.length === 1) out.push(chars[0]!);\n    else for (let i = 0; i < chars.length - 1; i++) out.push(chars[i]! + chars[i + 1]!);\n  }\n  return out;\n}\n\nexport class TextIndex<M = unknown> {\n  private docs = new Map<string, { len: number; tf: Map<string, number>; meta: M }>();\n  private df = new Map<string, number>();\n  private totalLen = 0;\n  constructor(private readonly k1 = 1.2, private readonly b = 0.75) {}\n\n  get size() {\n    return this.docs.size;\n  }\n  /** 登録済みの id（索引を作り直すときに、消えた文書の id を探すのに使う）。 */\n  ids(): string[] {\n    return [...this.docs.keys()];\n  }\n  /** 同じ id を追加すると置き換える。 */\n  add(id: string, text: string, meta: M): void {\n    this.remove(id);\n    const tokens = tokenize(text);\n    const tf = new Map<string, number>();\n    for (const tk of tokens) tf.set(tk, (tf.get(tk) ?? 0) + 1);\n    for (const tk of tf.keys()) this.df.set(tk, (this.df.get(tk) ?? 0) + 1);\n    this.docs.set(id, { len: tokens.length, tf, meta });\n    this.totalLen += tokens.length;\n  }\n  remove(id: string): void {\n    const d = this.docs.get(id);\n    if (!d) return;\n    for (const tk of d.tf.keys()) {\n      const n = (this.df.get(tk) ?? 1) - 1;\n      if (n <= 0) this.df.delete(tk);\n      else this.df.set(tk, n);\n    }\n    this.totalLen -= d.len;\n    this.docs.delete(id);\n  }\n  /** スコアの高い順。クエリの語がひとつも含まれない文書は返さない。minScore で弱い一致を除く。 */\n  search(query: string, o: { limit?: number; minScore?: number; filter?: (meta: M) => boolean } = {}): SearchHit<M>[] {\n    const terms = [...new Set(tokenize(query))];\n    const n = this.docs.size;\n    if (!terms.length || !n) return [];\n    const avg = this.totalLen / n || 1;\n    const hits: SearchHit<M>[] = [];\n    for (const [id, d] of this.docs) {\n      if (o.filter && !o.filter(d.meta)) continue;\n      let score = 0;\n      for (const tk of terms) {\n        const f = d.tf.get(tk);\n        if (!f) continue;\n        const df = this.df.get(tk)!;\n        const idf = Math.log(1 + (n - df + 0.5) / (df + 0.5));\n        score += (idf * f * (this.k1 + 1)) / (f + this.k1 * (1 - this.b + (this.b * d.len) / avg));\n      }\n      if (score > 0 && score >= (o.minScore ?? 0)) hits.push({ id, score, meta: d.meta });\n    }\n    return hits.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id)).slice(0, o.limit ?? 5);\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "chunkText.ts",
+      "language": "typescript",
+      "code": "/** RAG・要約向けのテキスト分割: 段落 → 文（。！？.!? 改行）の順に境界を探し、最大文字数とオーバーラップを守る。日本語対応。 */\nexport type Chunk = { text: string; start: number; end: number }; // start/end は元テキスト上の UTF-16 位置\n\nexport function chunkText(text: string, o: { maxChars?: number; overlap?: number } = {}): Chunk[] {\n  const max = o.maxChars ?? 800;\n  const overlap = o.overlap ?? 100;\n  if (!Number.isInteger(max) || max < 10) throw new RangeError('maxChars must be an integer >= 10');\n  if (!Number.isInteger(overlap) || overlap < 0 || overlap >= max / 2) throw new RangeError('overlap must be an integer in [0, maxChars/2)');\n  const chunks: Chunk[] = [];\n  let start = 0;\n  while (start < text.length) {\n    while (start < text.length && /\\s/.test(text[start]!)) start++;\n    if (start >= text.length) break;\n    let end = Math.min(text.length, start + max);\n    if (end < text.length) end = findBoundary(text, start, end);\n    // サロゲートペアの途中で切らない\n    if (end < text.length && /[\\ud800-\\udbff]/.test(text[end - 1]!)) end--;\n    const piece = text.slice(start, end).trimEnd();\n    if (piece) chunks.push({ text: piece, start, end: start + piece.length });\n    if (end >= text.length) break;\n    let next = end - overlap;\n    if (next <= start) next = end; // 進まない場合は強制的に前進\n    if (/[\\udc00-\\udfff]/.test(text[next] ?? '')) next++;\n    start = next;\n  }\n  return chunks;\n}\n\n/** [start, hardEnd] 内で最も後ろにある良い切れ目（段落 > 文末 > 空白）を返す。半分より手前しか無ければ強制分割。 */\nfunction findBoundary(text: string, start: number, hardEnd: number): number {\n  const min = start + Math.floor((hardEnd - start) / 2);\n  const window = text.slice(min, hardEnd);\n  const para = window.lastIndexOf('\\n\\n');\n  if (para >= 0) return min + para + 2;\n  let sentence = -1;\n  for (const m of window.matchAll(/[。！？!?]+[」』）)]?|[.]\\s|\\n/g)) sentence = m.index! + m[0].length;\n  if (sentence > 0) return min + sentence;\n  const space = window.lastIndexOf(' ');\n  if (space >= 0) return min + space + 1;\n  return hardEnd;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { TextIndex } from './textSearch';\nimport { chunkText } from './chunkText';\n\n// マニュアルを分割して索引に入れ、質問に近い箇所を取り出す（結果は RAG の資料として LLM に渡す）\nconst manual = '返金の手順\\nお客様から返金の依頼があった場合は、本人確認の後、注文番号を確認し、返金手続きを行います。\\n\\n解約の手順\\n解約は契約者本人からの申し出のみ受け付けます。';\nconst index = new TextIndex<{ title: string }>();\nchunkText(manual, { maxChars: 60, overlap: 10 }).forEach((c, i) => index.add(`m1-${i}`, c.text, { title: '対応マニュアル' }));\nconsole.log(index.search('返金をお願いされた時の流れ', { limit: 3 }).map((h) => h.id));\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T12:47:48.018Z",
+  "updatedAt": "2026-11-05T12:58:23.305Z",
+  "revision": 3,
+  "reuse": {
+    "status": "ready",
+    "purpose": "形態素解析器や埋め込み API なしで、社内マニュアル・FAQ を日本語で検索する。語の途中の一致や言い換え（返金の手順 → 返金手続き）も拾い、RAG の資料取得に使える。",
+    "useCases": [
+      "日本語の全文検索（文字 2-gram + BM25）が必要な案件の実装で。",
+      "形態素解析器や埋め込み API なしで、社内マニュアル・FAQ を日本語で検索する。語の途中の一致や言い換え（返金の手順 → 返金手続き）も拾い、RAG の資料取得に使える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "textSearch",
+      "データ・API",
+      "全文検索",
+      "あいまい検索",
+      "マニュアル検索",
+      "FAQ検索",
+      "RAG検索",
+      "Elasticsearch代替",
+      "search",
+      "bm25",
+      "ngram",
+      "rag",
+      "japanese"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "textSearch.ts",
+        "name": "SearchHit",
+        "declaration": "export type SearchHit<M> = { id: string; score: number; meta: M };"
+      },
+      {
+        "file": "textSearch.ts",
+        "name": "tokenize",
+        "declaration": "export function tokenize(text: string): string[];"
+      },
+      {
+        "file": "textSearch.ts",
+        "name": "TextIndex",
+        "declaration": "export class TextIndex"
+      },
+      {
+        "file": "chunkText.ts",
+        "name": "Chunk",
+        "declaration": "export type Chunk = { text: string; start: number; end: number };"
+      },
+      {
+        "file": "chunkText.ts",
+        "name": "chunkText",
+        "declaration": "export function chunkText(text: string, o: { maxChars?: number; overlap?: number } = {}): Chunk[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル textSearch.ts、chunkText.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "メモリ上の索引（再起動で作り直す。数万件程度まで）。意味の近さ（同義語・言い換え）までは捉えないので、精度が足りない場合は埋め込みによるベクトル検索（vectorSearch）と併用する。語彙のずれが大きい質問は取りこぼす。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/textSearch.ts",
+    "commit": null,
+    "sha256": "d9a34856ca8642456298b0b9f90e2f6b31338d3ec9b80025714e1f3a63077fee",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "textSearch.ts",
+      "path": "scripts/catalog/biz-library/textSearch.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "chunkText.ts",
+      "path": "scripts/catalog/biz-library/chunkText.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "2b3d23bf3f43250bb2679fe19693b826edfb74c76addbf827753e2af803038fc",
+    "checkedAt": "2026-11-05T12:58:41.176Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

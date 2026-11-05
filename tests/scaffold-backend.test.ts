@@ -367,6 +367,23 @@ describe('nodeServer', () => {
     }
     await expect(fetch(`http://127.0.0.1:${s.port}/hello`)).rejects.toThrow();
   });
+  it('クライアントが切断すると req.signal が中止される（上流処理を止められる）', async () => {
+    let aborted = false;
+    let resolveSeen!: () => void;
+    const seen = new Promise<void>((r) => (resolveSeen = r));
+    const app = createApp();
+    app.get('/slow', (c) => new Promise<Response>((resolve) => { c.req.signal.addEventListener('abort', () => { aborted = true; resolveSeen(); resolve(new Response(null, { status: 499 })); }); setTimeout(() => resolve(json({ ok: true })), 3000).unref(); }));
+    const s = await serve(app, { port: 0, hostname: '127.0.0.1' });
+    try {
+      const ctrl = new AbortController();
+      const p = fetch(`http://127.0.0.1:${s.port}/slow`, { signal: ctrl.signal }).catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 50));
+      ctrl.abort();
+      await p;
+      await Promise.race([seen, new Promise((r) => setTimeout(r, 1500))]);
+      expect(aborted).toBe(true);
+    } finally { await s.close(); }
+  });
   it('ハンドラーが例外を投げても 500 を返しサーバーは落ちない', async () => {
     const s = await serve({ fetch: () => { throw new Error('boom'); } }, { port: 0, hostname: '127.0.0.1' });
     try {

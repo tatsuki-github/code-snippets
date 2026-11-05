@@ -310,6 +310,12 @@ describe('errors', () => {
 });
 
 describe('envConfig', () => {
+  it('number: 小数・指数表記を受け付け、NaN・Infinity・空・文字混じりを拒否する', () => {
+    const sch = { PRICE: env.number({ required: true }), RATIO: env.number({ default: 0.5 }) };
+    expect(loadConfig(sch, { PRICE: '0.25', RATIO: '1e-3' })).toEqual({ PRICE: 0.25, RATIO: 0.001 });
+    expect(loadConfig(sch, { PRICE: ' 3 ' }).RATIO).toBe(0.5);
+    for (const bad of ['', 'NaN', 'Infinity', '1,5', '3usd', '0x10', '1e999']) expect(() => loadConfig(sch, { PRICE: bad }), bad).toThrow(EnvError);
+  });
   const schema = { MODE: env.oneOf(['dev', 'prod'] as const)({ default: 'dev' }), PORT: env.int({ default: 3000 }), DB: env.url({ required: true, secret: true }), SECRET: env.string({ required: true, secret: true }), SIGNUP: env.bool({ default: true }), ORIGINS: env.list({ default: [] }) };
   it('型変換・既定値・末尾スラッシュ除去', () => {
     const c = loadConfig(schema, { DB: 'https://db.example.com///', SECRET: 's', PORT: '8080', SIGNUP: 'off', ORIGINS: 'a.com, b.com,,' });

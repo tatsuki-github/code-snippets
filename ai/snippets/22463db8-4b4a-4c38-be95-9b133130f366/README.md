@@ -1,8 +1,8 @@
 # RAG 回答生成と引用検証
 
 ID: 22463db8-4b4a-4c38-be95-9b133130f366
-Revision: 1
-Fingerprint: 679a34b257feecf2437c1105f50ba4464a75f7582e63b58492875d62f830f6c8
+Revision: 2
+Fingerprint: a9039276d8851eaec67f34fbe6b71d03dbd38e9b35495e2ca540528462bcee7c
 
 ## 用途
 資料つきプロンプトの構築と、回答中の引用番号の検証（grounded 判定）。検索・生成は注入式。
@@ -58,7 +58,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/rag.ts",
     "commit": null,
-    "sha256": "a6fec5be1cefbbb606cc7485dba5079518369ac89673405e9fe1555e0ed9f1bb",
+    "sha256": "c273650b605c464b9d64a6b3fe134c205a249b439f6188d4465e32254bc3a994",
     "modified": false
   },
   "provenance": [

@@ -73,3 +73,37 @@ export function stringifyCsv(rows: readonly (readonly unknown[])[], o: Stringify
 
 /** Shift_JIS（Windows 版 Excel の CSV）を読み込む。ブラウザ/Node（フル ICU）の TextDecoder を使用。 */
 export const decodeShiftJis = (bytes: ArrayBuffer | Uint8Array) => new TextDecoder('shift_jis').decode(bytes);
+
+let sjisTable: Map<string, number[]> | undefined;
+// WHATWG の Shift_JIS（Windows-31J 相当）で表せない/別の字形になりやすい文字を、同じ意味の文字に寄せる
+const SJIS_ALIASES: Record<string, string> = { '〜': '～', '−': '－', '—': '―', '¢': '￠', '£': '￡', '¬': '￢', '‖': '∥' };
+function buildSjisTable(): Map<string, number[]> {
+  const dec = new TextDecoder('shift_jis');
+  const m = new Map<string, number[]>();
+  for (const b of [0x09, 0x0a, 0x0d, ...Array.from({ length: 0x7f - 0x20 }, (_, i) => 0x20 + i)]) m.set(String.fromCharCode(b), [b]);
+  for (let b = 0xa1; b <= 0xdf; b++) m.set(dec.decode(Uint8Array.of(b)), [b]); // 半角カナ
+  for (let hi = 0x81; hi <= 0xfc; hi++) {
+    if (hi > 0x9f && hi < 0xe0) continue;
+    for (let lo = 0x40; lo <= 0xfc; lo++) {
+      if (lo === 0x7f) continue;
+      const s = dec.decode(Uint8Array.of(hi, lo));
+      if ([...s].length === 1 && s !== '�' && !m.has(s)) m.set(s, [hi, lo]); // 重複する字形は最初（JIS 第1・第2水準側）を採用
+    }
+  }
+  return m;
+}
+/**
+ * UTF-16 の文字列を Shift_JIS のバイト列にする（給与ソフト・会計ソフトの CSV 取り込み用）。Node.js（フル ICU）向け。
+ * 表せない文字は onUnmappable='throw'（既定）で例外、'replace' で「?」に置き換える。
+ */
+export function encodeShiftJis(text: string, o: { onUnmappable?: 'throw' | 'replace' } = {}): Uint8Array {
+  const table = (sjisTable ??= buildSjisTable());
+  const out: number[] = [];
+  for (const ch of text.normalize('NFC')) {
+    const bytes = table.get(ch) ?? table.get(SJIS_ALIASES[ch] ?? '');
+    if (bytes) out.push(...bytes);
+    else if (o.onUnmappable === 'replace') out.push(0x3f);
+    else throw new RangeError(`Shift_JIS で表せない文字です: ${ch} (U+${ch.codePointAt(0)!.toString(16).toUpperCase()})`);
+  }
+  return Uint8Array.from(out);
+}

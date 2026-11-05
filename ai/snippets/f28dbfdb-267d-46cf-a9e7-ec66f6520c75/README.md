@@ -1,8 +1,8 @@
 # Claude API クライアント（再試行・タイムアウト）
 
 ID: f28dbfdb-267d-46cf-a9e7-ec66f6520c75
-Revision: 1
-Fingerprint: e6250083298066b1bda651d29480a1ccb94cf29c7017797fb1f2aea68d6f6374
+Revision: 2
+Fingerprint: abcdd71d032fa1faa7fb628a6e766dbbcadbd5f097861b482c3401199156770f
 
 ## 用途
 Claude Messages API を SDK なしで呼ぶ。429/5xx/529 の再試行（retry-after 対応）・タイムアウト・型付きエラー。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/claudeClient.ts",
     "commit": null,
-    "sha256": "483cdaeff54a7f074bccc41de25590a6a8e99ff83507797f91b4fffa112bdbd0",
+    "sha256": "1eceeae33f5755865dfa499e85d143498e16bf8781f0c65cb12c698a356806ee",
     "modified": false
   },
   "provenance": [

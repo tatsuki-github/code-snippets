@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { backoffMs, cachedSystem, callClaude, ClaudeApiError, textOf, type ClaudeResponse, type Message } from '../scripts/catalog/biz-library/claudeClient';
-import { createSseParser, readSse, type SseMessage } from '../scripts/catalog/biz-library/sse';
+import { createSseParser, readSse, sseResponse, type SseMessage } from '../scripts/catalog/biz-library/sse';
 import { streamClaude } from '../scripts/catalog/biz-library/claudeStream';
 import { MaxTurnsError, runToolLoop, type ToolMap } from '../scripts/catalog/biz-library/toolLoop';
 import { extractJson, generateStructured, StructuredOutputError, validateSchema } from '../scripts/catalog/biz-library/structuredOutput';
@@ -537,5 +537,87 @@ describe('llmEval', () => {
     expect(s.results[1]!.failures).toHaveLength(2);
     expect(s.results[2]).toMatchObject({ error: 'api down', failures: ['実行エラー'] });
     expect((await runEval([], async () => '')).passRate).toBe(1);
+  });
+});
+
+describe('generateStructured: validate（スキーマで表せない検証）', () => {
+  it('validate のエラーを添えて再生成し、通れば返す。使い切ったら例外', async () => {
+    const prompts: string[] = [];
+    const outs = ['{"quote":"存在しない"}', '{"quote":"こんにちは"}'];
+    const ask = async (p: string) => (prompts.push(p), outs.shift()!);
+    const v = await generateStructured<{ quote: string }>(ask, 'q', { type: 'object', required: ['quote'], properties: { quote: { type: 'string' } } }, { validate: (x) => (['こんにちは'].some((t) => t.includes(x.quote)) ? [] : [`$.quote: 原文に存在しません (${x.quote})`]) });
+    expect(v.quote).toBe('こんにちは');
+    expect(prompts[1]).toContain('原文に存在しません');
+    await expect(generateStructured(async () => '{"a":1}', 'q', { type: 'object' }, { retries: 1, validate: () => ['常に不正'] })).rejects.toBeInstanceOf(StructuredOutputError);
+  });
+});
+
+describe('claudeStream: 中止と無通信タイムアウト', () => {
+  // 最初のイベントだけ送り、その後は何も届かない接続。signal が中止されると本文の読み取りがエラーになる（実際の fetch と同じ）
+  const hanging = (signalOut: { aborted?: boolean }) => async (_u: string, init: Init): Promise<Resp> => {
+    const first = new TextEncoder().encode(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { usage: { input_tokens: 1, output_tokens: 0 } } })}\n\n`);
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(first);
+        init.signal.addEventListener('abort', () => { signalOut.aborted = true; c.error(new DOMException('aborted', 'AbortError')); });
+      },
+    });
+    return resp(200, null, {}, body);
+  };
+  it('受信が止まったまま固まったら、無通信タイムアウトで打ち切る（再試行可能なエラー）', async () => {
+    const st: { aborted?: boolean } = {};
+    await expect(streamClaude(req, { apiKey: 'k', fetchImpl: hanging(st), idleTimeoutMs: 30 }).next()).rejects.toMatchObject({ type: 'timeout', retryable: true });
+    expect(st.aborted).toBe(true);
+  });
+  it('呼び出し側が途中で止めたら（break / return）通信も閉じる', async () => {
+    const st: { aborted?: boolean } = {};
+    const ok = async () => resp(200, null, {}, sseBody([{ type: 'message_start', message: { usage: { input_tokens: 1, output_tokens: 0 } } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'a' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'b' } }]));
+    const gen = streamClaude(req, { apiKey: 'k', fetchImpl: async (u, i) => { i.signal.addEventListener('abort', () => (st.aborted = true)); return ok(); } });
+    expect((await gen.next()).value).toBe('a');
+    await gen.return({ text: '', stopReason: null, usage: { input_tokens: 0, output_tokens: 0 } });
+    expect(st.aborted).toBe(true);
+  });
+  it('AbortSignal で中止でき、中止は再試行しない', async () => {
+    const ctrl = new AbortController();
+    let calls = 0;
+    const gen = streamClaude(req, { apiKey: 'k', signal: ctrl.signal, maxRetries: 3, fetchImpl: async (_u, i) => { calls++; const r = await hanging({})(_u, i); return r; }, idleTimeoutMs: 10_000 });
+    const p = gen.next();
+    setTimeout(() => ctrl.abort(), 20);
+    await expect(p).rejects.toBeDefined();
+    expect(calls).toBe(1);
+    await expect(callClaude(req, { apiKey: 'k', signal: ctrl.signal, fetchImpl: async () => resp(200, msg()) })).rejects.toMatchObject({ type: 'aborted', retryable: false });
+  });
+});
+
+describe('sseResponse', () => {
+  const read = async (r: Response) => new TextDecoder().decode(new Uint8Array(await r.arrayBuffer()));
+  async function* three() { yield { event: 'delta', data: 'こん' }; yield { event: 'delta', data: '行1\n行2', id: '2' }; yield { event: 'done', data: '{}' }; }
+  it('SSE の形式で送る（複数行 data は行ごと）。ヘッダーはバッファリング無効', async () => {
+    const r = sseResponse(three());
+    expect(r.headers.get('content-type')).toContain('text/event-stream');
+    expect(r.headers.get('x-accel-buffering')).toBe('no');
+    const text = await read(r);
+    expect(text).toBe('event: delta\ndata: こん\n\nid: 2\nevent: delta\ndata: 行1\ndata: 行2\n\nevent: done\ndata: {}\n\n');
+    const back: SseMessage[] = [];
+    const p = createSseParser((m) => back.push(m)); p.push(text); p.end();
+    expect(back.map((m) => m.data)).toEqual(['こん', '行1\n行2', '{}']);
+  });
+  it('クライアントが切断したら上流のイテレーターを止める', async () => {
+    let closed = false;
+    async function* gen() { try { for (let i = 0; ; i++) { yield { event: 'n', data: String(i) }; await new Promise((r) => setTimeout(r, 5)); } } finally { closed = true; } }
+    const reader = sseResponse(gen()).body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(closed).toBe(true);
+  });
+  it('途中のエラーは内部情報を含まない error イベントにして閉じる。イベント名の改行は除去', async () => {
+    const seen: unknown[] = [];
+    async function* bad() { yield { event: 'a\nevil: 1', data: 'x' }; throw new Error('secret: db password'); }
+    const text = await read(sseResponse(bad(), { onError: (e) => seen.push(e), errorMessage: '中断しました' }));
+    expect(text).not.toContain('secret');
+    expect(text).toContain('event: aevil: 1\n');
+    expect(text).toContain('"message":"中断しました"');
+    expect(seen).toHaveLength(1);
   });
 });

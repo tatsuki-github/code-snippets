@@ -27,7 +27,11 @@ export class ClaudeApiError extends Error {
 }
 
 type Fetch = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }) => Promise<{ ok: boolean; status: number; headers: { get(n: string): string | null }; json(): Promise<unknown>; body?: ReadableStream<Uint8Array> | null }>;
-export type ClaudeClientOptions = { apiKey: string; baseUrl?: string; maxRetries?: number; timeoutMs?: number; fetchImpl?: Fetch; sleep?: (ms: number) => Promise<void>; version?: string };
+export type ClaudeClientOptions = {
+  apiKey: string; baseUrl?: string; maxRetries?: number; timeoutMs?: number; fetchImpl?: Fetch; sleep?: (ms: number) => Promise<void>; version?: string;
+  /** 呼び出し側から中止する（画面が閉じられた・利用者が停止した等）。中止は再試行しない。ストリーミング中なら本文の読み取りも止まる。 */
+  signal?: AbortSignal;
+};
 
 const RETRYABLE = new Set([408, 409, 429, 500, 502, 503, 504, 529]);
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -46,7 +50,9 @@ export async function sendRequest(body: ClaudeRequest & { stream?: boolean }, o:
   const sleep = o.sleep ?? defaultSleep;
   const max = o.maxRetries ?? 2;
   for (let attempt = 0; ; attempt++) {
+    if (o.signal?.aborted) throw new ClaudeApiError(0, 'aborted', 'request aborted', undefined, false);
     const ctrl = new AbortController();
+    o.signal?.addEventListener('abort', () => ctrl.abort(), { once: true }); // 応答本文の読み取り中の中止にも効く
     const timer = setTimeout(() => ctrl.abort(), o.timeoutMs ?? 60_000);
     try {
       const res = await f(`${o.baseUrl ?? 'https://api.anthropic.com'}/v1/messages`, {
@@ -70,6 +76,7 @@ export async function sendRequest(body: ClaudeRequest & { stream?: boolean }, o:
         if (!e.retryable || attempt >= max) throw e;
         continue;
       }
+      if (o.signal?.aborted) throw new ClaudeApiError(0, 'aborted', 'request aborted', undefined, false);
       // ネットワークエラー/タイムアウトは再試行
       if (attempt >= max) throw new ClaudeApiError(0, 'connection_error', (e as Error).message || 'network error', undefined, true);
       await sleep(backoffMs(attempt, null));

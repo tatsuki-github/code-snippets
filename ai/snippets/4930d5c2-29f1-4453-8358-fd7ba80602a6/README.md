@@ -1,8 +1,8 @@
 # LLM 呼び出しキャッシュ
 
 ID: 4930d5c2-29f1-4453-8358-fd7ba80602a6
-Revision: 1
-Fingerprint: de5e307a6642a1f03f0216c52ada935e309ab750a5fb8fb2497adb40553cce13
+Revision: 2
+Fingerprint: cc58e455a7c4b41814cd236f5bb1bb80d20418406ed5ecaeb431537a51a39bb5
 
 ## 用途
 リクエストの正規化ハッシュによる結果キャッシュと、同時実行の統合（TTL・LRU）。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/llmCache.ts",
     "commit": null,
-    "sha256": "8f0f2df581c4a36467285bbc1c30f0085c4f212f3cc91f747243b80ccd90bf64",
+    "sha256": "fc36e6bcd07566349d1b97db84b8a49162bc858816678161b787c2fb4f8979c8",
     "modified": false
   },
   "provenance": [

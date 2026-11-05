@@ -1,8 +1,8 @@
 # Claude ストリーミング応答（テキスト差分）
 
 ID: 122e3324-4593-49f4-893b-41221eba19b6
-Revision: 1
-Fingerprint: a57f356e871627cf11b3efce771c3fe3e1e2916438461599aab11c873677d1d6
+Revision: 2
+Fingerprint: 8314a449c49d649ad0206f98946bf0299816049e6923f1c0fa70fdec855f65e8
 
 ## 用途
 Claude のストリーミング応答をテキスト差分の非同期イテレーターで受け取り、最後に usage と stop_reason を返す。
@@ -58,7 +58,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/claudeStream.ts",
     "commit": null,
-    "sha256": "a7558aa8ef73e094f9b374f99bc1e8f8ffc9c4aae2250a6c0aed2077bb0883dc",
+    "sha256": "a359ece251e661b24df4c5631457c528ebde4fe48d9c5c80ac0efc1f809b91f2",
     "modified": false
   },
   "provenance": [

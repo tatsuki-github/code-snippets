@@ -8,6 +8,13 @@ export const env = {
     if (!/^-?\d+$/.test(s.trim())) throw new Error('integer expected');
     return Number(s);
   }),
+  /** 小数を含む数値（金額の単価・比率・しきい値など）。NaN・Infinity・空文字は拒否する。 */
+  number: make<number>((s) => {
+    if (!/^-?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/.test(s.trim())) throw new Error('number expected');
+    const n = Number(s);
+    if (!Number.isFinite(n)) throw new Error('number expected');
+    return n;
+  }),
   bool: make<boolean>((s) => {
     const v = s.trim().toLowerCase();
     if (['1', 'true', 'yes', 'on'].includes(v)) return true;

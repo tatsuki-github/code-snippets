@@ -1,8 +1,8 @@
 # 環境変数の検証と型付き設定
 
 ID: d205a8bd-2389-41d0-8dea-9ad58f1a6963
-Revision: 1
-Fingerprint: 85e6326eb863e94251c440645b531bf3ee4993d208b4f0e1af984cc35069106d
+Revision: 2
+Fingerprint: 4223e127a7140ef3518049ab9760a0bf94f47aa4fda811fe1c492a0687e10917
 
 ## 用途
 起動時に環境変数を検証して型付きの設定にする。不足・不正をまとめて報告し秘密値は伏せる。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/envConfig.ts",
     "commit": null,
-    "sha256": "302a8c477815d4eb6e03278657628448fa9d65e49e0e61e2e7ec26f985d36e0f",
+    "sha256": "00b214520512a8e33ebd752d68e7762f6b02333e64ee2b9ee9f926c0c41538af",
     "modified": false
   },
   "provenance": [

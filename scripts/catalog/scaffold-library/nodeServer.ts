@@ -27,7 +27,10 @@ async function handle(app: FetchHandler, req: IncomingMessage, res: ServerRespon
       res.writeHead(413, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { code: 'payload_too_large', message: 'リクエストが大きすぎます' } }));
       return;
     }
-    const response = await app.fetch(new Request(`${proto}://${host}${req.url ?? '/'}`, { method: req.method, headers, body: body && body.length ? new Uint8Array(body) : undefined }));
+    // クライアントが切断したら req.signal を中止する（LLM への問い合わせなど、時間のかかる上流処理を止められる）
+    const aborter = new AbortController();
+    res.on('close', () => { if (!res.writableFinished) aborter.abort(); });
+    const response = await app.fetch(new Request(`${proto}://${host}${req.url ?? '/'}`, { method: req.method, headers, body: body && body.length ? new Uint8Array(body) : undefined, signal: aborter.signal }));
     const out: Record<string, string | string[]> = {};
     response.headers.forEach((val, k) => {
       if (k !== 'set-cookie') out[k] = val;

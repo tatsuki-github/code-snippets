@@ -1,8 +1,8 @@
 # Claude ツール利用（function calling）ループ
 
 ID: 2833f66c-472c-4259-90ed-0afa516bdd39
-Revision: 1
-Fingerprint: c06c0f227bb182ef027499216b9224e8bc91bcb283389d900ca17b73524516cc
+Revision: 2
+Fingerprint: 5a95124b462ecb0e3957b3b304eeddf9ebc16266a2ac6cc4b8ac56f8b61270dc
 
 ## 用途
 モデルの tool_use 要求を並列実行して結果を返し、最終回答が出るまで繰り返す。最大ターン数・エラー返却付き。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/toolLoop.ts",
     "commit": null,
-    "sha256": "779d34016ee0c01ecf75d9008c6c2ce130521ec571992bda4398fa4efcc9b7ed",
+    "sha256": "70a4e91e9cdd663fdbccb41c15091b5a6de5df73a48b4b3482c407078af442b9",
     "modified": false
   },
   "provenance": [

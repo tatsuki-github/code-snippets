@@ -1,8 +1,8 @@
 # LLM の構造化出力（JSON 抽出・検証・再生成）
 
 ID: b9448f18-a259-4772-86d3-ca89262b74c4
-Revision: 2
-Fingerprint: 5c83833d83397672b68a33b3873b0a95441f8d4fe4df61c0667709cae12769a9
+Revision: 4
+Fingerprint: 1e5a902bd15db44838df87eda0b8d5585698360354eb456c3db19b7d6bba56b7
 
 ## 用途
 LLM 出力から JSON を取り出して JSON Schema 互換の検証を行い、不正なら誤りを伝えて再生成する。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/structuredOutput.ts",
     "commit": null,
-    "sha256": "1d3d3c152ec136aff85b839be532386990d13734336857522f3d2fb7eba92c04",
+    "sha256": "f17878e9826a546aa374a79f275c5d1d94628c1aaad216020206e8ca454b624c",
     "modified": false
   },
   "provenance": [

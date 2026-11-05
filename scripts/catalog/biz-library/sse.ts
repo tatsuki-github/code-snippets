@@ -62,3 +62,31 @@ export async function* readSse(stream: ReadableStream<Uint8Array>): AsyncGenerat
     reader.releaseLock();
   }
 }
+
+/**
+ * サーバー側: メッセージの非同期イテレーターを SSE のレスポンスにする（fetch 形式のハンドラーからそのまま返せる）。
+ * クライアントが切断したら cancel でイテレーターの return() を呼ぶので、上流（LLM への通信など）も止められる。
+ * 途中でエラーになったら、内部の詳細を含めない error イベントを送って閉じる。
+ */
+export function sseResponse(events: AsyncIterable<SseMessage>, o: { onError?: (e: unknown) => void; errorMessage?: string; headers?: Record<string, string> } = {}): Response {
+  const enc = new TextEncoder();
+  const it = events[Symbol.asyncIterator]();
+  const fmt = (m: SseMessage) => `${m.id ? `id: ${m.id.replace(/[\r\n]/g, '')}\n` : ''}event: ${m.event.replace(/[\r\n]/g, '')}\n${m.data.split(/\r\n|\r|\n/).map((l) => `data: ${l}`).join('\n')}\n\n`;
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(ctrl) {
+      try {
+        const r = await it.next();
+        if (r.done) ctrl.close();
+        else ctrl.enqueue(enc.encode(fmt(r.value)));
+      } catch (e) {
+        o.onError?.(e);
+        ctrl.enqueue(enc.encode(fmt({ event: 'error', data: JSON.stringify({ code: 'stream_error', message: o.errorMessage ?? 'エラーが発生したため中断しました' }) })));
+        ctrl.close();
+      }
+    },
+    async cancel() {
+      await it.return?.(undefined);
+    },
+  });
+  return new Response(stream, { headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', 'x-accel-buffering': 'no', ...o.headers } });
+}

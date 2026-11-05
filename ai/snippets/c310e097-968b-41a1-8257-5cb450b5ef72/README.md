@@ -1,8 +1,8 @@
 # SSE（Server-Sent Events）パーサー
 
 ID: c310e097-968b-41a1-8257-5cb450b5ef72
-Revision: 1
-Fingerprint: b8e63129245aa021e90b23989d71ac55775b0f9fae5175d351182be17aceedee
+Revision: 2
+Fingerprint: 50bf771bee200163a41bf9b117eb3de3d6759d9b79aabe7dde288d5ad45d999c
 
 ## 用途
 チャンク境界・CRLF・複数行 data に対応した SSE パーサーと、ReadableStream の非同期イテレーター。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/sse.ts",
     "commit": null,
-    "sha256": "352a1428fa99375b21efc8d361d993ac6eec853419e93d729fdc1ef89c564519",
+    "sha256": "664cef725944fc487beddacdd38d98fb08d96b5286525db760b31e3448f44764",
     "modified": false
   },
   "provenance": [

@@ -97,8 +97,8 @@ export class StructuredOutputError extends Error {
 }
 export type Ask = (prompt: string) => Promise<string>;
 
-/** ask(prompt) -> モデルのテキスト。検証に失敗したらエラー内容を添えて retries 回まで再依頼する。 */
-export async function generateStructured<T>(ask: Ask, prompt: string, schema: Schema, o: { retries?: number } = {}): Promise<T> {
+/** ask(prompt) -> モデルのテキスト。検証（スキーマ + 任意の validate）に失敗したらエラー内容を添えて retries 回まで再依頼する。 */
+export async function generateStructured<T>(ask: Ask, prompt: string, schema: Schema, o: { retries?: number; validate?: (value: T) => string[] } = {}): Promise<T> {
   let last = '';
   let errors: string[] = [];
   let current = `${prompt}\n\n次の JSON スキーマに従う JSON のみを出力してください。説明文は不要です。\n${JSON.stringify(schema)}`;
@@ -106,6 +106,8 @@ export async function generateStructured<T>(ask: Ask, prompt: string, schema: Sc
     last = await ask(current);
     const json = extractJson(last);
     errors = json === null ? ['出力から JSON を取り出せませんでした'] : validateSchema(json, schema);
+    // スキーマで表せない検証（引用が原文に実在するか、ID が依頼した一覧と一致するか、合計が合うか 等）。エラーは再生成の指示に含まれる
+    if (json !== null && errors.length === 0 && o.validate) errors = o.validate(json as T);
     if (json !== null && errors.length === 0) return json as T;
     current = `${prompt}\n\n前回の出力は無効でした。\n問題点:\n- ${errors.slice(0, 10).join('\n- ')}\n\nスキーマ: ${JSON.stringify(schema)}\nJSON のみを出力し直してください。`;
   }
