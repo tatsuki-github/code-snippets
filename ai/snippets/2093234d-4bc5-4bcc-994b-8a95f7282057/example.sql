@@ -1,0 +1,3 @@
+-- 例: upsert_counter.sql を対象 DB に適用する（psql -f <file>.sql（PostgreSQL））。
+-- :page_size などの :name はプレースホルダー。実行環境のバインド記法に置き換える。
+-- 適用前にステージング環境でテーブル名・列名を確認すること。

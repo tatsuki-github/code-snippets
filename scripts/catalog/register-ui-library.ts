@@ -10,7 +10,7 @@ import { CatalogStore, projectRoot } from '../../backend/src/catalog/store';
 import { analyzeFiles } from '../../backend/src/catalog/analyze';
 import { normalizeSnippet } from '../../shared/snippet';
 
-type Spec = { name: string; title: string; purpose: string; ref: string; tags: string[]; aliases: string[]; portal?: boolean; note?: string };
+type Spec = { name: string; title: string; purpose: string; ref: string; tags: string[]; aliases: string[]; portal?: boolean; note?: string; ext?: 'ts' | 'tsx'; category?: string; extra?: string[] };
 const SPECS: Spec[] = [
   { name: 'Checkbox', title: 'チェックボックス', purpose: 'ラベル・説明・不確定状態に対応したチェックボックス。', ref: 'shadcn/ui Checkbox, Material UI Checkbox', tags: ['form', 'checkbox'], aliases: ['チェック', '選択', 'indeterminate'] },
   { name: 'RadioGroup', title: 'ラジオグループ', purpose: '縦・横配置と説明文に対応した排他選択のラジオグループ。', ref: 'shadcn/ui RadioGroup, Vuetify v-radio-group', tags: ['form', 'radio'], aliases: ['ラジオ', '単一選択'] },
@@ -46,6 +46,31 @@ const SPECS: Spec[] = [
   { name: 'CommandPalette', title: 'コマンドパレット', purpose: 'Ctrl/⌘+K で開くグループ化コマンド検索パレット。', ref: 'shadcn/ui Command', tags: ['overlay', 'command', 'search'], aliases: ['クイックアクション', 'コマンド検索'], portal: true },
   { name: 'Fab', title: 'フローティングアクションボタン', purpose: '固定配置・拡張表示に対応した FAB。', ref: 'Material UI Fab, Vuetify v-btn(fab)', tags: ['action', 'fab', 'button'], aliases: ['FAB', '追加ボタン'] },
   { name: 'BottomNavigation', title: 'ボトムナビゲーション', purpose: 'バッジ付きのモバイル向け下部ナビゲーション。', ref: 'Material UI BottomNavigation, Vuetify v-bottom-navigation', tags: ['navigation', 'mobile', 'tabbar'], aliases: ['タブバー', 'モバイルナビ'] },
+  { name: 'ConfirmDialog', title: '確認ダイアログ（useConfirm）', purpose: 'await で結果を受け取れる Promise 型の確認ダイアログ。', ref: 'shadcn/ui AlertDialog, Material UI Dialog', tags: ['overlay', 'dialog', 'confirm'], aliases: ['確認', 'アラートダイアログ', '削除確認'], portal: true },
+  { name: 'PasswordInput', title: 'パスワード入力（強度メーター付き）', purpose: '表示切り替えと強度メーターを備えたパスワード入力。', ref: 'Vuetify v-text-field(password), Material UI OutlinedInput', tags: ['form', 'password', 'auth'], aliases: ['パスワード', '強度', '表示切替'] },
+  { name: 'ColorPicker', title: 'カラーピッカー', purpose: 'スウォッチ・HEX 入力・ネイティブピッカーを組み合わせた色選択。', ref: 'Vuetify v-color-picker', tags: ['form', 'color'], aliases: ['色選択', 'カラー', 'HEX'] },
+  { name: 'RangeSlider', title: '範囲スライダー（デュアルつまみ）', purpose: '2 つのつまみで最小・最大を選ぶ範囲スライダー。', ref: 'Material UI Slider(range), Vuetify v-range-slider', tags: ['form', 'slider', 'range'], aliases: ['範囲選択', '価格帯', 'デュアルスライダー'] },
+  { name: 'Sidebar', title: 'サイドバーナビゲーション', purpose: 'グループ見出し・バッジ・折りたたみに対応したサイドナビ。', ref: 'shadcn/ui Sidebar, Vuetify v-navigation-drawer(rail)', tags: ['navigation', 'sidebar', 'layout'], aliases: ['サイドメニュー', 'ナビゲーションレール'] },
+  { name: 'AppBar', title: 'アプリバー（ヘッダー）', purpose: 'モバイルでハンバーガー展開する上部ナビゲーションバー。', ref: 'Material UI AppBar, Vuetify v-app-bar', tags: ['navigation', 'header', 'layout'], aliases: ['ヘッダー', 'ナビバー', 'トップバー'] },
+  { name: 'SplitPane', title: 'スプリットペイン', purpose: 'ドラッグ・キーボードで幅を調整できる 2 ペイン分割。', ref: 'shadcn/ui Resizable', tags: ['layout', 'resizable', 'split'], aliases: ['分割', 'リサイズ', 'ペイン'] },
+  { name: 'SortableList', title: '並べ替えリスト（D&D）', purpose: 'ドラッグ＆ドロップと Alt+矢印で並べ替えできるリスト。', ref: 'Vuetify v-list(draggable), dnd-kit sortable', tags: ['display', 'sortable', 'dnd'], aliases: ['ドラッグ並べ替え', 'ソート'] },
+  { name: 'Lightbox', title: 'ライトボックス（画像ビューア）', purpose: '矢印キー・キャプション対応の画像拡大ビューア。', ref: 'Vuetify v-dialog + v-carousel', tags: ['overlay', 'image', 'gallery'], aliases: ['画像拡大', 'ギャラリー'], portal: true },
+  { name: 'VirtualList', title: '仮想スクロールリスト', purpose: '固定高さ行の仮想化で数万件を軽く表示するリスト。', ref: 'Vuetify v-virtual-scroll, react-window', tags: ['display', 'virtual', 'performance'], aliases: ['仮想化', '大量データ', 'ウィンドウ化'] },
+  { name: 'ErrorBoundary', title: 'エラーバウンダリー', purpose: '描画エラーを捕捉して再試行 UI を表示する境界コンポーネント。', ref: 'React エラーバウンダリー', tags: ['feedback', 'error', 'boundary'], aliases: ['エラー処理', 'フォールバック'] },
+  { name: 'Banner', title: 'お知らせバナー', purpose: '閉じる・アクション付きのページ上部お知らせバナー。', ref: 'Vuetify v-banner, Material UI Alert', tags: ['feedback', 'banner', 'notice'], aliases: ['お知らせ', 'メンテナンス告知'] },
+  { name: 'ContextMenu', title: '右クリックメニュー', purpose: '右クリック／長押しで開くコンテキストメニュー。', ref: 'shadcn/ui ContextMenu', tags: ['overlay', 'menu', 'context'], aliases: ['コンテキストメニュー', '右クリック'], portal: true },
+  { name: 'HoverCard', title: 'ホバーカード', purpose: 'ホバー・フォーカスで開くプレビューカード。', ref: 'shadcn/ui HoverCard', tags: ['overlay', 'hover', 'preview'], aliases: ['プレビュー', 'ホバー'] },
+  { name: 'LoginForm', title: 'ログインフォーム', purpose: '検証・送信中表示・SNS ログイン枠を備えたログインフォーム。', ref: 'shadcn/ui blocks(login), Material UI SignIn', tags: ['block', 'form', 'auth', 'login'], aliases: ['サインイン', '認証画面'] },
+  { name: 'PricingCard', title: '料金プランカード', purpose: 'おすすめ表示と機能リストを備えた料金プランカード。', ref: 'shadcn/ui blocks(pricing)', tags: ['block', 'card', 'pricing'], aliases: ['料金表', 'プラン'] },
+  { name: 'SearchHighlight', title: '検索語ハイライト', purpose: '検索語に一致した部分を mark で強調表示する。', ref: 'Material UI Autocomplete の highlight 例', tags: ['display', 'search', 'highlight'], aliases: ['ハイライト', '強調表示'] },
+  { name: 'CountUp', title: 'カウントアップ数値', purpose: '値の変化にアニメーションで追従する数値表示。', ref: 'ダッシュボード用アニメーション数値', tags: ['display', 'animation', 'number'], aliases: ['アニメーション数値', 'カウンター'] },
+  { name: 'DatePicker', title: '日付ピッカー（入力＋カレンダー）', purpose: '手入力とカレンダーポップアップを併用できる日付ピッカー。', ref: 'Material UI DatePicker, Vuetify v-date-input, shadcn/ui Date Picker', tags: ['form', 'date', 'picker'], aliases: ['日付入力', 'デートピッカー'], extra: ['Calendar'] },
+  { name: 'useHotkeys', title: 'useHotkeys（ショートカット登録）', purpose: '"mod+k" 形式のキーボードショートカットを登録するフック。', ref: 'shadcn/ui Command, Vuetify v-hotkey', tags: ['hook', 'keyboard', 'shortcut'], aliases: ['ショートカット', 'キーバインド'], ext: 'ts', category: 'Hooks' },
+  { name: 'useWindowSize', title: 'useWindowSize（ブレークポイント判定）', purpose: 'ウィンドウサイズと Tailwind 互換のブレークポイントを返すフック。', ref: 'Vuetify useDisplay, Material UI useMediaQuery', tags: ['hook', 'responsive', 'breakpoint'], aliases: ['画面幅', 'レスポンシブ'], ext: 'ts', category: 'Hooks' },
+  { name: 'usePrevious', title: 'usePrevious（直前の値）', purpose: '直前のレンダーの値を保持するフック。', ref: 'react-use usePrevious', tags: ['hook', 'state'], aliases: ['前の値', '変更検知'], ext: 'ts', category: 'Hooks' },
+  { name: 'useToggle', title: 'useToggle（真偽値の切り替え）', purpose: '開閉状態をまとめて扱うフック。', ref: 'Material UI / Vuetify の開閉状態管理', tags: ['hook', 'state', 'toggle'], aliases: ['開閉', 'トグル'], ext: 'ts', category: 'Hooks' },
+  { name: 'useAsync', title: 'useAsync（非同期状態管理）', purpose: 'loading / data / error を管理し、古い結果を無視する非同期フック。', ref: 'TanStack Query の最小版', tags: ['hook', 'async', 'fetch'], aliases: ['非同期', 'データ取得', 'AbortController'], ext: 'ts', category: 'Hooks' },
+  { name: 'useInfiniteScroll', title: 'useInfiniteScroll（無限スクロール）', purpose: 'IntersectionObserver で末尾到達時に次ページを読み込むフック。', ref: 'IntersectionObserver 定番実装', tags: ['hook', 'scroll', 'pagination'], aliases: ['無限スクロール', '追加読み込み'], ext: 'ts', category: 'Hooks' },
 ];
 
 const dir = join(projectRoot, 'scripts/catalog/ui-library');
@@ -55,38 +80,41 @@ const bySource = new Set(existing.map((s) => String(s.source?.path ?? '')));
 const now = new Date().toISOString();
 let added = 0;
 for (const s of SPECS) {
-  const rel = `scripts/catalog/ui-library/${s.name}.tsx`;
+  const ext = s.ext ?? 'tsx';
+  const rel = `scripts/catalog/ui-library/${s.name}.${ext}`;
   if (bySource.has(rel)) continue;
-  const code = (await readFile(join(dir, `${s.name}.tsx`), 'utf8')).replace(/\r\n/g, '\n');
-  const exampleCode = (await readFile(join(dir, `${s.name}.example.tsx`), 'utf8')).replace(/\r\n/g, '\n');
-  const impl = { name: `${s.name}.tsx`, language: 'tsx', code, role: 'implementation' as const };
+  const read = async (f: string) => (await readFile(join(dir, f), 'utf8')).replace(/\r\n/g, '\n');
+  const code = await read(`${s.name}.${ext}`);
+  const exampleCode = await read(`${s.name}.example.tsx`);
+  const impl = { name: `${s.name}.${ext}`, language: ext === 'ts' ? 'typescript' : 'tsx', code, role: 'implementation' as const };
+  const extras = await Promise.all((s.extra ?? []).map(async (n) => ({ name: `${n}.tsx`, language: 'tsx', code: await read(`${n}.tsx`), role: 'implementation' as const })));
   const example = { name: 'Example.tsx', language: 'tsx', code: exampleCode, role: 'example' as const };
-  const analyzed = analyzeFiles([impl]);
+  const analyzed = analyzeFiles([impl, ...extras]);
   const deps = [
     { name: 'react', range: null, kind: 'peer' as const, notes: 'React 18 以上。確認済みの組み合わせは検証記録を参照。' },
     ...(s.portal ? [{ name: 'react-dom', range: null, kind: 'peer' as const, notes: 'createPortal を使用。' }] : []),
-    { name: 'tailwindcss', range: null, kind: 'style' as const, notes: '標準ユーティリティのみ使用。テーマ拡張は不要。' },
+    ...(s.category === 'Hooks' ? [] : [{ name: 'tailwindcss', range: null, kind: 'style' as const, notes: '標準ユーティリティのみ使用。テーマ拡張は不要。' }]),
   ];
   const snippet = normalizeSnippet({
     schemaVersion: 2, id: randomUUID(), title: s.title,
-    description: [s.purpose, '前提・注意: React 18以上・Tailwind CSS 3以上が必要。利用先のTailwindのcontentまたはsourceにコピー先ファイルを含める。', `設計参考: ${s.ref}（実装は独自。外部 UI ライブラリには依存しない）。`, '出典: 本リポジトリで作成（scripts/catalog/ui-library）。'].join('\n'),
-    technologies: ['React', 'TypeScript'], category: 'Components', tags: ['ui', 'tailwind', ...s.tags],
-    files: [impl, example], favorite: false, createdAt: now, updatedAt: now, revision: 1,
+    description: [s.purpose, (s.category === 'Hooks' ? '前提・注意: React 18以上が必要。ブラウザ環境（window / document）で動作する。' : '前提・注意: React 18以上・Tailwind CSS 3以上が必要。利用先のTailwindのcontentまたはsourceにコピー先ファイルを含める。'), `設計参考: ${s.ref}（実装は独自。外部 UI ライブラリには依存しない）。`, '出典: 本リポジトリで作成（scripts/catalog/ui-library）。'].join('\n'),
+    technologies: ['React', 'TypeScript'], category: s.category ?? 'Components', tags: [...(s.category === 'Hooks' ? ['react'] : ['ui', 'tailwind']), ...s.tags],
+    files: [impl, ...extras, example], favorite: false, createdAt: now, updatedAt: now, revision: 1,
     reuse: {
       status: 'ready', purpose: s.purpose, useCases: [`${s.title}が必要な画面を実装するとき。`, s.purpose],
       notFor: ['サーバー処理だけで完結させる用途', '外部 UI ライブラリ（MUI・Vuetify 等）の完全な代替'],
       aliases: [s.name, 'ui', 'tailwind', 'UI', '部品', ...s.aliases, ...s.tags],
       runtime: 'browser', ssr: 'client-only', dependencies: deps,
-      requirements: ['Tailwind CSSを設定し、コピー先をcontent/source走査対象に含める。', 'DOMが使えるクライアント側で実行する。Next.jsではクライアント境界（"use client"）内に配置する。'],
+      requirements: [...(s.category === 'Hooks' ? [] : ['Tailwind CSSを設定し、コピー先をcontent/source走査対象に含める。']), 'DOMが使えるクライアント側で実行する。Next.jsではクライアント境界（"use client"）内に配置する。'],
       exports: analyzed.exports, exampleFiles: ['Example.tsx'],
-      steps: ['対象アプリのAGENTS.md、既存実装、package.json、スタイル方式を確認する。', `実装ファイル ${s.name}.tsx を同じフォルダへ配置し、importパスを調整する。`, 'Example.tsxを参考に呼び出しを組み込む。使用例自体は実装ファイルへ混ぜない。'],
+      steps: ['対象アプリのAGENTS.md、既存実装、package.json、スタイル方式を確認する。', `実装ファイル ${[impl, ...extras].map((f) => f.name).join('、')} を同じフォルダへ配置し、importパスを調整する。`, 'Example.tsxを参考に呼び出しを組み込む。使用例自体は実装ファイルへ混ぜない。'],
       adaptations: ['配置先・importパス・名前を対象アプリの規約に合わせる。', '色（blue / slate 等）・角丸・余白を既存のデザイントークンへ置き換える。'],
       invariants: ['キーボード操作と ARIA 属性を維持する。', 'イベント・タイマー・購読は破棄時に解放する。'],
       limitations: ['目視・キーボード操作の確認は利用先で行う。', '日本語UI文言を含む。多言語化は利用先で対応する。'],
       checks: ['対象アプリの型チェック・ビルドを実行する。', '表示・クリック・キーボード操作・狭い画面（320px）を確認する。', 'アンマウント後にイベント・タイマーが残らないことを確認する。'],
     },
     source: { path: rel, commit: null, sha256: createHash('sha256').update(code).digest('hex'), modified: false },
-    provenance: [{ file: `${s.name}.tsx`, path: rel, commit: null, note: `本リポジトリで作成。設計参考: ${s.ref}` }],
+    provenance: [{ file: `${s.name}.${ext}`, path: rel, commit: null, note: `本リポジトリで作成。設計参考: ${s.ref}` }],
   });
   await store.write(snippet);
   added++;
