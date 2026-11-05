@@ -1,0 +1,321 @@
+{
+  "schemaVersion": 2,
+  "id": "d11c14c1-07f9-4997-ae3e-8ef7ead5fdb8",
+  "title": "SQLite 用の汎用 Repository（CRUD API 一式と組み合わせる）",
+  "description": "エンティティのキーと列名の対応を宣言するだけで、一覧（ページング・並び替え・部分一致検索）・取得・作成・更新（楽観ロック）・削除を実装する。制約違反は 409 に変換する。\n前提・注意: id は INTEGER PRIMARY KEY、version は INTEGER 列が前提。列名・テーブル名は固定の識別子のみ（入力値は常にプレースホルダー）。テナント分離が必要なら Repository を包んで条件を足す。結合や集計は専用のクエリを書く。\n動作環境: Node.js 20 以上。\n検証: 統合テスト（ダミー案件 salon-booking）と tests/scaffold-booking.test.ts で、LIKE のワイルドカード無効化・楽観ロック・一意制約の 409 を確認済み。\n出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。",
+  "technologies": [
+    "TypeScript",
+    "SQLite"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "バックエンド",
+    "sqlite",
+    "repository",
+    "crud",
+    "optimistic-lock",
+    "authored",
+    "scaffold"
+  ],
+  "files": [
+    {
+      "name": "sqliteRepository.ts",
+      "language": "typescript",
+      "code": "import type { DatabaseSync, SQLInputValue } from 'node:sqlite';\nimport type { Entity, ListQuery, Repository } from './crudResource';\nimport { HttpError } from './httpApp';\n\n/**\n * node:sqlite 用の汎用 Repository（crudResource.ts と組み合わせる）。\n * columns で「エンティティのキー → DB 列」を宣言する。SQL に入る列名はすべてここで宣言したものだけ（入力値は常にプレースホルダー）。\n * 行の id は INTEGER PRIMARY KEY、version は INTEGER 列（楽観ロック）を前提とする。\n */\nexport type SqliteRepoOptions<T extends Entity> = {\n  table: string;\n  /** エンティティのキー → DB 列名（id と version は含めない）。 */\n  columns: Record<string, string>;\n  /** DB の値 → エンティティの値（JSON 列の展開、0/1 → boolean など）。 */\n  decode?: (key: string, value: unknown) => unknown;\n  /** エンティティの値 → DB の値（配列 → JSON 文字列、boolean → 0/1 など）。 */\n  encode?: (key: string, value: unknown) => SQLInputValue;\n  /** 作成・更新の前に値を正規化・検証する（不正なら HttpError(422) を投げる）。 */\n  normalize?: (data: Record<string, unknown>) => Record<string, unknown>;\n  /** 一覧の q パラメーター（部分一致）の対象列。filterable に 'q' を含めたときに有効。 */\n  searchColumns?: readonly string[];\n  /** 一覧の既定の並び順（SQL 断片。固定文字列のみ）。 */\n  defaultOrder?: string;\n  /** 制約違反時のメッセージ。 */\n  messages?: { unique?: string; foreignKey?: string };\n};\n\nconst escapeLike = (s: string) => s.replace(/[\\\\%_]/g, (c) => `\\\\${c}`);\n\nexport function sqliteRepository<T extends Entity>(db: DatabaseSync, o: SqliteRepoOptions<T>): Repository<T> {\n  if (!/^[a-z_]+$/.test(o.table) || !Object.values(o.columns).every((c) => /^[a-z_]+$/.test(c))) throw new RangeError('invalid table or column name');\n  const keys = Object.keys(o.columns);\n  const toEntity = (row: Record<string, unknown>): T => {\n    const e: Record<string, unknown> = { id: String(row.id), version: row.version as number };\n    for (const k of keys) e[k] = o.decode ? o.decode(k, row[o.columns[k]!]) : row[o.columns[k]!];\n    return e as unknown as T;\n  };\n  const enc = (k: string, v: unknown): SQLInputValue => (o.encode ? o.encode(k, v) : (v as SQLInputValue));\n  const wrap = <R>(fn: () => R): R => {\n    try {\n      return fn();\n    } catch (e) {\n      const msg = (e as Error).message;\n      if (/UNIQUE/.test(msg)) throw new HttpError(409, o.messages?.unique ?? '既に登録されています', 'conflict');\n      if (/FOREIGN KEY/.test(msg)) throw new HttpError(409, o.messages?.foreignKey ?? '関連するデータがあるため操作できません', 'in_use');\n      throw e;\n    }\n  };\n  const byId = (id: string) => db.prepare(`SELECT * FROM ${o.table} WHERE id = ?`).get(Number(id)) as Record<string, unknown> | undefined;\n\n  return {\n    async list({ limit, offset, sort, filter }: ListQuery) {\n      const where: string[] = [];\n      const args: SQLInputValue[] = [];\n      for (const [k, val] of Object.entries(filter)) {\n        if (k === 'q') {\n          if (!o.searchColumns?.length) continue;\n          where.push(`(${o.searchColumns.map((c) => `${c} LIKE ? ESCAPE '\\\\'`).join(' OR ')})`);\n          args.push(...o.searchColumns.map(() => `%${escapeLike(val)}%`));\n        } else if (o.columns[k]) {\n          where.push(`${o.columns[k]} = ?`);\n          args.push(enc(k, val));\n        }\n      }\n      const sql = where.length ? ` WHERE ${where.join(' AND ')}` : '';\n      const order = sort && o.columns[sort.field] ? `ORDER BY ${o.columns[sort.field]} ${sort.desc ? 'DESC' : 'ASC'}, id` : `ORDER BY ${o.defaultOrder ?? 'id'}`;\n      const total = (db.prepare(`SELECT count(*) AS n FROM ${o.table}${sql}`).get(...args) as { n: number }).n;\n      const rows = db.prepare(`SELECT * FROM ${o.table}${sql} ${order} LIMIT ? OFFSET ?`).all(...args, limit, offset) as Record<string, unknown>[];\n      return { items: rows.map(toEntity), total };\n    },\n    async get(id) {\n      const r = byId(id);\n      return r ? toEntity(r) : null;\n    },\n    async create(data) {\n      const d = o.normalize ? o.normalize({ ...data }) : (data as Record<string, unknown>);\n      const ks = keys.filter((k) => d[k] !== undefined);\n      return wrap(() => {\n        const r = db.prepare(`INSERT INTO ${o.table} (${ks.map((k) => o.columns[k]).join(', ')}) VALUES (${ks.map(() => '?').join(', ')})`).run(...ks.map((k) => enc(k, d[k])));\n        return toEntity(byId(String(r.lastInsertRowid))!);\n      });\n    },\n    async update(id, data, expectedVersion) {\n      if (!byId(id)) return null;\n      const d = o.normalize ? o.normalize({ ...data }) : (data as Record<string, unknown>);\n      const ks = keys.filter((k) => d[k] !== undefined);\n      // version の照合と更新を 1 文で行う。0 行なら他者が先に更新している\n      const set = [...ks.map((k) => `${o.columns[k]} = ?`), 'version = version + 1'].join(', ');\n      const r = wrap(() => db.prepare(`UPDATE ${o.table} SET ${set} WHERE id = ? AND version = ?`).run(...ks.map((k) => enc(k, d[k])), Number(id), expectedVersion));\n      return r.changes === 0 ? 'conflict' : toEntity(byId(id)!);\n    },\n    async delete(id) {\n      return wrap(() => db.prepare(`DELETE FROM ${o.table} WHERE id = ?`).run(Number(id)).changes > 0);\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "crudResource.ts",
+      "language": "typescript",
+      "code": "import { HttpError, json, readJson, type App, type Ctx } from './httpApp';\nimport { parseOrThrow, queryObject, v, type Schema } from './validateInput';\n\n/** リソース 1 種類ぶんの CRUD API（一覧・取得・作成・更新・削除）を登録する。楽観ロック（version）・ページング・並び替え・認可フック付き。 */\nexport type Entity = { id: string; version: number };\nexport type ListQuery = { limit: number; offset: number; sort: { field: string; desc: boolean } | null; filter: Record<string, string> };\n/**\n * DB 実装では、一意制約違反・外部キー違反などを HttpError(409, ...) に変換して投げること（そのままでは 500 になる）。\n * list の filter は完全一致のみ。部分一致・全文検索が必要なら Repository 側で独自のクエリ条件を追加する。\n */\nexport interface Repository<T extends Entity> {\n  list(q: ListQuery): Promise<{ items: T[]; total: number }>;\n  get(id: string): Promise<T | null>;\n  create(data: Omit<T, 'id' | 'version'>): Promise<T>;\n  /** expectedVersion が現在値と異なる場合は 'conflict'、存在しなければ null。 */\n  update(id: string, data: Partial<Omit<T, 'id' | 'version'>>, expectedVersion: number): Promise<T | 'conflict' | null>;\n  delete(id: string): Promise<boolean>;\n}\nexport type CrudOptions<T extends Entity, C, U> = {\n  repo: Repository<T>;\n  createSchema: Schema<C>;\n  updateSchema: Schema<U>;\n  sortable: readonly string[];\n  filterable?: readonly string[];\n  maxLimit?: number;\n  /** 例外を投げると拒否（401/403）。action: list | read | create | update | delete */\n  authorize?: (c: Ctx, action: 'list' | 'read' | 'create' | 'update' | 'delete', entity?: T) => void | Promise<void>;\n};\n\nexport function registerCrud<T extends Entity, C extends Omit<T, 'id' | 'version'>, U extends Partial<Omit<T, 'id' | 'version'>>>(app: App, base: string, o: CrudOptions<T, C, U>): void {\n  const auth = o.authorize ?? (() => undefined);\n  const maxLimit = o.maxLimit ?? 100;\n  const queryShape = v.object({ limit: v.number({ int: true, min: 1, max: maxLimit, coerce: true }).default(20), offset: v.number({ int: true, min: 0, coerce: true }).default(0), sort: v.string({ max: 50 }).optional() });\n\n  app.get(base, async (c) => {\n    await auth(c, 'list');\n    const raw = queryObject(c.url);\n    const { limit, offset, sort } = parseOrThrow(queryShape, raw);\n    let sortSpec: ListQuery['sort'] = null;\n    if (sort) {\n      const field = sort.replace(/^-/, '');\n      if (!o.sortable.includes(field)) throw new HttpError(422, `sort は ${o.sortable.join(', ')} から指定してください`, 'validation_error');\n      sortSpec = { field, desc: sort.startsWith('-') };\n    }\n    const filter = Object.fromEntries((o.filterable ?? []).filter((k) => raw[k] !== undefined).map((k) => [k, raw[k]!]));\n    const { items, total } = await o.repo.list({ limit, offset, sort: sortSpec, filter });\n    return json({ items, total, limit, offset });\n  });\n\n  app.post(base, async (c) => {\n    await auth(c, 'create');\n    const created = await o.repo.create(parseOrThrow(o.createSchema, await readJson(c.req)));\n    return json(created, { status: 201, headers: { location: `${base}/${created.id}` } });\n  });\n\n  app.get(`${base}/:id`, async (c) => {\n    const item = await o.repo.get(c.params.id!);\n    if (!item) throw new HttpError(404, '見つかりません', 'not_found');\n    await auth(c, 'read', item);\n    return json(item);\n  });\n\n  /** 更新時は If-Match: <version> ヘッダー（または本文の version）が必要。他者が先に更新していたら 409。 */\n  app.patch(`${base}/:id`, async (c) => {\n    const current = await o.repo.get(c.params.id!);\n    if (!current) throw new HttpError(404, '見つかりません', 'not_found');\n    await auth(c, 'update', current);\n    const body = (await readJson(c.req)) as Record<string, unknown>;\n    const header = c.req.headers.get('if-match');\n    const version = parseOrThrow(v.number({ int: true, min: 0, coerce: true }), header ?? (typeof body === 'object' && body !== null ? body.version : undefined));\n    const data = parseOrThrow(o.updateSchema, body);\n    const result = await o.repo.update(c.params.id!, data, version);\n    if (result === null) throw new HttpError(404, '見つかりません', 'not_found');\n    if (result === 'conflict') throw new HttpError(409, '他のユーザーが先に更新しました。最新の内容を取得してやり直してください', 'version_conflict', { current });\n    return json(result);\n  });\n\n  app.delete(`${base}/:id`, async (c) => {\n    const current = await o.repo.get(c.params.id!);\n    if (!current) throw new HttpError(404, '見つかりません', 'not_found');\n    await auth(c, 'delete', current);\n    await o.repo.delete(c.params.id!);\n    return new Response(null, { status: 204 });\n  });\n}\n\n/** テスト・プロトタイプ用のメモリ実装。本番では ORM / SQL の実装に差し替える（同じ Repository インターフェース）。 */\nexport function createMemoryRepository<T extends Entity>(): Repository<T> {\n  const rows = new Map<string, T>();\n  return {\n    async list({ limit, offset, sort, filter }) {\n      let all = [...rows.values()].filter((r) => Object.entries(filter).every(([k, val]) => String((r as Record<string, unknown>)[k]) === val));\n      if (sort) {\n        const f = sort.field;\n        all = all.sort((a, b) => {\n          const x = (a as Record<string, unknown>)[f] as string | number, y = (b as Record<string, unknown>)[f] as string | number;\n          return (x < y ? -1 : x > y ? 1 : 0) * (sort.desc ? -1 : 1);\n        });\n      }\n      return { items: all.slice(offset, offset + limit), total: all.length };\n    },\n    async get(id) {\n      return rows.get(id) ?? null;\n    },\n    async create(data) {\n      const row = { ...data, id: crypto.randomUUID(), version: 1 } as unknown as T;\n      rows.set(row.id, row);\n      return row;\n    },\n    async update(id, data, expectedVersion) {\n      const cur = rows.get(id);\n      if (!cur) return null;\n      if (cur.version !== expectedVersion) return 'conflict';\n      const next = { ...cur, ...data, version: cur.version + 1 } as T;\n      rows.set(id, next);\n      return next;\n    },\n    async delete(id) {\n      return rows.delete(id);\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "httpApp.ts",
+      "language": "typescript",
+      "code": "/** Web 標準の Request/Response だけで動く最小の HTTP フレームワーク（ルーティング・ミドルウェア・エラー処理）。Cloudflare Workers / Deno / Bun / Node 20+（nodeServer.ts 経由）で共通。 */\nexport class HttpError extends Error {\n  constructor(public readonly status: number, message: string, public readonly code = 'error', public readonly details?: unknown) {\n    super(message);\n    this.name = 'HttpError';\n  }\n}\n\nexport type Ctx = { req: Request; url: URL; params: Record<string, string>; state: Record<string, unknown> };\nexport type Handler = (c: Ctx) => Response | Promise<Response>;\nexport type Middleware = (c: Ctx, next: () => Promise<Response>) => Promise<Response>;\ntype Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';\n\nexport const json = (data: unknown, init: ResponseInit & { status?: number } = {}): Response => {\n  const headers = new Headers(init.headers);\n  if (!headers.has('content-type')) headers.set('content-type', 'application/json; charset=utf-8');\n  return new Response(data === undefined ? null : JSON.stringify(data), { ...init, headers });\n};\n/** 既存レスポンスにヘッダーを足した新しいレスポンスを返す（fetch 由来の Response はヘッダーが不変のため）。 */\nexport const withHeaders = (res: Response, extra: Record<string, string>): Response => {\n  const headers = new Headers(res.headers);\n  for (const [k, v] of Object.entries(extra)) headers.set(k, v);\n  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });\n};\n\n/** JSON ボディを読む。Content-Type・サイズ上限・構文エラーを 415/413/400 で返す。 */\nexport async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown> {\n  if (!/^application\\/(?:[\\w.+-]+\\+)?json\\b/i.test(req.headers.get('content-type') ?? '')) throw new HttpError(415, 'Content-Type は application/json にしてください', 'unsupported_media_type');\n  const declared = Number(req.headers.get('content-length') ?? 0);\n  if (declared > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');\n  const text = await req.text();\n  if (new TextEncoder().encode(text).byteLength > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');\n  try {\n    return JSON.parse(text);\n  } catch {\n    throw new HttpError(400, 'JSON の形式が正しくありません', 'invalid_json');\n  }\n}\n\ntype Route = { method: Method; segments: string[]; handler: Handler };\nconst split = (path: string) => path.split('/').filter(Boolean);\n\nexport function createApp(options: { onError?: (err: unknown, c: Ctx) => void } = {}) {\n  const routes: Route[] = [];\n  const middlewares: Middleware[] = [];\n\n  function match(method: string, pathname: string): { handler?: Handler; params: Record<string, string>; pathMatched: Method[] } {\n    const parts = split(pathname);\n    const allowed = new Set<Method>();\n    for (const r of routes) {\n      if (r.segments.length !== parts.length) continue;\n      const params: Record<string, string> = Object.create(null);\n      let ok = true;\n      for (let i = 0; i < parts.length && ok; i++) {\n        const seg = r.segments[i]!;\n        if (seg.startsWith(':')) {\n          try {\n            params[seg.slice(1)] = decodeURIComponent(parts[i]!);\n          } catch {\n            ok = false;\n          }\n        } else ok = seg === parts[i];\n      }\n      if (!ok) continue;\n      allowed.add(r.method);\n      if (r.method === method || (method === 'HEAD' && r.method === 'GET')) return { handler: r.handler, params, pathMatched: [...allowed] };\n    }\n    return { params: {}, pathMatched: [...allowed] };\n  }\n\n  const toResponse = (err: unknown, c: Ctx): Response => {\n    // HttpError は投げた側が利用者向けに書いたメッセージなのでそのまま返す。5xx（外部サービス障害の 502/503 など）はログにも残す\n    if (err instanceof HttpError) {\n      if (err.status >= 500) options.onError?.(err, c);\n      return json({ error: { code: err.code, message: err.message, details: err.status < 500 ? err.details : undefined, requestId: c.state.requestId } }, { status: err.status });\n    }\n    options.onError?.(err, c);\n    return json({ error: { code: 'internal', message: 'サーバーエラーが発生しました', requestId: c.state.requestId } }, { status: 500 });\n  };\n\n  const app = {\n    use(mw: Middleware) {\n      middlewares.push(mw);\n      return app;\n    },\n    route(method: Method, path: string, handler: Handler) {\n      routes.push({ method, segments: split(path), handler });\n      return app;\n    },\n    get: (p: string, h: Handler) => app.route('GET', p, h),\n    post: (p: string, h: Handler) => app.route('POST', p, h),\n    put: (p: string, h: Handler) => app.route('PUT', p, h),\n    patch: (p: string, h: Handler) => app.route('PATCH', p, h),\n    delete: (p: string, h: Handler) => app.route('DELETE', p, h),\n    /** Workers の `export default { fetch }` にそのまま渡せる。 */\n    async fetch(req: Request): Promise<Response> {\n      const url = new URL(req.url);\n      const c: Ctx = { req, url, params: {}, state: {} };\n      const dispatch = async (): Promise<Response> => {\n        const m = match(req.method, url.pathname);\n        if (!m.handler) {\n          if (m.pathMatched.length) return json({ error: { code: 'method_not_allowed', message: 'このメソッドは使えません' } }, { status: 405, headers: { allow: m.pathMatched.join(', ') } });\n          return json({ error: { code: 'not_found', message: 'リソースが見つかりません' } }, { status: 404 });\n        }\n        c.params = m.params;\n        return m.handler(c);\n      };\n      // 下流で投げられた例外は、その場でエラー応答に変換して上流のミドルウェアへ返す（アクセスログ・リクエスト ID が失敗時にも働く）\n      const run = (i: number): Promise<Response> => (i < middlewares.length ? middlewares[i]!(c, () => run(i + 1).catch((e) => toResponse(e, c))) : dispatch());\n      try {\n        return await run(0);\n      } catch (err) {\n        return toResponse(err, c);\n      }\n    },\n  };\n  return app;\n}\nexport type App = ReturnType<typeof createApp>;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "validateInput.ts",
+      "language": "typescript",
+      "code": "import { HttpError } from './httpApp';\n\n/** 外部入力（JSON ボディ・クエリ）の検証と型付け。未定義のキーは捨てる（過剰なプロパティの混入 = マスアサインメント対策）。 */\nexport type Issue = { path: string; message: string };\nexport interface Schema<T> {\n  _parse(input: unknown, path: string, issues: Issue[]): T | undefined;\n  optional(): Schema<T | undefined>;\n  default(value: T): Schema<T>;\n}\nexport type Infer<S> = S extends Schema<infer T> ? T : never;\n\nfunction make<T>(parse: (input: unknown, path: string, issues: Issue[]) => T | undefined): Schema<T> {\n  const s: Schema<T> = {\n    _parse: parse,\n    optional: () => make<T | undefined>((i, p, is) => (i === undefined || i === null || i === '' ? undefined : parse(i, p, is))),\n    default: (d) => make<T>((i, p, is) => (i === undefined || i === null || i === '' ? d : parse(i, p, is))),\n  };\n  return s;\n}\nconst fail = (issues: Issue[], path: string, message: string): undefined => (issues.push({ path: path || '(root)', message }), undefined);\n\nexport const v = {\n  string: (o: { min?: number; max?: number; pattern?: RegExp; trim?: boolean; email?: boolean } = {}) =>\n    make<string>((i, p, is) => {\n      if (typeof i !== 'string') return fail(is, p, '文字列で指定してください');\n      const s = o.trim === false ? i : i.trim();\n      if ([...s].length < (o.min ?? 1)) return fail(is, p, o.min && o.min > 1 ? `${o.min}文字以上で入力してください` : '必須です');\n      if (o.max !== undefined && [...s].length > o.max) return fail(is, p, `${o.max}文字以内で入力してください`);\n      if (o.pattern && !o.pattern.test(s)) return fail(is, p, '形式が正しくありません');\n      if (o.email && !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/.test(s)) return fail(is, p, 'メールアドレスの形式が正しくありません');\n      return s;\n    }),\n  number: (o: { int?: boolean; min?: number; max?: number; coerce?: boolean } = {}) =>\n    make<number>((i, p, is) => {\n      const n = o.coerce && typeof i === 'string' && i.trim() !== '' ? Number(i) : i;\n      if (typeof n !== 'number' || !Number.isFinite(n)) return fail(is, p, '数値で指定してください');\n      if (o.int && !Number.isInteger(n)) return fail(is, p, '整数で指定してください');\n      if (o.min !== undefined && n < o.min) return fail(is, p, `${o.min}以上で指定してください`);\n      if (o.max !== undefined && n > o.max) return fail(is, p, `${o.max}以下で指定してください`);\n      return n;\n    }),\n  boolean: (o: { coerce?: boolean } = {}) =>\n    make<boolean>((i, p, is) => {\n      if (typeof i === 'boolean') return i;\n      if (o.coerce && (i === 'true' || i === '1')) return true;\n      if (o.coerce && (i === 'false' || i === '0')) return false;\n      return fail(is, p, 'true または false で指定してください');\n    }),\n  enum: <const T extends readonly string[]>(values: T) =>\n    make<T[number]>((i, p, is) => (typeof i === 'string' && values.includes(i) ? (i as T[number]) : fail(is, p, `${values.join(' / ')} のいずれかを指定してください`))),\n  array: <T>(item: Schema<T>, o: { min?: number; max?: number } = {}) =>\n    make<T[]>((i, p, is) => {\n      if (!Array.isArray(i)) return fail(is, p, '配列で指定してください');\n      if (i.length < (o.min ?? 0)) return fail(is, p, `${o.min}件以上必要です`);\n      if (i.length > (o.max ?? 1000)) return fail(is, p, `${o.max ?? 1000}件以内にしてください`);\n      const before = is.length;\n      const out = i.map((x, idx) => item._parse(x, `${p}[${idx}]`, is) as T);\n      return is.length > before ? undefined : out;\n    }),\n  object: <S extends Record<string, Schema<unknown>>>(shape: S) =>\n    make<{ [K in keyof S]: Infer<S[K]> }>((i, p, is) => {\n      if (typeof i !== 'object' || i === null || Array.isArray(i)) return fail(is, p, 'オブジェクトで指定してください');\n      const out: Record<string, unknown> = {};\n      const before = is.length;\n      for (const [k, s] of Object.entries(shape)) {\n        const val = s._parse(Object.hasOwn(i, k) ? (i as Record<string, unknown>)[k] : undefined, p ? `${p}.${k}` : k, is);\n        if (val !== undefined) out[k] = val;\n      }\n      return is.length > before ? undefined : (out as { [K in keyof S]: Infer<S[K]> });\n    }),\n};\n\nexport type ParseResult<T> = { ok: true; value: T } | { ok: false; issues: Issue[] };\nexport function parse<T>(schema: Schema<T>, input: unknown): ParseResult<T> {\n  const issues: Issue[] = [];\n  const value = schema._parse(input, '', issues);\n  return issues.length === 0 ? { ok: true, value: value as T } : { ok: false, issues };\n}\n/** 検証に失敗したら 422（項目別のエラー付き）を投げる。 */\nexport function parseOrThrow<T>(schema: Schema<T>, input: unknown): T {\n  const r = parse(schema, input);\n  if (!r.ok) throw new HttpError(422, '入力内容を確認してください', 'validation_error', r.issues);\n  return r.value;\n}\n/** URLSearchParams を { key: 最初の値 } に変換する（クエリ検証用）。 */\nexport const queryObject = (u: URL): Record<string, string> => Object.fromEntries([...u.searchParams].filter(([k], i, a) => a.findIndex(([x]) => x === k) === i));\n",
+      "role": "implementation"
+    },
+    {
+      "name": "sqliteDb.ts",
+      "language": "typescript",
+      "code": "import { DatabaseSync } from 'node:sqlite';\n\n/** node:sqlite（Node.js 22.13 以上）の接続設定・トランザクション・監査用の操作者設定・Webhook の 1 回だけ処理。すべて同期処理で、await を挟まない関数だけを渡すこと。 */\n\n/** 接続を開き、WAL・外部キー・ロック待ちを設定する。 */\nexport function openSqlite(path: string): DatabaseSync {\n  const db = new DatabaseSync(path);\n  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');\n  return db;\n}\n\n/** BEGIN IMMEDIATE で書き込みロックを先に取る（読んでから書く処理の競合を防ぐ）。例外ならロールバック。fn は同期関数のみ。 */\nexport function transaction<T>(db: DatabaseSync, fn: () => T): T {\n  db.exec('BEGIN IMMEDIATE');\n  try {\n    const r = fn();\n    db.exec('COMMIT');\n    return r;\n  } catch (e) {\n    db.exec('ROLLBACK');\n    throw e;\n  }\n}\n\n/**\n * audit_log.sql のトリガーが記録する操作者（app_context.actor）を設定して fn を実行する。\n * node:sqlite は同期なので、fn の実行中に他のリクエストの書き込みが混ざらない。fn 内で await してはいけない。\n */\nexport function withActor<T>(db: DatabaseSync, actor: string, fn: () => T): T {\n  db.prepare('UPDATE app_context SET actor = ? WHERE id = 1').run(actor);\n  try {\n    return fn();\n  } finally {\n    db.prepare('UPDATE app_context SET actor = NULL WHERE id = 1').run();\n  }\n}\n\n/**\n * Webhook など「同じイベントが再送・重複して届く」処理を 1 回だけ実行する。\n * events テーブル（source, event_id が主キー）への記録と fn を同じトランザクションで行うため、fn が失敗すれば記録も戻り、再送で再処理できる。\n * 戻り値: 初回なら { first: true, value }、処理済みなら { first: false }。\n */\nexport function processOnce<T>(db: DatabaseSync, source: string, eventId: string, fn: () => T, table = 'webhook_events'): { first: true; value: T } | { first: false } {\n  if (!/^[a-z_]+$/.test(table)) throw new RangeError('invalid table name');\n  return transaction(db, () => {\n    const r = db.prepare(`INSERT OR IGNORE INTO ${table} (source, event_id) VALUES (?, ?)`).run(source, eventId);\n    return r.changes === 0 ? { first: false as const } : { first: true as const, value: fn() };\n  });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createApp } from './httpApp';\nimport { registerCrud } from './crudResource';\nimport { sqliteRepository } from './sqliteRepository';\nimport { openSqlite } from './sqliteDb';\nimport { v } from './validateInput';\n\ntype Menu = { id: string; version: number; name: string; priceYen: number; active: boolean };\nconst db = openSqlite(':memory:');\ndb.exec('CREATE TABLE menus (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, price_yen INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL DEFAULT 1)');\n\nconst repo = sqliteRepository<Menu>(db, {\n  table: 'menus',\n  columns: { name: 'name', priceYen: 'price_yen', active: 'active' }, // エンティティのキー → 列名\n  decode: (k, val) => (k === 'active' ? val === 1 : val),\n  encode: (k, val) => (k === 'active' ? (val ? 1 : 0) : (val as string | number)),\n  searchColumns: ['name'], // ?q=... で部分一致（filterable に 'q' を含める）\n  messages: { unique: '同名のメニューがあります' },\n});\n\nconst app = createApp();\nregisterCrud(app, '/api/menus', {\n  repo, sortable: ['name', 'priceYen'], filterable: ['q', 'active'],\n  createSchema: v.object({ name: v.string({ max: 100 }), priceYen: v.number({ int: true, min: 0 }), active: v.boolean().default(true) }),\n  updateSchema: v.object({ name: v.string({ max: 100 }).optional(), priceYen: v.number({ int: true, min: 0 }).optional(), active: v.boolean().optional() }),\n});\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T11:29:00.280Z",
+  "updatedAt": "2026-11-05T11:29:19.236Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "エンティティのキーと列名の対応を宣言するだけで、一覧（ページング・並び替え・部分一致検索）・取得・作成・更新（楽観ロック）・削除を実装する。制約違反は 409 に変換する。",
+    "useCases": [
+      "SQLite 用の汎用 Repository（CRUD API 一式と組み合わせる）が必要な案件の立ち上げで。",
+      "エンティティのキーと列名の対応を宣言するだけで、一覧（ページング・並び替え・部分一致検索）・取得・作成・更新（楽観ロック）・削除を実装する。制約違反は 409 に変換する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え"
+    ],
+    "aliases": [
+      "sqliteRepository.ts",
+      "バックエンド",
+      "Repository",
+      "SQLite CRUD",
+      "テーブル定義からAPI",
+      "データアクセス",
+      "sqlite",
+      "repository",
+      "crud",
+      "optimistic-lock"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "sqlite",
+        "range": null,
+        "kind": "builtin",
+        "notes": "node:sqlite（Node.js 22.13 以上）。"
+      }
+    ],
+    "requirements": [
+      "対象プロジェクトに合わせて配置する。",
+      "TypeScript（strict）。"
+    ],
+    "exports": [
+      {
+        "file": "sqliteRepository.ts",
+        "name": "SqliteRepoOptions",
+        "declaration": "export type SqliteRepoOptions<T extends Entity> = {\n  table: string;\n  /** エンティティのキー → DB 列名（id と version は含めない）。 */\n  columns: Record<string, string>;\n  /** DB の値 → エンティティの値（JSON 列の展開、0/1 → boolean など）。 */\n  decode?: (key: string, value: unknown) => unknown;\n  /** エンティティの値 → DB の値（配列 → JSON 文字列、boolean → 0/1 など）。 */\n  encode?: (key: string, value: unknown) => SQLInputValue;\n  /** 作成・更新の前に値を正規化・検証する（不正なら HttpError(422) を投げる）。 */\n  normalize?: (data: Record<string, unknown>) => Record<string, unknown>;\n  /** 一覧の q パラメーター（部分一致）の対象列。filterable に 'q' を含めたときに有効。 */\n  searchColumns?: readonly string[];\n  /** 一覧の既定の並び順（SQL 断片。固定文字列のみ）。 */\n  defaultOrder?: string;\n  /** 制約違反時のメッセージ。 */\n  messages?: { unique?: string; foreignKey?: string };\n};"
+      },
+      {
+        "file": "sqliteRepository.ts",
+        "name": "sqliteRepository",
+        "declaration": "export function sqliteRepository<T extends Entity>(db: DatabaseSync, o: SqliteRepoOptions<T>): Repository<T>;"
+      },
+      {
+        "file": "crudResource.ts",
+        "name": "Entity",
+        "declaration": "export type Entity = { id: string; version: number };"
+      },
+      {
+        "file": "crudResource.ts",
+        "name": "ListQuery",
+        "declaration": "export type ListQuery = { limit: number; offset: number; sort: { field: string; desc: boolean } | null; filter: Record<string, string> };"
+      },
+      {
+        "file": "crudResource.ts",
+        "name": "Repository",
+        "declaration": "export interface Repository<T extends Entity> {\n  list(q: ListQuery): Promise<{ items: T[]; total: number }>;\n  get(id: string): Promise<T | null>;\n  create(data: Omit<T, 'id' | 'version'>): Promise<T>;\n  /** expectedVersion が現在値と異なる場合は 'conflict'、存在しなければ null。 */\n  update(id: string, data: Partial<Omit<T, 'id' | 'version'>>, expectedVersion: number): Promise<T | 'conflict' | null>;\n  delete(id: string): Promise<boolean>;\n}"
+      },
+      {
+        "file": "crudResource.ts",
+        "name": "CrudOptions",
+        "declaration": "export type CrudOptions<T extends Entity, C, U> = {\n  repo: Repository<T>;\n  createSchema: Schema<C>;\n  updateSchema: Schema<U>;\n  sortable: readonly string[];\n  filterable?: readonly string[];\n  maxLimit?: number;\n  /** 例外を投げると拒否（401/403）。action: list | read | create | update | delete */\n  authorize?: (c: Ctx, action: 'list' | 'read' | 'create' | 'update' | 'delete', entity?: T) => void | Promise<void>;\n};"
+      },
+      {
+        "file": "crudResource.ts",
+        "name": "registerCrud",
+        "declaration": "export function registerCrud<T extends Entity, C extends Omit<T, 'id' | 'version'>, U extends Partial<Omit<T, 'id' | 'version'>>>(app: App, base: string, o: CrudOptions<T, C, U>): void;"
+      },
+      {
+        "file": "crudResource.ts",
+        "name": "createMemoryRepository",
+        "declaration": "export function createMemoryRepository<T extends Entity>(): Repository<T>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "HttpError",
+        "declaration": "export class HttpError"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Ctx",
+        "declaration": "export type Ctx = { req: Request; url: URL; params: Record<string, string>; state: Record<string, unknown> };"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Handler",
+        "declaration": "export type Handler = (c: Ctx) => Response | Promise<Response>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Middleware",
+        "declaration": "export type Middleware = (c: Ctx, next: () => Promise<Response>) => Promise<Response>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "json",
+        "declaration": "export const json"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "withHeaders",
+        "declaration": "export const withHeaders"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "readJson",
+        "declaration": "export async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "createApp",
+        "declaration": "export function createApp(options: { onError?: (err: unknown, c: Ctx) => void } = {});"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "App",
+        "declaration": "export type App = ReturnType<typeof createApp>;"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "Issue",
+        "declaration": "export type Issue = { path: string; message: string };"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "Schema",
+        "declaration": "export interface Schema<T> {\n  _parse(input: unknown, path: string, issues: Issue[]): T | undefined;\n  optional(): Schema<T | undefined>;\n  default(value: T): Schema<T>;\n}"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "Infer",
+        "declaration": "export type Infer<S> = S extends Schema<infer T> ? T : never;"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "v",
+        "declaration": "export const v"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "ParseResult",
+        "declaration": "export type ParseResult<T> = { ok: true; value: T } | { ok: false; issues: Issue[] };"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "parse",
+        "declaration": "export function parse<T>(schema: Schema<T>, input: unknown): ParseResult<T>;"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "parseOrThrow",
+        "declaration": "export function parseOrThrow<T>(schema: Schema<T>, input: unknown): T;"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "queryObject",
+        "declaration": "export const queryObject"
+      },
+      {
+        "file": "sqliteDb.ts",
+        "name": "openSqlite",
+        "declaration": "export function openSqlite(path: string): DatabaseSync;"
+      },
+      {
+        "file": "sqliteDb.ts",
+        "name": "transaction",
+        "declaration": "export function transaction<T>(db: DatabaseSync, fn: () => T): T;"
+      },
+      {
+        "file": "sqliteDb.ts",
+        "name": "withActor",
+        "declaration": "export function withActor<T>(db: DatabaseSync, actor: string, fn: () => T): T;"
+      },
+      {
+        "file": "sqliteDb.ts",
+        "name": "processOnce",
+        "declaration": "export function processOnce<T>(db: DatabaseSync, source: string, eventId: string, fn: () => T, table = 'webhook_events'): { first: true; value: T } | { first: false };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの規約・既存の構成を確認する。",
+      "実装ファイル sqliteRepository.ts、crudResource.ts、httpApp.ts、validateInput.ts、sqliteDb.ts を配置する。",
+      "example.ts を参考に組み込む。",
+      "前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。"
+    ],
+    "adaptations": [
+      "名前・パス・ポート・バージョンを対象プロジェクトに合わせる。",
+      "ログ・環境変数・認証の方式を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。"
+    ],
+    "limitations": [
+      "id は INTEGER PRIMARY KEY、version は INTEGER 列が前提。列名・テーブル名は固定の識別子のみ（入力値は常にプレースホルダー）。テナント分離が必要なら Repository を包んで条件を足す。結合や集計は専用のクエリを書く。",
+      "統合テスト（ダミー案件 salon-booking）と tests/scaffold-booking.test.ts で、LIKE のワイルドカード無効化・楽観ロック・一意制約の 409 を確認済み。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド・型検査・テストを実行する。",
+      "example.ts の内容を実際に試す。",
+      "本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/scaffold-library/sqliteRepository.ts",
+    "commit": null,
+    "sha256": "386e18e1b5ffdebfc50459268461652ef9dd0576e5f693f20e05bd597a16b4c8",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "sqliteRepository.ts",
+      "path": "scripts/catalog/scaffold-library/sqliteRepository.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "crudResource.ts",
+      "path": "scripts/catalog/scaffold-library/crudResource.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "httpApp.ts",
+      "path": "scripts/catalog/scaffold-library/httpApp.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "validateInput.ts",
+      "path": "scripts/catalog/scaffold-library/validateInput.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "sqliteDb.ts",
+      "path": "scripts/catalog/scaffold-library/sqliteDb.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "fd551e9cf74925b8c14882dd43f5e1b69bb40a1f9192f5a468412abc79afd73e",
+    "checkedAt": "2026-11-05T11:29:34.713Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

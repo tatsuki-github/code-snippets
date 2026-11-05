@@ -69,7 +69,11 @@ export function createApp(options: { onError?: (err: unknown, c: Ctx) => void } 
   }
 
   const toResponse = (err: unknown, c: Ctx): Response => {
-    if (err instanceof HttpError && err.status < 500) return json({ error: { code: err.code, message: err.message, details: err.details, requestId: c.state.requestId } }, { status: err.status });
+    // HttpError は投げた側が利用者向けに書いたメッセージなのでそのまま返す。5xx（外部サービス障害の 502/503 など）はログにも残す
+    if (err instanceof HttpError) {
+      if (err.status >= 500) options.onError?.(err, c);
+      return json({ error: { code: err.code, message: err.message, details: err.status < 500 ? err.details : undefined, requestId: c.state.requestId } }, { status: err.status });
+    }
     options.onError?.(err, c);
     return json({ error: { code: 'internal', message: 'サーバーエラーが発生しました', requestId: c.state.requestId } }, { status: 500 });
   };

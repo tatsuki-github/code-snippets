@@ -1,8 +1,8 @@
 # ユーザー・ロール・権限・セッションのスキーマ（SQL）
 
 ID: 49836df6-4ff0-471e-a901-eaf9019c5600
-Revision: 1
-Fingerprint: 970770fb478bc00fc2aa7774f2fe844eaf1bb0a69ef26ead510a3fe84fa2a515
+Revision: 2
+Fingerprint: 46cb99babff80f10abdbc50f58b6409dd63c099f9d610ca165cc9f98cf577e9f
 
 ## 用途
 RBAC 用の users / roles / permissions / sessions と、論理削除に対応した部分ユニークインデックス、実効権限ビュー。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/rbac_schema.sql",
     "commit": null,
-    "sha256": "ab78a0144971f16a6392e771fffc6400265c0671af466d012f55d7aa0913eb8c",
+    "sha256": "bc522825bc95ff8c5d2543cbb76c1ba7a517c7d1bdf86f37d1b7188c591488c5",
     "modified": false
   },
   "provenance": [

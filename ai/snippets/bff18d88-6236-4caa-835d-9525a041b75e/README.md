@@ -1,8 +1,8 @@
 # 入力検証（型推論つきスキーマ・422 エラー）
 
 ID: bff18d88-6236-4caa-835d-9525a041b75e
-Revision: 1
-Fingerprint: bfe58c15134febcd4e1fb67b7260427d485ae95f9bd48c9d9089eafe0a2f7587
+Revision: 2
+Fingerprint: 79b0589d01816f245e9d8db7c88ec8834190542250ef42df25bcde7dea960a9f
 
 ## 用途
 JSON ボディ／クエリを型付きで検証し、未定義キーを捨てる（マスアサインメント対策）。項目別のエラーを 422 で返す。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/validateInput.ts",
     "commit": null,
-    "sha256": "b5b5f4b33d2b87803a2f2fa30fed433204206b79ef5a03bbb30cc31efea2c46a",
+    "sha256": "a080090d427fb98dea3d3d3674dc23f4ab97c33366ead0b21a26fcc72810c3ea",
     "modified": false
   },
   "provenance": [

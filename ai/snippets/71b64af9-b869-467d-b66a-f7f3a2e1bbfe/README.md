@@ -1,8 +1,8 @@
 # HTTP API の最小フレームワーク（ルーティング・ミドルウェア・エラー処理）
 
 ID: 71b64af9-b869-467d-b66a-f7f3a2e1bbfe
-Revision: 1
-Fingerprint: 93df27c260135a0cecf010f0b772cc001c21a395b5a249d877f91f7a4790d349
+Revision: 2
+Fingerprint: 44692d031aa7262e7be4e26c8ed7fdc969d915e95c68054ff1bcce600940f791
 
 ## 用途
 Request/Response だけで動くルーター + ミドルウェア + 統一エラー形式。Workers / Node / Deno / Bun で共通。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/httpApp.ts",
     "commit": null,
-    "sha256": "ce63d9237a9adfc0a0e839610e1d5b3ab826b61efc0d36783eb0a00cd60e6823",
+    "sha256": "63e2d11e83be5cb3f1c5dc44273a645a8530d8bf891c281e69af7141578aedd6",
     "modified": false
   },
   "provenance": [

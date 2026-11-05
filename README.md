@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全568件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全571件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -59,6 +59,8 @@ npm run catalog:check    # 正本との一致を確認
 案件の立ち上げ用に、HTTP API の雛形（ルーター・ミドルウェア・入力検証・CRUD・認証 API・Node サーバー）、SQL スキーマ（RBAC・監査ログ・楽観ロック・請求）、管理画面の部品（データテーブル・ウィザード・認証ガード・レイアウト・useForm・useQuery）、インフラ設定（GitHub Actions・Docker・compose・wrangler）、テストの雛形（API・React・E2E・pytest）、納品用の文書（セキュリティチェックリスト・見積書・ヒアリングシート・納品チェックリスト・README）も収録しています（タグ `scaffold`）。
 
 `examples/invoice-admin` は、これらのスニペットを MCP サーバー経由で取得して組み立てた通し検証用のダミー案件（会員登録・顧客管理・請求書・CSV・Docker）です。つなぎ目の確認と、案件の進め方の参考に使えます。
+
+`examples/salon-booking` は、より実案件に近い2本目のダミー案件（予約・Stripe事前決済と返金・LINE/メール通知・二要素認証・権限・監査ログ）です。案件の想定と見積は `examples/salon-booking/docs/案件概要.md`。構築中に見つかった不足は `authApi`（ロール・二要素認証）、`stripeApi`（動的金額・返金）、`httpApp`（5xx のメッセージ）、SQL 3種（例ブロックの分離）へ反映し、`sqliteDb`・`sqliteRepository`・`bookingSlots` を新規に追加しました。
 
 ## 品質について
 

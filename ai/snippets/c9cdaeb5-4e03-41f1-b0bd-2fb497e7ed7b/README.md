@@ -1,8 +1,8 @@
 # 楽観ロック（version 列と更新パターン）
 
 ID: c9cdaeb5-4e03-41f1-b0bd-2fb497e7ed7b
-Revision: 1
-Fingerprint: c4f762a35b073fdf90c63fefa8a7066b9506aa988ce1c919552894bf59417e22
+Revision: 2
+Fingerprint: d21804510adaa79f36e6a5a84ec6345ffa3819407086cfd06cd64a307f0419c1
 
 ## 用途
 同時更新による後勝ち上書きを防ぐ version 列、更新パターン（RETURNING で競合検知）、version の飛ばしを検出するガード。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/optimistic_lock.sql",
     "commit": null,
-    "sha256": "4715796cfaba17aa7761772199576053e5e81ae82730075c0e3da2e8a7b6e24a",
+    "sha256": "87f0ee7984322c614f06dbde1f21089e580721fb12f90ddce26b6c47ebf512a3",
     "modified": false
   },
   "provenance": [

@@ -49,11 +49,14 @@ JOIN users u ON u.id = ur.user_id AND u.deleted_at IS NULL AND u.status = 'activ
 JOIN role_permissions rp ON rp.role_id = ur.role_id
 JOIN permissions p ON p.id = rp.permission_id;
 
+-- >>> EXAMPLE-BEGIN 以下は例です。案件では EXAMPLE-BEGIN から EXAMPLE-END までを削除し、自分のロール・テーブルに置き換えてください。
 INSERT INTO roles (name) VALUES ('admin'), ('member');
 INSERT INTO permissions (code) VALUES ('post:read'), ('post:write'), ('user:*');
 INSERT INTO role_permissions (role_id, permission_id)
 SELECT r.id, p.id FROM roles r JOIN permissions p
 WHERE (r.name = 'member' AND p.code IN ('post:read', 'post:write')) OR (r.name = 'admin');
+
+-- <<< EXAMPLE-END
 
 -- PostgreSQL への移植: INTEGER PRIMARY KEY → BIGINT GENERATED ALWAYS AS IDENTITY、TEXT 日時 → TIMESTAMPTZ DEFAULT now()、
 -- GLOB → ~ （正規表現）、strftime → now()、email は citext 型にすると大文字小文字を区別しない一意制約にできる。

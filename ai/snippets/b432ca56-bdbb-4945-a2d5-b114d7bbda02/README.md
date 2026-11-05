@@ -1,8 +1,8 @@
 # 監査ログ（トリガーによる変更履歴・追記専用）
 
 ID: b432ca56-bdbb-4945-a2d5-b114d7bbda02
-Revision: 1
-Fingerprint: aaa87ad68ab198557b239e4932f4dd32d418f96a4078a0013ca433bef8dcac41
+Revision: 2
+Fingerprint: d29ec10612c8a59bc2787bf33f62b12caac7794d5defa9391c6e259f05e7c752
 
 ## 用途
 業務テーブルの insert / update / delete を変更前後の JSON と操作者つきで自動記録し、監査ログの改ざんを禁止する。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/audit_log.sql",
     "commit": null,
-    "sha256": "98ebfafb91309805e2a2188ad2ad2229e0efadc5e6f4960971274f29f566a428",
+    "sha256": "c7936b731d71510436c430a6b917c94acdc804c23cd8aaeea57ff151fc0270ac",
     "modified": false
   },
   "provenance": [

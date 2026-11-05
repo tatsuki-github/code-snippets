@@ -44,14 +44,25 @@ export async function stripeRequest<T = Record<string, unknown>>(
   return json as T;
 }
 
-/** Checkout セッション作成（金額はクライアントから受け取らず、サーバー側の price ID で指定する）。 */
-export const createCheckoutSession = (o: { apiKey: string; priceId: string; quantity?: number; mode: 'payment' | 'subscription'; successUrl: string; cancelUrl: string; customerId?: string; customerEmail?: string; clientReferenceId?: string; idempotencyKey?: string; fetchImpl?: Fetch }) =>
-  stripeRequest<{ id: string; url: string }>(
+/**
+ * Checkout セッション作成（金額はクライアントから受け取らず、サーバー側で決める）。
+ * 価格は登録済みの priceId、または予約など都度決まる金額なら priceData（税込の最小通貨単位）で指定する。
+ * expiresAt は UNIX 秒（Stripe の制約: 作成から 30 分〜24 時間後）。metadata は Webhook で突き合わせるキーを入れる。
+ */
+export const createCheckoutSession = (o: { apiKey: string; priceId?: string; priceData?: { currency: string; unitAmount: number; name: string }; quantity?: number; mode: 'payment' | 'subscription'; successUrl: string; cancelUrl: string; customerId?: string; customerEmail?: string; clientReferenceId?: string; expiresAt?: number; metadata?: Record<string, string>; idempotencyKey?: string; fetchImpl?: Fetch }) => {
+  if (!o.priceId === !o.priceData) throw new RangeError('priceId か priceData のどちらか一方を指定してください');
+  const item = o.priceId ? { price: o.priceId, quantity: o.quantity ?? 1 } : { price_data: { currency: o.priceData!.currency.toLowerCase(), unit_amount: o.priceData!.unitAmount, product_data: { name: o.priceData!.name } }, quantity: o.quantity ?? 1 };
+  return stripeRequest<{ id: string; url: string; payment_intent?: string | null }>(
     'POST',
     '/v1/checkout/sessions',
-    { mode: o.mode, line_items: [{ price: o.priceId, quantity: o.quantity ?? 1 }], success_url: o.successUrl, cancel_url: o.cancelUrl, customer: o.customerId, customer_email: o.customerId ? undefined : o.customerEmail, client_reference_id: o.clientReferenceId },
+    { mode: o.mode, line_items: [item], success_url: o.successUrl, cancel_url: o.cancelUrl, customer: o.customerId, customer_email: o.customerId ? undefined : o.customerEmail, client_reference_id: o.clientReferenceId, expires_at: o.expiresAt, metadata: o.metadata },
     o,
   );
+};
+
+/** 返金（payment_intent の全額、または amount 指定の一部）。idempotencyKey を必ず付けて二重返金を防ぐ。 */
+export const createRefund = (o: { apiKey: string; paymentIntent: string; amount?: number; idempotencyKey: string; fetchImpl?: Fetch }) =>
+  stripeRequest<{ id: string; status: string }>('POST', '/v1/refunds', { payment_intent: o.paymentIntent, amount: o.amount }, o);
 
 export type SubscriptionStatus = 'trialing' | 'active' | 'past_due' | 'unpaid' | 'canceled' | 'incomplete' | 'incomplete_expired' | 'paused';
 /** 機能を利用させてよいか。past_due は猶予期間として許可するかを選べる。 */

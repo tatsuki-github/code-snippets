@@ -18,6 +18,7 @@ INSERT INTO app_context (id, actor) VALUES (1, NULL);
 CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 
+-- >>> EXAMPLE-BEGIN 以下は例です。案件では EXAMPLE-BEGIN から EXAMPLE-END までを削除し、自分のロール・テーブルに置き換えてください。
 -- 対象テーブルごとに以下の 3 つを作る（例: orders）。列を増やしたら json_object にも追加する。
 CREATE TABLE orders (id INTEGER PRIMARY KEY, customer TEXT NOT NULL, amount INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'new');
 
@@ -35,5 +36,7 @@ CREATE TRIGGER orders_audit_delete AFTER DELETE ON orders BEGIN
   INSERT INTO audit_log (table_name, row_id, action, old_values, actor)
   VALUES ('orders', OLD.id, 'delete', json_object('customer', OLD.customer, 'amount', OLD.amount, 'status', OLD.status), (SELECT actor FROM app_context));
 END;
+
+-- <<< EXAMPLE-END
 
 -- PostgreSQL への移植: トリガー関数 1 つ（to_jsonb(OLD)/to_jsonb(NEW)）を全テーブルで共用でき、操作者は set_config('app.actor', ..., true) で渡す。

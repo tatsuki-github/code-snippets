@@ -4,7 +4,8 @@ import { hashPassword, verifyPassword } from './passwordHash';
 import { parseOrThrow, v } from './validateInput';
 
 /** メール+パスワードの認証 API（登録・ログイン・本人情報）と、認証/ロール確認ミドルウェア。アクセストークンは短命の JWT。 */
-export type Role = 'member' | 'admin';
+/** ロール名は案件ごとに決める（例: 'owner' | 'staff'）。既定は 'member' | 'admin'。 */
+export type Role = string;
 export type User = { id: string; email: string; passwordHash: string; role: Role };
 export interface UserStore {
   findByEmail(email: string): Promise<User | null>;
@@ -12,7 +13,21 @@ export interface UserStore {
   /** メールが既に使われていれば 'email_taken'（DB の一意制約で保証すること）。 */
   create(u: { email: string; passwordHash: string; role: Role }): Promise<User | 'email_taken'>;
 }
-export type AuthOptions = { users: UserStore; jwtSecret: string; accessTtlSec?: number; issuer?: string; maxFailures?: number; lockMs?: number; now?: () => number };
+export type SecondFactor = {
+  /** このユーザーに二要素認証を求めるか。 */
+  required(user: User): boolean | Promise<boolean>;
+  /** ワンタイムコードの検証（TOTP など）。 */
+  verify(user: User, code: string): boolean | Promise<boolean>;
+};
+export type AuthOptions = {
+  users: UserStore; jwtSecret: string; accessTtlSec?: number; issuer?: string; maxFailures?: number; lockMs?: number; now?: () => number;
+  /** 自己登録時のロール（既定 'member'）。 */
+  defaultRole?: Role;
+  /** false にすると /register を登録しない（管理者が作成する業務システム向け。既定 true）。 */
+  allowRegistration?: boolean;
+  /** 指定すると、パスワード確認後にコード（otp）も要求する。コード未入力は 401 `otp_required`。 */
+  secondFactor?: SecondFactor;
+};
 
 const publicUser = (u: User) => ({ id: u.id, email: u.email, role: u.role });
 const normalizeEmail = (e: string) => e.normalize('NFKC').trim().toLowerCase();
@@ -48,15 +63,17 @@ export function createAuth(o: AuthOptions) {
   };
 
   const credentials = v.object({ email: v.string({ email: true, max: 254 }), password: v.string({ min: 10, max: 128, trim: false }) });
-  const loginBody = v.object({ email: v.string({ max: 254 }), password: v.string({ max: 128, trim: false }) });
+  const loginBody = v.object({ email: v.string({ max: 254 }), password: v.string({ max: 128, trim: false }), otp: v.string({ max: 12 }).optional() });
 
   function register(app: App, base = '/auth') {
-    app.post(`${base}/register`, async (c) => {
-      const body = parseOrThrow(credentials, await readJson(c.req));
-      const created = await o.users.create({ email: normalizeEmail(body.email), passwordHash: await hashPassword(body.password), role: 'member' });
-      if (created === 'email_taken') throw new HttpError(409, 'このメールアドレスは登録できません', 'email_taken');
-      return json({ user: publicUser(created) }, { status: 201 });
-    });
+    if (o.allowRegistration ?? true) {
+      app.post(`${base}/register`, async (c) => {
+        const body = parseOrThrow(credentials, await readJson(c.req));
+        const created = await o.users.create({ email: normalizeEmail(body.email), passwordHash: await hashPassword(body.password), role: o.defaultRole ?? 'member' });
+        if (created === 'email_taken') throw new HttpError(409, 'このメールアドレスは登録できません', 'email_taken');
+        return json({ user: publicUser(created) }, { status: 201 });
+      });
+    }
 
     app.post(`${base}/login`, async (c) => {
       const body = parseOrThrow(loginBody, await readJson(c.req));
@@ -71,6 +88,14 @@ export function createAuth(o: AuthOptions) {
         failures.set(email, { count: cur.count + 1, until: cur.until });
         if (failures.size > 10_000) failures.delete(failures.keys().next().value as string);
         throw new HttpError(401, 'メールアドレスまたはパスワードが正しくありません', 'invalid_credentials');
+      }
+      if (o.secondFactor && (await o.secondFactor.required(user))) {
+        if (!body.otp) throw new HttpError(401, '確認コードを入力してください', 'otp_required');
+        if (!(await o.secondFactor.verify(user, body.otp))) {
+          const cur = f && f.until > now() ? f : { count: 0, until: now() + lockMs };
+          failures.set(email, { count: cur.count + 1, until: cur.until });
+          throw new HttpError(401, 'メールアドレス、パスワードまたは確認コードが正しくありません', 'invalid_credentials');
+        }
       }
       failures.delete(email);
       const accessToken = await signJwt({ sub: user.id, role: user.role, iss: o.issuer }, o.jwtSecret, { expiresInSec: ttl, now: now() });
