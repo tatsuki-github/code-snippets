@@ -23,8 +23,9 @@ interface BreadcrumbProps {
 
 export function Breadcrumb({ items, maxItems = 4, separator = "/", className = "" }: BreadcrumbProps) {
   const [expanded, setExpanded] = useState(false);
-  const collapsed = !expanded && items.length > maxItems;
-  const visible: (BreadcrumbItem | "ellipsis")[] = collapsed ? [items[0], "ellipsis", ...items.slice(-(maxItems - 2))] : items;
+  const limit = Math.max(3, maxItems); // 先頭・省略・末尾の最小 3 要素
+  const collapsed = !expanded && items.length > limit;
+  const visible: (BreadcrumbItem | "ellipsis")[] = collapsed ? [items[0], "ellipsis", ...items.slice(-(limit - 2))] : items;
 
   return (
     <nav aria-label="パンくずリスト" className={className}>

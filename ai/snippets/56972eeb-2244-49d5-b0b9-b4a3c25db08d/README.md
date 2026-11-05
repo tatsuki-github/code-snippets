@@ -2,13 +2,14 @@
 
 ID: 56972eeb-2244-49d5-b0b9-b4a3c25db08d
 Revision: 1
-Fingerprint: dbd58e749dc5ecf38bb4ec17f63de175f0508bd64b059117ac947ab5f45efaf0
+Fingerprint: cc39045cee435dd62cef0736b6defa6a373ed87ec80d20dcb71f9bf2834aed49
 
 ## 用途
 ローカル開発用の Redis を Docker で起動する。
 - ローカル開発で Redis を素早く立ち上げるとき。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有のスキーマ・環境をそのまま流用すること
 
 ## 環境と依存
@@ -34,6 +35,7 @@ Runtime: node; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別環境との組み合わせは未検証。
 
 ## 導入先での確認
@@ -49,7 +51,7 @@ Runtime: node; SSR: compatible
     "path": "narekomu-ai-auth/backend/start-redis.sh",
     "commit": "9434a46f6f6b1c69b6d5ce6587f9085d906d5127",
     "sha256": "7be2072b0cf6d3aced4f213d9c652849dff583529ec26f6a1ddcad765b02a13f",
-    "modified": false,
+    "modified": true,
     "scannedFrom": "narekomu-ai-auth/backend/start-redis.sh"
   },
   "provenance": [

@@ -2,7 +2,7 @@
 
 ID: 6fb813b6-edc7-4ce6-985d-ffbf5793ab94
 Revision: 2
-Fingerprint: 644b44c9350e92aa42d17d1d3eae1bc10e36e3c2d49fb719e673242bebc4a38d
+Fingerprint: 785ded76758ef51c4fdd3dc9669c92d848b5586751413e1c598f33177d7173c3
 
 ## 用途
 相対パスの returnTo を同一オリジンに限定し、オープンリダイレクトを防ぐ。

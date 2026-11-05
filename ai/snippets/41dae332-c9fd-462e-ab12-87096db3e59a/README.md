@@ -2,7 +2,7 @@
 
 ID: 41dae332-c9fd-462e-ab12-87096db3e59a
 Revision: 1
-Fingerprint: a9606a1da39dd2e0d2b44911884bc86e4bed9a3b8d5c8ec57846b224008bb353
+Fingerprint: 3e4de402bd112745df8c0f6a1f42e0e7a3a443558fd007a9fdda0eb131cb0eba
 
 ## 用途
 buildAzureResponsesApiInput.ts の再利用可能な処理。
@@ -10,6 +10,7 @@ buildAzureResponsesApiInput.ts の再利用可能な処理。
 - buildAzureResponsesApiInput.ts の再利用可能な処理。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

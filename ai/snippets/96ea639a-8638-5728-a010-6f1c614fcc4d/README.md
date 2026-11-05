@@ -2,7 +2,7 @@
 
 ID: 96ea639a-8638-5728-a010-6f1c614fcc4d
 Revision: 3
-Fingerprint: cd68127c6bccbf24d20abf332beb91cf485d5566c64665d1384c68ea68713d5a
+Fingerprint: 99c164d99b7e993b985d646e2c0f75b961e7a87f762fefd87668f6f4d2e2aea6
 
 ## 用途
 画面の端を考慮して配置する選択メニュー。
@@ -10,6 +10,7 @@ Fingerprint: cd68127c6bccbf24d20abf332beb91cf485d5566c64665d1384c68ea68713d5a
 - 画面の端を考慮して配置する選択メニュー。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - サーバー処理だけで完結させる用途
 
 ## 環境と依存
@@ -42,6 +43,7 @@ Runtime: browser; SSR: client-only
 - 元コードのexportと利用側の型・呼び出しを整合させる。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 前提・注意: React・ブラウザ・Tailwind CSSが必要。FloatingSelectMenuはreact-iconsも必要。
 - 利用先での動作を検証する。対応バージョンの推定は行わない。
 

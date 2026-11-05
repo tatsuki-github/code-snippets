@@ -76,13 +76,14 @@ const SPECS: Spec[] = [
 const dir = join(projectRoot, 'scripts/catalog/ui-library');
 const store = new CatalogStore();
 const existing = await store.list();
-const bySource = new Set(existing.map((s) => String(s.source?.path ?? '')));
+const bySource = new Map(existing.map((s) => [String(s.source?.path ?? ''), s]));
+let updated = 0;
 const now = new Date().toISOString();
 let added = 0;
 for (const s of SPECS) {
   const ext = s.ext ?? 'tsx';
   const rel = `scripts/catalog/ui-library/${s.name}.${ext}`;
-  if (bySource.has(rel)) continue;
+  const prev = bySource.get(rel);
   const read = async (f: string) => (await readFile(join(dir, f), 'utf8')).replace(/\r\n/g, '\n');
   const code = await read(`${s.name}.${ext}`);
   const exampleCode = await read(`${s.name}.example.tsx`);
@@ -96,10 +97,10 @@ for (const s of SPECS) {
     ...(s.category === 'Hooks' ? [] : [{ name: 'tailwindcss', range: null, kind: 'style' as const, notes: '標準ユーティリティのみ使用。テーマ拡張は不要。' }]),
   ];
   const snippet = normalizeSnippet({
-    schemaVersion: 2, id: randomUUID(), title: s.title,
+    schemaVersion: 2, id: prev?.id ?? randomUUID(), title: s.title,
     description: [s.purpose, (s.category === 'Hooks' ? '前提・注意: React 18以上が必要。ブラウザ環境（window / document）で動作する。' : '前提・注意: React 18以上・Tailwind CSS 3以上が必要。利用先のTailwindのcontentまたはsourceにコピー先ファイルを含める。'), `設計参考: ${s.ref}（実装は独自。外部 UI ライブラリには依存しない）。`, '出典: 本リポジトリで作成（scripts/catalog/ui-library）。'].join('\n'),
     technologies: ['React', 'TypeScript'], category: s.category ?? 'Components', tags: [...(s.category === 'Hooks' ? ['react'] : ['ui', 'tailwind']), ...s.tags],
-    files: [impl, ...extras, example], favorite: false, createdAt: now, updatedAt: now, revision: 1,
+    files: [impl, ...extras, example], favorite: prev?.favorite ?? false, createdAt: prev?.createdAt ?? now, updatedAt: now, revision: prev ? prev.revision + 1 : 1,
     reuse: {
       status: 'ready', purpose: s.purpose, useCases: [`${s.title}が必要な画面を実装するとき。`, s.purpose],
       notFor: ['サーバー処理だけで完結させる用途', '外部 UI ライブラリ（MUI・Vuetify 等）の完全な代替'],
@@ -116,7 +117,9 @@ for (const s of SPECS) {
     source: { path: rel, commit: null, sha256: createHash('sha256').update(code).digest('hex'), modified: false },
     provenance: [{ file: `${s.name}.${ext}`, path: rel, commit: null, note: `本リポジトリで作成。設計参考: ${s.ref}` }],
   });
+  if (prev && JSON.stringify(prev.files) === JSON.stringify(snippet.files) && prev.description === snippet.description) continue;
   await store.write(snippet);
-  added++;
+  if (prev) updated++;
+  else added++;
 }
-console.log(`registered ${added} UI components`);
+console.log(`updated ${updated}, registered ${added} UI components`);

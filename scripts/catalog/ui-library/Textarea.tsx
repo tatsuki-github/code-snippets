@@ -6,7 +6,7 @@
  * - autoResize は内容に合わせて高さを伸ばす（maxRows で上限）
  */
 
-import { TextareaHTMLAttributes, forwardRef, useCallback, useEffect, useId, useRef } from "react";
+import { TextareaHTMLAttributes, forwardRef, useCallback, useEffect, useId, useRef, useState } from "react";
 
 interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
   label?: string;
@@ -17,12 +17,14 @@ interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
 }
 
 export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function Textarea(
-  { label, error, helperText, autoResize = true, maxRows = 8, maxLength, value, className = "", id, onChange, ...props },
+  { label, error, helperText, autoResize = true, maxRows = 8, maxLength, value, defaultValue, className = "", id, onChange, ...props },
   ref
 ) {
   const autoId = useId();
   const inputId = id ?? autoId;
   const inner = useRef<HTMLTextAreaElement | null>(null);
+  // 非制御（value 未指定）でも文字数を数えられるよう、入力内容の長さを自前で保持する
+  const [typedLength, setTypedLength] = useState(String(defaultValue ?? "").length);
 
   const resize = useCallback(() => {
     const el = inner.current;
@@ -34,7 +36,7 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
 
   useEffect(resize, [resize, value]);
 
-  const length = typeof value === "string" ? value.length : 0;
+  const length = value !== undefined ? String(value).length : typedLength;
 
   return (
     <div className={className}>
@@ -52,9 +54,11 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
           else if (ref) ref.current = node;
         }}
         value={value}
+        defaultValue={defaultValue}
         maxLength={maxLength}
         aria-invalid={Boolean(error)}
         onChange={(e) => {
+          setTypedLength(e.target.value.length);
           onChange?.(e);
           resize();
         }}

@@ -2,7 +2,7 @@
 
 ID: d3447b2b-e44f-40cc-9a3e-6e5a6668b9a4
 Revision: 1
-Fingerprint: ac4a2c4a4d19aed4a42b039635089386a8b5d286c82928a62e324ae2795556c4
+Fingerprint: 16c8ec8bc015f66dd63f385cf4361bdc252072ce5b388e025c05a9bd6bcb8c14
 
 ## 用途
 single_table CSV の行差分（Notion 同期用）。
@@ -10,6 +10,7 @@ single_table CSV の行差分（Notion 同期用）。
 - single_table CSV の行差分（Notion 同期用）。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -43,6 +44,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

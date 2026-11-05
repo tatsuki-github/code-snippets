@@ -2,7 +2,7 @@
 
 ID: 45ecab0b-4d3f-4760-9a81-cc8dc170ee43
 Revision: 1
-Fingerprint: 19347f121f4ace0125b656da52f80dd032ace767b0c95d0792b87c09f3ec7603
+Fingerprint: 75486c85c8fa2fb7b38dafb214a0479e8c82185db59b6e12bb2270de9f483b66
 
 ## 用途
 allowlist の二分割（allowed / Chatbot_Options.restrictedModels）の seal・バックフィル補助（純関数）
@@ -10,6 +10,7 @@ allowlist の二分割（allowed / Chatbot_Options.restrictedModels）の seal�
 - allowlist の二分割（allowed / Chatbot_Options.restrictedModels）の seal・バックフィル補助（純関数）
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

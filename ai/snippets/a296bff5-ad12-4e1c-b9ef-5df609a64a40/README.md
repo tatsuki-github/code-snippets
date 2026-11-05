@@ -1,4 +1,4 @@
-# jstCalendar
+# jstCalendar（narekomu-ai-chatbot）
 
 ID: a296bff5-ad12-4e1c-b9ef-5df609a64a40
 Revision: 1

@@ -2,7 +2,7 @@
 
 ID: 26c412cd-9291-4fae-9660-d1c40a44870c
 Revision: 1
-Fingerprint: e423810b008c862e44b7ac0764488970d2ce8529512b1831a944c5fa2e7224c5
+Fingerprint: c44c26053f65c4ee322b5819f5e4b1094b183c71b67c4ca2016c55f75b987ffa
 
 ## 用途
 School name normalization for Aragyoku ekiden transcripts.
@@ -10,6 +10,7 @@ School name normalization for Aragyoku ekiden transcripts.
 - School name normalization for Aragyoku ekiden transcripts.
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -36,6 +37,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

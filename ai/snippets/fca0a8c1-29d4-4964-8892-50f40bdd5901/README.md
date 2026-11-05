@@ -2,7 +2,7 @@
 
 ID: fca0a8c1-29d4-4964-8892-50f40bdd5901
 Revision: 1
-Fingerprint: f152e743e2bf8a63e400f4ddb79d4fa9b037b6b5be97b913afdb43a3c2d747ae
+Fingerprint: 123d17c373023fbaaa58836ad879e1110aad4f5485a5f51d3ec5a69c2b2ec559
 
 ## 用途
 MIME ↔ Nova image format helpers.
@@ -10,6 +10,7 @@ MIME ↔ Nova image format helpers.
 - MIME ↔ Nova image format helpers.
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

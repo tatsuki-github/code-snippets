@@ -1,8 +1,8 @@
 # slugify（Python）
 
 ID: 6e3b9a24-f6aa-41c3-9513-b6b1bbe7b35e
-Revision: 1
-Fingerprint: 0a62832797bf1350e86cb62a2e1792cc78e0bfb8230b4bb07e2fdaeb99e19337
+Revision: 2
+Fingerprint: 941be7120283546d7a5509004cfa20529912bf78d64af1d7e4584b8b8d0ea9b1
 
 ## 用途
 文字列を URL・ファイル名向けスラッグへ変換する（Unicode 保持にも対応）。
@@ -53,7 +53,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/lang-library/python/slugify.py",
     "commit": null,
-    "sha256": "8f89d1a8592c7efa23d09e10d04be90e47208abde1200467c3fb942de75f5872",
+    "sha256": "5ce790d525681ab4053b32036df6b63e7492cbeef3aa84300b142e8a453f2184",
     "modified": false
   },
   "provenance": [

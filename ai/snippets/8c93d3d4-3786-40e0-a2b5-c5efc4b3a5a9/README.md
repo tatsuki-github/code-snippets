@@ -2,7 +2,7 @@
 
 ID: 8c93d3d4-3786-40e0-a2b5-c5efc4b3a5a9
 Revision: 1
-Fingerprint: 746e440993c8486eb319be9ce3650f5869926c1bd3b327db096ed9488ae6ff28
+Fingerprint: db9cd77bc0290d4a3fa10a288274e757821d50e58c6fff292dd02001a2ee2c71
 
 ## 用途
 bellCostWarnings.ts の再利用可能な処理。
@@ -10,6 +10,7 @@ bellCostWarnings.ts の再利用可能な処理。
 - bellCostWarnings.ts の再利用可能な処理。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

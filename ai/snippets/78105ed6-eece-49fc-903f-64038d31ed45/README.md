@@ -1,8 +1,8 @@
 # CSVセルのエスケープ
 
 ID: 78105ed6-eece-49fc-903f-64038d31ed45
-Revision: 3
-Fingerprint: 7a3be38168acb204a54385b3676068b15916f4f28a129a804352179029bd9ab3
+Revision: 4
+Fingerprint: bda60310c023418a6a685fec1a594f6b41f2d5627e1917c088dded9ebb604a3d
 
 ## 用途
 ダブルクォートを二重化し、セル全体をクォートで囲む。CSV数式インジェクションの対策は別途必要。
@@ -55,7 +55,7 @@ Runtime: universal; SSR: compatible
     "path": "narekomu-ai-admin/frontend/src/utils/invoiceCsv.ts",
     "commit": "8cce2879d294d13220fd7cfa7badf4ef7342de5f",
     "sha256": "53e9c192c1eaf6525a987c8406723260270aac249d9750be44683541c78e85ae",
-    "modified": false
+    "modified": true
   },
   "provenance": [
     {

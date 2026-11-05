@@ -2,7 +2,7 @@
 
 ID: 5f3626d6-1762-46c8-8a6b-d9f12305e13c
 Revision: 1
-Fingerprint: 3769c267caa0e57e2b5b821e3a1a43cd1705a626e4ef305b2e31eb6a78e30cad
+Fingerprint: 9216615a32498c84ad5414424d16bfbf82cab3d739e1c1bfb003cf1728ca942b
 
 ## 用途
 Measuring sessions without a recent heartbeat are treated as inactive.
@@ -10,6 +10,7 @@ Measuring sessions without a recent heartbeat are treated as inactive.
 - Measuring sessions without a recent heartbeat are treated as inactive.
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

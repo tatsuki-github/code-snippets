@@ -2,7 +2,7 @@
 
 ID: 10e62b55-0ab2-4f3d-ac96-e031f74f9271
 Revision: 1
-Fingerprint: ff8cb3cb06ddf516812e2cebeaf8ac34eeecee81bbe2d5b39647cb5a7120a97d
+Fingerprint: 892b8549f155ce48050f059344b5095a14f5843facf9948dcc8e764f7030dc14
 
 ## 用途
 Azure Code Interpreter フラット料金（USD）— backend chatCost と同一
@@ -10,6 +10,7 @@ Azure Code Interpreter フラット料金（USD）— backend chatCost と同一
 - Azure Code Interpreter フラット料金（USD）— backend chatCost と同一
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

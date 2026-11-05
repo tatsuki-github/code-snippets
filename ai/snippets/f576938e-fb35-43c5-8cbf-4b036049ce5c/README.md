@@ -1,4 +1,4 @@
-# auth
+# auth（narekomu-ai-agent-studio）
 
 ID: f576938e-fb35-43c5-8cbf-4b036049ce5c
 Revision: 1

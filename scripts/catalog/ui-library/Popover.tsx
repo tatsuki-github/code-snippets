@@ -37,6 +37,7 @@ export function Popover({ trigger, children, side = "bottom", align = "start", o
   const anchorRef = useRef<HTMLSpanElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  const [layoutTick, setLayoutTick] = useState(0);
 
   useLayoutEffect(() => {
     if (!isOpen || !anchorRef.current || !panelRef.current) return;
@@ -49,13 +50,16 @@ export function Popover({ trigger, children, side = "bottom", align = "start", o
     let left = align === "start" ? a.left : align === "end" ? a.right - p.width : a.left + a.width / 2 - p.width / 2;
     left = Math.max(8, Math.min(left, window.innerWidth - p.width - 8));
     setPos({ top: top + window.scrollY, left: left + window.scrollX });
-  }, [isOpen, side, align, offset]);
+  }, [isOpen, side, align, offset, layoutTick]);
 
   useEffect(() => {
     if (!isOpen) {
       setPos(null);
       return;
     }
+    // ウィンドウサイズが変わったら位置を計算し直す
+    const onResize = () => setLayoutTick((t) => t + 1);
+    window.addEventListener("resize", onResize);
     const onDown = (e: MouseEvent) => {
       const t = e.target as Node;
       if (!panelRef.current?.contains(t) && !anchorRef.current?.contains(t)) setOpen(false);
@@ -64,6 +68,7 @@ export function Popover({ trigger, children, side = "bottom", align = "start", o
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
     return () => {
+      window.removeEventListener("resize", onResize);
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };

@@ -2,7 +2,7 @@
 
 ID: be5caf45-4826-40af-addb-d2be977ed1dc
 Revision: 1
-Fingerprint: eec8b72eff7bf3d4c19f6b8824132ea799e80ba66faca2a4a3a85196b56286db
+Fingerprint: 6b14c2f039bb25a82b9559b7c71a9d3fe9d104bc29d84740021e6ca52a7bbd0f
 
 ## 用途
 File-level concurrency for vector store search (default).
@@ -10,6 +10,7 @@ File-level concurrency for vector store search (default).
 - File-level concurrency for vector store search (default).
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

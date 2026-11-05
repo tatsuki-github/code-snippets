@@ -2,7 +2,7 @@
 
 ID: c9291eb5-4a6e-463a-8be6-32adc3e5a5f9
 Revision: 1
-Fingerprint: bfbab6533e297e92c1ef840734bd9cb1c573bb32b5bfd7fa3b1df8c60af0b514
+Fingerprint: 041cef6e3d9f028c0cc21a6dc311aa8a35faf78ccf82712a0acfa252ced93562
 
 ## 用途
 Allowlist-first (Chatbot_Options.allowedModels array), else top-level denylist.
@@ -10,6 +10,7 @@ Allowlist-first (Chatbot_Options.allowedModels array), else top-level denylist.
 - Allowlist-first (Chatbot_Options.allowedModels array), else top-level denylist.
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

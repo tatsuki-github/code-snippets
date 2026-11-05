@@ -2,7 +2,7 @@
 
 ID: db5dcfa8-f5de-4ced-be21-024a9cbd58e5
 Revision: 1
-Fingerprint: 55d19a9158e7c8eca1d8e841af193c7f23884a570d3f37997cbe2f6600edc836
+Fingerprint: 130d716b918014708ba4bbfe002bd1ecfb0abb3c6ce246c6e1cc677de1478b31
 
 ## 用途
 kcLibraryAgentTypes.ts の再利用可能な処理。
@@ -10,6 +10,7 @@ kcLibraryAgentTypes.ts の再利用可能な処理。
 - kcLibraryAgentTypes.ts の再利用可能な処理。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

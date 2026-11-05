@@ -1,0 +1,77 @@
+# 品質レビュー（2026-11）
+
+「案件でそのまま使って問題が起きないか」を、実行・テストで確かめた記録です。
+**どのスニペットも「絶対にバグが無い」ことは保証できません。** 保証できるのは、下記の検証を通っていることと、通っていないものが一覧で分かることです。
+
+## 1. 検証した内容
+
+| 対象 | 方法 | 結果 |
+|---|---|---|
+| 全スニペットの TypeScript | `tsc --strict`（`npm run check:snippets`） | 全件通過 |
+| 全スニペットの React フック | ESLint `react-hooks/rules-of-hooks`・`exhaustive-deps` | 指摘 1 件（`useEventListener` の意図的な依存省略のみ） |
+| 全スニペットの読み込み | 実装ファイルを Node で import | 412 ファイル中、DOM／JSX ランタイム前提の 2 件以外は成功 |
+| 自作 UI コンポーネント 59 件 | jsdom + Testing Library の挙動テスト（キーボード・フォーカス・境界値・SSR・警告ゼロ） | `tests/ui/*` 全件通過 |
+| 自作言語スニペット 40 件 | Python ユニットテスト、他言語は実際にコンパイル・実行 | `tests/lang.test.ts` 全件通過（Go・Rust・Java・Kotlin・C#・PHP・Ruby・Swift・C・Shell・Python） |
+| セキュリティ系ユーティリティ | SSRF・オープンリダイレクト・CORS・XSS・CSV インジェクション・ログ秘匿の攻撃入力テスト | `tests/security-utils.test.ts` 93 件通過 |
+| 取り込み元の再配布内容 | 登録コードとソースファイルの一致 | `tests/authored-sync.test.ts` |
+| 秘密情報・個人情報 | メール・トークン・鍵・絶対パス・社内名の検索 | 下記の対応 |
+
+## 2. 見つかった不具合と修正
+
+**自作 UI コンポーネント（修正済み・テストで再発防止）**
+- `Drawer`: 親が再描画するたびにフォーカスを奪い、内部の入力欄に 1 文字しか入力できない。
+- `ConfirmDialog`: 表示中に再度呼ぶと、先の Promise が永久に解決されない。
+- `SortableList`: Alt+矢印の並べ替えで例外（非同期処理内で `currentTarget` が null）。
+- `Textarea`: 非制御で使うと文字数カウンターが 0 のまま。
+- `OtpInput`: 空きのある桁へ入力すると、値とフォーカス位置がずれる。
+- `Calendar`: 1/31 から PageDown すると 3 月へ飛ぶ。ARIA の grid 構造が不正。
+- `DatePicker`: 入力途中（`2026-02-3`）を別の日付として確定してしまう。
+- `Accordion`: 閉じたパネル内の要素へ Tab で到達できる。
+- `Carousel`: 子が 1 つだけだと例外。`Breadcrumb`: `maxItems` が小さいと省略されない。
+- `TreeView`: フォーカス中のノードが消えるとキーボードで再到達できない。
+- `Combobox`: ラベル無しだと解除ボタンの位置がずれる。`Popover`: リサイズで位置が追従しない。
+- `useHotkeys`: `?` など記号キーの組み合わせが一致しない。
+
+**取り込み済みスニペット（修正済み）**
+- `useIsMountedRef`: 再描画のたびに別オブジェクトを返し、常に false になる。
+- `useCountdown`: ESM／ブラウザで未定義の `require` を使っている。
+- `useKeyPress`: `?` など記号キーが Shift 押下のため一致しない。
+- `Origin許可リストの照合`: ワイルドカードが正規表現（`.*`）で、**ReDoS** になり得る。パスやユーザー情報を含む Origin もワイルドカードに通る。→ 線形時間のグロブ照合へ。
+- `同一オリジンreturnToのサニタイズ`: `/.//evil.com` が `//evil.com` として返り、**オープンリダイレクト**になる。
+- `テキストのHTMLエスケープ`: `document` に依存して Node／SSR で動かず、クォートを escape しないため属性値で **XSS** になり得る。
+- `CSVセルのエスケープ`: `=` `+` `-` `@` で始まる値が **CSV インジェクション**になる。
+- `外部URLのSSRF検査`: マルチキャスト・予約済み IPv4、NAT64・6to4・IPv4 互換 IPv6 経由の内部アドレスを通す。
+- `rate-limit`: 期限切れエントリーを削除せず、**メモリが増え続ける**。
+- `rateLimitClientIp`: IPv6 の大文字小文字違いが別クライアント扱い。
+- `ログ用の機密値マスキング`: JSON 文字列中の `"password":"..."` を伏せない。`HTTPヘッダーのログマスキング`: 一般的な認証ヘッダーが不足。
+
+## 3. 整理した内容
+
+- **削除 3 件**: 実在の社員メールアドレスと管理者許可リストを含む `authConstants`（2 件）・`outbounderAdmin`。
+- **draft へ降格 104 件**（タグ `app-specific`）: 元アプリのドメイン概念や社内固有名・固定 API パス・独自の環境変数に依存し、そのままでは他案件へ流用できないもの。`readiness: draft` として検索結果にも現れる。参考実装として使い、必要な部分だけを抜き出して改変すること。
+  - 例: 誰でも作れる Azure Static Web Apps のオリジンを許可する `isAzureStaticWebAppsCorsOrigin` は、そのまま使うとセキュリティ上危険。
+- **完全重複 21 件を削除**、同名で内容が異なる 30 件はプロジェクト名を付けて区別。
+- 結果は `reports/app-specific-triage.json`・`reports/dedupe.json`。再実行しても同じ結果になる（冪等）。
+
+## 4. 保証できないこと（利用前に必ず確認する）
+
+- `ready` のスキャン由来スニペット（約 300 件）は、型検査・読み込み・上記の重点テストまでの確認です。**全件の振る舞いテストはありません。** 利用先で単体テストを書いてから使うこと。
+- 自作の UI は jsdom で検証しています。**実ブラウザ・実機の見た目や IME・スクリーンリーダーでの挙動は未確認**です。
+- Swift・Kotlin・C#・PHP・Java は、1 つのバージョンのツールチェーンで実行確認したものです（Swift 6.2／Kotlin 2.4／.NET 10／PHP 8.5／JDK 27）。古い版では動かない可能性があります。
+- SQL は未実行です（ステージング DB で適用して確認する）。
+- `外部URLのSSRF検査` は、リダイレクト先の再検査と、検査後に解決済みアドレスへ接続すること（DNS rebinding 対策）を**呼び出し側で行う**前提です。
+- 依存ライブラリの脆弱性（`npm audit`）は対象外です。
+
+## 5. 再実行
+
+```bash
+npm test                      # UI・言語・セキュリティ・同期テストを含む全テスト
+npm run check:snippets        # メタデータ・型・構文
+npm run catalog:review-fixes  # 取り込み済みスニペットの修正を適用（冪等）
+npm run catalog:triage        # アプリ固有スニペットの整理（冪等）
+npm run catalog:dedupe        # 重複の整理（冪等）
+npm run catalog:register-ui   # ui-library の変更をスニペットへ反映
+npm run catalog:register-lang # lang-library の変更をスニペットへ反映
+```
+
+ソース（`scripts/catalog/ui-library`・`lang-library`）を直したら `catalog:register-*` → `catalog:verify` → `catalog:generate` の順に実行する。反映し忘れは `tests/authored-sync.test.ts` が検出する。

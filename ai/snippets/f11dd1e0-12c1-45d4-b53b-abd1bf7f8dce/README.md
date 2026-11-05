@@ -1,8 +1,8 @@
-# platformUserMenuLoader
+# platformUserMenuLoader（narekomu-ai-agent-studio）
 
 ID: f11dd1e0-12c1-45d4-b53b-abd1bf7f8dce
 Revision: 1
-Fingerprint: bdbd2429e1bf2b84d2d1244202e17c89c384a4923d95534967cfb760d77b35ef
+Fingerprint: 01ea5480141bdf906ecb8ccb89641463d09e1bc02b6f528ba1405cc2f824e44f
 
 ## 用途
 Loader for the auth-served platform user-menu widget.
@@ -10,6 +10,7 @@ Loader for the auth-served platform user-menu widget.
 - Loader for the auth-served platform user-menu widget.
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

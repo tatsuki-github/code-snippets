@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # retry <attempts> <base_delay_sec> <command...>
 # コマンドが成功するまで指数バックオフで再試行する。最後の失敗時はそのコマンドの終了コードを返す。
-set -u
-
 retry() {
   local attempts=$1 delay=$2
   shift 2

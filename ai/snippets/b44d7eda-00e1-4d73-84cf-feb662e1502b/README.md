@@ -1,8 +1,8 @@
-# workflowVersions
+# workflowVersions（narekomu-ai-agent-studio）
 
 ID: b44d7eda-00e1-4d73-84cf-feb662e1502b
 Revision: 1
-Fingerprint: 25c2cfc3e9d570dc54d5c483e2b24685232be9539be695986e104e2e8f2fe117
+Fingerprint: 155676a09ca709419817cd2e7115c2b292727f1d367af990619d9a325e1af4fe
 
 ## 用途
 Missing createdAt is treated as legacy so old Cosmos docs keep running.
@@ -10,6 +10,7 @@ Missing createdAt is treated as legacy so old Cosmos docs keep running.
 - Missing createdAt is treated as legacy so old Cosmos docs keep running.
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

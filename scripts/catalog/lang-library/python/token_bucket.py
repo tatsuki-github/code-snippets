@@ -22,8 +22,13 @@ class TokenBucket:
         self._tokens = min(self._capacity, self._tokens + (now - self._updated) * self._rate)
         self._updated = now
 
+    def _check(self, tokens: float) -> None:
+        if tokens <= 0 or tokens > self._capacity:
+            raise ValueError("tokens must be in (0, capacity]")
+
     def try_acquire(self, tokens: float = 1.0) -> bool:
         """トークンを消費できれば True。足りなければ消費せず False。"""
+        self._check(tokens)
         with self._lock:
             self._refill()
             if self._tokens >= tokens:
@@ -33,6 +38,7 @@ class TokenBucket:
 
     def wait_time(self, tokens: float = 1.0) -> float:
         """必要なトークンが溜まるまでの待ち秒数（すぐ使えるなら 0）。"""
+        self._check(tokens)
         with self._lock:
             self._refill()
             missing = tokens - self._tokens

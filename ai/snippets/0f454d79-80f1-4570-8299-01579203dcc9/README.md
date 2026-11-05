@@ -2,7 +2,7 @@
 
 ID: 0f454d79-80f1-4570-8299-01579203dcc9
 Revision: 1
-Fingerprint: 0470384c728b830198cd26e00e6bfc6b61de9c37b80fc7c3bee069a667d7a0d6
+Fingerprint: 8b8302585a453efccfad502d1ea1c72b11818c90eeea7fa60572666f3257ea9c
 
 ## 用途
 useKeyPress — キーボードショートカット / ホットキーを管理する Hook

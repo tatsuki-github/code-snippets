@@ -13,7 +13,7 @@
  * - delay に null を渡すとインターバルを一時停止できる
  */
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 /**
  * setInterval を React で安全に使う Hook
@@ -53,23 +53,18 @@ export function useInterval(callback: () => void, delay: number | null): void {
  * const { remaining, isRunning, start, stop, reset } = useCountdown(60);
  */
 export function useCountdown(initialSeconds: number) {
-  const { useState } = require("react");
-
   const [remaining, setRemaining] = useState(initialSeconds);
   const [isRunning, setIsRunning] = useState(false);
 
   useInterval(
-    () => {
-      setRemaining((prev: number) => {
-        if (prev <= 1) {
-          setIsRunning(false);
-          return 0;
-        }
-        return prev - 1;
-      });
-    },
+    () => setRemaining((prev: number) => Math.max(0, prev - 1)),
     isRunning ? 1000 : null,
   );
+
+  // 0 秒になったら停止する（状態更新関数の中では副作用を起こさない）
+  useEffect(() => {
+    if (isRunning && remaining <= 0) setIsRunning(false);
+  }, [isRunning, remaining]);
 
   return {
     remaining,

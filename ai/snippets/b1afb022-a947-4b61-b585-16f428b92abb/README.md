@@ -1,8 +1,8 @@
-# authCookiePrefix
+# authCookiePrefix（narekomu-ai-admin）
 
 ID: b1afb022-a947-4b61-b585-16f428b92abb
 Revision: 1
-Fingerprint: b017f1d4103d101b3d1b0277f23f7a47f98339b0514ff89654844e01a8f8f331
+Fingerprint: dd8e9773a1a5099f2df663c6f143ed1f87568f023221f163475773ad26d1813b
 
 ## 用途
 Prepended to auth cookie names when set (e.g. `dev.` → `dev.sid_admin`).
@@ -10,6 +10,7 @@ Prepended to auth cookie names when set (e.g. `dev.` → `dev.sid_admin`).
 - Prepended to auth cookie names when set (e.g. `dev.` → `dev.sid_admin`).
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

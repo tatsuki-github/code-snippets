@@ -2,7 +2,7 @@
 
 ID: 87b5d384-5f3f-4c09-b3e5-4b7478135654
 Revision: 1
-Fingerprint: 209829109f3222eaffafb15718f4449efe088986a0bcbc0129ac9e5efd87b017
+Fingerprint: d06ac8e995877009b46222248683d9fac32c379775836321ef796eac6a85bfba
 
 ## 用途
 CORS / CSRF で共通の Static Web Apps 自動許可フラグ。
@@ -10,6 +10,7 @@ CORS / CSRF で共通の Static Web Apps 自動許可フラグ。
 - CORS / CSRF で共通の Static Web Apps 自動許可フラグ。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

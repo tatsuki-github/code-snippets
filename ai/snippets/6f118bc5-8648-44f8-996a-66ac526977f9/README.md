@@ -1,8 +1,8 @@
-# jwwSidecar
+# jwwSidecar（narekomu-ai-agent-studio）
 
 ID: 6f118bc5-8648-44f8-996a-66ac526977f9
 Revision: 1
-Fingerprint: 2bcc40616cec8dbf40d5832838a6ee2993072f0ffcc51d7d4f7a9a2673d9ed76
+Fingerprint: 311a5511c7b826d7dce70773736fd16cb1efb4e8c5825155c9691a09ce61b848
 
 ## 用途
 Azure GPT-4o accepts 10 images per request.
@@ -10,6 +10,7 @@ Azure GPT-4o accepts 10 images per request.
 - Azure GPT-4o accepts 10 images per request.
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

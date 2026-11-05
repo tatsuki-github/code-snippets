@@ -1,8 +1,8 @@
 # アコーディオン
 
 ID: 687965d8-e9eb-476e-8ba7-73d2c6be6ef3
-Revision: 1
-Fingerprint: e680a88271312a6cac3abc0a8da7c78a9e0d2c651b4b007edf2cb92e3a59c0f5
+Revision: 2
+Fingerprint: 115eb31c624c40c89038295bf973686fe0adbb22003787b12a20653791277acf
 
 ## 用途
 単一／複数展開と矢印キー移動に対応した開閉パネル。
@@ -57,7 +57,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/Accordion.tsx",
     "commit": null,
-    "sha256": "74a46e543c6e1ce600fec927d34f02f633e6acf26b93fe8039fa581081e07192",
+    "sha256": "f9162a31b8d59102b5f94c6951d6e2b90c500fddf7695d169245bff0ae2ef9d5",
     "modified": false
   },
   "provenance": [

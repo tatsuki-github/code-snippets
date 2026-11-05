@@ -2,7 +2,7 @@
 
 ID: bfce3ac5-f7d0-4142-9478-5db6dcea2ab1
 Revision: 1
-Fingerprint: 5d8710b689a8b0997220b97186be10669d3a63898caf03ba9bcf51e5047b77ec
+Fingerprint: aecbf579d0819f97ff788b1dc4c5ea8bd18765d21a48f55c362148733f39535d
 
 ## 用途
 Agent Studio usage meters and 70/90/100 cap warnings (shared by evaluate + GET).
@@ -10,6 +10,7 @@ Agent Studio usage meters and 70/90/100 cap warnings (shared by evaluate + GET).
 - Agent Studio usage meters and 70/90/100 cap warnings (shared by evaluate + GET).
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

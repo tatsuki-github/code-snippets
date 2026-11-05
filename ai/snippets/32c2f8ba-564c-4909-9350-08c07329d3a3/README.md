@@ -2,7 +2,7 @@
 
 ID: 32c2f8ba-564c-4909-9350-08c07329d3a3
 Revision: 1
-Fingerprint: 255dee1d46b842213889ca5e4781cd982688a075b404981e634d7dfa6aacfd56
+Fingerprint: b2daf2a22d072b7baa211ae3e5591cb86a7c7137dccdee7224fc71057784f715
 
 ## 用途
 useInterval — setInterval を React に安全に統合する Hook

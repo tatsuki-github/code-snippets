@@ -1,8 +1,8 @@
 # カウントアップ数値
 
 ID: 7243e4d8-0283-45cd-9871-c167b35b235d
-Revision: 1
-Fingerprint: b04a42816729886fa67e2a89f3c397dd00cff44060cdb9e14e80cd649731d93f
+Revision: 2
+Fingerprint: 18ef08f40bb2c0a11f84a26f8e3c1a01cd552cc6f2334c12ea440a02a9151f26
 
 ## 用途
 値の変化にアニメーションで追従する数値表示。
@@ -57,7 +57,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/CountUp.tsx",
     "commit": null,
-    "sha256": "2126a2fef07df010435f82736d05df01ef47c003a6378dae0e7ca6ddd7032095",
+    "sha256": "10b93200f794e4e31c03fa9eaedd3ea1abef1af20ea2760f5630fce9bdcf50c3",
     "modified": false
   },
   "provenance": [

@@ -2,7 +2,7 @@
 
 ID: 8bea9943-cc12-42af-b2ec-ba85c9a51434
 Revision: 1
-Fingerprint: b84d3098a10122a688fd7e8c5766f3d6042b8d32172f28284bf1c9ac60e39b86
+Fingerprint: 7a3cb2a2e095b4b34b928a22ad868b77f5bf77e657e97fb37d21682db3d53162
 
 ## 用途
 Notion API 用トークン単位レートリミッター（integration token 全体で共有）。
@@ -10,6 +10,7 @@ Notion API 用トークン単位レートリミッター（integration token 全
 - Notion API 用トークン単位レートリミッター（integration token 全体で共有）。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -39,6 +40,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

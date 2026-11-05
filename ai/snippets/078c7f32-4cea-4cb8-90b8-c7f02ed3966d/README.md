@@ -2,7 +2,7 @@
 
 ID: 078c7f32-4cea-4cb8-90b8-c7f02ed3966d
 Revision: 1
-Fingerprint: 7c4f6a8b73161b4f4d7d1269c14790261f20aedb2baf3d7cdf8d8007358ea146
+Fingerprint: fd282c79f626183d09bbfc77d8b4c71dde6a8b60cb9bcd8d84828271afc771a5
 
 ## 用途
 groupPayload.ts の再利用可能な処理。
@@ -10,6 +10,7 @@ groupPayload.ts の再利用可能な処理。
 - groupPayload.ts の再利用可能な処理。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

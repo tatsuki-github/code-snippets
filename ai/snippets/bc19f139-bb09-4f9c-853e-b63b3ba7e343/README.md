@@ -2,7 +2,7 @@
 
 ID: bc19f139-bb09-4f9c-853e-b63b3ba7e343
 Revision: 1
-Fingerprint: 521a9e5b23786978558c8925b7faddd61609403b4d048a46bb91a6cbf3c300c1
+Fingerprint: c370b362913cd03548783ac51036c0db4421dd2edd832ab7b06fa48ce9eda6c6
 
 ## 用途
 Literal tags, and the same tags after Markdown percent-encodes the braces. `{userId}` is the logged-in email.
@@ -10,6 +10,7 @@ Literal tags, and the same tags after Markdown percent-encodes the braces. `{use
 - Literal tags, and the same tags after Markdown percent-encodes the braces. `{userId}` is the logged-in email.
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

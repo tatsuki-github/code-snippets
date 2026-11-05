@@ -2,7 +2,7 @@
 
 ID: 24f78d26-eb39-4294-b2a8-2f1898394863
 Revision: 1
-Fingerprint: 538962acb0406e84dde6e13d4a56eba31a321207ece421f5afed6dc996a52090
+Fingerprint: 3ee19e89028852c7b53fdf5421fda79fb25b42f1926b8a55e6701535fcc3d918
 
 ## 用途
 A workspace is confirmed only when its `workspace_billing` snapshot for the
@@ -10,6 +10,7 @@ A workspace is confirmed only when its `workspace_billing` snapshot for the
 - A workspace is confirmed only when its `workspace_billing` snapshot for the
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

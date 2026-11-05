@@ -44,7 +44,7 @@ function maskString(str: string): string {
   }
 
   const patterns = [
-    /(token|password|secret|key)\s*[:=]\s*['"]?([^'",\s]+)/gi,
+    /(token|password|secret|key)["']?\s*[:=]\s*['"]?([^'",\s}]+)/gi,
     /(Bearer\s+)([A-Za-z0-9\-._~+/]+=*)/gi,
     /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g,
     /(\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}/g,

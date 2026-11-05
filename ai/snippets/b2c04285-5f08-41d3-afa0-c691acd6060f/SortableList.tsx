@@ -36,7 +36,9 @@ export function SortableList<T>({ items, getKey, renderItem, onReorder, classNam
     if (to < 0 || to >= items.length) return;
     onReorder(move(items, index, to));
     setAnnounce(`${to + 1} 番目に移動しました`);
-    requestAnimationFrame(() => (e.currentTarget.closest("ul")?.querySelectorAll<HTMLButtonElement>("button[data-handle]")[to])?.focus());
+    // React のイベントは非同期処理の前に currentTarget を取り出しておく（後では null になる）
+    const list = e.currentTarget.closest("ul");
+    requestAnimationFrame(() => list?.querySelectorAll<HTMLButtonElement>("button[data-handle]")[to]?.focus());
   }
 
   return (

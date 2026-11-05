@@ -12,7 +12,7 @@
  * - useIsClient は SSR のハイドレーション安全性のために推奨パターン
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 // ================================================================
 // useMounted — マウント済みかどうか
@@ -76,9 +76,8 @@ export const useIsClient = useMounted;
  * }, []);
  */
 export function useIsMountedRef(): React.MutableRefObject<boolean> {
-  const isMounted = { current: false } as React.MutableRefObject<boolean>;
+  const isMounted = useRef(false);
 
-  // eslint-disable-next-line react-hooks/rules-of-hooks
   useEffect(() => {
     isMounted.current = true;
     return () => {

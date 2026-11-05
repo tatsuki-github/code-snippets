@@ -1,8 +1,8 @@
 # retry（Shell）
 
 ID: 2fa87701-7c3e-49d1-90db-f63bbe3949dc
-Revision: 1
-Fingerprint: 534103ad5e5c079d630ba23befb1c755571fc6af96edbacfc4b41047f0a6b221
+Revision: 2
+Fingerprint: 5fc17bbeae0b216d7f4ee41cda6fbca6d5247a28823c342019d116fa531ee420
 
 ## 用途
 指数バックオフでコマンドを再試行する bash 関数。
@@ -52,7 +52,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/lang-library/shell/retry.sh",
     "commit": null,
-    "sha256": "fbc62cdf1eba7a24fedc15d33dd09e264a4646c8ad1e9c9a00d6978508c3c7a9",
+    "sha256": "7a06de320ce9a43213c2cf411c3b6c4055ca72fc1a9c54ce71f1f4a18ab5c0cd",
     "modified": false
   },
   "provenance": [

@@ -1,8 +1,8 @@
 # オートコンプリート選択
 
 ID: 0918f64b-5bff-4cd7-9fb5-f84c699e02ec
-Revision: 1
-Fingerprint: 66a50e20e7c191d47dc8764ecb65a821782cae7a38baaf23667a10b79ef80faf
+Revision: 2
+Fingerprint: 6a7834c5139292c68171a2344b6621f76100958a906446bd49fc0e1dd58ab44d
 
 ## 用途
 入力で絞り込める ARIA combobox 準拠の選択コンポーネント。
@@ -57,7 +57,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/Combobox.tsx",
     "commit": null,
-    "sha256": "619261c3389cc5f61612edb5d04f958ff9b7032fffbf7e8a70b41a779042715f",
+    "sha256": "b48a142dab23adcbbb6752870554187bc4db40f0ea1d06f931f75226c45e2d5d",
     "modified": false
   },
   "provenance": [

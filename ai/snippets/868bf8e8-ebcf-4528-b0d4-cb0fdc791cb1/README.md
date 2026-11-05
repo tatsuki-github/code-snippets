@@ -2,7 +2,7 @@
 
 ID: 868bf8e8-ebcf-4528-b0d4-cb0fdc791cb1
 Revision: 1
-Fingerprint: 2356672223261ea6e5573beae0b5f09476751a3ad7747f02ef623a188afaba32
+Fingerprint: 82610952957abec16be6a074cb499dcddaaf5b81bd85c7997629a44780b98a1c
 
 ## 用途
 同一セッションへの saveSession を直列化し、early persist が final より後に完了して
@@ -10,6 +10,7 @@ Fingerprint: 2356672223261ea6e5573beae0b5f09476751a3ad7747f02ef623a188afaba32
 - 同一セッションへの saveSession を直列化し、early persist が final より後に完了して
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

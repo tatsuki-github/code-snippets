@@ -2,7 +2,7 @@
 
 ID: 891eb6b7-a784-4f01-a9ae-ec93bc65af4f
 Revision: 1
-Fingerprint: 2f2e367fcb0655a75bf1fceb7b3c8af637292303238a22b0893b4596747b594a
+Fingerprint: feba7712d8a18c8bda74db37948d6021109f206e6804c972fabbb3335a0889f3
 
 ## 用途
 Model cost tiers from menu catalog pricing (`category.cost` is USD per 1K tokens).
@@ -10,6 +10,7 @@ Model cost tiers from menu catalog pricing (`category.cost` is USD per 1K tokens
 - Model cost tiers from menu catalog pricing (`category.cost` is USD per 1K tokens).
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

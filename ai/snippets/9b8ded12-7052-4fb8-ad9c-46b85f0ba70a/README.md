@@ -2,7 +2,7 @@
 
 ID: 9b8ded12-7052-4fb8-ad9c-46b85f0ba70a
 Revision: 1
-Fingerprint: 9f16737ee7f427622f4a9abf408bba7b54fc0a28668de4550e77af432e99130f
+Fingerprint: 430fd45354b74a46b6dad550e3a40bc9997e1659c0e11b0b56279def300755a4
 
 ## 用途
 authServiceSession.ts の再利用可能な処理。
@@ -10,6 +10,7 @@ authServiceSession.ts の再利用可能な処理。
 - authServiceSession.ts の再利用可能な処理。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

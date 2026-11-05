@@ -1,8 +1,8 @@
 # 外部URLのSSRF検査
 
 ID: 08f1d095-60ec-4d49-b165-4698305c2bd4
-Revision: 4
-Fingerprint: 6a2bc1af7d4b2018fe34365ca560f4bcf623442eb70ab521cf4494b6fb6c43a1
+Revision: 5
+Fingerprint: 3d8e32709cddf505fb7942ec084721edd8cf06b0a6dc9f0a4ba1e90f91f09621
 
 ## 用途
 ユーザー指定の外部URLをホスト文字列とDNS解決後IPで検査し、プライベート帯へのアクセスを拒否する。
@@ -57,7 +57,7 @@ Runtime: node; SSR: compatible
     "path": "narekomu-ai-chatbot/backend/src/utils/outboundUrlSafety.ts",
     "commit": "1af081ca97ae3e2f52b2b1e19566064f5f05e5e5",
     "sha256": "e861fcd66878ba47fed2e0405fd869f7762be0eb0ba1f9f3be763df27423e5ef",
-    "modified": false
+    "modified": true
   },
   "provenance": [
     {

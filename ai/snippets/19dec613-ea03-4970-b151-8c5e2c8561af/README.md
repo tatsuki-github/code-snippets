@@ -1,8 +1,8 @@
 # カルーセル
 
 ID: 19dec613-ea03-4970-b151-8c5e2c8561af
-Revision: 1
-Fingerprint: 68b364ca388045b6e39321f4cf0b23089a59439935f9c90f86d3fe69f5980edb
+Revision: 2
+Fingerprint: 43f2a3edf64583e9e1b27338a85570fc820a7d1d1cadda2d6ae9673a784bb87f
 
 ## 用途
 scroll-snap によるスワイプ対応カルーセル（ドット・矢印付き）。
@@ -57,7 +57,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/Carousel.tsx",
     "commit": null,
-    "sha256": "b77b3792973f182d647b7f92a9331ce783e006036229193dde2c906a988b7c07",
+    "sha256": "7e8d0d3699fb1d7529227c8163a24f48250eaf0a1ff28d3f049251298487e3f4",
     "modified": false
   },
   "provenance": [

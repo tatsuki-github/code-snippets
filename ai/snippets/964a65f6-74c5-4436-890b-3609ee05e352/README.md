@@ -1,8 +1,8 @@
 # 自動リサイズ付きテキストエリア
 
 ID: 964a65f6-74c5-4436-890b-3609ee05e352
-Revision: 1
-Fingerprint: 3c886564734a8ac99a2867915225b49426cc671df4615b74120948bf6a757dd0
+Revision: 2
+Fingerprint: b24105d9cf9ab4dc1a8345d12ed7d9714bf19536dc2df36a5f6390ba2a936c01
 
 ## 用途
 自動リサイズと文字数カウンターを備えた複数行入力。
@@ -57,7 +57,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/Textarea.tsx",
     "commit": null,
-    "sha256": "9f25431faf4b17c42bf6d0f55f544394b1f6d616755feb43697e826c10366681",
+    "sha256": "7ec71f9c4f6fab16f4f154b83b8dcb335c5fcf46fde6f58c0870d47f2d83fdf6",
     "modified": false
   },
   "provenance": [

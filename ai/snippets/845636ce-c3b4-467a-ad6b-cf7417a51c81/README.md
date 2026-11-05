@@ -1,8 +1,8 @@
-# platformUserMenuLoader
+# platformUserMenuLoader（narekomu-ai-console）
 
 ID: 845636ce-c3b4-467a-ad6b-cf7417a51c81
 Revision: 1
-Fingerprint: c26751b69b15b98000af30c00399adab92120e84fb603866da5078b91f45fe75
+Fingerprint: cbf246d7e1a57a80eccd747bf5592fca5ad4c965cdf705360857f4ffc83a7956
 
 ## 用途
 Canonical loader for the auth-served platform user-menu widget.
@@ -10,6 +10,7 @@ Canonical loader for the auth-served platform user-menu widget.
 - Canonical loader for the auth-served platform user-menu widget.
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

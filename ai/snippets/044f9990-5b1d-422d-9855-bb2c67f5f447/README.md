@@ -2,7 +2,7 @@
 
 ID: 044f9990-5b1d-422d-9855-bb2c67f5f447
 Revision: 1
-Fingerprint: 6f3119809a63f793a95ae264d8c4c0e4a4d7e65edd6078d2901c4d7a19318573
+Fingerprint: f405f5868e5ac15e441350134d54f46707586a32acf3dea9ddc5531b5b781a73
 
 ## 用途
 Stable per-browser device id persisted in a cookie (not localStorage).
@@ -10,6 +10,7 @@ Stable per-browser device id persisted in a cookie (not localStorage).
 - Stable per-browser device id persisted in a cookie (not localStorage).
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

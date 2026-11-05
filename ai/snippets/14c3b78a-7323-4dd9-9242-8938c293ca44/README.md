@@ -2,7 +2,7 @@
 
 ID: 14c3b78a-7323-4dd9-9242-8938c293ca44
 Revision: 1
-Fingerprint: fc8ff744ad6fb47b14e41ace5aa8b3d24a7a4fc37707e709be09812a295b411a
+Fingerprint: 6f53f9d66856a8bda58b1e49d3dbbdb566a4abafcc3d0fb2a3225f46b1c8f448
 
 ## 用途
 `type` のない `{ responseFiles }` だけを CI Blob 追記イベントとして認める。
@@ -10,6 +10,7 @@ Fingerprint: fc8ff744ad6fb47b14e41ace5aa8b3d24a7a4fc37707e709be09812a295b411a
 - `type` のない `{ responseFiles }` だけを CI Blob 追記イベントとして認める。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

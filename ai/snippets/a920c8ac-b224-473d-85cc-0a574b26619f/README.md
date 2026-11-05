@@ -2,7 +2,7 @@
 
 ID: a920c8ac-b224-473d-85cc-0a574b26619f
 Revision: 3
-Fingerprint: 240724c4c057c27a9c84d03eaa43685f804a234c72117fdd260a5c13e2619207
+Fingerprint: c4d26023f124be9e27f455e2d6522cb71a4322a94ba753d0d9fc7d2b9f143d5a
 
 ## 用途
 DOMのtextContentを使ってHTML本文用にエスケープ。ブラウザ専用。属性・URL・JavaScript埋め込み用には使わない。
@@ -56,7 +56,7 @@ Runtime: browser; SSR: client-only
     "path": "narekomu-ai-agent-studio/frontend/src/utils/htmlTemplateProcessor.ts",
     "commit": "eb00870864462a7fb554cd526a16bdabd381a806",
     "sha256": "2093ea9da857ce1df7469fe7d4c23c995214633c3f741e563c99b8e9ff8b62f2",
-    "modified": false
+    "modified": true
   },
   "provenance": [
     {

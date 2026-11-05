@@ -1,8 +1,8 @@
 # 認証コード入力
 
 ID: 078e26c5-de9b-45a1-8c11-d0a5a3daadfc
-Revision: 1
-Fingerprint: 33cdb32223031c4495b6d2dc58ee196611c9af83a8c602d73ffab74b85bc6bad
+Revision: 2
+Fingerprint: 7d741cb843be41570cc1430d4797cd8e7df95677aa348ba905d1d2eeacba4d0e
 
 ## 用途
 桁ごとの自動フォーカス移動と貼り付けに対応した OTP 入力。
@@ -57,7 +57,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/OtpInput.tsx",
     "commit": null,
-    "sha256": "b83878876530a39985a35d1c1296e4fad97ef87e645e874866fa637890855b7f",
+    "sha256": "fd750569133c31eb493b2bfb77e57bbd9ffab9e19d78cb25e6c8311eec7789d4",
     "modified": false
   },
   "provenance": [

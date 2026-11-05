@@ -1,4 +1,4 @@
-# jstCalendar
+# jstCalendar（narekomu-ai-admin）
 
 ID: 91b1adf5-0493-4d48-b9a1-0c62b630faf3
 Revision: 1

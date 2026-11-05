@@ -20,6 +20,9 @@ def slugify(text: str, separator: str = "-", max_length: int = 0, allow_unicode:
     value = pattern.sub(separator, value).strip(separator)
     if max_length > 0 and len(value) > max_length:
         cut = value[:max_length]
+        if value[max_length : max_length + len(separator)] == separator:
+            # ちょうど単語の区切りで切れている
+            return cut.strip(separator)
         head, sep, _ = cut.rpartition(separator)
         value = head if sep and head else cut
     return value

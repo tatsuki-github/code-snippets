@@ -22,6 +22,8 @@ interface DatePickerProps {
 const pad = (n: number) => String(n).padStart(2, "0");
 export const formatDate = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
+const COMPLETE = /^\d{4}[-/]\d{2}[-/]\d{2}$/;
+
 export function parseDate(text: string): Date | null {
   const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(text.trim());
   if (!m) return null;
@@ -75,11 +77,17 @@ export function DatePicker({ value, onChange, label, min, max, placeholder = "YY
           aria-invalid={invalid}
           onChange={(e) => {
             setText(e.target.value);
-            const d = parseDate(e.target.value);
+            // 入力途中（例: 2026-02-3）を別の日付として確定しないよう、完全な形式になったときだけ反映する
+            const d = COMPLETE.test(e.target.value.trim()) ? parseDate(e.target.value) : null;
             if (d) onChange(d);
             else if (e.target.value === "") onChange(null);
           }}
-          onBlur={() => setText(value ? formatDate(value) : "")}
+          onBlur={() => {
+            // 離脱時は 2026-2-3 のような省略形も受け付け、解釈できなければ直前の値へ戻す
+            const d = parseDate(text);
+            if (d && (!value || formatDate(d) !== formatDate(value))) onChange(d);
+            else if (!d) setText(value ? formatDate(value) : "");
+          }}
           className={["w-44 rounded-md border px-3 py-2 pr-10 text-sm text-slate-900 shadow-sm focus:outline-none focus:ring-2", invalid ? "border-red-500 focus:ring-red-500" : "border-slate-300 focus:border-blue-500 focus:ring-blue-500"].join(" ")}
         />
         <button type="button" aria-label="カレンダーを開く" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((o) => !o)} className="absolute inset-y-0 right-0 px-3 text-slate-500 hover:text-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500">

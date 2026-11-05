@@ -76,13 +76,14 @@ const importDeps = (imports: string[]) =>
 const root = join(projectRoot, 'scripts/catalog/lang-library');
 const store = new CatalogStore();
 const existing = await store.list();
-const bySource = new Set(existing.map((s) => String(s.source?.path ?? '')));
+const bySource = new Map(existing.map((s) => [String(s.source?.path ?? ''), s]));
+let updated = 0;
 const now = new Date().toISOString();
 let added = 0;
 for (const s of SPECS) {
   const L = LANGS[s.lang];
   const rel = `scripts/catalog/lang-library/${L.dir}/${s.impl[0]}`;
-  if (bySource.has(rel)) continue;
+  const prev = bySource.get(rel);
   const read = async (f: string) => (await readFile(join(root, L.dir, f), 'utf8')).replace(/\r\n/g, '\n');
   const impls = await Promise.all(s.impl.map(async (f) => ({ name: f, language: L.language, code: await read(f), role: 'implementation' as const })));
   let example;
@@ -94,10 +95,10 @@ for (const s of SPECS) {
   }
   const analyzed = analyzeFiles(impls);
   const snippet = normalizeSnippet({
-    schemaVersion: 2, id: randomUUID(), title: `${s.title}（${L.tech}）`,
+    schemaVersion: 2, id: prev?.id ?? randomUUID(), title: `${s.title}（${L.tech}）`,
     description: [s.purpose, `前提・注意: ${L.verified}`, `実行方法の例: ${L.run}`, '出典: 本リポジトリで作成（scripts/catalog/lang-library）。外部ライブラリには依存しない。'].join('\n'),
     technologies: [L.tech], category: 'Utilities', tags: [L.language, ...s.tags, 'authored'],
-    files: [...impls, example], favorite: false, createdAt: now, updatedAt: now, revision: 1,
+    files: [...impls, example], favorite: prev?.favorite ?? false, createdAt: prev?.createdAt ?? now, updatedAt: now, revision: prev ? prev.revision + 1 : 1,
     reuse: {
       status: 'ready', purpose: s.purpose, useCases: [`${L.tech} で ${s.purpose.replace(/。$/, '')}必要があるとき。`, s.purpose],
       notFor: ['ライブラリ・フレームワークの標準機能で足りる場合の置き換え'],
@@ -113,7 +114,9 @@ for (const s of SPECS) {
     source: { path: rel, commit: null, sha256: createHash('sha256').update(impls.map((f) => f.code).join('\n')).digest('hex'), modified: false },
     provenance: impls.map((f) => ({ file: f.name, path: `scripts/catalog/lang-library/${L.dir}/${f.name}`, commit: null, note: '本リポジトリで作成。' })),
   });
+  if (prev && JSON.stringify(prev.files) === JSON.stringify(snippet.files) && prev.description === snippet.description) continue;
   await store.write(snippet);
-  added++;
+  if (prev) updated++;
+  else added++;
 }
-console.log(`registered ${added} language snippets`);
+console.log(`updated ${updated}, registered ${added} language snippets`);

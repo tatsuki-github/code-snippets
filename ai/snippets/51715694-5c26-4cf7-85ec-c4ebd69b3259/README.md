@@ -2,7 +2,7 @@
 
 ID: 51715694-5c26-4cf7-85ec-c4ebd69b3259
 Revision: 1
-Fingerprint: 8f85b5497abd88d4a511b3fa9f3c08a6ba3096fc58cdad7932539f448c2a5577
+Fingerprint: b85da39364e91756381bbacc944dbb4f79c93bb183fe054d8b55eac447ce5b97
 
 ## 用途
 useRecentFiles の再利用可能なフック。
@@ -10,6 +10,7 @@ useRecentFiles の再利用可能なフック。
 - useRecentFiles の再利用可能なフック。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -36,6 +37,7 @@ Runtime: browser; SSR: client-only
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

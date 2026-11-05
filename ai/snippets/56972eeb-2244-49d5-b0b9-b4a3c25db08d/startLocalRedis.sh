@@ -8,7 +8,7 @@ set -euo pipefail
 # - If container exists but stopped: docker start
 # - If container missing: docker run
 
-CONTAINER="narekomu-redis"
+CONTAINER="local-redis"
 IMAGE="redis:7-alpine"
 PORT="6379"
 

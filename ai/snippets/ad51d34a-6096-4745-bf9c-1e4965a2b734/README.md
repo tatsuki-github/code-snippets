@@ -1,8 +1,8 @@
 # chunked（Python）
 
 ID: ad51d34a-6096-4745-bf9c-1e4965a2b734
-Revision: 1
-Fingerprint: 6340888d488e27910907f49b7fdb4e6e7a51b85de3e02335e7ebdba26f20622b
+Revision: 2
+Fingerprint: 0ece56ca650c455c6fef54ee9f8469518e3eb6d7f1f6e0a0e7c5ac1c9448d822
 
 ## 用途
 イテラブルを一定サイズのリストへ遅延分割する。
@@ -53,7 +53,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/lang-library/python/chunked.py",
     "commit": null,
-    "sha256": "dbc3ee2f66060a2c038237ac6a797a3a7c2f0cb41cf2868f2c034aa3ce838bfd",
+    "sha256": "d357f2d6736b8559114c9c37e1a94c58007fb3debfd52f7785075767da06ac27",
     "modified": false
   },
   "provenance": [

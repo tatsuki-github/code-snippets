@@ -24,6 +24,23 @@ const DEFAULT_WINDOW_MS = 10 * 60 * 1000;
 /** Default maximum requests per window */
 const DEFAULT_MAX = 3;
 
+/** 期限切れエントリーの掃除を始める件数 */
+const SWEEP_THRESHOLD = 5_000;
+/** どれだけ攻撃されてもメモリが無制限に増えないよう、保持するキー数に上限を設ける（超えたら古い順に削除） */
+const HARD_LIMIT = 100_000;
+
+/** 期限切れのエントリーを削除する（checkRateLimit が件数に応じて自動で呼ぶ）。 */
+export function sweepExpiredRateLimits(now: number = Date.now()): void {
+  for (const [key, entry] of store) {
+    if (now > entry.resetAt) store.delete(key);
+  }
+}
+
+/** 現在保持しているキー数（監視・テスト用）。 */
+export function rateLimitStoreSize(): number {
+  return store.size;
+}
+
 export type RateLimitResult =
   | { readonly allowed: true }
   | { readonly allowed: false; readonly retryAfterSeconds: number };
@@ -41,6 +58,12 @@ export function checkRateLimit(
   { windowMs = DEFAULT_WINDOW_MS, max = DEFAULT_MAX }: { windowMs?: number; max?: number } = {},
 ): RateLimitResult {
   const now = Date.now();
+  if (store.size >= SWEEP_THRESHOLD) sweepExpiredRateLimits(now);
+  while (store.size >= HARD_LIMIT) {
+    const oldest = store.keys().next().value;
+    if (oldest === undefined) break;
+    store.delete(oldest);
+  }
   const entry = store.get(key);
 
   if (!entry || now > entry.resetAt) {

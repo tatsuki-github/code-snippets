@@ -22,6 +22,12 @@ interface CalendarProps {
 const startOfDay = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
 const addDays = (d: Date, n: number) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
 const addMonths = (d: Date, n: number) => new Date(d.getFullYear(), d.getMonth() + n, 1);
+// 日付を保ったまま月を移動する。移動先に同じ日が無ければ月末へ丸める（1/31 → 2/28）
+const shiftMonth = (d: Date, n: number) => {
+  const first = new Date(d.getFullYear(), d.getMonth() + n, 1);
+  const last = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
+  return new Date(first.getFullYear(), first.getMonth(), Math.min(d.getDate(), last));
+};
 const same = (a: Date, b: Date) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
 
 export function Calendar({ value, onChange, min, max, isDisabled, weekStartsOn = 0, locale = "ja-JP", className = "" }: CalendarProps) {
@@ -62,8 +68,8 @@ export function Calendar({ value, onChange, min, max, isDisabled, weekStartsOn =
       ArrowRight: addDays(focus, 1),
       ArrowUp: addDays(focus, -7),
       ArrowDown: addDays(focus, 7),
-      PageUp: new Date(focus.getFullYear(), focus.getMonth() - 1, focus.getDate()),
-      PageDown: new Date(focus.getFullYear(), focus.getMonth() + 1, focus.getDate()),
+      PageUp: shiftMonth(focus, -1),
+      PageDown: shiftMonth(focus, 1),
       Home: addDays(focus, -((focus.getDay() - weekStartsOn + 7) % 7)),
       End: addDays(focus, 6 - ((focus.getDay() - weekStartsOn + 7) % 7)),
     };
@@ -83,9 +89,9 @@ export function Calendar({ value, onChange, min, max, isDisabled, weekStartsOn =
         <div aria-live="polite" className="text-sm font-semibold text-slate-900">{title}</div>
         <button type="button" aria-label="次の月" onClick={() => setMonth(addMonths(month, 1))} className={nav}>›</button>
       </div>
-      <div ref={gridRef} role="grid" aria-label={title} onKeyDown={onKeyDown} className="grid grid-cols-7 gap-y-1 text-center">
+      <div ref={gridRef} role="group" aria-label={title} onKeyDown={onKeyDown} className="grid grid-cols-7 gap-y-1 text-center">
         {weekdays.map((w) => (
-          <div key={w} role="columnheader" className="py-1 text-xs font-medium text-slate-400">{w}</div>
+          <div key={w} aria-hidden="true" className="py-1 text-xs font-medium text-slate-400">{w}</div>
         ))}
         {days.map((d) => {
           const outside = d.getMonth() !== month.getMonth();
@@ -95,8 +101,8 @@ export function Calendar({ value, onChange, min, max, isDisabled, weekStartsOn =
             <button
               key={d.toISOString()}
               type="button"
-              role="gridcell"
-              aria-selected={selected}
+              aria-pressed={selected}
+              aria-label={new Intl.DateTimeFormat(locale, { dateStyle: "full" }).format(d)}
               aria-current={same(d, today) ? "date" : undefined}
               tabIndex={isFocus ? 0 : -1}
               disabled={disabled(d)}

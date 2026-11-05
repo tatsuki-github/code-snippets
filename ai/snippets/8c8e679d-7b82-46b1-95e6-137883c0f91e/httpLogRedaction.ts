@@ -7,7 +7,12 @@ const SENSITIVE_HEADER_NAMES = new Set([
   'set-cookie',
   'proxy-authorization',
   'x-api-key',
-  'x-vector-job-events-secret',
+  'x-auth-token',
+  'x-access-token',
+  'x-csrf-token',
+  'x-xsrf-token',
+  'x-amz-security-token',
+  'x-goog-iap-jwt-assertion',
 ]);
 
 /**

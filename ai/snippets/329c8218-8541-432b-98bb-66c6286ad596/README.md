@@ -2,7 +2,7 @@
 
 ID: 329c8218-8541-432b-98bb-66c6286ad596
 Revision: 1
-Fingerprint: db3b557de96b14fd74e1df8eb133551a8d508f560bc346224354e6df3ca61842
+Fingerprint: 38531483a21215c97adda0311ce7f810e78dc16233b74f808809b59a460681bd
 
 ## 用途
 registerCostSchedulerEnabled.ts の再利用可能な処理。
@@ -10,6 +10,7 @@ registerCostSchedulerEnabled.ts の再利用可能な処理。
 - registerCostSchedulerEnabled.ts の再利用可能な処理。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

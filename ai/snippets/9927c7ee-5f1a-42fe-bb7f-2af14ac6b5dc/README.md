@@ -2,7 +2,7 @@
 
 ID: 9927c7ee-5f1a-42fe-bb7f-2af14ac6b5dc
 Revision: 1
-Fingerprint: 28f4a085b0aa71cc1f9ca0d2fab5672558bce6ea337792d3d0894e1d3088df10
+Fingerprint: 34fbcc857b298bc2a7396e435dbf2e6cd25e6f35adb272c46fb8857b977fe58e
 
 ## 用途
 App session lifetime: sid_* cookies and Redis `session:*` keys (keep in sync).
@@ -10,6 +10,7 @@ App session lifetime: sid_* cookies and Redis `session:*` keys (keep in sync).
 - App session lifetime: sid_* cookies and Redis `session:*` keys (keep in sync).
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

@@ -69,7 +69,11 @@ export function Accordion({ items, multiple = false, defaultOpen = [], className
               </button>
             </h3>
             <div id={panelId} role="region" aria-labelledby={buttonId} className={["grid transition-[grid-template-rows] duration-200", isOpen ? "grid-rows-[1fr]" : "grid-rows-[0fr]"].join(" ")}>
-              <div className="overflow-hidden">
+              {/* 閉じている間は visibility:hidden でフォーカス・読み上げ対象から外す（閉じるアニメーション後に切り替える） */}
+              <div
+                className="overflow-hidden"
+                style={{ visibility: isOpen ? "visible" : "hidden", transition: `visibility 0s linear ${isOpen ? "0s" : "200ms"}` }}
+              >
                 <div className="px-4 pb-4 text-sm text-slate-600">{item.content}</div>
               </div>
             </div>

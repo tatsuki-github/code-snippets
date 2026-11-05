@@ -1,8 +1,8 @@
-# authCookiePrefix
+# authCookiePrefix（narekomu-ai-agent-teams）
 
 ID: d1b15d1d-ac04-45ac-9f05-a578aab98eec
 Revision: 1
-Fingerprint: 9f3d80980099313794029c1098caf414b56f1ace17fffbc1bdbf14619f1e1ccb
+Fingerprint: 5c5afea0a46c1c776c4838c6e42fac386be19be5f80ca6a876951456ccc4dbcc
 
 ## 用途
 Prepended to auth cookie names when set (e.g. `dev.` → `dev.sid_teams`).
@@ -10,6 +10,7 @@ Prepended to auth cookie names when set (e.g. `dev.` → `dev.sid_teams`).
 - Prepended to auth cookie names when set (e.g. `dev.` → `dev.sid_teams`).
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

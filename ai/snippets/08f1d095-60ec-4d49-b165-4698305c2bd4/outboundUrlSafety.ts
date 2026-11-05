@@ -101,6 +101,11 @@ function octetsBlocked(parts: number[]): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true; // 192.0.0.0/24, TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return true; // ベンチマーク用
+  if (a === 198 && b === 51 && parts[2] === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && parts[2] === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // マルチキャスト・予約・ブロードキャスト
   return false;
 }
 
@@ -155,6 +160,17 @@ function isBlockedIpv6(addr: string): boolean {
   if (normalized === '::' || normalized === '0:0:0:0:0:0:0:0') return true;
   if (/^fe[89ab][0-9a-f]:/i.test(normalized) || normalized.startsWith('fe80:')) return true;
   if (/^f[cd][0-9a-f]{2}:/i.test(normalized)) return true;
+  if (/^ff[0-9a-f]{2}:/i.test(normalized)) return true; // マルチキャスト
+
+  // IPv4 を埋め込む形式（NAT64 64:ff9b::/96、IPv4 互換 ::/96、6to4 2002::/16）は埋め込まれた IPv4 を検査する
+  const embeddedHex =
+    normalized.match(/^(?:64:ff9b::|::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i) ??
+    normalized.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4})(?::|$)/i);
+  if (embeddedHex) {
+    const hi = Number.parseInt(embeddedHex[1], 16);
+    const lo = Number.parseInt(embeddedHex[2], 16);
+    return octetsBlocked([(hi >>> 8) & 255, hi & 255, (lo >>> 8) & 255, lo & 255]);
+  }
 
   return false;
 }

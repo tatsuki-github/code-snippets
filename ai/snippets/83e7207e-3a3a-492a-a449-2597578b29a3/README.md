@@ -2,7 +2,7 @@
 
 ID: 83e7207e-3a3a-492a-a449-2597578b29a3
 Revision: 1
-Fingerprint: f179d1760c3074dc8a2f8562a8c49a2f9f7757927d80a6cc8d4381698751749a
+Fingerprint: e16f1c7b9114fcb8d7e232b0896204d4e451150d7d238c42bf9a686c1bece7aa
 
 ## 用途
 storage — TTL 付き localStorage ラッパー
@@ -10,6 +10,7 @@ storage — TTL 付き localStorage ラッパー
 - storage — TTL 付き localStorage ラッパー
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

@@ -2,7 +2,7 @@
 
 ID: c7e44bee-7c81-4860-953b-0d6e8075e146
 Revision: 1
-Fingerprint: 9f2dca6a174394350ea681b0da5e8dc09a25aa9419ae9d201953ea521a51f68e
+Fingerprint: fbf2157c0cc331d8256453cfc3210ac02f6bd2f60883621461e779ba8afded97
 
 ## 用途
 Rank computation and cross-check for ekiden transcripts.
@@ -10,6 +10,7 @@ Rank computation and cross-check for ekiden transcripts.
 - Rank computation and cross-check for ekiden transcripts.
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

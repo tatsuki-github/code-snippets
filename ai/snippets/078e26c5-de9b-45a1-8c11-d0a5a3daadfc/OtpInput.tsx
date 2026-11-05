@@ -37,9 +37,16 @@ export function OtpInput({
   function handleChange(i: number, raw: string) {
     const input = raw.slice(-1);
     if (!valid(input)) return;
-    const next = chars.map((c, j) => (j === i ? input : c)).join("").slice(0, length);
+    if (!input) {
+      // 削除: その桁以降を 1 つ詰める
+      update(value.slice(0, i) + value.slice(i + 1));
+      return;
+    }
+    // 入力: 値は常に先頭から詰めて保持する（空きのある桁へ入力しても桁がずれない）
+    const pos = Math.min(i, value.length);
+    const next = (value.slice(0, pos) + input + value.slice(pos + 1)).slice(0, length);
     update(next);
-    if (input && i < length - 1) refs.current[i + 1]?.focus();
+    if (pos < length - 1) refs.current[pos + 1]?.focus();
   }
 
   function handleKeyDown(i: number, e: KeyboardEvent<HTMLInputElement>) {

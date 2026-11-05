@@ -55,6 +55,8 @@ export function TreeView({ nodes, selectedId, onSelect, defaultExpanded = [], cl
     });
   }
 
+  const tabbableId = visible.some((v) => v.node.id === focusId) ? focusId : visible[0]?.node.id;
+
   function focusNode(id: string) {
     setFocusId(id);
     refs.current.get(id)?.focus();
@@ -95,7 +97,7 @@ export function TreeView({ nodes, selectedId, onSelect, defaultExpanded = [], cl
             aria-expanded={hasChildren ? isOpen : undefined}
             aria-selected={selected}
             aria-level={depth + 1}
-            tabIndex={node.id === focusId ? 0 : -1}
+            tabIndex={node.id === tabbableId ? 0 : -1}
             onFocus={() => setFocusId(node.id)}
             onKeyDown={(e) => onKeyDown(e, i)}
             onClick={() => {

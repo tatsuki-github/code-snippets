@@ -2,7 +2,7 @@
 
 ID: aa034c34-49c5-43fd-8684-c91445acdfeb
 Revision: 1
-Fingerprint: 80a9ed74113c167e0d04ba27548935b5a4aa1294126090216a61c594a88f0c0e
+Fingerprint: 1cd2da29a49fe485c7aff67c1fdde9cc3e2bc7a31043b90dbf5ac9bab15818bd
 
 ## 用途
 Chatbot usage meters and 70/90/100 cap warnings (shared by evaluate + GET).
@@ -10,6 +10,7 @@ Chatbot usage meters and 70/90/100 cap warnings (shared by evaluate + GET).
 - Chatbot usage meters and 70/90/100 cap warnings (shared by evaluate + GET).
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

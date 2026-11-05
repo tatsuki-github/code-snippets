@@ -1,8 +1,8 @@
 # token_bucket（Python）
 
 ID: 70c2aed9-0f8a-437d-8406-6a66b15e035e
-Revision: 1
-Fingerprint: facf8546166804582028a06cae956ad8df79861c79d97bbae9504dd86a7a4a5a
+Revision: 2
+Fingerprint: 63d3857e5fde5546b354cfc036c9840cd0193301a11bdff5624559036740ab82
 
 ## 用途
 スレッドセーフなトークンバケット方式のレートリミッター。
@@ -54,7 +54,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/lang-library/python/token_bucket.py",
     "commit": null,
-    "sha256": "ea39335885b612f842b5b4d750facb3c0c99e7293f9f6437378fef00d94e85ea",
+    "sha256": "be51cc769aa9d6e6cb8e7213eeb347f73284a573018ad56e05f98b4afddb215c",
     "modified": false
   },
   "provenance": [

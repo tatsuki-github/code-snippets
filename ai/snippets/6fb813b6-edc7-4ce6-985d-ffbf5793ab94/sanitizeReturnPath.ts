@@ -19,7 +19,11 @@ export function sanitizeReturnPath(
     const resolved = new URL(trimmed, origin);
     if (resolved.origin !== origin) return null;
     if (isDisallowedPath?.(resolved.pathname)) return null;
-    return `${resolved.pathname}${resolved.search}${resolved.hash}`;
+    const result = `${resolved.pathname}${resolved.search}${resolved.hash}`;
+    // 正規化の結果 "//host" や "/\\host" になる入力（例: "/.//evil.com"）は、リダイレクト先として
+    // プロトコル相対 URL と解釈され別オリジンへ飛ばされるため拒否する
+    if (/^\/[\/\\]/.test(result)) return null;
+    return result;
   } catch {
     return null;
   }

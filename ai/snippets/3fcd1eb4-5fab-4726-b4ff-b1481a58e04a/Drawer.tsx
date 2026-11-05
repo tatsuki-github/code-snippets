@@ -34,6 +34,9 @@ export function Drawer({ open, onClose, title, side = "right", children, footer,
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
+  // onClose が毎レンダー新しい関数でも、効果を再実行（フォーカス奪取）しないよう ref で保持する
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
@@ -43,7 +46,7 @@ export function Drawer({ open, onClose, title, side = "right", children, footer,
     panelRef.current?.focus();
 
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
       if (e.key !== "Tab" || !panelRef.current) return;
       const nodes = panelRef.current.querySelectorAll<HTMLElement>(FOCUSABLE);
       if (nodes.length === 0) return;
@@ -63,7 +66,7 @@ export function Drawer({ open, onClose, title, side = "right", children, footer,
       document.body.style.overflow = prevOverflow;
       returnFocus.current?.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open || typeof document === "undefined") return null;
   const isHorizontal = side === "left" || side === "right";

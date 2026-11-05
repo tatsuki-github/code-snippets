@@ -76,7 +76,9 @@ export function useKeyPress(
 
     const listener = (e: KeyboardEvent) => {
       const ctrlMatch = normalized.ctrl ? (e.ctrlKey || e.metaKey) : !e.ctrlKey && !e.metaKey;
-      const shiftMatch = normalized.shift ? e.shiftKey : !e.shiftKey;
+      // "?" や "/" などの記号キーは、キーボード配列によって Shift の有無が変わるため Shift を問わない
+      const isSymbolKey = normalized.key.length === 1 && !/[A-Za-z0-9]/.test(normalized.key);
+      const shiftMatch = normalized.shift ? e.shiftKey : isSymbolKey || !e.shiftKey;
       const altMatch = normalized.alt ? e.altKey : !e.altKey;
 
       if (

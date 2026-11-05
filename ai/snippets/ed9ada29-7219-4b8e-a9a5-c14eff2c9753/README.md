@@ -1,8 +1,8 @@
 # useHotkeys（ショートカット登録）
 
 ID: ed9ada29-7219-4b8e-a9a5-c14eff2c9753
-Revision: 1
-Fingerprint: 40ae94d6a30a956940747cbce313bdc3adb6e198eaf2474423112f2b1d80667c
+Revision: 2
+Fingerprint: 4cd4ad38ce87d897b4848092631491868aebea8c5a701a3361b2405304b977a6
 
 ## 用途
 "mod+k" 形式のキーボードショートカットを登録するフック。
@@ -55,7 +55,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/useHotkeys.ts",
     "commit": null,
-    "sha256": "bf887c8a20d02254f3687e867e0469e45cd17e7f84492d0163258da89ef90f96",
+    "sha256": "c4e9adf8ae98abe55ce994dd5e8ad06aeea91798907af79b6a30e69cbd503a74",
     "modified": false
   },
   "provenance": [

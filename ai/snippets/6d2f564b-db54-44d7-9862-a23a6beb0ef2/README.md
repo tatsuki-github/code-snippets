@@ -2,7 +2,7 @@
 
 ID: 6d2f564b-db54-44d7-9862-a23a6beb0ef2
 Revision: 1
-Fingerprint: 344709d5a8519a2ca7c04030de9fb27df4dfdf0741eb6d5ba1702645e589b33b
+Fingerprint: f44b7a4be1b1e3e34d0e3bb4eafa8b279b0a16eed3e4949721fffd3a205e23f7
 
 ## 用途
 サインアウト処理の分岐を決定する（HttpOnly sid / Email / MSAL の混在を考慮）
@@ -10,6 +10,7 @@ Fingerprint: 344709d5a8519a2ca7c04030de9fb27df4dfdf0741eb6d5ba1702645e589b33b
 - サインアウト処理の分岐を決定する（HttpOnly sid / Email / MSAL の混在を考慮）
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

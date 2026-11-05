@@ -2,7 +2,7 @@
 
 ID: 73e33d99-2672-4dbf-b0d8-61c97be6c509
 Revision: 1
-Fingerprint: 1c8e4dfe33da5c8d69b83a14ad27f096de743fac5f5fc0bcd1ade7e16dca73a6
+Fingerprint: 7aaeb64b40a155275b2cf3bbe824ff8668639eefe5c46a031730c3ac0b338bfd
 
 ## 用途
 apiAuthToken.ts の再利用可能な処理。
@@ -10,6 +10,7 @@ apiAuthToken.ts の再利用可能な処理。
 - apiAuthToken.ts の再利用可能な処理。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

@@ -2,7 +2,7 @@
 
 ID: ce580e2c-f6e4-4de1-9dcd-d636ebf3055d
 Revision: 1
-Fingerprint: cd3d16d410ebdaa431b3c296319ef32e63c08ee76054e0dc0aadffcb767210b6
+Fingerprint: f083b08bae4024b577d6e31212403bf6bc56e44b43d17d5e9bbe8016eb827fa5
 
 ## 用途
 Exploration state mirrored in the page URL for reload / share.
@@ -10,6 +10,7 @@ Exploration state mirrored in the page URL for reload / share.
 - Exploration state mirrored in the page URL for reload / share.
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

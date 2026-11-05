@@ -1,8 +1,8 @@
-# constants
+# constants（narekomu-ai-chatbot-functions 2）
 
 ID: f27ea4ff-48ee-4261-9dd3-0b375119fa11
 Revision: 1
-Fingerprint: 0b12c34ce4d4dc2263ad91ab32ab9cad555bcfdfe562c4c997ecae22e05762a7
+Fingerprint: ba4cba496e4ce5a342e534eab6f53159d48a218209f1f2a4e4502b0c36f1de89
 
 ## 用途
 Portable Nova Multimodal Embeddings constants.
@@ -10,6 +10,7 @@ Portable Nova Multimodal Embeddings constants.
 - Portable Nova Multimodal Embeddings constants.
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

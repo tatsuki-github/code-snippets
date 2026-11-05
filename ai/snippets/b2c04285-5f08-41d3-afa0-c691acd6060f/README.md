@@ -1,8 +1,8 @@
 # 並べ替えリスト（D&D）
 
 ID: b2c04285-5f08-41d3-afa0-c691acd6060f
-Revision: 1
-Fingerprint: 249a4296746243ca9e598ddd3b542cf19f1f181d9fbc9dbeca428f85118156d1
+Revision: 2
+Fingerprint: 524fbafc0a9ae253591fc25609fb60c7d4c552b1709022db99d8e6d2119f0c54
 
 ## 用途
 ドラッグ＆ドロップと Alt+矢印で並べ替えできるリスト。
@@ -57,7 +57,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/SortableList.tsx",
     "commit": null,
-    "sha256": "f5a927bc8a4dacd583c64912093c6d6a62b7ac79eec7538e4fcacea6a1a08c75",
+    "sha256": "9dfa9f257202e2542dcc28c5c4cf27aaa0a8f04a2ec506a6e874bcabe91fd514",
     "modified": false
   },
   "provenance": [

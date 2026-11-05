@@ -2,7 +2,7 @@
 
 ID: 346f6230-51d5-4955-82ad-85025a5aa4c1
 Revision: 1
-Fingerprint: 3f154e271a0dc74e725566360ef87745a0d984e1e53dfc614c4c92bae170626e
+Fingerprint: de83dd37bc076ecb5f7aa62cee89c9ae8894f00065cccc95ff2f8ed5f1bcba4f
 
 ## 用途
 True when the draft has no user-entered content worth persisting.
@@ -10,6 +10,7 @@ True when the draft has no user-entered content worth persisting.
 - True when the draft has no user-entered content worth persisting.
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

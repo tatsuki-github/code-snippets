@@ -72,6 +72,7 @@ export function Combobox({
           {label}
         </label>
       )}
+      <div className="relative">
       <input
         id={id}
         role="combobox"
@@ -110,14 +111,15 @@ export function Combobox({
           type="button"
           aria-label="選択を解除"
           onClick={() => onChange(null)}
-          className="absolute right-8 top-[34px] -translate-y-1/2 rounded p-1 text-slate-400 hover:text-slate-600"
+          className="absolute right-8 top-1/2 -translate-y-1/2 rounded p-1 text-slate-400 hover:text-slate-600"
         >
           ×
         </button>
       )}
-      <span aria-hidden="true" className="pointer-events-none absolute right-3 top-[34px] -translate-y-1/2 text-slate-400">
+      <span aria-hidden="true" className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-slate-400">
         ▾
       </span>
+      </div>
       {open && (
         <ul
           id={listId}

@@ -1,8 +1,8 @@
 # rate-limit
 
 ID: 90c00d3e-5739-410a-83e7-fd77c5593767
-Revision: 1
-Fingerprint: 738de80bcb6eb2bc8091075080359a0e9b29608b75f2ddcefdaa7be533c6c398
+Revision: 2
+Fingerprint: 7cda5f9fa4e98e50475a016d2115e897f3a4de7992c7a027e6c4fd44f2cf7f2f
 
 ## 用途
 In-memory sliding window rate limiter.
@@ -52,7 +52,7 @@ Runtime: universal; SSR: compatible
     "path": "Desktop/private/runners-kit/src/lib/rate-limit.ts",
     "commit": "7f31784e283ab011465d216600313b8290df21e7",
     "sha256": "d94d491e1dba62440449359dfd02e59712410323cfe04afaba7a87e358ac5a06",
-    "modified": false,
+    "modified": true,
     "scannedFrom": "Desktop/private/runners-kit/src/lib/rate-limit.ts"
   },
   "provenance": [

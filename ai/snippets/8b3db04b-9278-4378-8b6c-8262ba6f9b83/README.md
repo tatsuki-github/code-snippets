@@ -1,8 +1,8 @@
 # ポップオーバー
 
 ID: 8b3db04b-9278-4378-8b6c-8262ba6f9b83
-Revision: 1
-Fingerprint: 598eec575b0f6012402a6923669de55681ac5f81730172bfd38739cd4037b98e
+Revision: 2
+Fingerprint: 886fdca8da6cc91aec959dcfe3a5de740d7cf316561327a20266c77c4d88b5d0
 
 ## 用途
 画面端でフリップするトリガー隣接のフローティングパネル。
@@ -58,7 +58,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/Popover.tsx",
     "commit": null,
-    "sha256": "ce083ac93a0808b0cc5c44d6c1eb2cdcac7e56bda6d72fd5e03c51ed8caf3e8e",
+    "sha256": "92d22d74c49b84877de046a1b2cb1545b8e1086ea484acadb7665acf90aba0be",
     "modified": false
   },
   "provenance": [

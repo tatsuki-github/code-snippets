@@ -1,8 +1,8 @@
 # ドロワー（サイドシート）
 
 ID: 3fcd1eb4-5fab-4726-b4ff-b1481a58e04a
-Revision: 1
-Fingerprint: cdaef91052c33532c6d756d1ae0c6f9c8d6890cc6d0ffa5b434d37de549bbed0
+Revision: 2
+Fingerprint: c9c5ab26108adaf99bdbeda1cc4fb34f6fbd2a013bc85cce9b306c2f65fac902
 
 ## 用途
 四方向から開くフォーカストラップ付きサイドパネル。
@@ -58,7 +58,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/Drawer.tsx",
     "commit": null,
-    "sha256": "a24ec204025da330d67c7f8ecf279f30a52ea8500aaf5b183463a9d62623118b",
+    "sha256": "65b2724366d8c171667cbb07c1e6e2e2ea08d7fe49022d3c5a2503f3d5313153",
     "modified": false
   },
   "provenance": [

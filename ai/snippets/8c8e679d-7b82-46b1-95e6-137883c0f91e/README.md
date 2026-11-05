@@ -1,8 +1,8 @@
 # HTTPヘッダーのログマスキング
 
 ID: 8c8e679d-7b82-46b1-95e6-137883c0f91e
-Revision: 3
-Fingerprint: 9143cc8e6709e36ce9a9f70ccabf0cd95b6573884ea66fe9cc04e163b921de16
+Revision: 4
+Fingerprint: 50fb4db5fb7ca1cdad38b13d27937316cda00beb8164196337b9c521623845c4
 
 ## 用途
 構造化ログ用にリクエストヘッダーとCookie値をコピーし、機微値をマスクする。
@@ -10,6 +10,7 @@ Fingerprint: 9143cc8e6709e36ce9a9f70ccabf0cd95b6573884ea66fe9cc04e163b921de16
 - 構造化ログ用にリクエストヘッダーとCookie値をコピーし、機微値をマスクする。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - ブラウザへ直接配布する用途
 
 ## 環境と依存
@@ -38,6 +39,7 @@ Runtime: node; SSR: compatible
 - 元コードのexportと利用側の型・呼び出しを整合させる。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 前提・注意: Authorization・Cookie 等を [REDACTED] にする。アプリ固有ヘッダー名は利用先で拡張する。
 - 利用先での動作を検証する。対応バージョンの推定は行わない。
 
@@ -55,7 +57,7 @@ Runtime: node; SSR: compatible
     "path": "narekomu-ai-chatbot/backend/src/utils/httpLogRedaction.ts",
     "commit": "1af081ca97ae3e2f52b2b1e19566064f5f05e5e5",
     "sha256": "6fa513ab54175c8425a05bd72064295b2513ece86888bfd7070a89a0d12e51c0",
-    "modified": false
+    "modified": true
   },
   "provenance": [
     {

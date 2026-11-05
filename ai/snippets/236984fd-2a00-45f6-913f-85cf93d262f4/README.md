@@ -2,7 +2,7 @@
 
 ID: 236984fd-2a00-45f6-913f-85cf93d262f4
 Revision: 1
-Fingerprint: 4d776f005f3a826fda5b6043fadcbe548f6e075b93105eb04647d5e6e5cff38e
+Fingerprint: 68bb21fada03bb22b07ce269770f902f3182776a2be5039b608b42545868c03b
 
 ## 用途
 直前 responseId を別リージョンのエンドポイントへ送ると Azure が
@@ -10,6 +10,7 @@ Fingerprint: 4d776f005f3a826fda5b6043fadcbe548f6e075b93105eb04647d5e6e5cff38e
 - 直前 responseId を別リージョンのエンドポイントへ送ると Azure が
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

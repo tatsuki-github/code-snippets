@@ -1,8 +1,8 @@
 # パンくずリスト
 
 ID: f0e51ce3-262b-49d6-8583-d8914d330642
-Revision: 1
-Fingerprint: 62098fe5673a0a31212368d8cb79a5317e9c9a6cfe8cafa21c934b102cec628b
+Revision: 2
+Fingerprint: 004d38b9f9390ec208ae224de93bbef721a440e02cd993f8228a45529efb669a
 
 ## 用途
 長い階層を省略できるパンくずナビゲーション。
@@ -57,7 +57,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/Breadcrumb.tsx",
     "commit": null,
-    "sha256": "d9d3a26bf00832b6a6c5cce7d0f38ea54c020e42ca702481c895234d9fdd0326",
+    "sha256": "8fd360cf5843c2542821c80d53fe0452bc8dfc2ca08dee133824b30a13aa773c",
     "modified": false
   },
   "provenance": [

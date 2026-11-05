@@ -1,8 +1,8 @@
-# groupModelRestrictions
+# groupModelRestrictions（narekomu-ai-chatbot 2）
 
 ID: 08e3f321-feba-4908-b3de-3303150150b3
 Revision: 1
-Fingerprint: 338592ca4360893d0f8931ddfd127af8e4bee2d0a378c36c16329488daff8456
+Fingerprint: daed05f2db0bc3716cd2d252ef22d0576b307b7d5352829399772423b46d8ec6
 
 ## 用途
 グループの Chatbot モデル制限（FE）。backend groupModelRestrictions と同セマンティクス。
@@ -10,6 +10,7 @@ Fingerprint: 338592ca4360893d0f8931ddfd127af8e4bee2d0a378c36c16329488daff8456
 - グループの Chatbot モデル制限（FE）。backend groupModelRestrictions と同セマンティクス。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

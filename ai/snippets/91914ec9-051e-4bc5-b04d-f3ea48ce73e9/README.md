@@ -2,7 +2,7 @@
 
 ID: 91914ec9-051e-4bc5-b04d-f3ea48ce73e9
 Revision: 1
-Fingerprint: 6ed5939cedaed7ead72c386af7859ef1f7d10ff5accea913bc15c884e16c0c20
+Fingerprint: c7b58a0760b33eba950182823e6288c6c5bafa70bf9175b6fbfa10163ec62764
 
 ## 用途
 `/api/workspaces/members?x=1` → path, controller, action
@@ -10,6 +10,7 @@ Fingerprint: 6ed5939cedaed7ead72c386af7859ef1f7d10ff5accea913bc15c884e16c0c20
 - `/api/workspaces/members?x=1` → path, controller, action
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

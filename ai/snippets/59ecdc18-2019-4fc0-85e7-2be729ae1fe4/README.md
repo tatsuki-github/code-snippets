@@ -2,7 +2,7 @@
 
 ID: 59ecdc18-2019-4fc0-85e7-2be729ae1fe4
 Revision: 1
-Fingerprint: 1177aa1725765768335c4e885eaff33098bee2805e150784e1e2833cb18c0ee9
+Fingerprint: 04bfc56d0dc9c3f2990dbeb1d2299cc6b1c3c1b60223d9cc83628fd23fd7def3
 
 ## 用途
 セッション一覧の「更新」表示・並び替え用。Sidebar の getSessionTimestamp と同じ優先順位。
@@ -10,6 +10,7 @@ Fingerprint: 1177aa1725765768335c4e885eaff33098bee2805e150784e1e2833cb18c0ee9
 - セッション一覧の「更新」表示・並び替え用。Sidebar の getSessionTimestamp と同じ優先順位。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

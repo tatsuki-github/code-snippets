@@ -2,7 +2,7 @@
 
 ID: 459a7063-11c8-4f10-8ff5-c0dca3153f11
 Revision: 1
-Fingerprint: 08fd77d2536caf29228075db3e34818eea8d39004b5f4edccfd71d1028520360
+Fingerprint: 5aa783b0969a7b9d27b06541716e8034c9095062ea8dfb66731a5f72f8076c64
 
 ## 用途
 POST /api/callExpressApi のプロキシ先パス・HTTP メソッドの許可判定（純粋関数）。
@@ -10,6 +10,7 @@ POST /api/callExpressApi のプロキシ先パス・HTTP メソッドの許可�
 - POST /api/callExpressApi のプロキシ先パス・HTTP メソッドの許可判定（純粋関数）。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

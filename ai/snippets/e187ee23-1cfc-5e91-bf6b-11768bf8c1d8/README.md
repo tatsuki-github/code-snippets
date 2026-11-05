@@ -2,7 +2,7 @@
 
 ID: e187ee23-1cfc-5e91-bf6b-11768bf8c1d8
 Revision: 3
-Fingerprint: 2061e94ea57e15c4667dd1c3c67fddacf7c5098774bffd980c6d2acb5985b968
+Fingerprint: b3817eb816372ffaa395e44b36caff95ffe74fb450dbf662faaaad0ffbce4915
 
 ## 用途
 完全一致とワイルドカードでOriginを照合する。
@@ -55,7 +55,7 @@ Runtime: universal; SSR: compatible
     "path": "narekomu-ai-chatbot/backend/src/utils/allowedOriginMatch.ts",
     "commit": "646e4b861f4e148f625421dd692d96ed12aba9cb",
     "sha256": "e0990e275feb0f46d4bb89b6d8fb24db2bd67d06e85bae54337c61b6267019ec",
-    "modified": false
+    "modified": true
   },
   "provenance": [
     {

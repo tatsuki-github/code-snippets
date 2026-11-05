@@ -41,5 +41,5 @@ export function CountUp({ value, duration = 800, format = (n) => Math.round(n).t
     return () => cancelAnimationFrame(frame);
   }, [value, duration]);
 
-  return <span className={["tabular-nums", className].join(" ")} aria-label={format(value)}>{format(display)}</span>;
+  return <span className={["tabular-nums", className].join(" ")}>{format(display)}</span>;
 }

@@ -2,7 +2,7 @@
 
 ID: 2b643b6a-5fbb-4889-8063-6402098d9899
 Revision: 1
-Fingerprint: 7f0f70fffc89fb3ce7f960a2904bed3b9ed20c4a4428f2bd100a4c2e22aa14f5
+Fingerprint: 78abef21b690e84e1886b72db0efcebd99feb46f8acdb9618d5cf257dbaa2ec1
 
 ## 用途
 Map fence language → DownloadDialog extension values (aliases / multi-name langs).
@@ -10,6 +10,7 @@ Map fence language → DownloadDialog extension values (aliases / multi-name lan
 - Map fence language → DownloadDialog extension values (aliases / multi-name langs).
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -36,6 +37,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

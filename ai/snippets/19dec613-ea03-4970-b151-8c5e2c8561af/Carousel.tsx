@@ -6,17 +6,18 @@
  * - 現在位置は IntersectionObserver で同期。aria-roledescription="carousel"
  */
 
-import { ReactNode, useEffect, useRef, useState } from "react";
+import { Children, ReactNode, useEffect, useRef, useState } from "react";
 
 interface CarouselProps {
-  children: ReactNode[];
+  children: ReactNode;
   label?: string;
   showDots?: boolean;
   loop?: boolean;
   className?: string;
 }
 
-export function Carousel({ children, label = "カルーセル", showDots = true, loop = false, className = "" }: CarouselProps) {
+export function Carousel({ children: rawChildren, label = "カルーセル", showDots = true, loop = false, className = "" }: CarouselProps) {
+  const children = Children.toArray(rawChildren);
   const trackRef = useRef<HTMLDivElement>(null);
   const slideRefs = useRef<(HTMLDivElement | null)[]>([]);
   const [index, setIndex] = useState(0);

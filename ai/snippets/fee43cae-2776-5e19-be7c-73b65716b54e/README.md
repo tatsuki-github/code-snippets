@@ -2,7 +2,7 @@
 
 ID: fee43cae-2776-5e19-be7c-73b65716b54e
 Revision: 3
-Fingerprint: 8aaa499e7cb4e9bc62f6bcd6c48f8a6f4909534cb4b99b1c42c8411c0701fa11
+Fingerprint: bd8f78eb5302e834a6506da0acce7ce895cedc7528ce005811277313e3a041ed
 
 ## 用途
 オブジェクトと文字列に含まれる値をマスクする。
@@ -55,7 +55,7 @@ Runtime: universal; SSR: compatible
     "path": "narekomu-ai-chatbot/backend/src/utils/maskSensitiveData.ts",
     "commit": "646e4b861f4e148f625421dd692d96ed12aba9cb",
     "sha256": "4b95a2fc91b8cda3ec9ebb2ba58e00e5bc8d880bc4df3ee44b46ae5f071cba33",
-    "modified": false
+    "modified": true
   },
   "provenance": [
     {

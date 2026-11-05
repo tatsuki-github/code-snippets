@@ -30,6 +30,6 @@ export function canonicalizeClientIpForRateLimit(addr: string): string {
   }
 
   if (isIPv4(raw)) return raw;
-
-  return raw;
+  // IPv6 は大文字小文字を区別せず同一視する（表記ゆれでレート制限を回避されないようにする）
+  return raw.includes(':') ? raw.toLowerCase() : raw;
 }

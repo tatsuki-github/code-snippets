@@ -1,8 +1,8 @@
 # 確認ダイアログ（useConfirm）
 
 ID: 6ae1d03f-b8a8-420a-bce8-e89c35293766
-Revision: 1
-Fingerprint: fd23eadb9607cadb712bb6c7b67d7d91f0ad227676c15e09f62a692128e6e0cf
+Revision: 2
+Fingerprint: 8b0bbb477238843ae71eeb3913f0394e3328b4a0e4cea392ebe44d9f90fe522c
 
 ## 用途
 await で結果を受け取れる Promise 型の確認ダイアログ。
@@ -58,7 +58,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/ConfirmDialog.tsx",
     "commit": null,
-    "sha256": "8b336f2daf0d13f4d87050d8258a39c90c0e31a30d62c0aeccc7daff9009be53",
+    "sha256": "ed30e4d8cfd4a5fb88477bddc25a9b7e57d4dae3d30343cb6e78671332bf1df1",
     "modified": false
   },
   "provenance": [

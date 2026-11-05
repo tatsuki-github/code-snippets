@@ -31,7 +31,17 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<{ options: ConfirmOptions; resolve: (v: boolean) => void } | null>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
 
-  const confirm = useCallback<Confirm>((options) => new Promise<boolean>((resolve) => setState({ options, resolve })), []);
+  const confirm = useCallback<Confirm>(
+    (options) =>
+      new Promise<boolean>((resolve) => {
+        // すでに表示中なら、先の確認はキャンセル扱いで解決する（Promise を宙に浮かせない）
+        setState((prev) => {
+          prev?.resolve(false);
+          return { options, resolve };
+        });
+      }),
+    []
+  );
 
   const close = useCallback(
     (result: boolean) => {

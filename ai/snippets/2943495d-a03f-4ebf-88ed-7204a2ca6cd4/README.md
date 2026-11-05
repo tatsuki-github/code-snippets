@@ -2,7 +2,7 @@
 
 ID: 2943495d-a03f-4ebf-88ed-7204a2ca6cd4
 Revision: 1
-Fingerprint: bbf8e374fac902383bd73730aa1f4c95431599231e6b0bba66923c9b77730d1f
+Fingerprint: 00b754e144a99fcc6bff62cdafad40ebe1b543e7561ecfa109b06e3ee13bf44c
 
 ## 用途
 Azure OpenAI Responses API prompt caching helpers.
@@ -10,6 +10,7 @@ Azure OpenAI Responses API prompt caching helpers.
 - Azure OpenAI Responses API prompt caching helpers.
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

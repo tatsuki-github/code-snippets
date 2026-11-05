@@ -2,7 +2,7 @@
 
 ID: 6684e2a5-1587-428f-8d36-103e50f9419b
 Revision: 1
-Fingerprint: 0f6663e3169e13b5f5f565a88fa7f38511b6b2a108aaf766426903b2f81a9971
+Fingerprint: d9ed1e20868a83b7bb413bd6f0aae8b01fcd91fb2c480a32e749b0fa3d3ebf63
 
 ## 用途
 ensure-wt-profiles.ps1 の再利用可能な処理。
@@ -10,6 +10,7 @@ ensure-wt-profiles.ps1 の再利用可能な処理。
 - ensure-wt-profiles.ps1 の再利用可能な処理。
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: node; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

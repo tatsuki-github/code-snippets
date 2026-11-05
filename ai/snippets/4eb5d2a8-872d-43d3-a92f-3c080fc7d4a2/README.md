@@ -1,8 +1,8 @@
-# vectorSearchPresentation
+# vectorSearchPresentation（narekomu-ai-chatbot）
 
 ID: 4eb5d2a8-872d-43d3-a92f-3c080fc7d4a2
 Revision: 1
-Fingerprint: 3370e3deb4a8ee22da5666b691094e1ef8234838af61fe71f9df4be115fdc80a
+Fingerprint: 4b2c2cb8fac000cd9e22891320bfd5a90be53f7484239d8a5930230201b3717c
 
 ## 用途
 ベクトル検索APIの表示用整形（プロンプト本文・参考文献行・Blobパス）
@@ -10,6 +10,7 @@ Fingerprint: 3370e3deb4a8ee22da5666b691094e1ef8234838af61fe71f9df4be115fdc80a
 - ベクトル検索APIの表示用整形（プロンプト本文・参考文献行・Blobパス）
 
 ## 適さない場面
+- 他案件へのそのままの流用
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
@@ -35,6 +36,7 @@ Runtime: universal; SSR: compatible
 - 入力条件とエラー時の挙動を維持する。
 
 ## 制約
+- アプリ固有の概念・名称・定数に依存する。そのままでは他案件に流用できないため、必要な部分だけを抜き出して改変して使うこと（設計の参考用）。
 - 個別アプリとの組み合わせは未検証。
 - 利用先での動作を検証する。
 

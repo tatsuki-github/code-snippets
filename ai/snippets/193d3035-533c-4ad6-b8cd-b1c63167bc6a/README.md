@@ -1,8 +1,8 @@
 # カレンダー（日付ピッカー）
 
 ID: 193d3035-533c-4ad6-b8cd-b1c63167bc6a
-Revision: 1
-Fingerprint: 5b4dee94ec0ae1cfa9a9164256f348af8d542d2f6b26f41a4ff4f0fe837ff4f8
+Revision: 2
+Fingerprint: ea914f5c58681e5b74284aa77b0b0bc7126c2671e665614d73aba7db7ea2d838
 
 ## 用途
 範囲制限・無効日・週開始日・キーボード操作に対応した月表示カレンダー。
@@ -57,7 +57,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/Calendar.tsx",
     "commit": null,
-    "sha256": "317eed61720ccfa72a6618154c62e6cbe5582f39a1111300688c04251d55a941",
+    "sha256": "5e102997bf48083d0496214c34a8136514dd5d59f9a05c4a58915d6d242761ad",
     "modified": false
   },
   "provenance": [
