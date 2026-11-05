@@ -2,7 +2,7 @@
 
 ID: 1ba00f19-11c4-46bb-980f-a67a2e777534
 Revision: 1
-Fingerprint: 86b5742aa8681d0217a6f1f39d6f345a1e573d2788ce67a4edf68249f8372926
+Fingerprint: 9b3e94aec8d056b106571d5aa9a9b175fff7305389c7644e7d2546711067150d
 
 ## 用途
 再試行可否の判定付き指数バックオフ関数。
@@ -14,7 +14,8 @@ Fingerprint: 86b5742aa8681d0217a6f1f39d6f345a1e573d2788ce67a4edf68249f8372926
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- kotlin.math.min: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- kotlin.random.Random: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Kotlin の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

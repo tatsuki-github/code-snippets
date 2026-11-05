@@ -2,7 +2,7 @@
 
 ID: f7b98a3d-9192-41aa-a100-b219381c0c4a
 Revision: 1
-Fingerprint: 27fcfd13485a7d734e6764c6e6ab82a8c7518af2c18d32c3ef20d550d33d9241
+Fingerprint: 8bb6d2f86e167ccc3a4c61d1d512b01fc267f2455b0e348d97e318f7269b8a8d
 
 ## 用途
 "1h30m" 形式の期間文字列を秒へ変換し、逆変換もする。
@@ -14,7 +14,7 @@ Fingerprint: 27fcfd13485a7d734e6764c6e6ab82a8c7518af2c18d32c3ef20d550d33d9241
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- re: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Python の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

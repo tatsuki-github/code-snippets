@@ -2,7 +2,7 @@
 
 ID: 70c2aed9-0f8a-437d-8406-6a66b15e035e
 Revision: 1
-Fingerprint: 79be0dfc68869609d154c5039411606e313894afb445bbb9b2d53f2357ab5a64
+Fingerprint: facf8546166804582028a06cae956ad8df79861c79d97bbae9504dd86a7a4a5a
 
 ## 用途
 スレッドセーフなトークンバケット方式のレートリミッター。
@@ -14,7 +14,9 @@ Fingerprint: 79be0dfc68869609d154c5039411606e313894afb445bbb9b2d53f2357ab5a64
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- threading: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- time: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- typing: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Python の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

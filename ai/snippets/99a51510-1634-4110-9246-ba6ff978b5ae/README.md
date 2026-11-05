@@ -2,7 +2,7 @@
 
 ID: 99a51510-1634-4110-9246-ba6ff978b5ae
 Revision: 1
-Fingerprint: c952bade082294d4ce861d9a178b620712dcc901fa3b76bf882361fdc2214960
+Fingerprint: 6d9393da84e3635f8ae6c947df6b5ed88e66ac602be290baf85c546c3e6c58e7
 
 ## 用途
 String 拡張関数としてのスラッグ変換。
@@ -14,7 +14,7 @@ String 拡張関数としてのスラッグ変換。
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- java.text.Normalizer: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Kotlin の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

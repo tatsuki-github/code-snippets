@@ -2,7 +2,7 @@
 
 ID: dbcc075f-4816-48b9-bd01-a2b3feb727af
 Revision: 1
-Fingerprint: 764c20e20c4bebd81ea7df7fa0d3244205e2ab484a07dd0c3135489be1bb4608
+Fingerprint: 805ce12e69995b9ee0930f07373ed9b150ed44dd327d2058012a61a020adede3
 
 ## 用途
 指数バックオフとジッターで Callable を再試行する。
@@ -14,7 +14,9 @@ Fingerprint: 764c20e20c4bebd81ea7df7fa0d3244205e2ab484a07dd0c3135489be1bb4608
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- java.time.Duration;: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- java.util.concurrent.Callable;: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- java.util.concurrent.ThreadLocalRandom;: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Java の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

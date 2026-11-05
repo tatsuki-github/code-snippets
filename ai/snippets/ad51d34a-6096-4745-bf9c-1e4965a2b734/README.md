@@ -2,7 +2,7 @@
 
 ID: ad51d34a-6096-4745-bf9c-1e4965a2b734
 Revision: 1
-Fingerprint: 374435481925e9b41c0c836358b45f82eed3dbc8c51abd951d51ad64de5ba553
+Fingerprint: 6340888d488e27910907f49b7fdb4e6e7a51b85de3e02335e7ebdba26f20622b
 
 ## 用途
 イテラブルを一定サイズのリストへ遅延分割する。
@@ -14,7 +14,8 @@ Fingerprint: 374435481925e9b41c0c836358b45f82eed3dbc8c51abd951d51ad64de5ba553
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- itertools: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- typing: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Python の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

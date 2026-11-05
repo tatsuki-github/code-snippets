@@ -2,7 +2,7 @@
 
 ID: 66f05dc8-6ea2-4719-a32e-94e1267ef0b8
 Revision: 1
-Fingerprint: 808335ceb7977ca543fbfa937bdb85cd5702eef772a495976fda2e865ba2577c
+Fingerprint: e0f5d5605630f268eb7c058f74dfc9c0492f3e045fb62deb5f72b0e110646277
 
 ## 用途
 文字列を URL 向けスラッグへ変換する（Unicode 文字を保持）。
@@ -14,7 +14,7 @@ Fingerprint: 808335ceb7977ca543fbfa937bdb85cd5702eef772a495976fda2e865ba2577c
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- (: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Go の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

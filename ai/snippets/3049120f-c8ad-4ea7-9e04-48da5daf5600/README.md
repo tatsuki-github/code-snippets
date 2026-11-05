@@ -2,7 +2,7 @@
 
 ID: 3049120f-c8ad-4ea7-9e04-48da5daf5600
 Revision: 1
-Fingerprint: ba96f9efa5b133043dc78ec3ab921ab71ea5e9bf7f7e5da5df9c196f06cb93dd
+Fingerprint: e13765358e3bcfc0b4dcb0b4eaacbe049f5ed53fea5a0b0466830028be1f800b
 
 ## 用途
 有効期限と最大件数を持つ LRU キャッシュ。
@@ -14,7 +14,10 @@ Fingerprint: ba96f9efa5b133043dc78ec3ab921ab71ea5e9bf7f7e5da5df9c196f06cb93dd
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- __future__: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- time: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- collections: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- typing: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Python の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

@@ -2,7 +2,7 @@
 
 ID: 67dc5bb1-79dd-466f-a821-cd77acc2fd97
 Revision: 1
-Fingerprint: 5cac4a37cda93b18b1cb2633aa8995676edf194e2433cbf12d830c1499870ede
+Fingerprint: 363b82665767e29ebd6f2bdb59b187afc375df390150fdda02ac1dec83d1ebd0
 
 ## 用途
 async/await 対応の指数バックオフ再試行。
@@ -14,7 +14,7 @@ async/await 対応の指数バックオフ再試行。
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- Foundation: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Swift の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

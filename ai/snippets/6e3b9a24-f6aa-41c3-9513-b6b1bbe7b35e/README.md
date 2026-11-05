@@ -2,7 +2,7 @@
 
 ID: 6e3b9a24-f6aa-41c3-9513-b6b1bbe7b35e
 Revision: 1
-Fingerprint: da393799698d837e545417fc49923f7589899336f06a18fc11871864a40c8818
+Fingerprint: 0a62832797bf1350e86cb62a2e1792cc78e0bfb8230b4bb07e2fdaeb99e19337
 
 ## 用途
 文字列を URL・ファイル名向けスラッグへ変換する（Unicode 保持にも対応）。
@@ -14,7 +14,8 @@ Fingerprint: da393799698d837e545417fc49923f7589899336f06a18fc11871864a40c8818
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- re: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- unicodedata: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Python の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

@@ -2,7 +2,7 @@
 
 ID: c5f57d25-e810-43ae-a4cf-81c2d7e2d907
 Revision: 1
-Fingerprint: 4b1c8abd31179dfe074227f0527a86a529103538d8b51f6eeddb9041726701a9
+Fingerprint: 5a95f1b54b70d39bf024db81aecf4cb242ef9f0fd9f22f69d16210006a3802dd
 
 ## 用途
 String 拡張としてのスラッグ変換。
@@ -14,7 +14,7 @@ String 拡張としてのスラッグ変換。
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- Foundation: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Swift の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

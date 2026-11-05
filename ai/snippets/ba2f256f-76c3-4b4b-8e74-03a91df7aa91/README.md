@@ -2,7 +2,7 @@
 
 ID: ba2f256f-76c3-4b4b-8e74-03a91df7aa91
 Revision: 1
-Fingerprint: 5e4ffe4944ae0e3bdd50e956bfce7712a5e2716a3ab0a5a8a8677d1153989371
+Fingerprint: 07153d7358fe7c8d89b51fe64aa461f4be08b86fc91a5578413a65a0d917df7f
 
 ## 用途
 指数バックオフとジッターで再試行するデコレーター。
@@ -14,7 +14,11 @@ Fingerprint: 5e4ffe4944ae0e3bdd50e956bfce7712a5e2716a3ab0a5a8a8677d1153989371
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- __future__: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- functools: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- random: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- time: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- typing: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Python の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

@@ -2,7 +2,7 @@
 
 ID: 1efd344c-5d29-44ad-8491-ce4fbbb8533a
 Revision: 1
-Fingerprint: ec4055c666922de7715a759e0edf88202b5334e8220ec1534d1b628e07bcfe8e
+Fingerprint: 72f5fdf2b22d05f1426ebd694fc51fddbcb9a68b71e6fbb562cf90f4369ce94c
 
 ## 用途
 goroutine セーフなトークンバケット方式のレートリミッター。
@@ -14,7 +14,7 @@ goroutine セーフなトークンバケット方式のレートリミッター�
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- (: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Go の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

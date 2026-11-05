@@ -2,7 +2,7 @@
 
 ID: 44fe14ab-a93d-4401-b6e1-9b2738f585e6
 Revision: 1
-Fingerprint: 906a6773e02e17c1d1cfb5494713d2fabe22f2fbf6839aa5c0c9aedbd0d79f94
+Fingerprint: 30d030397bbfa16aa240d1c2f1ef7a3842ce2745d35b93244a278b73ea4bd7c6
 
 ## 用途
 context 対応の指数バックオフ再試行。
@@ -14,7 +14,7 @@ context 対応の指数バックオフ再試行。
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- (: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Go の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

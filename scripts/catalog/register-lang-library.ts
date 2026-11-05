@@ -70,6 +70,9 @@ const SPECS: Spec[] = [
   { lang: 'sql', title: 'upsert_counter', purpose: 'INSERT ... ON CONFLICT で原子的にカウンターを加算する。', impl: ['upsert_counter.sql'], tags: ['postgres', 'upsert', 'counter'], aliases: ['アップサート', 'カウンター'] },
 ];
 
+// Imports detected by analyzeFiles (stdlib included) must be declared; they are all standard-library here.
+const importDeps = (imports: string[]) =>
+  [...new Set(imports.filter((x) => !x.startsWith('.')).map((x) => (x.startsWith('node:') ? x.slice(5).split('/')[0] : x.startsWith('@') ? x.split('/').slice(0, 2).join('/') : x.split('/')[0])))].map((name) => ({ name, range: null as string | null, kind: 'builtin' as const, notes: '標準ライブラリ。' }));
 const root = join(projectRoot, 'scripts/catalog/lang-library');
 const store = new CatalogStore();
 const existing = await store.list();
@@ -98,7 +101,7 @@ for (const s of SPECS) {
     reuse: {
       status: 'ready', purpose: s.purpose, useCases: [`${L.tech} で ${s.purpose.replace(/。$/, '')}必要があるとき。`, s.purpose],
       notFor: ['ライブラリ・フレームワークの標準機能で足りる場合の置き換え'],
-      aliases: [s.title, L.tech, L.language, ...s.aliases, ...s.tags], runtime: L.runtime, ssr: 'compatible', dependencies: [],
+      aliases: [s.title, L.tech, L.language, ...s.aliases, ...s.tags], runtime: L.runtime, ssr: 'compatible', dependencies: importDeps(analyzed.imports),
       requirements: [`${L.tech} の実行環境があること。`, '外部ライブラリは不要（標準ライブラリのみ）。'],
       exports: analyzed.exports, exampleFiles: [example.name],
       steps: ['対象プロジェクトの言語バージョンと規約を確認する。', `実装ファイル ${s.impl.join('、')} を配置し、名前空間・パッケージ名を調整する。`, `${example.name} を参考に呼び出す（${L.run}）。`],

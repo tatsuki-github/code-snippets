@@ -2,7 +2,7 @@
 
 ID: b0ded6e5-d914-4f8b-ac99-f38aa6deb72a
 Revision: 1
-Fingerprint: 992c7d605ce1dc1c1f5a90d9869a5232732df034f63340545b0f23bf0d45e52a
+Fingerprint: cbb12e40ac0e07b139ba9128acdd71278b11d85bb382ed33f4e28eb66bcc20ba
 
 ## 用途
 連続呼び出しをまとめて最後の 1 回だけ実行するデバウンサー。
@@ -14,7 +14,7 @@ Fingerprint: 992c7d605ce1dc1c1f5a90d9869a5232732df034f63340545b0f23bf0d45e52a
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-
+- Foundation: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Swift の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 
