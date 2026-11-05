@@ -2,7 +2,7 @@
 
 ID: 96ea639a-8638-5728-a010-6f1c614fcc4d
 Revision: 3
-Fingerprint: 4c2ceabec1fd52eb003b5c3b581ecc48ef60e88ec82b9892c4bcc249520d0dfb
+Fingerprint: cd68127c6bccbf24d20abf332beb91cf485d5566c64665d1384c68ea68713d5a
 
 ## 用途
 画面の端を考慮して配置する選択メニュー。
@@ -52,7 +52,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v24.22.1; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

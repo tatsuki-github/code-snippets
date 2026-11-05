@@ -89,9 +89,10 @@ export function FloatingSelectMenu<T extends string>({
       if (!el) return;
       const rect = el.getBoundingClientRect();
       const padding = 8;
-      const left = Math.max(padding, Math.min(rect.left, window.innerWidth - menuWidth - padding));
+      const width = Math.min(menuWidth, window.innerWidth - padding * 2);
+      const left = Math.max(padding, Math.min(rect.left, window.innerWidth - width - padding));
       const bottom = Math.max(padding, window.innerHeight - rect.top + 6);
-      setPos({ left, bottom, width: menuWidth });
+      setPos({ left, bottom, width });
     };
 
     const handlePointerDownCapture = (e: PointerEvent) => {

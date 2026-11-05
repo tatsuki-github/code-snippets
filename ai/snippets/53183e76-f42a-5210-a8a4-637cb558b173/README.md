@@ -2,7 +2,7 @@
 
 ID: 53183e76-f42a-5210-a8a4-637cb558b173
 Revision: 3
-Fingerprint: cf1b4e6f3549f58d7821885b2f4aa5de5544d3bcc3a70f6a47b15b6b31a4b763
+Fingerprint: d455d7be7d53a065160a5aa3f41e1f9e8118d5fce576b4457896e4c966db738d
 
 ## 用途
 共通UIとして切り出したキーボード操作対応タブ。
@@ -50,7 +50,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v24.22.1; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

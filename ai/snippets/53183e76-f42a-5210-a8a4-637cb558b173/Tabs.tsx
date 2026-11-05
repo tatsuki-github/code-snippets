@@ -153,7 +153,7 @@ Tabs.List = function TabList({ tabs, className = "" }: TabListProps) {
   return (
     <div
       role="tablist"
-      className={["flex", listStyles[variant], className].filter(Boolean).join(" ")}
+      className={["flex overflow-x-auto", listStyles[variant], className].filter(Boolean).join(" ")}
     >
       {tabs.map((tab, i) => {
         const isActive = active === tab.value;
