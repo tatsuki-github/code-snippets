@@ -1,0 +1,4 @@
+from affiliation_prefecture import short_prefecture_to_full
+
+# 利用例: short_prefecture_to_full の入出力を対象アプリで確認する
+print(short_prefecture_to_full)

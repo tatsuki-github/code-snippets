@@ -1,0 +1,4 @@
+from meet_name_normalize import strip_meet_name_date_suffix
+
+# 利用例: strip_meet_name_date_suffix の入出力を対象アプリで確認する
+print(strip_meet_name_date_suffix)

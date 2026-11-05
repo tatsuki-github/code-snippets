@@ -3,11 +3,23 @@
  * Writes reports/reuse-candidates.json (adopted + rejected with reasons).
  */
 import { createHash } from 'node:crypto';
+import { readdirSync } from 'node:fs';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { basename, extname, join, relative } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, extname, join, relative, resolve } from 'node:path';
 import { CatalogStore, projectRoot } from '../../backend/src/catalog/store';
 
-const SCAN_ROOT = join(projectRoot, '..', '..'); // Documents/t-tsuchiyama (aiplatform/code-snippets -> ../..)
+const WORK_ROOT = join(projectRoot, '..', '..'); // aiplatform/code-snippets -> ../.. (paths stay relative to this for compatibility)
+const HOME = homedir();
+// SCAN_ROOTS=dir1:dir2 overrides; default scans the whole home directory except system/cache/download areas.
+const SCAN_ROOTS = process.env.SCAN_ROOTS
+  ? process.env.SCAN_ROOTS.split(':').map((p) => resolve(p))
+  : readdirSync(HOME, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !/^(Library|Downloads|Applications|Movies|Music|Pictures|Public|\.[^/]*)$/.test(e.name))
+      .map((e) => join(HOME, e.name));
+const SELF = join(projectRoot);
+const SCAN_ROOT = WORK_ROOT;
+const relOf = (full: string) => (full.startsWith(WORK_ROOT + '/') ? relative(WORK_ROOT, full) : relative(HOME, full));
 const REPORT_DIR = join(projectRoot, 'reports');
 const ALLOWED_EXT = new Set(['.ts', '.tsx', '.js', '.jsx', '.py', '.sh', '.ps1', '.sql', '.go']);
 const SKIP_DIR = /(^|[\\/])(node_modules|\.venv|dist|dist-mcp|coverage|\.git|__pycache__|site-packages|vendor|target|\.next|out|build|lcov-report)([\\/]|$)/i;
@@ -38,7 +50,7 @@ async function walk(dir: string, out: string[] = []): Promise<string[]> {
   }
   for (const e of entries) {
     const full = join(dir, e.name);
-    if (SKIP_DIR.test(full)) continue;
+    if (SKIP_DIR.test(full) || full === SELF) continue;
     if (e.isDirectory()) await walk(full, out);
     else if (e.isFile() && ALLOWED_EXT.has(extname(e.name).toLowerCase())) out.push(full);
   }
@@ -131,14 +143,15 @@ const registeredHashes = new Set(
     .filter(Boolean),
 );
 
-const files = await walk(SCAN_ROOT);
+const files: string[] = [];
+for (const r of SCAN_ROOTS) await walk(r, files);
 const adopted: Candidate[] = [];
 const rejected: Rejected[] = [];
 const seenHash = new Set<string>();
 let slideLayoutsKept = false;
 
 for (const full of files) {
-  const rel = relative(SCAN_ROOT, full).replace(/\\/g, '/');
+  const rel = relOf(full).replace(/\\/g, '/');
   if (!preferredPath(rel) && !/\.(py|sh|ps1)$/.test(rel)) {
     // Still consider non-preferred only if under aiplatform utils-like; otherwise skip lightly
     if (!/aiplatform\/[^/]+\/(backend|frontend)\/src\/utils\//.test(rel)) continue;
@@ -202,7 +215,7 @@ adopted.sort((a, b) => b.score - a.score || a.rel.localeCompare(b.rel));
 await mkdir(REPORT_DIR, { recursive: true });
 const report = {
   scannedAt: new Date().toISOString(),
-  scanRoot: SCAN_ROOT,
+  scanRoot: SCAN_ROOTS,
   totals: { filesWalked: files.length, adopted: adopted.length, rejected: rejected.length },
   adopted,
   rejected: rejected.slice(0, 2000),

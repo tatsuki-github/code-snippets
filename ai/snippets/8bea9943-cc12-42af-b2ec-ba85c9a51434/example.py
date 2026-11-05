@@ -1,0 +1,4 @@
+from notion_rate_limiter import notion_requests_per_second
+
+# 利用例: notion_requests_per_second の入出力を対象アプリで確認する
+print(notion_requests_per_second)

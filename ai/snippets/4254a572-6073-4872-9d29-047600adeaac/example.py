@@ -1,0 +1,4 @@
+from category_performance import middle_school_excluded_by_distance
+
+# 利用例: middle_school_excluded_by_distance の入出力を対象アプリで確認する
+print(middle_school_excluded_by_distance)

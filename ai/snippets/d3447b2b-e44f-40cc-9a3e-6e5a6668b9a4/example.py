@@ -1,0 +1,4 @@
+from single_table_diff import _normalize_date_for_row_key
+
+# 利用例: _normalize_date_for_row_key の入出力を対象アプリで確認する
+print(_normalize_date_for_row_key)

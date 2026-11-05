@@ -1,0 +1,4 @@
+from distances import resolve_startlist_sb_distances
+
+# 利用例: resolve_startlist_sb_distances の入出力を対象アプリで確認する
+print(resolve_startlist_sb_distances)
