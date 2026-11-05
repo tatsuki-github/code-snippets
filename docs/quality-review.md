@@ -62,6 +62,16 @@
 - `外部URLのSSRF検査` は、リダイレクト先の再検査と、検査後に解決済みアドレスへ接続すること（DNS rebinding 対策）を**呼び出し側で行う**前提です。
 - 依存ライブラリの脆弱性（`npm audit`）は対象外です。
 
+## 4.5 案件向け定型機能（認証・決済・日本向け・外部連携・生成 AI）48 件
+
+`scripts/catalog/biz-library` に作成。外部ライブラリ不要（Web 標準 API。パスワードハッシュのみ `node:crypto`）。`tests/biz-*.test.ts`（200 件超）で検証。
+
+- **公式テストベクトルと照合**: HOTP（RFC 4226）、TOTP（RFC 6238）、PKCE（RFC 7636）、S3 署名付き URL（AWS 公式の署名例と完全一致）、法人番号のチェックデジット（国税庁の番号）。祝日は 2024〜2026 年の公表一覧と一致することを確認。
+- **テストで見つかり修正した不具合**: 祝日の「第 N 月曜」が日曜になる、明治の年数が 5 年ずれる、0800（フリーダイヤル）が携帯番号と判定される、`isJson` が検証関数なしだと不正 JSON を通す。
+- **二乗時間／指数時間（ReDoS）の解消**: 個人情報マスキングのメール正規表現（8 万文字で約 3 秒）、`htmlToText`／`extractLinks` の正規表現（壊れた HTML）、robots.txt のワイルドカード（正規表現 → 線形の照合に変更）、`extractJson`（閉じない括弧）。いずれも 8 万文字規模で 1 秒未満になるテストを追加。
+- **セキュリティ観点**: JWT は alg 固定（none／HS512 拒否）、Cookie 属性インジェクション拒否、Webhook 署名は定数時間比較＋再送期限、SSRF 対策として Slack Webhook は `hooks.slack.com` 以外へ送らない、ORDER BY は許可リスト、アップロードは拡張子ではなくマジックバイトで判定。
+- **未検証**: Stripe／LINE／Slack／Resend／zipcloud／R2／GAS との**実接続**（fetch モックと GAS スタブで検証）。Claude API は公式ドキュメントのリクエスト／イベント形式に基づくモック検証であり、実 API での動作確認は利用先で行う。
+
 ## 5. 再実行
 
 ```bash
@@ -72,6 +82,7 @@ npm run catalog:triage        # アプリ固有スニペットの整理（冪等
 npm run catalog:dedupe        # 重複の整理（冪等）
 npm run catalog:register-ui   # ui-library の変更をスニペットへ反映
 npm run catalog:register-lang # lang-library の変更をスニペットへ反映
+npm run catalog:register-biz  # biz-library（認証・決済・日本向け・生成AI）の変更を反映
 ```
 
-ソース（`scripts/catalog/ui-library`・`lang-library`）を直したら `catalog:register-*` → `catalog:verify` → `catalog:generate` の順に実行する。反映し忘れは `tests/authored-sync.test.ts` が検出する。
+ソース（`scripts/catalog/ui-library`・`lang-library`・`biz-library`）を直したら `catalog:register-*` → `catalog:verify` → `catalog:generate` の順に実行する。反映し忘れは `tests/authored-sync.test.ts` が検出する。

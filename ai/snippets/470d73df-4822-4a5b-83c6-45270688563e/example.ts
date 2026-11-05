@@ -1,0 +1,7 @@
+import { parseCsvObjects, stringifyCsv } from './csv';
+
+const text = '﻿名前,メモ\r\n"山田, 太郎","1行目\n2行目"\r\n';
+console.log(parseCsvObjects(text)); // [{ 名前: '山田, 太郎', メモ: '1行目\n2行目' }]
+
+const out = stringifyCsv([['名前', '金額'], ['=cmd|calc', 1200]]); // Excel 用 BOM つき、数式は無害化
+console.log(out);

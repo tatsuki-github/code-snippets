@@ -1,0 +1,130 @@
+{
+  "schemaVersion": 2,
+  "id": "73627889-1733-4475-a266-145b01126c1f",
+  "title": "S3 互換ストレージの署名付き URL（SigV4）",
+  "description": "SDK なしで S3 / R2 / MinIO の署名付き URL を生成する。AWS 公式の署名例と一致を確認済み。\n前提・注意: アップロード可能なサイズ・Content-Type の制限は署名付き URL だけでは強制できない（POST ポリシー等を検討）。キーはサーバーで生成する。R2/MinIO は実環境で接続確認すること。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "s3",
+    "r2",
+    "upload",
+    "presign",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "s3Presign.ts",
+      "language": "typescript",
+      "code": "/** S3 互換ストレージ（AWS S3 / Cloudflare R2 / MinIO）の署名付き URL を SDK なしで生成する（SigV4・クエリ署名）。ブラウザから直接アップロード/ダウンロードさせる用。 */\nconst enc = new TextEncoder();\nconst hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');\nasync function hmac(key: ArrayBuffer | Uint8Array, data: string): Promise<ArrayBuffer> {\n  const k = await crypto.subtle.importKey('raw', key as BufferSource, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);\n  return crypto.subtle.sign('HMAC', k, enc.encode(data));\n}\nconst sha256Hex = async (s: string) => hex(await crypto.subtle.digest('SHA-256', enc.encode(s)));\n/** AWS 流の URI エンコード（RFC 3986。encodeURIComponent に ! ' ( ) * の追加エンコードが必要）。 */\nconst uriEncode = (s: string, keepSlash = false) =>\n  encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`).replace(/%2F/g, keepSlash ? '/' : '%2F');\n\nexport type PresignOptions = {\n  accessKeyId: string;\n  secretAccessKey: string;\n  sessionToken?: string;\n  region: string; // R2 は 'auto'\n  bucket: string;\n  key: string;\n  method?: 'GET' | 'PUT' | 'DELETE' | 'HEAD';\n  expiresInSec?: number; // 最大 604800（7 日）\n  /** 例: R2 は https://<accountid>.r2.cloudflarestorage.com（パススタイルになる）。省略時は AWS の仮想ホスト形式。 */\n  endpoint?: string;\n  now?: Date;\n  /** 署名に含めるクエリ（例: response-content-disposition）。 */\n  query?: Record<string, string>;\n};\n\nexport async function presignUrl(o: PresignOptions): Promise<string> {\n  const method = o.method ?? 'GET';\n  const expires = o.expiresInSec ?? 900;\n  if (!Number.isInteger(expires) || expires < 1 || expires > 604_800) throw new RangeError('expiresInSec must be 1..604800');\n  if (!o.key || o.key.startsWith('/') || o.key.split('/').includes('..')) throw new RangeError('invalid object key');\n  const now = o.now ?? new Date();\n  const amzDate = now.toISOString().replace(/[:-]|\\.\\d{3}/g, ''); // 20130524T000000Z\n  const date = amzDate.slice(0, 8);\n  const scope = `${date}/${o.region}/s3/aws4_request`;\n\n  let host: string, path: string, origin: string;\n  if (o.endpoint) {\n    const u = new URL(o.endpoint);\n    host = u.host;\n    origin = u.origin;\n    path = `/${uriEncode(o.bucket)}/${uriEncode(o.key, true)}`;\n  } else {\n    host = `${o.bucket}.s3.${o.region === 'us-east-1' ? '' : o.region + '.'}amazonaws.com`;\n    origin = `https://${host}`;\n    path = `/${uriEncode(o.key, true)}`;\n  }\n  const params: Record<string, string> = {\n    ...o.query,\n    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',\n    'X-Amz-Credential': `${o.accessKeyId}/${scope}`,\n    'X-Amz-Date': amzDate,\n    'X-Amz-Expires': String(expires),\n    'X-Amz-SignedHeaders': 'host',\n  };\n  if (o.sessionToken) params['X-Amz-Security-Token'] = o.sessionToken;\n  const canonicalQuery = Object.keys(params).sort().map((k) => `${uriEncode(k)}=${uriEncode(params[k]!)}`).join('&');\n  const canonicalRequest = [method, path, canonicalQuery, `host:${host}\\n`, 'host', 'UNSIGNED-PAYLOAD'].join('\\n');\n  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, await sha256Hex(canonicalRequest)].join('\\n');\n  let k: ArrayBuffer | Uint8Array = enc.encode(`AWS4${o.secretAccessKey}`);\n  for (const part of [date, o.region, 's3', 'aws4_request']) k = await hmac(k, part);\n  const signature = hex(await hmac(k, stringToSign));\n  return `${origin}${path}?${canonicalQuery}&X-Amz-Signature=${signature}`;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { presignUrl } from './s3Presign';\n\n// サーバー側で発行し、ブラウザには URL だけを渡す（秘密鍵は渡さない）。キーはサーバーで決める（ユーザー入力のファイル名をそのまま使わない）。\nconst uploadUrl = await presignUrl({\n  accessKeyId: process.env.R2_ACCESS_KEY_ID ?? '',\n  secretAccessKey: process.env.R2_SECRET_ACCESS_KEY ?? '',\n  region: 'auto',\n  endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,\n  bucket: 'my-bucket',\n  key: `uploads/${crypto.randomUUID()}.png`,\n  method: 'PUT',\n  expiresInSec: 300,\n});\nconsole.log(uploadUrl);\n// ブラウザ: await fetch(uploadUrl, { method: 'PUT', body: file, headers: { 'Content-Type': file.type } })\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T09:34:30.153Z",
+  "updatedAt": "2026-11-05T09:34:30.153Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "SDK なしで S3 / R2 / MinIO の署名付き URL を生成する。AWS 公式の署名例と一致を確認済み。",
+    "useCases": [
+      "S3 互換ストレージの署名付き URL（SigV4）が必要な案件の実装で。",
+      "SDK なしで S3 / R2 / MinIO の署名付き URL を生成する。AWS 公式の署名例と一致を確認済み。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "s3Presign",
+      "インフラ",
+      "ファイルアップロード",
+      "署名付きURL",
+      "Cloudflare R2",
+      "Azure Blob 代替",
+      "s3",
+      "r2",
+      "upload",
+      "presign"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "s3Presign.ts",
+        "name": "PresignOptions",
+        "declaration": "export type PresignOptions = {\n  accessKeyId: string;\n  secretAccessKey: string;\n  sessionToken?: string;\n  region: string; // R2 は 'auto'\n  bucket: string;\n  key: string;\n  method?: 'GET' | 'PUT' | 'DELETE' | 'HEAD';\n  expiresInSec?: number; // 最大 604800（7 日）\n  /** 例: R2 は https://<accountid>.r2.cloudflarestorage.com（パススタイルになる）。省略時は AWS の仮想ホスト形式。 */\n  endpoint?: string;\n  now?: Date;\n  /** 署名に含めるクエリ（例: response-content-disposition）。 */\n  query?: Record<string, string>;\n};"
+      },
+      {
+        "file": "s3Presign.ts",
+        "name": "presignUrl",
+        "declaration": "export async function presignUrl(o: PresignOptions): Promise<string>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル s3Presign.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "アップロード可能なサイズ・Content-Type の制限は署名付き URL だけでは強制できない（POST ポリシー等を検討）。キーはサーバーで生成する。R2/MinIO は実環境で接続確認すること。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/s3Presign.ts",
+    "commit": null,
+    "sha256": "9923fdca2bc6fbf44b06f4963435d34b4a409e661452797bbc39620ebd1e677e",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "s3Presign.ts",
+      "path": "scripts/catalog/biz-library/s3Presign.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "6b1e1ac70719bc3271959c32357a883bb70a1f0bd2abf7c43f10ed75f67a01f1",
+    "checkedAt": "2026-11-05T09:52:43.945Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

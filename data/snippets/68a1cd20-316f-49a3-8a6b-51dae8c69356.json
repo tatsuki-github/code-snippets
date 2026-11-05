@@ -1,0 +1,163 @@
+{
+  "schemaVersion": 2,
+  "id": "68a1cd20-316f-49a3-8a6b-51dae8c69356",
+  "title": "二要素認証 TOTP（Google Authenticator 対応）",
+  "description": "RFC 6238 の TOTP を生成・検証し、otpauth URI を作る。\n前提・注意: 検証成功時の counter を保存し、同じコードの再利用を拒否すること。シークレットは暗号化して保存し、リカバリーコードも別途用意する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "2fa",
+    "totp",
+    "otp",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "totp.ts",
+      "language": "typescript",
+      "code": "/** TOTP（RFC 6238）/ HOTP（RFC 4226）。Google Authenticator 等の二要素認証用。Web Crypto のみ。 */\nconst B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';\n\nexport function base32Encode(bytes: Uint8Array): string {\n  let bits = 0, value = 0, out = '';\n  for (const b of bytes) {\n    value = (value << 8) | b;\n    bits += 8;\n    while (bits >= 5) {\n      out += B32[(value >>> (bits - 5)) & 31];\n      bits -= 5;\n    }\n    value &= (1 << bits) - 1;\n  }\n  if (bits > 0) out += B32[(value << (5 - bits)) & 31];\n  return out;\n}\n\nexport function base32Decode(text: string): Uint8Array {\n  const clean = text.replace(/[\\s-]/g, '').replace(/=+$/, '').toUpperCase();\n  const out: number[] = [];\n  let bits = 0, value = 0;\n  for (const ch of clean) {\n    const idx = B32.indexOf(ch);\n    if (idx < 0) throw new Error('invalid base32 character');\n    value = (value << 5) | idx;\n    bits += 5;\n    if (bits >= 8) {\n      out.push((value >>> (bits - 8)) & 255);\n      bits -= 8;\n    }\n    value &= (1 << bits) - 1;\n  }\n  return Uint8Array.from(out);\n}\n\n/** 160bit のランダムシークレット（Base32）。ユーザーごとに暗号化して保存する。 */\nexport function generateTotpSecret(bytes = 20): string {\n  return base32Encode(crypto.getRandomValues(new Uint8Array(bytes)));\n}\n\ntype Algo = 'SHA-1' | 'SHA-256' | 'SHA-512';\nexport async function hotp(secret: Uint8Array, counter: number, digits = 6, algorithm: Algo = 'SHA-1'): Promise<string> {\n  const msg = new ArrayBuffer(8);\n  new DataView(msg).setBigUint64(0, BigInt(counter));\n  const key = await crypto.subtle.importKey('raw', secret as BufferSource, { name: 'HMAC', hash: algorithm }, false, ['sign']);\n  const h = new Uint8Array(await crypto.subtle.sign('HMAC', key, msg));\n  const off = h[h.length - 1]! & 15;\n  const bin = ((h[off]! & 0x7f) << 24) | (h[off + 1]! << 16) | (h[off + 2]! << 8) | h[off + 3]!;\n  return String(bin % 10 ** digits).padStart(digits, '0');\n}\n\nexport type TotpOptions = { digits?: number; stepSec?: number; algorithm?: Algo; now?: number };\nexport function counterAt(now: number, stepSec = 30): number {\n  return Math.floor(now / 1000 / stepSec);\n}\nexport async function totp(secretBase32: string, o: TotpOptions = {}): Promise<string> {\n  return hotp(base32Decode(secretBase32), counterAt(o.now ?? Date.now(), o.stepSec), o.digits, o.algorithm);\n}\n\n/**\n * 入力コードを検証し、一致した時間ステップ（counter）を返す。不一致は null。\n * 再利用攻撃を防ぐため、呼び出し側で「最後に成功した counter 以下は拒否」して保存すること。\n */\nexport async function verifyTotp(secretBase32: string, code: string, o: TotpOptions & { window?: number } = {}): Promise<number | null> {\n  const digits = o.digits ?? 6;\n  const input = code.replace(/\\s/g, '');\n  if (!new RegExp(`^\\\\d{${digits}}$`).test(input)) return null;\n  const secret = base32Decode(secretBase32);\n  const current = counterAt(o.now ?? Date.now(), o.stepSec);\n  const window = o.window ?? 1;\n  let matched: number | null = null;\n  for (let c = current - window; c <= current + window; c++) {\n    if (c < 0) continue;\n    const expected = await hotp(secret, c, digits, o.algorithm);\n    let diff = 0; // 一致後も全ウィンドウを評価し、比較時間を一定に近づける\n    for (let i = 0; i < digits; i++) diff |= expected.charCodeAt(i) ^ input.charCodeAt(i);\n    if (diff === 0) matched = c;\n  }\n  return matched;\n}\n\nexport function otpauthUri(o: { secret: string; account: string; issuer: string; digits?: number; stepSec?: number }): string {\n  const label = encodeURIComponent(`${o.issuer}:${o.account}`);\n  const q = new URLSearchParams({ secret: o.secret, issuer: o.issuer, algorithm: 'SHA1', digits: String(o.digits ?? 6), period: String(o.stepSec ?? 30) });\n  return `otpauth://totp/${label}?${q}`;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { generateTotpSecret, otpauthUri, verifyTotp } from './totp';\n\nconst secret = generateTotpSecret(); // 登録時に発行し、暗号化して保存\nconst uri = otpauthUri({ secret, account: 'taro@example.com', issuer: 'MyApp' }); // QR コード化して表示\nconsole.log(uri);\n\nconst lastUsedCounter = 0; // DB に保存している直近の成功 counter\nconst counter = await verifyTotp(secret, '123456');\nif (counter !== null && counter > lastUsedCounter) {\n  // 認証成功。counter を保存して同じコードの再利用を拒否する\n}\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T09:34:30.153Z",
+  "updatedAt": "2026-11-05T09:34:30.153Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "RFC 6238 の TOTP を生成・検証し、otpauth URI を作る。",
+    "useCases": [
+      "二要素認証 TOTP（Google Authenticator 対応）が必要な案件の実装で。",
+      "RFC 6238 の TOTP を生成・検証し、otpauth URI を作る。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "totp",
+      "認証・セキュリティ",
+      "二段階認証",
+      "2FA",
+      "認証アプリ",
+      "ワンタイムパスワード",
+      "2fa",
+      "totp",
+      "otp"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "totp.ts",
+        "name": "base32Encode",
+        "declaration": "export function base32Encode(bytes: Uint8Array): string;"
+      },
+      {
+        "file": "totp.ts",
+        "name": "base32Decode",
+        "declaration": "export function base32Decode(text: string): Uint8Array;"
+      },
+      {
+        "file": "totp.ts",
+        "name": "generateTotpSecret",
+        "declaration": "export function generateTotpSecret(bytes = 20): string;"
+      },
+      {
+        "file": "totp.ts",
+        "name": "hotp",
+        "declaration": "export async function hotp(secret: Uint8Array, counter: number, digits = 6, algorithm: Algo = 'SHA-1'): Promise<string>;"
+      },
+      {
+        "file": "totp.ts",
+        "name": "TotpOptions",
+        "declaration": "export type TotpOptions = { digits?: number; stepSec?: number; algorithm?: Algo; now?: number };"
+      },
+      {
+        "file": "totp.ts",
+        "name": "counterAt",
+        "declaration": "export function counterAt(now: number, stepSec = 30): number;"
+      },
+      {
+        "file": "totp.ts",
+        "name": "totp",
+        "declaration": "export async function totp(secretBase32: string, o: TotpOptions = {}): Promise<string>;"
+      },
+      {
+        "file": "totp.ts",
+        "name": "verifyTotp",
+        "declaration": "export async function verifyTotp(secretBase32: string, code: string, o: TotpOptions & { window?: number } = {}): Promise<number | null>;"
+      },
+      {
+        "file": "totp.ts",
+        "name": "otpauthUri",
+        "declaration": "export function otpauthUri(o: { secret: string; account: string; issuer: string; digits?: number; stepSec?: number }): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル totp.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "検証成功時の counter を保存し、同じコードの再利用を拒否すること。シークレットは暗号化して保存し、リカバリーコードも別途用意する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/totp.ts",
+    "commit": null,
+    "sha256": "8b35dbe7ef83a0b2701fac78c7a5f646ac74d2a4732a1414aa7e435280d70f08",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "totp.ts",
+      "path": "scripts/catalog/biz-library/totp.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "09f575a8df02ec230e7da553c6bf2e3ad99d4ce3c7e5799f32b77c532e4bdd90",
+    "checkedAt": "2026-11-05T09:52:43.932Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

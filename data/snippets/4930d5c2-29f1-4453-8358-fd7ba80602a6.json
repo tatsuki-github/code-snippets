@@ -1,0 +1,223 @@
+{
+  "schemaVersion": 2,
+  "id": "4930d5c2-29f1-4453-8358-fd7ba80602a6",
+  "title": "LLM 呼び出しキャッシュ",
+  "description": "リクエストの正規化ハッシュによる結果キャッシュと、同時実行の統合（TTL・LRU）。\n前提・注意: リクエストにテナント ID／ユーザー ID を含めて他者の回答を返さないこと。温度が高い生成や最新情報が必要な用途には不向き。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "cache",
+    "llm",
+    "dedupe",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "llmCache.ts",
+      "language": "typescript",
+      "code": "/** LLM 呼び出しの結果キャッシュ: リクエストの正規化ハッシュ、TTL、同一リクエストの同時実行の統合（in-flight dedupe）、件数上限。温度 0 の分類・抽出・FAQ 等に有効。 */\nasync function sha256Hex(text: string): Promise<string> {\n  return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))].map((b) => b.toString(16).padStart(2, '0')).join('');\n}\n/** キー順を揃えた JSON（同じ内容なら同じ文字列）。undefined は除外。 */\nexport function canonicalJson(v: unknown): string {\n  if (v === null || typeof v !== 'object') return JSON.stringify(v) ?? 'null';\n  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;\n  const o = v as Record<string, unknown>;\n  return `{${Object.keys(o).filter((k) => o[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(o[k])}`).join(',')}}`;\n}\nexport const requestKey = (request: unknown) => sha256Hex(canonicalJson(request));\n\nexport function createLlmCache<T>(o: { ttlMs?: number; maxEntries?: number; now?: () => number } = {}) {\n  const ttl = o.ttlMs ?? 60 * 60 * 1000;\n  const max = o.maxEntries ?? 1000;\n  const now = o.now ?? Date.now;\n  const done = new Map<string, { value: T; expiresAt: number }>();\n  const inflight = new Map<string, Promise<T>>();\n  return {\n    /** キャッシュにあれば返し、無ければ fn を 1 回だけ実行する。失敗はキャッシュしない。tenant を含めたキーにして、他テナントの回答を返さないこと。 */\n    async getOrCompute(request: unknown, fn: () => Promise<T>): Promise<{ value: T; cached: boolean }> {\n      const key = await requestKey(request);\n      const hit = done.get(key);\n      if (hit && hit.expiresAt > now()) {\n        done.delete(key);\n        done.set(key, hit); // LRU: 最近使ったものを末尾へ\n        return { value: hit.value, cached: true };\n      }\n      const pending = inflight.get(key);\n      if (pending) return { value: await pending, cached: true };\n      const p = fn();\n      inflight.set(key, p);\n      try {\n        const value = await p;\n        done.set(key, { value, expiresAt: now() + ttl });\n        while (done.size > max) done.delete(done.keys().next().value as string);\n        return { value, cached: false };\n      } finally {\n        inflight.delete(key);\n      }\n    },\n    clear: () => done.clear(),\n    size: () => done.size,\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "claudeClient.ts",
+      "language": "typescript",
+      "code": "/** Claude (Anthropic Messages API) を SDK なしで呼ぶ最小クライアント: 再試行(429/5xx/529, retry-after 尊重)・タイムアウト・型付きエラー・プロンプトキャッシュ用ヘルパー。fetch は差し替え可能。 */\nexport type TextBlock = { type: 'text'; text: string; cache_control?: { type: 'ephemeral' } };\nexport type ToolUseBlock = { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> };\nexport type ToolResultBlock = { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean };\nexport type ContentBlock = TextBlock | ToolUseBlock | ToolResultBlock;\nexport type Message = { role: 'user' | 'assistant'; content: string | ContentBlock[] };\nexport type ToolDefinition = { name: string; description: string; input_schema: Record<string, unknown> };\n\nexport type ClaudeRequest = {\n  model: string; // 例: 'claude-sonnet-5-5'。利用可能なモデル ID はドキュメントで確認する\n  max_tokens: number;\n  messages: Message[];\n  system?: string | TextBlock[];\n  tools?: ToolDefinition[];\n  tool_choice?: { type: 'auto' | 'any' | 'none' } | { type: 'tool'; name: string };\n  temperature?: number;\n  stop_sequences?: string[];\n};\nexport type Usage = { input_tokens: number; output_tokens: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number };\nexport type ClaudeResponse = { id: string; type: 'message'; role: 'assistant'; model: string; content: (TextBlock | ToolUseBlock)[]; stop_reason: 'end_turn' | 'max_tokens' | 'stop_sequence' | 'tool_use' | 'pause_turn' | 'refusal' | null; usage: Usage };\n\nexport class ClaudeApiError extends Error {\n  constructor(public readonly status: number, public readonly type: string, message: string, public readonly requestId?: string, public readonly retryable = false) {\n    super(message);\n    this.name = 'ClaudeApiError';\n  }\n}\n\ntype Fetch = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }) => Promise<{ ok: boolean; status: number; headers: { get(n: string): string | null }; json(): Promise<unknown>; body?: ReadableStream<Uint8Array> | null }>;\nexport type ClaudeClientOptions = { apiKey: string; baseUrl?: string; maxRetries?: number; timeoutMs?: number; fetchImpl?: Fetch; sleep?: (ms: number) => Promise<void>; version?: string };\n\nconst RETRYABLE = new Set([408, 409, 429, 500, 502, 503, 504, 529]);\nconst defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));\n\n/** 再試行の待ち時間: retry-after があればそれを優先、無ければ指数バックオフ + ジッター。 */\nexport function backoffMs(attempt: number, retryAfter: string | null, base = 500, max = 20_000): number {\n  const sec = retryAfter === null ? NaN : Number(retryAfter);\n  if (Number.isFinite(sec) && sec >= 0) return Math.min(max, sec * 1000);\n  return Math.min(max, base * 2 ** attempt) * (0.5 + Math.random() / 2);\n}\n\n/** 低レベル: リクエストを送り、成功した Response（stream 用に未消費）を返す。HTTP エラーは ClaudeApiError。 */\nexport async function sendRequest(body: ClaudeRequest & { stream?: boolean }, o: ClaudeClientOptions) {\n  if (!o.apiKey) throw new ClaudeApiError(0, 'authentication_error', 'apiKey is required');\n  const f = o.fetchImpl ?? (fetch as unknown as Fetch);\n  const sleep = o.sleep ?? defaultSleep;\n  const max = o.maxRetries ?? 2;\n  for (let attempt = 0; ; attempt++) {\n    const ctrl = new AbortController();\n    const timer = setTimeout(() => ctrl.abort(), o.timeoutMs ?? 60_000);\n    try {\n      const res = await f(`${o.baseUrl ?? 'https://api.anthropic.com'}/v1/messages`, {\n        method: 'POST',\n        headers: { 'content-type': 'application/json', 'x-api-key': o.apiKey, 'anthropic-version': o.version ?? '2023-06-01' },\n        body: JSON.stringify(body),\n        signal: ctrl.signal,\n      });\n      if (res.ok) {\n        clearTimeout(timer);\n        return res;\n      }\n      const err = (await res.json().catch(() => ({}))) as { error?: { type?: string; message?: string } };\n      const e = new ClaudeApiError(res.status, err.error?.type ?? 'api_error', err.error?.message ?? `HTTP ${res.status}`, res.headers.get('request-id') ?? undefined, RETRYABLE.has(res.status));\n      if (!e.retryable || attempt >= max) throw e;\n      clearTimeout(timer);\n      await sleep(backoffMs(attempt, res.headers.get('retry-after')));\n    } catch (e) {\n      clearTimeout(timer);\n      if (e instanceof ClaudeApiError) {\n        if (!e.retryable || attempt >= max) throw e;\n        continue;\n      }\n      // ネットワークエラー/タイムアウトは再試行\n      if (attempt >= max) throw new ClaudeApiError(0, 'connection_error', (e as Error).message || 'network error', undefined, true);\n      await sleep(backoffMs(attempt, null));\n    }\n  }\n}\n\nexport async function callClaude(request: ClaudeRequest, options: ClaudeClientOptions): Promise<ClaudeResponse> {\n  const res = await sendRequest(request, options);\n  return (await res.json()) as ClaudeResponse;\n}\n\n/** 応答のテキストブロックを連結する。 */\nexport const textOf = (r: Pick<ClaudeResponse, 'content'>) => r.content.filter((b): b is TextBlock => b.type === 'text').map((b) => b.text).join('');\n/** 長い共通プロンプト（社内規程・ドキュメント等）をキャッシュ対象にする system ブロックを作る。 */\nexport const cachedSystem = (text: string): TextBlock[] => [{ type: 'text', text, cache_control: { type: 'ephemeral' } }];\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { callClaude, textOf } from './claudeClient';\nimport { createLlmCache } from './llmCache';\n\nconst cache = createLlmCache<string>({ ttlMs: 10 * 60 * 1000 });\nconst request = { model: 'claude-sonnet-5-5', max_tokens: 200, temperature: 0, messages: [{ role: 'user' as const, content: '「ありがとう」の英訳は？' }], tenantId: 'acme' };\nconst { value, cached } = await cache.getOrCompute(request, async () => textOf(await callClaude(request, { apiKey: process.env.ANTHROPIC_API_KEY ?? '' })));\nconsole.log(value, cached);\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T09:34:30.153Z",
+  "updatedAt": "2026-11-05T09:34:30.153Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "リクエストの正規化ハッシュによる結果キャッシュと、同時実行の統合（TTL・LRU）。",
+    "useCases": [
+      "LLM 呼び出しキャッシュが必要な案件の実装で。",
+      "リクエストの正規化ハッシュによる結果キャッシュと、同時実行の統合（TTL・LRU）。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "llmCache",
+      "生成AI",
+      "AIキャッシュ",
+      "API節約",
+      "cache",
+      "llm",
+      "dedupe"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "llmCache.ts",
+        "name": "canonicalJson",
+        "declaration": "export function canonicalJson(v: unknown): string;"
+      },
+      {
+        "file": "llmCache.ts",
+        "name": "requestKey",
+        "declaration": "export const requestKey"
+      },
+      {
+        "file": "llmCache.ts",
+        "name": "createLlmCache",
+        "declaration": "export function createLlmCache<T>(o: { ttlMs?: number; maxEntries?: number; now?: () => number } = {});"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "TextBlock",
+        "declaration": "export type TextBlock = { type: 'text'; text: string; cache_control?: { type: 'ephemeral' } };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ToolUseBlock",
+        "declaration": "export type ToolUseBlock = { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ToolResultBlock",
+        "declaration": "export type ToolResultBlock = { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ContentBlock",
+        "declaration": "export type ContentBlock = TextBlock | ToolUseBlock | ToolResultBlock;"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "Message",
+        "declaration": "export type Message = { role: 'user' | 'assistant'; content: string | ContentBlock[] };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ToolDefinition",
+        "declaration": "export type ToolDefinition = { name: string; description: string; input_schema: Record<string, unknown> };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ClaudeRequest",
+        "declaration": "export type ClaudeRequest = {\n  model: string; // 例: 'claude-sonnet-5-5'。利用可能なモデル ID はドキュメントで確認する\n  max_tokens: number;\n  messages: Message[];\n  system?: string | TextBlock[];\n  tools?: ToolDefinition[];\n  tool_choice?: { type: 'auto' | 'any' | 'none' } | { type: 'tool'; name: string };\n  temperature?: number;\n  stop_sequences?: string[];\n};"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "Usage",
+        "declaration": "export type Usage = { input_tokens: number; output_tokens: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ClaudeResponse",
+        "declaration": "export type ClaudeResponse = { id: string; type: 'message'; role: 'assistant'; model: string; content: (TextBlock | ToolUseBlock)[]; stop_reason: 'end_turn' | 'max_tokens' | 'stop_sequence' | 'tool_use' | 'pause_turn' | 'refusal' | null; usage: Usage };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ClaudeApiError",
+        "declaration": "export class ClaudeApiError"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ClaudeClientOptions",
+        "declaration": "export type ClaudeClientOptions = { apiKey: string; baseUrl?: string; maxRetries?: number; timeoutMs?: number; fetchImpl?: Fetch; sleep?: (ms: number) => Promise<void>; version?: string };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "backoffMs",
+        "declaration": "export function backoffMs(attempt: number, retryAfter: string | null, base = 500, max = 20_000): number;"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "sendRequest",
+        "declaration": "export async function sendRequest(body: ClaudeRequest & { stream?: boolean }, o: ClaudeClientOptions);"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "callClaude",
+        "declaration": "export async function callClaude(request: ClaudeRequest, options: ClaudeClientOptions): Promise<ClaudeResponse>;"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "textOf",
+        "declaration": "export const textOf"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "cachedSystem",
+        "declaration": "export const cachedSystem"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル llmCache.ts、claudeClient.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "リクエストにテナント ID／ユーザー ID を含めて他者の回答を返さないこと。温度が高い生成や最新情報が必要な用途には不向き。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/llmCache.ts",
+    "commit": null,
+    "sha256": "8f0f2df581c4a36467285bbc1c30f0085c4f212f3cc91f747243b80ccd90bf64",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "llmCache.ts",
+      "path": "scripts/catalog/biz-library/llmCache.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "claudeClient.ts",
+      "path": "scripts/catalog/biz-library/claudeClient.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "de5e307a6642a1f03f0216c52ada935e309ab750a5fb8fb2497adb40553cce13",
+    "checkedAt": "2026-11-05T09:52:43.876Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

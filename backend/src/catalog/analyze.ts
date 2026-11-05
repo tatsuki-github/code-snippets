@@ -14,7 +14,9 @@ function analyzeTsFile(file: SnippetFile, exports: Snippet['reuse']['exports'], 
     true,
     file.name.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
   );
+  let moduleSyntax = false;
   for (const node of ast.statements) {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node) || ts.isExportAssignment(node)) moduleSyntax = true;
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
       imports.add(node.moduleSpecifier.text);
     }
@@ -54,6 +56,14 @@ function analyzeTsFile(file: SnippetFile, exports: Snippet['reuse']['exports'], 
         name: mods?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword) ? 'default' : name,
         declaration,
       });
+    }
+    if (mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) moduleSyntax = true;
+  }
+  // ES モジュールではない .js（Google Apps Script など）は、トップレベルの関数宣言を公開 API として扱う
+  if (!moduleSyntax && file.name.endsWith('.js')) {
+    for (const node of ast.statements) {
+      if (!ts.isFunctionDeclaration(node) || !node.name || !node.body) continue;
+      exports.push({ file: file.name, name: node.name.text, declaration: node.getText(ast).slice(0, node.body.pos - node.getStart(ast)).trim() + ';' });
     }
   }
 }

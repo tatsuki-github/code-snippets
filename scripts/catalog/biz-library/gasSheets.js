@@ -1,0 +1,79 @@
+/**
+ * Google Apps Script 用: スプレッドシートをテーブルとして扱うヘルパー、排他制御つき追記、簡易 Web API (doPost)。
+ * clasp / スクリプトエディタにそのまま貼り付けて使う。
+ */
+
+/** 1 行目をヘッダーとして、データ行をオブジェクト配列で返す（空行は除外）。 */
+function readTable_(sheet) {
+  var values = sheet.getDataRange().getValues();
+  if (values.length < 1) return [];
+  var header = values[0].map(String);
+  return values
+    .slice(1)
+    .filter(function (row) {
+      return row.some(function (c) {
+        return c !== '';
+      });
+    })
+    .map(function (row) {
+      var obj = {};
+      header.forEach(function (h, i) {
+        obj[h] = row[i];
+      });
+      return obj;
+    });
+}
+
+/** ヘッダー名に合わせて 1 行追記する。LockService で同時実行時の行の混在・上書きを防ぐ。 */
+function appendRow_(sheet, record) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var header = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(String);
+    var row = header.map(function (h) {
+      return record[h] === undefined ? '' : record[h];
+    });
+    sheet.appendRow(row);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** 一時的な失敗（クォータ・タイムアウト）を指数バックオフで再試行する。 */
+function withRetry_(fn, retries) {
+  var max = retries === undefined ? 3 : retries;
+  for (var attempt = 0; ; attempt++) {
+    try {
+      return fn();
+    } catch (e) {
+      if (attempt >= max) throw e;
+      Utilities.sleep(Math.pow(2, attempt) * 500);
+    }
+  }
+}
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+/**
+ * Web アプリ (POST) の例。スクリプトプロパティ API_TOKEN と SHEET_NAME を設定する。
+ * 注意: Web アプリは任意の HTTP ヘッダーを読めないため、トークンは本文に含めて照合する。
+ */
+function doPost(e) {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var body = JSON.parse(e.postData.contents);
+    if (!body.token || body.token !== props.getProperty('API_TOKEN')) return json_({ ok: false, error: 'unauthorized' });
+    if (typeof body.record !== 'object' || body.record === null) return json_({ ok: false, error: 'record is required' });
+    var sheet = SpreadsheetApp.getActive().getSheetByName(props.getProperty('SHEET_NAME'));
+    if (!sheet) return json_({ ok: false, error: 'sheet not found' });
+    withRetry_(function () {
+      appendRow_(sheet, body.record);
+    });
+    return json_({ ok: true });
+  } catch (err) {
+    console.error(err);
+    return json_({ ok: false, error: 'internal error' });
+  }
+}

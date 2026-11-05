@@ -1,0 +1,165 @@
+{
+  "schemaVersion": 2,
+  "id": "ac79bf91-e8f7-45d4-aac9-96819537c938",
+  "title": "OAuth 2.0 認可コードフロー（PKCE）の補助",
+  "description": "PKCE の生成、認可 URL の組み立て、state 検証、コールバック解析、トークン要求本文の生成。\n前提・注意: state と code_verifier はサーバー側セッションに保存すること。ID トークンの署名・nonce・iss/aud の検証は別途必要（JWKS による検証は本スニペットに含まない）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "oauth",
+    "pkce",
+    "oidc",
+    "login",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "oauthPkce.ts",
+      "language": "typescript",
+      "code": "/** OAuth 2.0 認可コードフロー + PKCE（RFC 7636）の補助。Google / LINE / Microsoft などの OIDC 連携の共通部分。 */\nconst b64u = (bytes: Uint8Array) => {\n  let s = '';\n  for (const b of bytes) s += String.fromCharCode(b);\n  return btoa(s).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');\n};\n\n/** URL セーフなランダム文字列（state / nonce / code_verifier 用）。 */\nexport function randomUrlSafe(byteLength = 32): string {\n  return b64u(crypto.getRandomValues(new Uint8Array(byteLength)));\n}\n\nexport async function createPkcePair(): Promise<{ verifier: string; challenge: string; method: 'S256' }> {\n  const verifier = randomUrlSafe(32); // 43 文字\n  return { verifier, challenge: await pkceChallenge(verifier), method: 'S256' };\n}\nexport async function pkceChallenge(verifier: string): Promise<string> {\n  if (!/^[A-Za-z0-9\\-._~]{43,128}$/.test(verifier)) throw new RangeError('code_verifier must be 43-128 unreserved characters');\n  return b64u(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));\n}\n\nexport type AuthorizeParams = { authorizeUrl: string; clientId: string; redirectUri: string; scope: string[]; state: string; codeChallenge: string; nonce?: string; extra?: Record<string, string> };\nexport function buildAuthorizeUrl(p: AuthorizeParams): string {\n  const u = new URL(p.authorizeUrl);\n  u.searchParams.set('response_type', 'code');\n  u.searchParams.set('client_id', p.clientId);\n  u.searchParams.set('redirect_uri', p.redirectUri);\n  u.searchParams.set('scope', p.scope.join(' '));\n  u.searchParams.set('state', p.state);\n  u.searchParams.set('code_challenge', p.codeChallenge);\n  u.searchParams.set('code_challenge_method', 'S256');\n  if (p.nonce) u.searchParams.set('nonce', p.nonce);\n  for (const [k, v] of Object.entries(p.extra ?? {})) u.searchParams.set(k, v);\n  return u.toString();\n}\n\n/** state を定数時間で比較する（CSRF 対策）。 */\nexport function stateMatches(expected: string | undefined, actual: string | null | undefined): boolean {\n  if (!expected || !actual || expected.length !== actual.length) return false;\n  let diff = 0;\n  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ actual.charCodeAt(i);\n  return diff === 0;\n}\n\nexport class OAuthCallbackError extends Error {\n  constructor(public readonly code: string, message: string) {\n    super(message);\n    this.name = 'OAuthCallbackError';\n  }\n}\n/** コールバック URL を検証して認可コードを返す。error 応答・state 不一致・code 欠落は例外。 */\nexport function parseCallback(callbackUrl: string, expectedState: string | undefined): string {\n  const q = new URL(callbackUrl, 'http://localhost').searchParams;\n  const err = q.get('error');\n  if (err) throw new OAuthCallbackError(err, q.get('error_description') ?? err);\n  if (!stateMatches(expectedState, q.get('state'))) throw new OAuthCallbackError('invalid_state', 'state mismatch');\n  const code = q.get('code');\n  if (!code) throw new OAuthCallbackError('missing_code', 'authorization code is missing');\n  return code;\n}\n\nexport function buildTokenRequestBody(p: { code: string; redirectUri: string; clientId: string; codeVerifier: string; clientSecret?: string }): URLSearchParams {\n  const body = new URLSearchParams({ grant_type: 'authorization_code', code: p.code, redirect_uri: p.redirectUri, client_id: p.clientId, code_verifier: p.codeVerifier });\n  if (p.clientSecret) body.set('client_secret', p.clientSecret);\n  return body;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { buildAuthorizeUrl, buildTokenRequestBody, createPkcePair, parseCallback, randomUrlSafe } from './oauthPkce';\n\n// 1) ログイン開始: state と verifier をサーバー側セッション（HttpOnly Cookie など）へ保存してリダイレクト\nconst state = randomUrlSafe();\nconst pkce = await createPkcePair();\nconst url = buildAuthorizeUrl({\n  authorizeUrl: 'https://accounts.google.com/o/oauth2/v2/auth',\n  clientId: 'CLIENT_ID',\n  redirectUri: 'https://app.example.com/auth/callback',\n  scope: ['openid', 'email', 'profile'],\n  state,\n  codeChallenge: pkce.challenge,\n});\nconsole.log(url);\n\n// 2) コールバック: state を検証して code を取り出し、トークンエンドポイントへ POST\nconst code = parseCallback(`https://app.example.com/auth/callback?code=abc&state=${state}`, state);\nconst body = buildTokenRequestBody({ code, redirectUri: 'https://app.example.com/auth/callback', clientId: 'CLIENT_ID', codeVerifier: pkce.verifier });\nconsole.log(body.toString());\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T09:34:30.153Z",
+  "updatedAt": "2026-11-05T09:34:30.153Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "PKCE の生成、認可 URL の組み立て、state 検証、コールバック解析、トークン要求本文の生成。",
+    "useCases": [
+      "OAuth 2.0 認可コードフロー（PKCE）の補助が必要な案件の実装で。",
+      "PKCE の生成、認可 URL の組み立て、state 検証、コールバック解析、トークン要求本文の生成。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "oauthPkce",
+      "認証・セキュリティ",
+      "Googleログイン",
+      "ソーシャルログイン",
+      "SSO",
+      "LINEログイン",
+      "oauth",
+      "pkce",
+      "oidc",
+      "login"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "oauthPkce.ts",
+        "name": "randomUrlSafe",
+        "declaration": "export function randomUrlSafe(byteLength = 32): string;"
+      },
+      {
+        "file": "oauthPkce.ts",
+        "name": "createPkcePair",
+        "declaration": "export async function createPkcePair(): Promise<{ verifier: string; challenge: string; method: 'S256' }>;"
+      },
+      {
+        "file": "oauthPkce.ts",
+        "name": "pkceChallenge",
+        "declaration": "export async function pkceChallenge(verifier: string): Promise<string>;"
+      },
+      {
+        "file": "oauthPkce.ts",
+        "name": "AuthorizeParams",
+        "declaration": "export type AuthorizeParams = { authorizeUrl: string; clientId: string; redirectUri: string; scope: string[]; state: string; codeChallenge: string; nonce?: string; extra?: Record<string, string> };"
+      },
+      {
+        "file": "oauthPkce.ts",
+        "name": "buildAuthorizeUrl",
+        "declaration": "export function buildAuthorizeUrl(p: AuthorizeParams): string;"
+      },
+      {
+        "file": "oauthPkce.ts",
+        "name": "stateMatches",
+        "declaration": "export function stateMatches(expected: string | undefined, actual: string | null | undefined): boolean;"
+      },
+      {
+        "file": "oauthPkce.ts",
+        "name": "OAuthCallbackError",
+        "declaration": "export class OAuthCallbackError"
+      },
+      {
+        "file": "oauthPkce.ts",
+        "name": "parseCallback",
+        "declaration": "export function parseCallback(callbackUrl: string, expectedState: string | undefined): string;"
+      },
+      {
+        "file": "oauthPkce.ts",
+        "name": "buildTokenRequestBody",
+        "declaration": "export function buildTokenRequestBody(p: { code: string; redirectUri: string; clientId: string; codeVerifier: string; clientSecret?: string }): URLSearchParams;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル oauthPkce.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "state と code_verifier はサーバー側セッションに保存すること。ID トークンの署名・nonce・iss/aud の検証は別途必要（JWKS による検証は本スニペットに含まない）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/oauthPkce.ts",
+    "commit": null,
+    "sha256": "e883437bbd92c9d94ff0f5f698c753339d6113fe41699f917d9f0179fc81f816",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "oauthPkce.ts",
+      "path": "scripts/catalog/biz-library/oauthPkce.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "3a73ae669ec0aff3aa7949bc15b2c18b8f32acca331e9a9e7935bd341c092aa2",
+    "checkedAt": "2026-11-05T09:52:43.996Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

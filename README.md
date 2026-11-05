@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全485件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全533件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -51,6 +51,10 @@ npm run catalog:generate # AI向けファイルを生成
 npm run catalog:check    # 正本との一致を確認
 ```
 
+
+## 案件向けの定型機能
+
+認証（JWT・パスワード・2FA・OAuth・RBAC・Webhook 署名）、金額・消費税・インボイス、日本向け（祝日・和暦・かな・郵便番号・電話番号）、CSV・ページネーション・ファイル検証、メール・ジョブ・署名付き URL、Slack／LINE／GAS／スクレイピング、生成 AI（Claude クライアント・ストリーミング・ツール利用・構造化出力・RAG・コスト管理・個人情報マスキング）を、外部ライブラリなしの TypeScript で収録しています（`scripts/catalog/biz-library`、タグ `authored`）。
 
 ## 品質について
 

@@ -1,0 +1,184 @@
+{
+  "schemaVersion": 2,
+  "id": "dfa6caeb-2b50-46b0-bc29-6b231c02d67c",
+  "title": "LINE Bot（Webhook・返信・分割送信）",
+  "description": "LINE Messaging API の Webhook 受信イベント抽出、返信/プッシュ、5000 文字・5 件制限に合わせた分割。\n前提・注意: 実際の LINE チャネルとの接続は未検証（API 仕様に基づき fetch モックで検証）。再送イベントは webhookEventId で重複排除すること。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "line",
+    "bot",
+    "messaging",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "lineBot.ts",
+      "language": "typescript",
+      "code": "/** LINE Messaging API の最小クライアント: Webhook イベントの取り出し、返信/プッシュ、5000 文字・5 件制限に合わせた分割。署名検証は webhookSignature.ts の verifyLineSignature を使う。 */\nexport type LineTextMessage = { type: 'text'; text: string };\nexport type LineEvent = { type: string; replyToken?: string; source?: { type: string; userId?: string; groupId?: string }; message?: { type: string; id: string; text?: string }; timestamp?: number; webhookEventId?: string; deliveryContext?: { isRedelivery: boolean } };\n\n/** 再送(isRedelivery)や重複を除いたテキストメッセージイベントだけを返す。webhookEventId で冪等化すること。 */\nexport function textEvents(body: { events?: LineEvent[] }): (LineEvent & { replyToken: string; message: { type: 'text'; id: string; text: string } })[] {\n  return (body.events ?? []).filter((e): e is LineEvent & { replyToken: string; message: { type: 'text'; id: string; text: string } } => e.type === 'message' && e.message?.type === 'text' && typeof e.message.text === 'string' && !!e.replyToken);\n}\n\n/** 長文を 5000 文字以内へ、改行→文末→強制の順で分割する（1 回の送信は最大 5 メッセージ）。 */\nexport function splitLineText(text: string, maxChars = 5000): LineTextMessage[] {\n  const out: LineTextMessage[] = [];\n  let rest = [...text];\n  while (rest.length > 0) {\n    if (rest.length <= maxChars) {\n      out.push({ type: 'text', text: rest.join('') });\n      break;\n    }\n    const window = rest.slice(0, maxChars);\n    let cut = window.lastIndexOf('\\n');\n    if (cut < maxChars / 2) cut = Math.max(window.lastIndexOf('。'), window.lastIndexOf('！'), window.lastIndexOf('？')) + 1;\n    if (cut < maxChars / 2) cut = maxChars;\n    out.push({ type: 'text', text: rest.slice(0, cut).join('').trimEnd() || rest.slice(0, cut).join('') });\n    rest = rest.slice(cut);\n    while (rest[0] === '\\n') rest.shift();\n  }\n  return out;\n}\n\ntype Fetch = (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;\nexport class LineApiError extends Error {\n  constructor(public readonly status: number, message: string) {\n    super(message);\n    this.name = 'LineApiError';\n  }\n}\nasync function post(path: string, body: unknown, token: string, f?: Fetch, retryKey?: string) {\n  const headers: Record<string, string> = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };\n  if (retryKey) headers['X-Line-Retry-Key'] = retryKey; // push の再試行で二重送信しないための UUID\n  const res = await (f ?? (fetch as unknown as Fetch))(`https://api.line.me${path}`, { method: 'POST', headers, body: JSON.stringify(body) });\n  if (!res.ok) throw new LineApiError(res.status, `LINE API ${path} failed: HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);\n}\n/** replyToken は 1 回限り・有効期間が短い。受信後すぐに返信する。 */\nexport const replyText = (replyToken: string, text: string, token: string, f?: Fetch) => post('/v2/bot/message/reply', { replyToken, messages: splitLineText(text).slice(0, 5) }, token, f);\nexport const pushText = (to: string, text: string, token: string, o: { f?: Fetch; retryKey?: string } = {}) => post('/v2/bot/message/push', { to, messages: splitLineText(text).slice(0, 5) }, token, o.f, o.retryKey);\n",
+      "role": "implementation"
+    },
+    {
+      "name": "webhookSignature.ts",
+      "language": "typescript",
+      "code": "/** Webhook 署名検証（Stripe / Slack / LINE / 汎用 HMAC）。必ず「パース前の生ボディ文字列」で検証すること。 */\nconst enc = new TextEncoder();\nasync function hmac(secret: string, data: string, hash: 'SHA-256' = 'SHA-256'): Promise<Uint8Array> {\n  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash }, false, ['sign']);\n  return new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(data)));\n}\nconst toHex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');\nconst toB64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));\nfunction safeEqual(a: string, b: string): boolean {\n  let diff = a.length ^ b.length;\n  const len = Math.max(a.length, b.length);\n  for (let i = 0; i < len; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);\n  return diff === 0;\n}\n\n/** 汎用: HMAC-SHA256 の hex または base64 署名を検証する。 */\nexport async function verifyHmacSha256(rawBody: string, secret: string, signature: string | null | undefined, encoding: 'hex' | 'base64' = 'hex'): Promise<boolean> {\n  if (!signature || !secret) return false;\n  const mac = await hmac(secret, rawBody);\n  return safeEqual(encoding === 'hex' ? toHex(mac) : toB64(mac), signature.trim());\n}\n\n/** Stripe: \"t=タイムスタンプ,v1=署名[,v1=...]\"。署名対象は `${t}.${body}`。再送攻撃防止にタイムスタンプ許容差を確認する。 */\nexport async function verifyStripeSignature(rawBody: string, header: string | null | undefined, secret: string, toleranceSec = 300, now = Date.now()): Promise<boolean> {\n  if (!header || !secret) return false;\n  let t = '';\n  const sigs: string[] = [];\n  for (const part of header.split(',')) {\n    const [k, v] = part.split('=');\n    if (k?.trim() === 't' && v) t = v.trim();\n    if (k?.trim() === 'v1' && v) sigs.push(v.trim());\n  }\n  const ts = Number(t);\n  if (!Number.isInteger(ts) || sigs.length === 0 || Math.abs(now / 1000 - ts) > toleranceSec) return false;\n  const expected = toHex(await hmac(secret, `${t}.${rawBody}`));\n  return sigs.some((s) => safeEqual(expected, s));\n}\n\n/** Slack: X-Slack-Signature (\"v0=hex\") と X-Slack-Request-Timestamp。署名対象は `v0:${ts}:${body}`。 */\nexport async function verifySlackSignature(rawBody: string, headers: { signature: string | null | undefined; timestamp: string | null | undefined }, signingSecret: string, toleranceSec = 300, now = Date.now()): Promise<boolean> {\n  const { signature, timestamp } = headers;\n  const ts = Number(timestamp);\n  if (!signature || !Number.isInteger(ts) || Math.abs(now / 1000 - ts) > toleranceSec) return false;\n  return safeEqual(`v0=${toHex(await hmac(signingSecret, `v0:${timestamp}:${rawBody}`))}`, signature);\n}\n\n/** LINE: x-line-signature は ボディの HMAC-SHA256 を Base64 にしたもの（チャネルシークレットが鍵）。 */\nexport const verifyLineSignature = (rawBody: string, signature: string | null | undefined, channelSecret: string) => verifyHmacSha256(rawBody, channelSecret, signature, 'base64');\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { replyText, textEvents } from './lineBot';\nimport { verifyLineSignature } from './webhookSignature';\n\nexport async function handleWebhook(rawBody: string, signature: string | null) {\n  if (!(await verifyLineSignature(rawBody, signature, process.env.LINE_CHANNEL_SECRET ?? ''))) return new Response('bad signature', { status: 401 });\n  for (const e of textEvents(JSON.parse(rawBody))) {\n    await replyText(e.replyToken, `「${e.message.text}」を受け取りました`, process.env.LINE_CHANNEL_ACCESS_TOKEN ?? '');\n  }\n  return new Response('ok'); // 処理が重い場合は先に 200 を返し、非同期で push する\n}\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T09:34:30.153Z",
+  "updatedAt": "2026-11-05T09:34:30.153Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "LINE Messaging API の Webhook 受信イベント抽出、返信/プッシュ、5000 文字・5 件制限に合わせた分割。",
+    "useCases": [
+      "LINE Bot（Webhook・返信・分割送信）が必要な案件の実装で。",
+      "LINE Messaging API の Webhook 受信イベント抽出、返信/プッシュ、5000 文字・5 件制限に合わせた分割。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "lineBot",
+      "外部連携",
+      "LINEボット",
+      "LINE通知",
+      "チャットボット",
+      "line",
+      "bot",
+      "messaging"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "lineBot.ts",
+        "name": "LineTextMessage",
+        "declaration": "export type LineTextMessage = { type: 'text'; text: string };"
+      },
+      {
+        "file": "lineBot.ts",
+        "name": "LineEvent",
+        "declaration": "export type LineEvent = { type: string; replyToken?: string; source?: { type: string; userId?: string; groupId?: string }; message?: { type: string; id: string; text?: string }; timestamp?: number; webhookEventId?: string; deliveryContext?: { isRedelivery: boolean } };"
+      },
+      {
+        "file": "lineBot.ts",
+        "name": "textEvents",
+        "declaration": "export function textEvents(body: { events?: LineEvent[] }): (LineEvent & { replyToken: string; message: { type: 'text'; id: string; text: string } })[];"
+      },
+      {
+        "file": "lineBot.ts",
+        "name": "splitLineText",
+        "declaration": "export function splitLineText(text: string, maxChars = 5000): LineTextMessage[];"
+      },
+      {
+        "file": "lineBot.ts",
+        "name": "LineApiError",
+        "declaration": "export class LineApiError"
+      },
+      {
+        "file": "lineBot.ts",
+        "name": "replyText",
+        "declaration": "export const replyText"
+      },
+      {
+        "file": "lineBot.ts",
+        "name": "pushText",
+        "declaration": "export const pushText"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyHmacSha256",
+        "declaration": "export async function verifyHmacSha256(rawBody: string, secret: string, signature: string | null | undefined, encoding: 'hex' | 'base64' = 'hex'): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyStripeSignature",
+        "declaration": "export async function verifyStripeSignature(rawBody: string, header: string | null | undefined, secret: string, toleranceSec = 300, now = Date.now()): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifySlackSignature",
+        "declaration": "export async function verifySlackSignature(rawBody: string, headers: { signature: string | null | undefined; timestamp: string | null | undefined }, signingSecret: string, toleranceSec = 300, now = Date.now()): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyLineSignature",
+        "declaration": "export const verifyLineSignature"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル lineBot.ts、webhookSignature.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "実際の LINE チャネルとの接続は未検証（API 仕様に基づき fetch モックで検証）。再送イベントは webhookEventId で重複排除すること。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/lineBot.ts",
+    "commit": null,
+    "sha256": "6853d4ade854b5815d795dd37153c256f812fe783b1b445c76426dca53089c45",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "lineBot.ts",
+      "path": "scripts/catalog/biz-library/lineBot.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "webhookSignature.ts",
+      "path": "scripts/catalog/biz-library/webhookSignature.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "7b5fc1946ce89d2a0b140f66d1f461d90559a700a4787cfe7c2bbda46c1f2a6a",
+    "checkedAt": "2026-11-05T09:52:44.043Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

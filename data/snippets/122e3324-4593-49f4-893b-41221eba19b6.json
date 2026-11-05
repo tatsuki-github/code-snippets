@@ -1,0 +1,246 @@
+{
+  "schemaVersion": 2,
+  "id": "122e3324-4593-49f4-893b-41221eba19b6",
+  "title": "Claude ストリーミング応答（テキスト差分）",
+  "description": "Claude のストリーミング応答をテキスト差分の非同期イテレーターで受け取り、最後に usage と stop_reason を返す。\n前提・注意: ストリーミング開始後のエラーは再試行されない（呼び出し側で扱う）。ツール利用ブロックの差分は未対応。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "claude",
+    "streaming",
+    "llm",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "claudeStream.ts",
+      "language": "typescript",
+      "code": "import { sendRequest, ClaudeApiError, type ClaudeClientOptions, type ClaudeRequest, type Usage } from './claudeClient';\nimport { readSse } from './sse';\n\n/** Claude のストリーミング応答を、テキスト差分の非同期イテレーターとして取り出す。完了時に usage と stop_reason を返す。 */\nexport type StreamResult = { text: string; stopReason: string | null; usage: Usage };\n\nexport async function* streamClaude(request: ClaudeRequest, options: ClaudeClientOptions): AsyncGenerator<string, StreamResult> {\n  const res = await sendRequest({ ...request, stream: true }, options);\n  if (!res.body) throw new ClaudeApiError(0, 'stream_error', 'response has no body');\n  let text = '';\n  let stopReason: string | null = null;\n  const usage: Usage = { input_tokens: 0, output_tokens: 0 };\n  for await (const msg of readSse(res.body)) {\n    let ev: { type?: string; message?: { usage?: Usage }; delta?: { type?: string; text?: string; stop_reason?: string | null }; usage?: Partial<Usage>; error?: { type?: string; message?: string } };\n    try {\n      ev = JSON.parse(msg.data);\n    } catch {\n      continue;\n    }\n    if (ev.type === 'message_start' && ev.message?.usage) Object.assign(usage, ev.message.usage);\n    else if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta' && ev.delta.text) {\n      text += ev.delta.text;\n      yield ev.delta.text;\n    } else if (ev.type === 'message_delta') {\n      if (ev.delta?.stop_reason !== undefined) stopReason = ev.delta.stop_reason;\n      if (ev.usage) Object.assign(usage, ev.usage);\n    } else if (ev.type === 'error') {\n      // 200 で開始した後の途中エラー（overloaded_error など）\n      throw new ClaudeApiError(200, ev.error?.type ?? 'stream_error', ev.error?.message ?? 'stream error', undefined, ev.error?.type === 'overloaded_error');\n    }\n  }\n  return { text, stopReason, usage };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "claudeClient.ts",
+      "language": "typescript",
+      "code": "/** Claude (Anthropic Messages API) を SDK なしで呼ぶ最小クライアント: 再試行(429/5xx/529, retry-after 尊重)・タイムアウト・型付きエラー・プロンプトキャッシュ用ヘルパー。fetch は差し替え可能。 */\nexport type TextBlock = { type: 'text'; text: string; cache_control?: { type: 'ephemeral' } };\nexport type ToolUseBlock = { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> };\nexport type ToolResultBlock = { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean };\nexport type ContentBlock = TextBlock | ToolUseBlock | ToolResultBlock;\nexport type Message = { role: 'user' | 'assistant'; content: string | ContentBlock[] };\nexport type ToolDefinition = { name: string; description: string; input_schema: Record<string, unknown> };\n\nexport type ClaudeRequest = {\n  model: string; // 例: 'claude-sonnet-5-5'。利用可能なモデル ID はドキュメントで確認する\n  max_tokens: number;\n  messages: Message[];\n  system?: string | TextBlock[];\n  tools?: ToolDefinition[];\n  tool_choice?: { type: 'auto' | 'any' | 'none' } | { type: 'tool'; name: string };\n  temperature?: number;\n  stop_sequences?: string[];\n};\nexport type Usage = { input_tokens: number; output_tokens: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number };\nexport type ClaudeResponse = { id: string; type: 'message'; role: 'assistant'; model: string; content: (TextBlock | ToolUseBlock)[]; stop_reason: 'end_turn' | 'max_tokens' | 'stop_sequence' | 'tool_use' | 'pause_turn' | 'refusal' | null; usage: Usage };\n\nexport class ClaudeApiError extends Error {\n  constructor(public readonly status: number, public readonly type: string, message: string, public readonly requestId?: string, public readonly retryable = false) {\n    super(message);\n    this.name = 'ClaudeApiError';\n  }\n}\n\ntype Fetch = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }) => Promise<{ ok: boolean; status: number; headers: { get(n: string): string | null }; json(): Promise<unknown>; body?: ReadableStream<Uint8Array> | null }>;\nexport type ClaudeClientOptions = { apiKey: string; baseUrl?: string; maxRetries?: number; timeoutMs?: number; fetchImpl?: Fetch; sleep?: (ms: number) => Promise<void>; version?: string };\n\nconst RETRYABLE = new Set([408, 409, 429, 500, 502, 503, 504, 529]);\nconst defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));\n\n/** 再試行の待ち時間: retry-after があればそれを優先、無ければ指数バックオフ + ジッター。 */\nexport function backoffMs(attempt: number, retryAfter: string | null, base = 500, max = 20_000): number {\n  const sec = retryAfter === null ? NaN : Number(retryAfter);\n  if (Number.isFinite(sec) && sec >= 0) return Math.min(max, sec * 1000);\n  return Math.min(max, base * 2 ** attempt) * (0.5 + Math.random() / 2);\n}\n\n/** 低レベル: リクエストを送り、成功した Response（stream 用に未消費）を返す。HTTP エラーは ClaudeApiError。 */\nexport async function sendRequest(body: ClaudeRequest & { stream?: boolean }, o: ClaudeClientOptions) {\n  if (!o.apiKey) throw new ClaudeApiError(0, 'authentication_error', 'apiKey is required');\n  const f = o.fetchImpl ?? (fetch as unknown as Fetch);\n  const sleep = o.sleep ?? defaultSleep;\n  const max = o.maxRetries ?? 2;\n  for (let attempt = 0; ; attempt++) {\n    const ctrl = new AbortController();\n    const timer = setTimeout(() => ctrl.abort(), o.timeoutMs ?? 60_000);\n    try {\n      const res = await f(`${o.baseUrl ?? 'https://api.anthropic.com'}/v1/messages`, {\n        method: 'POST',\n        headers: { 'content-type': 'application/json', 'x-api-key': o.apiKey, 'anthropic-version': o.version ?? '2023-06-01' },\n        body: JSON.stringify(body),\n        signal: ctrl.signal,\n      });\n      if (res.ok) {\n        clearTimeout(timer);\n        return res;\n      }\n      const err = (await res.json().catch(() => ({}))) as { error?: { type?: string; message?: string } };\n      const e = new ClaudeApiError(res.status, err.error?.type ?? 'api_error', err.error?.message ?? `HTTP ${res.status}`, res.headers.get('request-id') ?? undefined, RETRYABLE.has(res.status));\n      if (!e.retryable || attempt >= max) throw e;\n      clearTimeout(timer);\n      await sleep(backoffMs(attempt, res.headers.get('retry-after')));\n    } catch (e) {\n      clearTimeout(timer);\n      if (e instanceof ClaudeApiError) {\n        if (!e.retryable || attempt >= max) throw e;\n        continue;\n      }\n      // ネットワークエラー/タイムアウトは再試行\n      if (attempt >= max) throw new ClaudeApiError(0, 'connection_error', (e as Error).message || 'network error', undefined, true);\n      await sleep(backoffMs(attempt, null));\n    }\n  }\n}\n\nexport async function callClaude(request: ClaudeRequest, options: ClaudeClientOptions): Promise<ClaudeResponse> {\n  const res = await sendRequest(request, options);\n  return (await res.json()) as ClaudeResponse;\n}\n\n/** 応答のテキストブロックを連結する。 */\nexport const textOf = (r: Pick<ClaudeResponse, 'content'>) => r.content.filter((b): b is TextBlock => b.type === 'text').map((b) => b.text).join('');\n/** 長い共通プロンプト（社内規程・ドキュメント等）をキャッシュ対象にする system ブロックを作る。 */\nexport const cachedSystem = (text: string): TextBlock[] => [{ type: 'text', text, cache_control: { type: 'ephemeral' } }];\n",
+      "role": "implementation"
+    },
+    {
+      "name": "sse.ts",
+      "language": "typescript",
+      "code": "/** Server-Sent Events のパーサー。チャンク境界・CRLF・複数行 data・コメント行に対応。LLM のストリーミング応答や SSE API の読み取りに使う。 */\nexport type SseMessage = { event: string; data: string; id?: string };\n\n/** 1 回の入力文字列を逐次パースするための状態保持パーサー。 */\nexport function createSseParser(onMessage: (m: SseMessage) => void) {\n  let buffer = '';\n  let event = '';\n  let data: string[] = [];\n  let id: string | undefined;\n  const dispatch = () => {\n    if (data.length > 0) onMessage({ event: event || 'message', data: data.join('\\n'), id });\n    event = '';\n    data = [];\n  };\n  const processLine = (line: string) => {\n    if (line === '') return dispatch();\n    if (line.startsWith(':')) return;\n    const i = line.indexOf(':');\n    const field = i < 0 ? line : line.slice(0, i);\n    let value = i < 0 ? '' : line.slice(i + 1);\n    if (value.startsWith(' ')) value = value.slice(1);\n    if (field === 'event') event = value;\n    else if (field === 'data') data.push(value);\n    else if (field === 'id') id = value;\n  };\n  return {\n    push(chunk: string) {\n      buffer += chunk;\n      // 末尾の \\r は、次のチャンクの先頭 \\n と対（CRLF）かもしれないので保留する\n      const hold = buffer.endsWith('\\r') ? '\\r' : '';\n      if (hold) buffer = buffer.slice(0, -1);\n      const lines = buffer.split(/\\r\\n|\\n|\\r/);\n      buffer = (lines.pop() ?? '') + hold; // 末尾の未完結行も次のチャンクへ持ち越す\n      lines.forEach(processLine);\n    },\n    end() {\n      if (buffer.endsWith('\\r')) buffer = buffer.slice(0, -1);\n      if (buffer) processLine(buffer);\n      buffer = '';\n      dispatch();\n    },\n  };\n}\n\n/** fetch の response.body (ReadableStream) を SSE メッセージの非同期イテレーターにする。 */\nexport async function* readSse(stream: ReadableStream<Uint8Array>): AsyncGenerator<SseMessage> {\n  const reader = stream.getReader();\n  const decoder = new TextDecoder();\n  const queue: SseMessage[] = [];\n  const parser = createSseParser((m) => queue.push(m));\n  try {\n    for (;;) {\n      const { done, value } = await reader.read();\n      if (done) break;\n      parser.push(decoder.decode(value, { stream: true }));\n      while (queue.length) yield queue.shift()!;\n    }\n    parser.push(decoder.decode());\n    parser.end();\n    while (queue.length) yield queue.shift()!;\n  } finally {\n    reader.releaseLock();\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { streamClaude } from './claudeStream';\n\n// サーバー側で受けた差分を、そのまま SSE や ReadableStream でブラウザへ流す\nconst stream = streamClaude({ model: 'claude-sonnet-5-5', max_tokens: 1024, messages: [{ role: 'user', content: '自己紹介して' }] }, { apiKey: process.env.ANTHROPIC_API_KEY ?? '' });\nlet result = await stream.next();\nwhile (!result.done) {\n  process.stdout.write(result.value); // 差分テキスト\n  result = await stream.next();\n}\nconsole.log('\\n', result.value.stopReason, result.value.usage);\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T09:34:30.153Z",
+  "updatedAt": "2026-11-05T09:34:30.153Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Claude のストリーミング応答をテキスト差分の非同期イテレーターで受け取り、最後に usage と stop_reason を返す。",
+    "useCases": [
+      "Claude ストリーミング応答（テキスト差分）が必要な案件の実装で。",
+      "Claude のストリーミング応答をテキスト差分の非同期イテレーターで受け取り、最後に usage と stop_reason を返す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "claudeStream",
+      "生成AI",
+      "ストリーミング応答",
+      "チャットUI",
+      "タイプライター表示",
+      "claude",
+      "streaming",
+      "llm"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "claudeStream.ts",
+        "name": "StreamResult",
+        "declaration": "export type StreamResult = { text: string; stopReason: string | null; usage: Usage };"
+      },
+      {
+        "file": "claudeStream.ts",
+        "name": "streamClaude",
+        "declaration": "export async function* streamClaude(request: ClaudeRequest, options: ClaudeClientOptions): AsyncGenerator<string, StreamResult>;"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "TextBlock",
+        "declaration": "export type TextBlock = { type: 'text'; text: string; cache_control?: { type: 'ephemeral' } };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ToolUseBlock",
+        "declaration": "export type ToolUseBlock = { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ToolResultBlock",
+        "declaration": "export type ToolResultBlock = { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ContentBlock",
+        "declaration": "export type ContentBlock = TextBlock | ToolUseBlock | ToolResultBlock;"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "Message",
+        "declaration": "export type Message = { role: 'user' | 'assistant'; content: string | ContentBlock[] };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ToolDefinition",
+        "declaration": "export type ToolDefinition = { name: string; description: string; input_schema: Record<string, unknown> };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ClaudeRequest",
+        "declaration": "export type ClaudeRequest = {\n  model: string; // 例: 'claude-sonnet-5-5'。利用可能なモデル ID はドキュメントで確認する\n  max_tokens: number;\n  messages: Message[];\n  system?: string | TextBlock[];\n  tools?: ToolDefinition[];\n  tool_choice?: { type: 'auto' | 'any' | 'none' } | { type: 'tool'; name: string };\n  temperature?: number;\n  stop_sequences?: string[];\n};"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "Usage",
+        "declaration": "export type Usage = { input_tokens: number; output_tokens: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ClaudeResponse",
+        "declaration": "export type ClaudeResponse = { id: string; type: 'message'; role: 'assistant'; model: string; content: (TextBlock | ToolUseBlock)[]; stop_reason: 'end_turn' | 'max_tokens' | 'stop_sequence' | 'tool_use' | 'pause_turn' | 'refusal' | null; usage: Usage };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ClaudeApiError",
+        "declaration": "export class ClaudeApiError"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "ClaudeClientOptions",
+        "declaration": "export type ClaudeClientOptions = { apiKey: string; baseUrl?: string; maxRetries?: number; timeoutMs?: number; fetchImpl?: Fetch; sleep?: (ms: number) => Promise<void>; version?: string };"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "backoffMs",
+        "declaration": "export function backoffMs(attempt: number, retryAfter: string | null, base = 500, max = 20_000): number;"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "sendRequest",
+        "declaration": "export async function sendRequest(body: ClaudeRequest & { stream?: boolean }, o: ClaudeClientOptions);"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "callClaude",
+        "declaration": "export async function callClaude(request: ClaudeRequest, options: ClaudeClientOptions): Promise<ClaudeResponse>;"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "textOf",
+        "declaration": "export const textOf"
+      },
+      {
+        "file": "claudeClient.ts",
+        "name": "cachedSystem",
+        "declaration": "export const cachedSystem"
+      },
+      {
+        "file": "sse.ts",
+        "name": "SseMessage",
+        "declaration": "export type SseMessage = { event: string; data: string; id?: string };"
+      },
+      {
+        "file": "sse.ts",
+        "name": "createSseParser",
+        "declaration": "export function createSseParser(onMessage: (m: SseMessage) => void);"
+      },
+      {
+        "file": "sse.ts",
+        "name": "readSse",
+        "declaration": "export async function* readSse(stream: ReadableStream<Uint8Array>): AsyncGenerator<SseMessage>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル claudeStream.ts、claudeClient.ts、sse.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "ストリーミング開始後のエラーは再試行されない（呼び出し側で扱う）。ツール利用ブロックの差分は未対応。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/claudeStream.ts",
+    "commit": null,
+    "sha256": "a7558aa8ef73e094f9b374f99bc1e8f8ffc9c4aae2250a6c0aed2077bb0883dc",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "claudeStream.ts",
+      "path": "scripts/catalog/biz-library/claudeStream.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "claudeClient.ts",
+      "path": "scripts/catalog/biz-library/claudeClient.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "sse.ts",
+      "path": "scripts/catalog/biz-library/sse.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "a57f356e871627cf11b3efce771c3fe3e1e2916438461599aab11c873677d1d6",
+    "checkedAt": "2026-11-05T09:52:43.731Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

@@ -7,8 +7,8 @@ import { CatalogStore, projectRoot } from '../backend/src/catalog/store';
 // ソースを直したのに register-*.ts を再実行していない（= 古いコードを配布してしまう）状態を防ぐ。
 describe('authored snippets are in sync with their source files', async () => {
   const all = await new CatalogStore().list();
-  const authored = all.filter((s) => String(s.source?.path ?? '').startsWith('scripts/catalog/ui-library/') || String(s.source?.path ?? '').startsWith('scripts/catalog/lang-library/'));
-  it('件数', () => expect(authored.length).toBeGreaterThanOrEqual(99));
+  const authored = all.filter((s) => String(s.source?.path ?? '').startsWith('scripts/catalog/ui-library/') || String(s.source?.path ?? '').startsWith('scripts/catalog/lang-library/') || String(s.source?.path ?? '').startsWith('scripts/catalog/biz-library/'));
+  it('件数', () => expect(authored.length).toBeGreaterThanOrEqual(147));
   for (const s of authored) {
     it(s.title, () => {
       for (const p of s.provenance) {

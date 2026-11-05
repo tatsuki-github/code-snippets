@@ -1,0 +1,147 @@
+{
+  "schemaVersion": 2,
+  "id": "0629c66c-4950-4c58-b51a-4c8f6b30b0e2",
+  "title": "スクレイピング基盤（robots.txt・丁寧な取得・抽出）",
+  "description": "robots.txt の解釈、ホスト単位のレート制御付き取得、HTML のテキスト/リンク抽出。\n前提・注意: 正規表現ベースの簡易抽出のため複雑な HTML には不向き（cheerio / Playwright を使う）。対象サイトの利用規約・著作権・個人情報の取扱いを必ず確認する。JavaScript 描画ページは取得できない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "scraping",
+    "crawler",
+    "robots",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "scrape.ts",
+      "language": "typescript",
+      "code": "/** 行儀のよいスクレイピングの土台: robots.txt の解釈、ホスト単位のレート制御つき取得（サイズ上限・タイムアウト・再試行）、HTML からのテキスト/リンク抽出。複雑な DOM は cheerio や Playwright を使うこと。 */\nexport type RobotsRules = { allow: string[]; disallow: string[]; crawlDelaySec?: number };\n\n/** User-agent に最も具体的に一致するグループの規則を返す（無ければ * 、それも無ければ全許可）。 */\nexport function parseRobots(text: string, userAgent: string): RobotsRules {\n  const groups: { agents: string[]; rules: RobotsRules }[] = [];\n  let cur: { agents: string[]; rules: RobotsRules } | null = null;\n  let lastWasAgent = false;\n  for (const raw of text.split(/\\r?\\n/)) {\n    const line = raw.replace(/#.*/, '').trim();\n    const i = line.indexOf(':');\n    if (i < 0) continue;\n    const key = line.slice(0, i).trim().toLowerCase();\n    const val = line.slice(i + 1).trim();\n    if (key === 'user-agent') {\n      if (!cur || !lastWasAgent) groups.push((cur = { agents: [], rules: { allow: [], disallow: [] } }));\n      cur.agents.push(val.toLowerCase());\n      lastWasAgent = true;\n      continue;\n    }\n    lastWasAgent = false;\n    if (!cur) continue;\n    if (key === 'allow' && val) cur.rules.allow.push(val);\n    else if (key === 'disallow' && val) cur.rules.disallow.push(val);\n    else if (key === 'crawl-delay' && Number.isFinite(Number(val))) cur.rules.crawlDelaySec = Number(val);\n  }\n  const ua = userAgent.toLowerCase();\n  const specific = groups.filter((g) => g.agents.some((a) => a !== '*' && ua.includes(a)));\n  const pick = specific.length ? specific : groups.filter((g) => g.agents.includes('*'));\n  return pick.reduce<RobotsRules>((acc, g) => ({ allow: [...acc.allow, ...g.rules.allow], disallow: [...acc.disallow, ...g.rules.disallow], crawlDelaySec: g.rules.crawlDelaySec ?? acc.crawlDelaySec }), { allow: [], disallow: [] });\n}\n\n/** robots.txt のパターン照合（* は任意の文字列、末尾の $ は終端）。正規表現を使わず、悪意あるパターンでも指数時間にならない。 */\nfunction matchesPattern(pattern: string, text: string): boolean {\n  const anchored = pattern.endsWith('$');\n  const p = anchored ? pattern.slice(0, -1) : pattern;\n  let pi = 0, ti = 0, star = -1, mark = 0;\n  while (ti < text.length) {\n    if (pi === p.length) {\n      if (!anchored) return true; // パターンを使い切った（前方一致）\n      if (star < 0) return false;\n      (pi = star + 1), (ti = ++mark); // $ で終端を要求される場合は * の割り当てを増やして再試行\n    } else if (p[pi] === '*') (star = pi++), (mark = ti);\n    else if (p[pi] === text[ti]) (pi++, ti++);\n    else if (star >= 0) (pi = star + 1), (ti = ++mark);\n    else return false;\n  }\n  while (pi < p.length && p[pi] === '*') pi++;\n  return pi === p.length;\n}\n/** 最も長く一致する規則が優先され、同長なら Allow を優先する（RFC 9309）。 */\nexport function isAllowedByRobots(rules: RobotsRules, pathAndQuery: string): boolean {\n  let best = { len: -1, allow: true };\n  for (const [list, allow] of [[rules.disallow, false], [rules.allow, true]] as const) {\n    for (const p of list) {\n      if (p.length <= 512 && matchesPattern(p, pathAndQuery.slice(0, 2048)) && (p.length > best.len || (p.length === best.len && allow))) best = { len: p.length, allow };\n    }\n  }\n  return best.allow;\n}\n\ntype Res = { ok: boolean; status: number; headers: { get(n: string): string | null }; text(): Promise<string> };\ntype Fetch = (url: string, init: { headers: Record<string, string>; signal: AbortSignal; redirect: 'follow' }) => Promise<Res>;\nexport function createPoliteFetcher(o: { userAgent: string; minIntervalMs?: number; timeoutMs?: number; maxBytes?: number; retries?: number; fetchImpl?: Fetch; sleep?: (ms: number) => Promise<void>; now?: () => number }) {\n  const interval = o.minIntervalMs ?? 1000;\n  const f = o.fetchImpl ?? (fetch as unknown as Fetch);\n  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));\n  const now = o.now ?? Date.now;\n  const nextAt = new Map<string, number>();\n  const chain = new Map<string, Promise<unknown>>();\n  const fetchOnce = async (url: string): Promise<string> => {\n    const ctrl = new AbortController();\n    const timer = setTimeout(() => ctrl.abort(), o.timeoutMs ?? 15_000);\n    try {\n      const res = await f(url, { headers: { 'User-Agent': o.userAgent, Accept: 'text/html,*/*' }, signal: ctrl.signal, redirect: 'follow' });\n      if (res.status === 429 || res.status >= 500) throw Object.assign(new Error(`HTTP ${res.status}`), { retryable: true });\n      if (!res.ok) throw new Error(`HTTP ${res.status}`);\n      const len = Number(res.headers.get('content-length') ?? 0);\n      if (len > (o.maxBytes ?? 5_000_000)) throw new Error('response too large');\n      const text = await res.text();\n      if (text.length > (o.maxBytes ?? 5_000_000)) throw new Error('response too large');\n      return text;\n    } finally {\n      clearTimeout(timer);\n    }\n  };\n  return {\n    /** 同じホストへのリクエストを直列化し、minIntervalMs 以上の間隔を空ける。5xx/429 は指数バックオフで再試行。 */\n    get(url: string): Promise<string> {\n      const host = new URL(url).host;\n      const run = async () => {\n        const wait = (nextAt.get(host) ?? 0) - now();\n        if (wait > 0) await sleep(wait);\n        try {\n          for (let attempt = 0; ; attempt++) {\n            try {\n              return await fetchOnce(url);\n            } catch (e) {\n              if (!(e as { retryable?: boolean }).retryable || attempt >= (o.retries ?? 2)) throw e;\n              await sleep(1000 * 2 ** attempt);\n            }\n          }\n        } finally {\n          nextAt.set(host, now() + interval);\n        }\n      };\n      const p = (chain.get(host) ?? Promise.resolve()).then(run, run);\n      chain.set(host, p.catch(() => undefined));\n      return p;\n    },\n  };\n}\n\nconst ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", nbsp: ' ' };\nconst decodeEntities = (s: string) => s.replace(/&(#x[0-9a-f]+|#\\d+|[a-z]+);/gi, (m, e: string) => (e[0] === '#' ? String.fromCodePoint(e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : Number(e.slice(1))) : (ENTITIES[e.toLowerCase()] ?? m)));\nconst BLOCK_TAGS = new Set(['p', 'div', 'li', 'tr', 'br', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'section', 'article', 'ul', 'ol', 'table']);\nconst SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template']);\n/** script/style/コメントを除いて可視テキストを取り出す（簡易版）。1 回の走査で完了し、壊れた HTML でも入力長に比例する時間で終わる。 */\nexport function htmlToText(html: string): string {\n  const lower = html.toLowerCase();\n  let out = '';\n  let i = 0;\n  while (i < html.length) {\n    const lt = html.indexOf('<', i);\n    if (lt < 0) {\n      out += html.slice(i);\n      break;\n    }\n    out += html.slice(i, lt);\n    if (html.startsWith('<!--', lt)) {\n      const end = html.indexOf('-->', lt + 4);\n      i = end < 0 ? html.length : end + 3; // 閉じていないコメントは末尾まで（ブラウザと同じ）\n      out += ' ';\n      continue;\n    }\n    const m = /^<(\\/?)([a-z][a-z0-9]*)/.exec(lower.slice(lt, lt + 40));\n    if (!m) {\n      out += '<'; // タグではない '<'（例: 1 < 2）\n      i = lt + 1;\n      continue;\n    }\n    const gt = html.indexOf('>', lt);\n    if (gt < 0) {\n      i = html.length; // 閉じていないタグは捨てる\n      break;\n    }\n    const name = m[2]!;\n    if (!m[1] && SKIP_TAGS.has(name)) {\n      const close = lower.indexOf(`</${name}`, gt + 1);\n      const closeEnd = close < 0 ? -1 : html.indexOf('>', close);\n      i = closeEnd < 0 ? html.length : closeEnd + 1;\n      out += ' ';\n      continue;\n    }\n    out += BLOCK_TAGS.has(name) && (m[1] || name === 'br') ? '\\n' : ' ';\n    i = gt + 1;\n  }\n  return decodeEntities(out).replace(/[ \\t\\f\\v\\u00a0]+/g, ' ').replace(/ *\\n */g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();\n}\n/** a[href] を絶対 URL にして重複除去（http/https のみ、フラグメント除去）。sameOrigin で同一オリジンに限定。 */\nexport function extractLinks(html: string, baseUrl: string, o: { sameOrigin?: boolean } = {}): string[] {\n  const base = new URL(baseUrl);\n  const out = new Set<string>();\n  const lower = html.toLowerCase();\n  for (let i = lower.indexOf('<a'); i >= 0; i = lower.indexOf('<a', i + 2)) {\n    if (!/[\\s>]/.test(lower[i + 2] ?? '')) continue; // <abbr> など別のタグ\n    const end = html.indexOf('>', i);\n    if (end < 0) break;\n    const m = /\\shref\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))/i.exec(html.slice(i, end));\n    if (!m) continue;\n    const href = decodeEntities((m[1] ?? m[2] ?? m[3] ?? '').trim());\n    try {\n      const u = new URL(href, base);\n      if (u.protocol !== 'http:' && u.protocol !== 'https:') continue;\n      if (o.sameOrigin && u.origin !== base.origin) continue;\n      u.hash = '';\n      out.add(u.toString());\n    } catch {\n      /* 不正な URL は無視 */\n    }\n  }\n  return [...out];\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createPoliteFetcher, extractLinks, htmlToText, isAllowedByRobots, parseRobots } from './scrape';\n\nconst ua = 'MyCrawler/1.0 (+https://example.com/bot; contact@example.com)'; // 連絡先つきの UA を名乗る\nconst fetcher = createPoliteFetcher({ userAgent: ua, minIntervalMs: 2000 });\n\nconst robots = parseRobots(await fetcher.get('https://example.com/robots.txt').catch(() => ''), ua);\nif (isAllowedByRobots(robots, '/products')) {\n  const html = await fetcher.get('https://example.com/products');\n  console.log(htmlToText(html).slice(0, 200), extractLinks(html, 'https://example.com/products', { sameOrigin: true }));\n}\n// 利用規約・著作権・個人情報の扱いは別途確認すること\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T09:34:30.153Z",
+  "updatedAt": "2026-11-05T09:52:36.779Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "robots.txt の解釈、ホスト単位のレート制御付き取得、HTML のテキスト/リンク抽出。",
+    "useCases": [
+      "スクレイピング基盤（robots.txt・丁寧な取得・抽出）が必要な案件の実装で。",
+      "robots.txt の解釈、ホスト単位のレート制御付き取得、HTML のテキスト/リンク抽出。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "scrape",
+      "外部連携",
+      "クローラー",
+      "Webスクレイピング",
+      "データ収集",
+      "scraping",
+      "crawler",
+      "robots"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "scrape.ts",
+        "name": "RobotsRules",
+        "declaration": "export type RobotsRules = { allow: string[]; disallow: string[]; crawlDelaySec?: number };"
+      },
+      {
+        "file": "scrape.ts",
+        "name": "parseRobots",
+        "declaration": "export function parseRobots(text: string, userAgent: string): RobotsRules;"
+      },
+      {
+        "file": "scrape.ts",
+        "name": "isAllowedByRobots",
+        "declaration": "export function isAllowedByRobots(rules: RobotsRules, pathAndQuery: string): boolean;"
+      },
+      {
+        "file": "scrape.ts",
+        "name": "createPoliteFetcher",
+        "declaration": "export function createPoliteFetcher(o: { userAgent: string; minIntervalMs?: number; timeoutMs?: number; maxBytes?: number; retries?: number; fetchImpl?: Fetch; sleep?: (ms: number) => Promise<void>; now?: () => number });"
+      },
+      {
+        "file": "scrape.ts",
+        "name": "htmlToText",
+        "declaration": "export function htmlToText(html: string): string;"
+      },
+      {
+        "file": "scrape.ts",
+        "name": "extractLinks",
+        "declaration": "export function extractLinks(html: string, baseUrl: string, o: { sameOrigin?: boolean } = {}): string[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル scrape.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "正規表現ベースの簡易抽出のため複雑な HTML には不向き（cheerio / Playwright を使う）。対象サイトの利用規約・著作権・個人情報の取扱いを必ず確認する。JavaScript 描画ページは取得できない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/scrape.ts",
+    "commit": null,
+    "sha256": "cbe1c0e72c5c36e9c3bb382f4d51a5857c4462b353eebe904650729a9b78ad35",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "scrape.ts",
+      "path": "scripts/catalog/biz-library/scrape.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "116572eb7aca69efea0ddf97b7cda52d75080c34bc7e6a69a4ce16da19be9557",
+    "checkedAt": "2026-11-05T09:52:43.718Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

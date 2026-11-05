@@ -1,0 +1,149 @@
+{
+  "schemaVersion": 2,
+  "id": "9d68ca69-eaa5-4ca2-879a-fc0383ed7c6d",
+  "title": "ベクトル検索（コサイン類似度・MMR）",
+  "description": "インメモリのベクトルストア。コサイン類似度の Top-K、メタデータ絞り込み、MMR による多様化。\n前提・注意: 全件走査のため数万件程度まで。大規模は pgvector / 専用 DB を使う。テナント分離には必ず filter を指定する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "vector",
+    "embedding",
+    "rag",
+    "search",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "vectorSearch.ts",
+      "language": "typescript",
+      "code": "/** ベクトル検索の基本部品: コサイン類似度、Top-K、MMR（多様性を考慮した再ランク）、インメモリのベクトルストア。数万件程度まで。それ以上は pgvector 等を使う。 */\nexport function dot(a: ArrayLike<number>, b: ArrayLike<number>): number {\n  if (a.length !== b.length) throw new RangeError(`dimension mismatch: ${a.length} vs ${b.length}`);\n  let s = 0;\n  for (let i = 0; i < a.length; i++) s += a[i]! * b[i]!;\n  return s;\n}\nexport const norm = (a: ArrayLike<number>) => Math.sqrt(dot(a, a));\n/** コサイン類似度（-1..1）。ゼロベクトルは 0。 */\nexport function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {\n  const d = norm(a) * norm(b);\n  return d === 0 ? 0 : dot(a, b) / d;\n}\nexport function normalize(a: ArrayLike<number>): Float32Array {\n  const n = norm(a);\n  return Float32Array.from(a, (x) => (n === 0 ? 0 : x / n));\n}\n\nexport type Hit<M> = { id: string; score: number; metadata: M };\nexport class VectorStore<M = Record<string, unknown>> {\n  private items = new Map<string, { vec: Float32Array; metadata: M }>();\n  private dim: number | null = null;\n\n  /** 追加時に正規化して保存する（検索は内積だけで済む）。次元が混在するとエラー。 */\n  upsert(id: string, vector: ArrayLike<number>, metadata: M): void {\n    if (vector.length === 0) throw new RangeError('empty vector');\n    if (this.dim !== null && vector.length !== this.dim) throw new RangeError(`dimension mismatch: expected ${this.dim}`);\n    if (Array.from(vector).some((x) => !Number.isFinite(x))) throw new RangeError('vector contains non-finite values');\n    this.dim = vector.length;\n    this.items.set(id, { vec: normalize(vector), metadata });\n  }\n  delete(id: string): boolean {\n    return this.items.delete(id);\n  }\n  get size() {\n    return this.items.size;\n  }\n  /** score の降順で最大 k 件。minScore 未満は除外。filter でメタデータ絞り込み（テナント分離などに必ず使う）。 */\n  search(query: ArrayLike<number>, k = 5, o: { minScore?: number; filter?: (m: M) => boolean } = {}): Hit<M>[] {\n    const q = normalize(query);\n    const hits: Hit<M>[] = [];\n    for (const [id, it] of this.items) {\n      if (o.filter && !o.filter(it.metadata)) continue;\n      const score = dot(q, it.vec);\n      if (score >= (o.minScore ?? -1)) hits.push({ id, score, metadata: it.metadata });\n    }\n    return hits.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1)).slice(0, k);\n  }\n  /** MMR: 関連度と既選択との非類似度のバランスで k 件選ぶ（lambda=1 で通常検索、小さいほど多様）。 */\n  searchMmr(query: ArrayLike<number>, k = 5, o: { lambda?: number; fetchK?: number; filter?: (m: M) => boolean } = {}): Hit<M>[] {\n    const lambda = o.lambda ?? 0.5;\n    const pool = this.search(query, o.fetchK ?? k * 4, { filter: o.filter });\n    const selected: Hit<M>[] = [];\n    while (selected.length < k && pool.length > 0) {\n      let bestIdx = 0, best = -Infinity;\n      pool.forEach((c, i) => {\n        const redundancy = selected.length === 0 ? 0 : Math.max(...selected.map((s) => dot(this.items.get(c.id)!.vec, this.items.get(s.id)!.vec)));\n        const mmr = lambda * c.score - (1 - lambda) * redundancy;\n        if (mmr > best) (best = mmr), (bestIdx = i);\n      });\n      selected.push(pool.splice(bestIdx, 1)[0]!);\n    }\n    return selected;\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { VectorStore } from './vectorSearch';\n\nconst store = new VectorStore<{ text: string; tenantId: string }>();\nstore.upsert('a', [1, 0, 0], { text: '返品について', tenantId: 't1' });\nstore.upsert('b', [0.9, 0.1, 0], { text: '返金について', tenantId: 't1' });\nstore.upsert('c', [0, 1, 0], { text: '配送について', tenantId: 't2' });\n\n// 埋め込みベクトルは埋め込み API で生成する（質問と文書で同じモデル・同じ次元）\nconsole.log(store.search([1, 0.05, 0], 2, { filter: (m) => m.tenantId === 't1' }).map((h) => h.metadata.text));\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-05T09:34:30.153Z",
+  "updatedAt": "2026-11-05T09:34:30.153Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "インメモリのベクトルストア。コサイン類似度の Top-K、メタデータ絞り込み、MMR による多様化。",
+    "useCases": [
+      "ベクトル検索（コサイン類似度・MMR）が必要な案件の実装で。",
+      "インメモリのベクトルストア。コサイン類似度の Top-K、メタデータ絞り込み、MMR による多様化。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "vectorSearch",
+      "生成AI",
+      "埋め込み検索",
+      "セマンティック検索",
+      "類似検索",
+      "vector",
+      "embedding",
+      "rag",
+      "search"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "vectorSearch.ts",
+        "name": "dot",
+        "declaration": "export function dot(a: ArrayLike<number>, b: ArrayLike<number>): number;"
+      },
+      {
+        "file": "vectorSearch.ts",
+        "name": "norm",
+        "declaration": "export const norm"
+      },
+      {
+        "file": "vectorSearch.ts",
+        "name": "cosine",
+        "declaration": "export function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number;"
+      },
+      {
+        "file": "vectorSearch.ts",
+        "name": "normalize",
+        "declaration": "export function normalize(a: ArrayLike<number>): Float32Array;"
+      },
+      {
+        "file": "vectorSearch.ts",
+        "name": "Hit",
+        "declaration": "export type Hit<M> = { id: string; score: number; metadata: M };"
+      },
+      {
+        "file": "vectorSearch.ts",
+        "name": "VectorStore",
+        "declaration": "export class VectorStore"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル vectorSearch.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "全件走査のため数万件程度まで。大規模は pgvector / 専用 DB を使う。テナント分離には必ず filter を指定する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/vectorSearch.ts",
+    "commit": null,
+    "sha256": "dcbc59d6c77b9ddfda050138c301eeae2f9eed765002183a6b478660a2c83499",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "vectorSearch.ts",
+      "path": "scripts/catalog/biz-library/vectorSearch.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "dbb3fdc885d97a26c2bb53b5028132e3980a7da8fca6dda8146969f637b8b650",
+    "checkedAt": "2026-11-05T09:52:43.986Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}
