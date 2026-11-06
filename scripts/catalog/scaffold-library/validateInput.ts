@@ -48,6 +48,31 @@ export const v = {
     }),
   enum: <const T extends readonly string[]>(values: T) =>
     make<T[number]>((i, p, is) => (typeof i === 'string' && values.includes(i) ? (i as T[number]) : fail(is, p, `${values.join(' / ')} のいずれかを指定してください`))),
+  /** 中身を問わない値（取込データなど、形が可変なもの）。深さと件数の上限だけ検査する。中身は呼び出し側で検証すること（ここを通った値を信用しない）。 */
+  unknown: (o: { maxDepth?: number; maxNodes?: number } = {}) =>
+    make<unknown>((i, p, is) => {
+      let nodes = 0;
+      const walk = (x: unknown, d: number): boolean => {
+        if (++nodes > (o.maxNodes ?? 200_000)) return false;
+        if (d > (o.maxDepth ?? 20)) return false;
+        if (Array.isArray(x)) return x.every((e) => walk(e, d + 1));
+        if (typeof x === 'object' && x !== null) return Object.values(x).every((e) => walk(e, d + 1));
+        return true;
+      };
+      return walk(i, 0) ? i : fail(is, p, '入れ子が深すぎる、または要素が多すぎます');
+    }),
+  /** キーが自由な辞書（値はすべて同じスキーマ）。キー数の上限つき。__proto__ などの危険なキーは拒否する。 */
+  record: <T>(value: Schema<T>, o: { max?: number } = {}) =>
+    make<Record<string, T>>((i, p, is) => {
+      if (typeof i !== 'object' || i === null || Array.isArray(i)) return fail(is, p, 'オブジェクトで指定してください');
+      const keys = Object.keys(i);
+      if (keys.length > (o.max ?? 1000)) return fail(is, p, `${o.max ?? 1000}件以内にしてください`);
+      if (keys.some((k) => k === '__proto__' || k === 'constructor' || k === 'prototype')) return fail(is, p, '使えないキーが含まれています');
+      const before = is.length;
+      const out = Object.create(null) as Record<string, T>;
+      for (const k of keys) out[k] = value._parse((i as Record<string, unknown>)[k], p ? `${p}.${k}` : k, is) as T;
+      return is.length > before ? undefined : out;
+    }),
   array: <T>(item: Schema<T>, o: { min?: number; max?: number } = {}) =>
     make<T[]>((i, p, is) => {
       if (!Array.isArray(i)) return fail(is, p, '配列で指定してください');

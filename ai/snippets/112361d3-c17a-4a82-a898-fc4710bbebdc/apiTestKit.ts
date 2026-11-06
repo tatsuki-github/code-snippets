@@ -7,6 +7,7 @@ export type TestClient = {
   request<T = any>(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<TestResponse<T>>;
   get<T = any>(path: string, headers?: Record<string, string>): Promise<TestResponse<T>>;
   post<T = any>(path: string, body?: unknown, headers?: Record<string, string>): Promise<TestResponse<T>>;
+  put<T = any>(path: string, body?: unknown, headers?: Record<string, string>): Promise<TestResponse<T>>;
   patch<T = any>(path: string, body?: unknown, headers?: Record<string, string>): Promise<TestResponse<T>>;
   delete<T = any>(path: string, headers?: Record<string, string>): Promise<TestResponse<T>>;
   /** 以後のリクエストに Authorization: Bearer を付ける（null で解除）。 */
@@ -45,6 +46,7 @@ export function createTestClient(app: Pick<App, 'fetch'>, baseUrl = 'http://test
     request,
     get: (p, h) => request('GET', p, undefined, h),
     post: (p, b, h) => request('POST', p, b, h),
+    put: (p, b, h) => request('PUT', p, b, h),
     patch: (p, b, h) => request('PATCH', p, b, h),
     delete: (p, h) => request('DELETE', p, undefined, h),
     setToken: (t) => void (token = t),

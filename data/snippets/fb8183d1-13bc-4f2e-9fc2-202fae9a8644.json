@@ -1,0 +1,410 @@
+{
+  "schemaVersion": 2,
+  "id": "fb8183d1-13bc-4f2e-9fc2-202fae9a8644",
+  "title": "ルールパッケージの管理（lint・署名・互換性判定・適用開始日）",
+  "description": "ルール一式を版つきデータとして扱うための検査と管理: 形式検査、静的 lint（未知の演算・未束縛変数・スコープ違反）、ハッシュと HMAC 署名、意味変更と表示変更の判別、版上げ規則、基準日に有効な版の選択。\n前提・注意: 署名鍵は DB・JWT 鍵とは別の値にして DB の外に保管する。実行のたびにハッシュと署名を検証し、不一致なら実行を中止する。登録済みの版は更新させない（DB トリガーで禁止する）。意味変更は過去の結果の解釈を変えるため、適用開始日を直前の版より後にする。lint は構文的な誤りだけを見る（ルールの意味の正しさは評価セットで確かめる）。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "rule-package",
+    "versioning",
+    "signature",
+    "lint",
+    "compatibility",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "rulePackage.ts",
+      "language": "typescript",
+      "code": "import { createHmac, timingSafeEqual } from 'node:crypto';\nimport { canonicalize, hashOf } from './canonicalJson';\nimport type { Expr } from './ruleExpr';\n\n/**\n * ルールパッケージ（版つきのルール一式）の検証（lint）・署名・互換性判定・適用開始日による選択。\n * ルールを「コードに埋め込まず、データとして版管理する」案件向け。型は最小限（RuleLike）なので、案件側の Rule 型を渡せる。\n */\nexport type RuleLike = {\n  id: string; title: string; severity: 'required' | 'advisory'; scope: 'case' | 'item'; applies?: Expr; excludable?: boolean;\n  decide: Array<{ id: string; when: Expr; outcome: string; message: string }>; remediation: string;\n};\nexport type PackageLike = { id: string; version: string; effectiveFrom: string; params: Record<string, unknown>; rules: RuleLike[] };\ntype Rule = RuleLike; type RulePackage = PackageLike;\nconst SEMVER = /^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$/;\nconst DATE = /^\\d{4}-\\d{2}-\\d{2}$/;\nconst ARITY: Record<string, [number, number]> = { and: [1, 99], or: [1, 99], not: [1, 1], eq: [2, 2], ne: [2, 2], lt: [2, 2], le: [2, 2], gt: [2, 2], ge: [2, 2], in: [2, 2], add: [1, 99], sub: [2, 2], abs: [1, 1], len: [1, 1], get: [2, 2], hasKey: [2, 2] };\nconst ROOTS_CASE = new Set(['case', 'items', 'ref', 'param']);\nconst ROOTS_ITEM = new Set(['case', 'item', 'ref', 'param']);\n\nexport type LintIssue = { ruleId: string; message: string };\nexport function lintPackage(pkg: RulePackage): LintIssue[] {\n  const out: LintIssue[] = [];\n  if (!SEMVER.test(pkg.version)) out.push({ ruleId: '-', message: `version が semver ではありません: ${pkg.version}` });\n  if (!DATE.test(pkg.effectiveFrom)) out.push({ ruleId: '-', message: 'effectiveFrom が YYYY-MM-DD ではありません' });\n  const ids = new Set<string>();\n  for (const r of pkg.rules) {\n    if (ids.has(r.id)) out.push({ ruleId: r.id, message: 'ルールIDが重複しています' });\n    ids.add(r.id);\n    const roots = r.scope === 'case' ? ROOTS_CASE : ROOTS_ITEM;\n    const check = (e: Expr, vars: Set<string>, where: string) => {\n      const bad = (m: string) => out.push({ ruleId: r.id, message: `${where}: ${m}` });\n      if ('lit' in e) return;\n      if ('ref' in e) {\n        const head = e.ref.replace(/^\\$/, '').split(/(?=[.[])/)[0]?.replace(/^\\./, '') ?? '';\n        if (e.ref.startsWith('$')) { if (!vars.has(head)) bad(`未束縛の変数 ${e.ref}`); }\n        else if (!roots.has(head)) bad(`${r.scope} スコープでは ${head} を参照できません`);\n        return;\n      }\n      if (e.op === 'any' || e.op === 'all' || e.op === 'count' || e.op === 'sum') {\n        check(e.over, vars, where);\n        const inner = new Set(vars).add(e.as);\n        check(e.op === 'sum' ? e.value : e.where, inner, where);\n        if (e.op === 'sum' && e.where) check(e.where, inner, where);\n        return;\n      }\n      const ar = ARITY[e.op];\n      if (!ar) { bad(`未知の演算 ${e.op}`); return; }\n      if (e.args.length < ar[0] || e.args.length > ar[1]) bad(`${e.op} の引数の数が不正です (${e.args.length})`);\n      for (const a of e.args) check(a, vars, where);\n    };\n    if (r.applies) check(r.applies, new Set(), 'applies');\n    if (r.decide.length === 0) out.push({ ruleId: r.id, message: 'decide が空です' });\n    const bids = new Set<string>();\n    for (const b of r.decide) {\n      if (bids.has(b.id)) out.push({ ruleId: r.id, message: `分岐ID ${b.id} が重複しています` });\n      bids.add(b.id);\n      check(b.when, new Set(), `decide.${b.id}`);\n    }\n    if (r.scope === 'case' && r.excludable) out.push({ ruleId: r.id, message: 'case スコープのルールは対象外にできません' });\n  }\n  return out;\n}\n\nexport const packageHash = (pkg: RulePackage): string => hashOf(pkg);\nexport const signPackage = (key: string, hash: string): string => {\n  if (key.length < 32) throw new RangeError('signing key is too short');\n  return `hmac-sha256:${createHmac('sha256', key).update(hash).digest('hex')}`;\n};\nexport function verifySignature(key: string, hash: string, signature: string): boolean {\n  const a = Buffer.from(signPackage(key, hash)); const b = Buffer.from(signature);\n  return a.length === b.length && timingSafeEqual(a, b);\n}\n\nexport type ChangeClass = 'initial' | 'cosmetic' | 'semantic';\nexport type PackageDiff = { changeClass: ChangeClass; added: string[]; removed: string[]; semantic: string[]; cosmetic: string[]; paramsChanged: boolean };\n/** 意味が変わるもの（適用条件・判定・重要度・対象外可否・パラメータ・ルールの増減）と、表示だけのもの（題名・修正案内）を分ける。 */\nexport function diffPackages(prev: RulePackage | null, next: RulePackage): PackageDiff {\n  if (!prev) return { changeClass: 'initial', added: next.rules.map((r) => r.id).sort(), removed: [], semantic: [], cosmetic: [], paramsChanged: false };\n  const pm = new Map(prev.rules.map((r) => [r.id, r])); const nm = new Map(next.rules.map((r) => [r.id, r]));\n  const added = [...nm.keys()].filter((k) => !pm.has(k)).sort();\n  const removed = [...pm.keys()].filter((k) => !nm.has(k)).sort();\n  const core = (r: Rule) => canonicalize({ s: r.severity, sc: r.scope, a: r.applies ?? null, e: r.excludable ?? false, d: r.decide });\n  const semantic: string[] = []; const cosmetic: string[] = [];\n  for (const [id, r] of nm) {\n    const p = pm.get(id); if (!p) continue;\n    if (core(p) !== core(r)) semantic.push(id);\n    else if (p.title !== r.title || p.remediation !== r.remediation) cosmetic.push(id);\n  }\n  const paramsChanged = canonicalize(prev.params as never) !== canonicalize(next.params as never);\n  const isSemantic = added.length > 0 || removed.length > 0 || semantic.length > 0 || paramsChanged;\n  return { changeClass: isSemantic ? 'semantic' : 'cosmetic', added, removed, semantic: semantic.sort(), cosmetic: cosmetic.sort(), paramsChanged };\n}\n\nconst parseV = (v: string) => v.split('.').map(Number) as [number, number, number];\nconst cmpV = (a: string, b: string) => { const x = parseV(a), y = parseV(b); return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; };\nexport { cmpV as compareVersions };\n\n/** 登録時の互換性ルール。意味変更は minor 以上の増分かつ、適用開始日が直前の版より後。 */\nexport function checkCompatibility(prev: { pkg: RulePackage } | null, next: RulePackage): { ok: true; diff: PackageDiff } | { ok: false; diff: PackageDiff; reason: string } {\n  const diff = diffPackages(prev?.pkg ?? null, next);\n  if (!prev) return { ok: true, diff };\n  if (cmpV(next.version, prev.pkg.version) <= 0) return { ok: false, diff, reason: 'version は直前の版より大きくしてください' };\n  if (diff.changeClass === 'semantic') {\n    const [pa, pb] = parseV(prev.pkg.version); const [na, nb] = parseV(next.version);\n    if (na === pa && nb === pb) return { ok: false, diff, reason: '意味の変更は patch ではなく minor 以上の版上げが必要です' };\n    if (next.effectiveFrom <= prev.pkg.effectiveFrom) return { ok: false, diff, reason: '意味の変更は、直前の版より後の適用開始日にしてください（過去の結果の解釈が変わるため）' };\n  }\n  return { ok: true, diff };\n}\n\n/** 基準日に有効な版を選ぶ: effectiveFrom <= 基準日 の中で最大の版。 */\nexport function selectPackage<T extends { version: string; effective_from: string }>(rows: T[], baseline: string): T | null {\n  const ok = rows.filter((r) => r.effective_from <= baseline);\n  return ok.length === 0 ? null : ok.reduce((a, b) => (cmpV(b.version, a.version) > 0 ? b : a));\n}\n\n/** 外部から来た JSON が RulePackage の形か（lint は形が正しい前提なので、先にこちらを通す）。 */\nexport function packageShapeIssues(x: unknown): LintIssue[] {\n  const out: LintIssue[] = [];\n  const bad = (ruleId: string, message: string): void => { out.push({ ruleId, message }); };\n  const obj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);\n  const expr = (e: unknown, id: string, where: string, depth: number): void => {\n    if (depth > 40) return bad(id, `${where}: 式が深すぎます`);\n    if (!obj(e)) return bad(id, `${where}: 式がオブジェクトではありません`);\n    if ('lit' in e) { try { canonicalize(e.lit as never); } catch { bad(id, `${where}: lit が JSON ではありません`); } return; }\n    if ('ref' in e) { if (typeof e.ref !== 'string' || !/^\\$?[A-Za-z_][\\w]*([.[][\\w\\]]*)*$/.test(e.ref)) bad(id, `${where}: ref の形式が不正です`); return; }\n    if (typeof e.op !== 'string') return bad(id, `${where}: op がありません`);\n    if (['any', 'all', 'count', 'sum'].includes(e.op)) {\n      if (typeof e.as !== 'string' || !/^[a-z]\\w*$/.test(e.as)) bad(id, `${where}: as が不正です`);\n      expr(e.over, id, where, depth + 1);\n      if (e.op === 'sum') { expr(e.value, id, where, depth + 1); if (e.where !== undefined) expr(e.where, id, where, depth + 1); } else expr(e.where, id, where, depth + 1);\n      return;\n    }\n    if (!Array.isArray(e.args)) return bad(id, `${where}: args がありません`);\n    for (const a of e.args) expr(a, id, where, depth + 1);\n  };\n  if (!obj(x)) return [{ ruleId: '-', message: 'パッケージがオブジェクトではありません' }];\n  if (typeof x.id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(x.id)) bad('-', 'id は英小文字・数字・ハイフンで指定してください');\n  if (typeof x.version !== 'string') bad('-', 'version がありません');\n  if (typeof x.effectiveFrom !== 'string') bad('-', 'effectiveFrom がありません');\n  if (!obj(x.params)) bad('-', 'params がありません');\n  else { try { canonicalize(x.params as never); } catch { bad('-', 'params が JSON ではありません'); } }\n  if (!Array.isArray(x.rules) || x.rules.length === 0) { bad('-', 'rules が空です'); return out; }\n  if (x.rules.length > 500) bad('-', 'ルールが多すぎます（500 件まで）');\n  for (const r of x.rules) {\n    if (!obj(r) || typeof r.id !== 'string') { bad('-', 'ルールに id がありません'); continue; }\n    const id = r.id;\n    if (!/^[A-Z][A-Z0-9]*-\\d+$/.test(id)) bad(id, 'ルールIDは BL-001 のような形式にしてください');\n    if (typeof r.title !== 'string' || typeof r.remediation !== 'string') bad(id, 'title / remediation が必要です');\n    if (r.severity !== 'required' && r.severity !== 'advisory') bad(id, 'severity は required / advisory');\n    if (r.scope !== 'case' && r.scope !== 'item') bad(id, 'scope は case / item');\n    if (r.applies !== undefined) expr(r.applies, id, 'applies', 0);\n    if (!Array.isArray(r.decide)) { bad(id, 'decide がありません'); continue; }\n    for (const b of r.decide) {\n      if (!obj(b) || typeof b.id !== 'string' || typeof b.message !== 'string' || !['Fail', 'NeedsHuman', 'Pass'].includes(b.outcome as string)) { bad(id, '分岐の id / message / outcome が不正です'); continue; }\n      expr(b.when, id, `decide.${b.id}`, 0);\n    }\n  }\n  return out;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "canonicalJson.ts",
+      "language": "typescript",
+      "code": "import { createHash } from 'node:crypto';\n\n/**\n * 正規化 JSON（RFC 8785 JCS 準拠のサブセット）とハッシュ。\n * 「同じ内容なら必ず同じバイト列」にするので、凍結（スナップショット）・再実行の一致確認・署名・ハッシュチェーンの土台になる。\n * - キーは UTF-16 コード単位の昇順（localeCompare は環境で変わるので使わない）、空白なし\n * - undefined / NaN / Infinity / BigInt / 関数 / Date / Map / Set / 循環参照は例外（黙って落とすと、ハッシュが環境で変わる）\n * - -0 は 0、数値は JS の最短表現（JCS と同じ）。金額などは整数で持ち、小数の丸め差を持ち込まない\n * - 配列の順序は意味を持つので並べ替えない（集合を表すなら呼び出し側で先にソートする）\n */\nexport class CanonicalJsonError extends Error {\n  constructor(message: string, readonly path: string) { super(`${message} (at ${path || '$'})`); this.name = 'CanonicalJsonError'; }\n}\n\nexport function canonicalize(value: unknown): string {\n  const seen = new Set<object>();\n  const walk = (x: unknown, path: string): string => {\n    if (x === null) return 'null';\n    switch (typeof x) {\n      case 'string': return JSON.stringify(assertWellFormed(x, path));\n      case 'boolean': return x ? 'true' : 'false';\n      case 'number':\n        if (!Number.isFinite(x)) throw new CanonicalJsonError('non-finite number', path);\n        return Object.is(x, -0) ? '0' : String(x);\n      case 'object': {\n        if (seen.has(x)) throw new CanonicalJsonError('circular reference', path);\n        const proto = Object.getPrototypeOf(x);\n        if (!Array.isArray(x) && proto !== Object.prototype && proto !== null) throw new CanonicalJsonError(`unsupported object (${(x as object).constructor?.name ?? 'unknown'})`, path);\n        seen.add(x);\n        try {\n          if (Array.isArray(x)) return `[${x.map((e, i) => walk(e, `${path}[${i}]`)).join(',')}]`;\n          const keys = Object.keys(x).sort(); // 既定の sort は UTF-16 コード単位順\n          return `{${keys.map((k) => `${JSON.stringify(assertWellFormed(k, path))}:${walk((x as Record<string, unknown>)[k], `${path}.${k}`)}`).join(',')}}`;\n        } finally { seen.delete(x); }\n      }\n      default: throw new CanonicalJsonError(`unsupported type ${typeof x}`, path); // undefined / bigint / function / symbol\n    }\n  };\n  return walk(value, '');\n}\n\nconst LONE_SURROGATE = /[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/;\n/** 単独のサロゲートを含まない（UTF-8 にしても化けない）文字列か。String#isWellFormed は ES2024 なので、古い lib でも動く正規表現で判定する。 */\nexport const isWellFormedString = (s: string): boolean => !LONE_SURROGATE.test(s);\n/** 単独のサロゲート（壊れた文字列）は UTF-8 にすると U+FFFD に化け、環境でハッシュが変わるので拒否する。 */\nfunction assertWellFormed(s: string, path: string): string {\n  if (!isWellFormedString(s)) throw new CanonicalJsonError('string contains a lone surrogate', path);\n  return s;\n}\n\nexport const sha256Hex = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex');\n/** 内容ハッシュ。`sha256:` の接頭辞でアルゴリズムを明示する（将来の変更に備える）。 */\nexport const hashOf = (value: unknown): string => `sha256:${sha256Hex(canonicalize(value))}`;\n\n/** 構造の等価判定（キー順・空白に依存しない）。 */\nexport const deepEqualCanonical = (a: unknown, b: unknown): boolean => canonicalize(a) === canonicalize(b);\n\n/** 追加（add）・削除（remove）・置換（replace）。無い側の値は省略する（undefined を入れると正規化 JSON にできない）。 */\nexport type JsonDiff = { path: string; op: 'add' | 'remove' | 'replace'; before?: unknown; after?: unknown };\n/** 2 つの JSON の差分を JSON Pointer 風のパスで列挙する（再実行の差分比較用）。配列は添字で比較する。 */\nexport function diffJson(before: unknown, after: unknown, path = ''): JsonDiff[] {\n  const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);\n  if (Array.isArray(before) && Array.isArray(after)) {\n    const out: JsonDiff[] = [];\n    for (let i = 0; i < Math.max(before.length, after.length); i++) {\n      if (i >= before.length) out.push({ path: `${path}/${i}`, op: 'add', after: after[i] });\n      else if (i >= after.length) out.push({ path: `${path}/${i}`, op: 'remove', before: before[i] });\n      else out.push(...diffJson(before[i], after[i], `${path}/${i}`));\n    }\n    return out;\n  }\n  if (isObj(before) && isObj(after)) {\n    const out: JsonDiff[] = [];\n    for (const k of [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()) {\n      const p = `${path}/${k.replace(/~/g, '~0').replace(/\\//g, '~1')}`;\n      if (!(k in before)) out.push({ path: p, op: 'add', after: after[k] });\n      else if (!(k in after)) out.push({ path: p, op: 'remove', before: before[k] });\n      else out.push(...diffJson(before[k], after[k], p));\n    }\n    return out;\n  }\n  return canonicalize(before) === canonicalize(after) ? [] : [{ path, op: 'replace', before, after }];\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "ruleExpr.ts",
+      "language": "typescript",
+      "code": "/**\n * 3 値論理（確定／未確定）の式言語と評価器（純粋・決定論的）。ルールを JSON のデータとして持ち、版管理・署名・人間可読化できる。\n * - 実行時刻・乱数・外部通信・環境変数に触れない（test/purity.test.ts が静的に検査する）\n * - 3 値論理（Kleene）: 値が「未確定／欠損」なら結果は unknown。unknown を true/false に“丸めない”。\n *   → 必須入力が欠けた状態が「合格」に流れ込まない（AC-04）。\n * - 整数だけを扱う（金額は円の整数）。小数・安全でない整数は入力検証で拒否する。\n */\nexport type Json = null | boolean | number | string | Json[] | { [k: string]: Json };\n\nexport type Expr =\n  | { lit: Json }\n  | { ref: string }\n  | { op: 'and' | 'or' | 'not' | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge' | 'in' | 'add' | 'sub' | 'abs' | 'len' | 'get' | 'hasKey'; args: Expr[] }\n  | { op: 'any'; over: Expr; as: string; where: Expr }\n  | { op: 'all'; over: Expr; as: string; where: Expr }\n  | { op: 'count'; over: Expr; as: string; where: Expr }\n  | { op: 'sum'; over: Expr; as: string; value: Expr; where?: Expr };\n\n/** 入力値の状態。プレーン値は「確定」、{$state} は未確定／欠損を表す。 */\nexport type Pending = { $state: 'pending'; reason?: string };\nexport type Missing = { $state: 'missing' };\nexport const isTag = (x: unknown): x is Pending | Missing =>\n  typeof x === 'object' && x !== null && !Array.isArray(x) && '$state' in x && ((x as { $state: unknown }).$state === 'pending' || (x as { $state: unknown }).$state === 'missing');\n\nexport type Ev = { known: true; v: Json } | { known: false; pending: string[] };\nconst KNOWN = (v: Json): Ev => ({ known: true, v });\nconst UNKNOWN = (...pending: string[]): Ev => ({ known: false, pending });\n\n/** 式が壊れている／型が合わない。検証済みの入力とルールでは起きない（起きたら結果を返さずに失敗させる）。 */\nexport class KernelError extends Error {\n  constructor(message: string, readonly code: string) { super(message); this.name = 'KernelError'; }\n}\n\nexport type Scope = { roots: Record<string, Json>; vars: Record<string, { path: string; value: Json }>; reads: Set<string> };\n\nconst SEG = /([^.[\\]]+)|\\[(\\d+)\\]/g;\nfunction segments(path: string): (string | number)[] {\n  const out: (string | number)[] = [];\n  for (const m of path.matchAll(SEG)) out.push(m[2] !== undefined ? Number(m[2]) : (m[1] as string));\n  return out;\n}\n\nfunction resolveRef(ref: string, s: Scope): Ev {\n  const [head = '', ...rest] = (ref.startsWith('$') ? ref.slice(1) : ref).split(/(?=[.[])/);\n  const headName = head.replace(/^\\./, '');\n  let cur: Json;\n  let base: string;\n  if (ref.startsWith('$')) {\n    const b = s.vars[headName];\n    if (!b) throw new KernelError(`unbound variable ${ref}`, 'unbound_variable');\n    cur = b.value; base = b.path;\n  } else {\n    if (!(headName in s.roots)) throw new KernelError(`unknown root ${headName}`, 'unknown_root');\n    cur = s.roots[headName] as Json; base = headName;\n  }\n  let path = base;\n  s.reads.add(path);\n  if (isTag(cur)) return UNKNOWN(`${path}:${cur.$state}`);\n  for (const seg of segments(rest.join(''))) {\n    if (cur === null || typeof cur !== 'object') return UNKNOWN(`${path}.${seg}:missing`);\n    const next: Json | undefined = Array.isArray(cur) ? (typeof seg === 'number' ? cur[seg] : undefined) : (cur as { [k: string]: Json })[String(seg)];\n    path = typeof seg === 'number' ? `${path}[${seg}]` : `${path}.${seg}`;\n    if (next === undefined) return UNKNOWN(`${path}:missing`);\n    s.reads.add(path);\n    if (isTag(next)) return UNKNOWN(`${path}:${next.$state}`);\n    cur = next;\n  }\n  return KNOWN(cur);\n}\n\nconst DATE = /^\\d{4}-\\d{2}-\\d{2}$/;\nconst isInt = (x: Json): x is number => typeof x === 'number' && Number.isSafeInteger(x);\nfunction cmp(a: Json, b: Json, op: string): boolean {\n  let c: number;\n  if (isInt(a) && isInt(b)) c = a < b ? -1 : a > b ? 1 : 0;\n  else if (typeof a === 'string' && typeof b === 'string' && DATE.test(a) && DATE.test(b)) c = a < b ? -1 : a > b ? 1 : 0; // ISO 日付は辞書順＝時系列順\n  else throw new KernelError(`cannot order ${typeof a} and ${typeof b}`, 'type_error');\n  return op === 'lt' ? c < 0 : op === 'le' ? c <= 0 : op === 'gt' ? c > 0 : c >= 0;\n}\nconst eqJson = (a: Json, b: Json): boolean => {\n  if (a === b) return true;\n  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') return false;\n  if (Array.isArray(a) !== Array.isArray(b)) return false;\n  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((x, i) => eqJson(x, b[i] as Json));\n  const ka = Object.keys(a as object).sort(); const kb = Object.keys(b as object).sort();\n  return ka.length === kb.length && ka.every((k, i) => k === kb[i] && eqJson((a as Record<string, Json>)[k] as Json, (b as Record<string, Json>)[k] as Json));\n};\nconst safe = (n: number): number => { if (!Number.isSafeInteger(n)) throw new KernelError('integer overflow', 'overflow'); return n; };\nconst uniq = (xs: string[]): string[] => [...new Set(xs)].sort();\n\nexport function evaluate(e: Expr, s: Scope): Ev {\n  if ('lit' in e) return KNOWN(e.lit);\n  if ('ref' in e) return resolveRef(e.ref, s);\n  switch (e.op) {\n    case 'and': case 'or': {\n      // Kleene: and は false が、or は true が他の unknown に優先する\n      const decisive = e.op === 'or';\n      const pend: string[] = [];\n      let unknown = false;\n      for (const a of e.args) {\n        const r = evaluate(a, s);\n        if (!r.known) { unknown = true; pend.push(...r.pending); continue; }\n        if (typeof r.v !== 'boolean') throw new KernelError(`${e.op} expects boolean`, 'type_error');\n        if (r.v === decisive) return KNOWN(decisive);\n      }\n      return unknown ? UNKNOWN(...uniq(pend)) : KNOWN(!decisive);\n    }\n    case 'not': {\n      const r = evaluate(e.args[0] as Expr, s);\n      if (!r.known) return r;\n      if (typeof r.v !== 'boolean') throw new KernelError('not expects boolean', 'type_error');\n      return KNOWN(!r.v);\n    }\n    case 'any': case 'all': case 'count': case 'sum': {\n      const over = evaluate(e.over, s);\n      if (!over.known) return over;\n      if (!Array.isArray(over.v)) throw new KernelError(`${e.op} expects array`, 'type_error');\n      const basePath = 'ref' in e.over ? pathOfRef(e.over.ref, s) : '~';\n      const pend: string[] = []; let unknown = false; let total = 0; let cnt = 0;\n      for (let i = 0; i < over.v.length; i++) {\n        const inner: Scope = { ...s, vars: { ...s.vars, [e.as]: { path: `${basePath}[${i}]`, value: over.v[i] as Json } } };\n        if (e.op === 'sum' && e.where) { // 条件つき合計: 条件が false の要素は足さない（unknown なら合計も unknown）\n          const w = evaluate(e.where, inner);\n          if (!w.known) { unknown = true; pend.push(...w.pending); continue; }\n          if (typeof w.v !== 'boolean') throw new KernelError('sum where must be boolean', 'type_error');\n          if (!w.v) continue;\n        }\n        const r = evaluate(e.op === 'sum' ? e.value : e.where, inner);\n        if (!r.known) { unknown = true; pend.push(...r.pending); continue; }\n        if (e.op === 'sum') { if (!isInt(r.v)) throw new KernelError('sum expects integers', 'type_error'); total = safe(total + r.v); continue; }\n        if (typeof r.v !== 'boolean') throw new KernelError(`${e.op} predicate must be boolean`, 'type_error');\n        if (e.op === 'any' && r.v) return KNOWN(true);\n        if (e.op === 'all' && !r.v) return KNOWN(false);\n        if (e.op === 'count' && r.v) cnt++;\n      }\n      if (e.op === 'count') return unknown ? UNKNOWN(...uniq(pend)) : KNOWN(cnt);\n      if (unknown) return UNKNOWN(...uniq(pend));\n      return KNOWN(e.op === 'any' ? false : e.op === 'all' ? true : total);\n    }\n    default: {\n      const rs = e.args.map((a) => evaluate(a, s));\n      const bad = rs.filter((r): r is Extract<Ev, { known: false }> => !r.known);\n      if (e.op === 'hasKey') { // 辞書にキーがあるか。辞書自体が未確定なら unknown、キーが無いのは「未定義」という確定した事実\n        if (bad.length) return UNKNOWN(...uniq(bad.flatMap((b) => b.pending)));\n        const [o, k] = rs as [Extract<Ev, { known: true }>, Extract<Ev, { known: true }>];\n        if (o.v === null || typeof o.v !== 'object' || Array.isArray(o.v) || typeof k.v !== 'string') throw new KernelError('hasKey expects (object, string)', 'type_error');\n        return KNOWN(Object.prototype.hasOwnProperty.call(o.v, k.v));\n      }\n      if (bad.length) return UNKNOWN(...uniq(bad.flatMap((b) => b.pending)));\n      const a = rs.map((r) => (r as Extract<Ev, { known: true }>).v);\n      switch (e.op) {\n        case 'eq': return KNOWN(eqJson(a[0] as Json, a[1] as Json));\n        case 'ne': return KNOWN(!eqJson(a[0] as Json, a[1] as Json));\n        case 'lt': case 'le': case 'gt': case 'ge': return KNOWN(cmp(a[0] as Json, a[1] as Json, e.op));\n        case 'in': { if (!Array.isArray(a[1])) throw new KernelError('in expects array', 'type_error'); return KNOWN(a[1].some((x) => eqJson(x, a[0] as Json))); }\n        case 'add': { if (!a.every(isInt)) throw new KernelError('add expects integers', 'type_error'); return KNOWN(safe((a as number[]).reduce((x, y) => x + y, 0))); }\n        case 'sub': { if (!isInt(a[0] as Json) || !isInt(a[1] as Json)) throw new KernelError('sub expects integers', 'type_error'); return KNOWN(safe((a[0] as number) - (a[1] as number))); }\n        case 'abs': { if (!isInt(a[0] as Json)) throw new KernelError('abs expects integer', 'type_error'); return KNOWN(Math.abs(a[0] as number)); }\n        case 'len': { const x = a[0]; if (!Array.isArray(x) && typeof x !== 'string') throw new KernelError('len expects array|string', 'type_error'); return KNOWN(x.length); }\n        case 'get': {\n          const [o, k] = a as [Json, Json];\n          if (o === null || typeof o !== 'object' || Array.isArray(o) || typeof k !== 'string') throw new KernelError('get expects (object, string)', 'type_error');\n          return Object.prototype.hasOwnProperty.call(o, k) ? KNOWN((o as Record<string, Json>)[k] as Json) : UNKNOWN(`get:${k}:missing`);\n        }\n        default: throw new KernelError(`unknown op ${(e as { op: string }).op}`, 'unknown_op');\n      }\n    }\n  }\n}\n\nfunction pathOfRef(ref: string, s: Scope): string {\n  if (!ref.startsWith('$')) return ref;\n  const name = ref.slice(1).split(/(?=[.[])/)[0] ?? '';\n  const b = s.vars[name];\n  return b ? b.path + ref.slice(1 + name.length) : ref;\n}\n\n/** 式を人間が読める文字列にする（ルール定義書・根拠表示用）。 */\nexport function exprToText(e: Expr): string {\n  if ('lit' in e) return JSON.stringify(e.lit);\n  if ('ref' in e) return e.ref;\n  if (e.op === 'any' || e.op === 'all') return `${e.op === 'any' ? '少なくとも1件の' : 'すべての'} $${e.as} in ${exprToText(e.over)} で (${exprToText(e.where)})`;\n  if (e.op === 'count') return `件数($${e.as} in ${exprToText(e.over)} where ${exprToText(e.where)})`;\n  if (e.op === 'sum') return `合計($${e.as} in ${exprToText(e.over)}${e.where ? ` where ${exprToText(e.where)}` : ''} of ${exprToText(e.value)})`;\n  if (!('args' in e)) return '?';\n  const t = e.args.map(exprToText);\n  const infix: Record<string, string> = { eq: '＝', ne: '≠', lt: '＜', le: '≦', gt: '＞', ge: '≧', add: '＋', sub: '－', in: '∈' };\n  if (e.op === 'and' || e.op === 'or') return t.map((x) => `(${x})`).join(e.op === 'and' ? ' かつ ' : ' または ');\n  if (e.op === 'not') return `not (${t[0]})`;\n  if (infix[e.op]) return t.join(` ${infix[e.op]} `);\n  return `${e.op}(${t.join(', ')})`;\n}\n\n// ---------------------------------------------------------------- ルール定義を書くためのビルダー（出力は素の JSON なのでそのまま保存できる）\nexport const lit = (v: Json): Expr => ({ lit: v });\nexport const ref = (path: string): Expr => ({ ref: path });\nconst op = (name: Extract<Expr, { args: Expr[] }>['op']) => (...args: Expr[]): Expr => ({ op: name, args });\nexport const and = op('and'), or = op('or'), not = op('not'), eq = op('eq'), ne = op('ne'), lt = op('lt'), le = op('le'), gt = op('gt'), ge = op('ge');\nexport const inList = op('in'), add = op('add'), sub = op('sub'), abs = op('abs'), len = op('len'), get = op('get'), hasKey = op('hasKey');\nexport const any = (over: Expr, as: string, where: Expr): Expr => ({ op: 'any', over, as, where });\nexport const all = (over: Expr, as: string, where: Expr): Expr => ({ op: 'all', over, as, where });\nexport const count = (over: Expr, as: string, where: Expr): Expr => ({ op: 'count', over, as, where });\nexport const sum = (over: Expr, as: string, value: Expr, where?: Expr): Expr => (where ? { op: 'sum', over, as, value, where } : { op: 'sum', over, as, value });\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { and, eq, lit, ref } from './ruleExpr';\nimport { checkCompatibility, lintPackage, packageHash, packageShapeIssues, selectPackage, signPackage, verifySignature, type PackageLike } from './rulePackage';\n\nconst v1: PackageLike = {\n  id: 'loan-check', version: '1.0.0', effectiveFrom: '2029-04-01', params: { toleranceYen: 0 },\n  rules: [{ id: 'BL-001', title: '確認書がある', severity: 'required', scope: 'item', decide: [{ id: 'none', when: eq(ref('item.confirmations'), lit(0)), outcome: 'Fail', message: '確認書がありません' }], remediation: '確認書を依頼する' }],\n};\nconsole.log(packageShapeIssues(v1), lintPackage(v1)); // [] []（外部から来た JSON は、まず形→次に lint の順で検査する）\n\n// 署名: ハッシュを HMAC で署名し、実行前に必ず検証する（署名鍵は DB と別の場所に置く）\nconst KEY = 'a-long-random-signing-key-of-32-chars-or-more';\nconst hash = packageHash(v1);\nconst sig = signPackage(KEY, hash);\nconsole.log(verifySignature(KEY, hash, sig)); // true\n\n// 版の互換性: 意味の変更は patch 上げ不可・適用開始日は直前の版より後\nconst v2: PackageLike = { ...v1, version: '1.0.1', rules: [{ ...v1.rules[0]!, severity: 'advisory' }] };\nconsole.log(checkCompatibility({ pkg: v1 }, v2)); // { ok: false, reason: '意味の変更は patch ではなく minor 以上…' }\n\n// 基準日に有効な版を選ぶ\nconsole.log(selectPackage([{ version: '1.0.0', effective_from: '2029-04-01' }, { version: '1.1.0', effective_from: '2030-05-01' }], '2030-03-31')); // 1.0.0\nvoid and;\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-06T01:23:34.494Z",
+  "updatedAt": "2026-11-06T01:26:10.762Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "ルール一式を版つきデータとして扱うための検査と管理: 形式検査、静的 lint（未知の演算・未束縛変数・スコープ違反）、ハッシュと HMAC 署名、意味変更と表示変更の判別、版上げ規則、基準日に有効な版の選択。",
+    "useCases": [
+      "ルールパッケージの管理（lint・署名・互換性判定・適用開始日）が必要な案件の実装で。",
+      "ルール一式を版つきデータとして扱うための検査と管理: 形式検査、静的 lint（未知の演算・未束縛変数・スコープ違反）、ハッシュと HMAC 署名、意味変更と表示変更の判別、版上げ規則、基準日に有効な版の選択。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "rulePackage",
+      "データ・API",
+      "ルール管理",
+      "ルールの版管理",
+      "署名",
+      "適用開始日",
+      "互換性",
+      "意味変更",
+      "ルール定義書",
+      "rule-package",
+      "versioning",
+      "signature",
+      "lint",
+      "compatibility"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "crypto",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "rulePackage.ts",
+        "name": "RuleLike",
+        "declaration": "export type RuleLike = {\n  id: string; title: string; severity: 'required' | 'advisory'; scope: 'case' | 'item'; applies?: Expr; excludable?: boolean;\n  decide: Array<{ id: string; when: Expr; outcome: string; message: string }>; remediation: string;\n};"
+      },
+      {
+        "file": "rulePackage.ts",
+        "name": "PackageLike",
+        "declaration": "export type PackageLike = { id: string; version: string; effectiveFrom: string; params: Record<string, unknown>; rules: RuleLike[] };"
+      },
+      {
+        "file": "rulePackage.ts",
+        "name": "LintIssue",
+        "declaration": "export type LintIssue = { ruleId: string; message: string };"
+      },
+      {
+        "file": "rulePackage.ts",
+        "name": "lintPackage",
+        "declaration": "export function lintPackage(pkg: RulePackage): LintIssue[];"
+      },
+      {
+        "file": "rulePackage.ts",
+        "name": "packageHash",
+        "declaration": "export const packageHash"
+      },
+      {
+        "file": "rulePackage.ts",
+        "name": "signPackage",
+        "declaration": "export const signPackage"
+      },
+      {
+        "file": "rulePackage.ts",
+        "name": "verifySignature",
+        "declaration": "export function verifySignature(key: string, hash: string, signature: string): boolean;"
+      },
+      {
+        "file": "rulePackage.ts",
+        "name": "ChangeClass",
+        "declaration": "export type ChangeClass = 'initial' | 'cosmetic' | 'semantic';"
+      },
+      {
+        "file": "rulePackage.ts",
+        "name": "PackageDiff",
+        "declaration": "export type PackageDiff = { changeClass: ChangeClass; added: string[]; removed: string[]; semantic: string[]; cosmetic: string[]; paramsChanged: boolean };"
+      },
+      {
+        "file": "rulePackage.ts",
+        "name": "diffPackages",
+        "declaration": "export function diffPackages(prev: RulePackage | null, next: RulePackage): PackageDiff;"
+      },
+      {
+        "file": "rulePackage.ts",
+        "name": "checkCompatibility",
+        "declaration": "export function checkCompatibility(prev: { pkg: RulePackage } | null, next: RulePackage): { ok: true; diff: PackageDiff } | { ok: false; diff: PackageDiff; reason: string };"
+      },
+      {
+        "file": "rulePackage.ts",
+        "name": "selectPackage",
+        "declaration": "export function selectPackage<T extends { version: string; effective_from: string }>(rows: T[], baseline: string): T | null;"
+      },
+      {
+        "file": "rulePackage.ts",
+        "name": "packageShapeIssues",
+        "declaration": "export function packageShapeIssues(x: unknown): LintIssue[];"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "CanonicalJsonError",
+        "declaration": "export class CanonicalJsonError"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "canonicalize",
+        "declaration": "export function canonicalize(value: unknown): string;"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "isWellFormedString",
+        "declaration": "export const isWellFormedString"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "sha256Hex",
+        "declaration": "export const sha256Hex"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "hashOf",
+        "declaration": "export const hashOf"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "deepEqualCanonical",
+        "declaration": "export const deepEqualCanonical"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "JsonDiff",
+        "declaration": "export type JsonDiff = { path: string; op: 'add' | 'remove' | 'replace'; before?: unknown; after?: unknown };"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "diffJson",
+        "declaration": "export function diffJson(before: unknown, after: unknown, path = ''): JsonDiff[];"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "Json",
+        "declaration": "export type Json = null | boolean | number | string | Json[] | { [k: string]: Json };"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "Expr",
+        "declaration": "export type Expr =\n  | { lit: Json }\n  | { ref: string }\n  | { op: 'and' | 'or' | 'not' | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge' | 'in' | 'add' | 'sub' | 'abs' | 'len' | 'get' | 'hasKey'; args: Expr[] }\n  | { op: 'any'; over: Expr; as: string; where: Expr }\n  | { op: 'all'; over: Expr; as: string; where: Expr }\n  | { op: 'count'; over: Expr; as: string; where: Expr }\n  | { op: 'sum'; over: Expr; as: string; value: Expr; where?: Expr };"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "Pending",
+        "declaration": "export type Pending = { $state: 'pending'; reason?: string };"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "Missing",
+        "declaration": "export type Missing = { $state: 'missing' };"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "isTag",
+        "declaration": "export const isTag"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "Ev",
+        "declaration": "export type Ev = { known: true; v: Json } | { known: false; pending: string[] };"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "KernelError",
+        "declaration": "export class KernelError"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "Scope",
+        "declaration": "export type Scope = { roots: Record<string, Json>; vars: Record<string, { path: string; value: Json }>; reads: Set<string> };"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "evaluate",
+        "declaration": "export function evaluate(e: Expr, s: Scope): Ev;"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "exprToText",
+        "declaration": "export function exprToText(e: Expr): string;"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "lit",
+        "declaration": "export const lit"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "ref",
+        "declaration": "export const ref"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "and",
+        "declaration": "export const and"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "or",
+        "declaration": "export const or"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "not",
+        "declaration": "export const not"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "eq",
+        "declaration": "export const eq"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "ne",
+        "declaration": "export const ne"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "lt",
+        "declaration": "export const lt"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "le",
+        "declaration": "export const le"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "gt",
+        "declaration": "export const gt"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "ge",
+        "declaration": "export const ge"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "inList",
+        "declaration": "export const inList"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "add",
+        "declaration": "export const add"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "sub",
+        "declaration": "export const sub"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "abs",
+        "declaration": "export const abs"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "len",
+        "declaration": "export const len"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "get",
+        "declaration": "export const get"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "hasKey",
+        "declaration": "export const hasKey"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "any",
+        "declaration": "export const any"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "all",
+        "declaration": "export const all"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "count",
+        "declaration": "export const count"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "sum",
+        "declaration": "export const sum"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル rulePackage.ts、canonicalJson.ts、ruleExpr.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "署名鍵は DB・JWT 鍵とは別の値にして DB の外に保管する。実行のたびにハッシュと署名を検証し、不一致なら実行を中止する。登録済みの版は更新させない（DB トリガーで禁止する）。意味変更は過去の結果の解釈を変えるため、適用開始日を直前の版より後にする。lint は構文的な誤りだけを見る（ルールの意味の正しさは評価セットで確かめる）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/rulePackage.ts",
+    "commit": null,
+    "sha256": "a77b2f9f2fc3cec5b924ca751f4c402df2c1dcdaeeb1f663627e74cf4e960fe5",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "rulePackage.ts",
+      "path": "scripts/catalog/biz-library/rulePackage.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "canonicalJson.ts",
+      "path": "scripts/catalog/biz-library/canonicalJson.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "ruleExpr.ts",
+      "path": "scripts/catalog/biz-library/ruleExpr.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

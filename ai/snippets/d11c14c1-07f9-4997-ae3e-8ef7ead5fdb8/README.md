@@ -1,8 +1,8 @@
 # SQLite 用の汎用 Repository（CRUD API 一式と組み合わせる）
 
 ID: d11c14c1-07f9-4997-ae3e-8ef7ead5fdb8
-Revision: 2
-Fingerprint: fd551e9cf74925b8c14882dd43f5e1b69bb40a1f9192f5a468412abc79afd73e
+Revision: 4
+Fingerprint: b42a72d543df9298766c1d0e626ed8f5c9f47e1c50143bcd280808e5fe37d460
 
 ## 用途
 エンティティのキーと列名の対応を宣言するだけで、一覧（ページング・並び替え・部分一致検索）・取得・作成・更新（楽観ロック）・削除を実装する。制約違反は 409 に変換する。
@@ -52,15 +52,15 @@ Runtime: node; SSR: compatible
 - 本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/scaffold-library/sqliteRepository.ts",
     "commit": null,
-    "sha256": "386e18e1b5ffdebfc50459268461652ef9dd0576e5f693f20e05bd597a16b4c8",
+    "sha256": "98f424c2bfc00faceb691ec29d70fa804d155d578a5cf0164efad158099f50c2",
     "modified": false
   },
   "provenance": [

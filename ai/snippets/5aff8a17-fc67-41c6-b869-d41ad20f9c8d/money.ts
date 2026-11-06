@@ -63,6 +63,23 @@ export function parseMoney(text: string, currency: string): Money {
   return money(m[1] ? -minor : minor, currency);
 }
 
+/**
+ * 帳票・Excel に書かれた円の金額を整数にする（円は小数なし）。
+ * 対応: 「1,000円」「¥1,000」「￥１，０００」「△500」「▲500」「(500)」「-500」「全角」。マイナスの表記ゆれ（△▲）は会計資料で頻出。
+ * 小数・単位つき（1億円・3万円）・桁区切りの誤り（12,34）・安全でない大きさは例外にする（黙って 0 や概算にしない）。
+ */
+export function parseJpAmount(text: string): number {
+  let t = text.normalize('NFKC').replace(/\s/g, '').replace(/[¥￥円]/g, '');
+  let neg = false;
+  if (/^[△▲]/.test(t)) { neg = true; t = t.slice(1); }
+  else if (/^\(.*\)$/.test(t)) { neg = true; t = t.slice(1, -1); }
+  else if (t.startsWith('-')) { neg = true; t = t.slice(1); }
+  if (!/^(\d{1,3}(,\d{3})+|\d+)$/.test(t)) throw new RangeError(`invalid amount: ${text}`);
+  const n = Number(t.replace(/,/g, ''));
+  if (!Number.isSafeInteger(n)) throw new RangeError(`amount is too large: ${text}`);
+  return neg ? -n : n;
+}
+
 export function formatMoney(m: Money, locale = 'ja-JP'): string {
   const exp = exponentOf(m.currency);
   return new Intl.NumberFormat(locale, { style: 'currency', currency: m.currency, minimumFractionDigits: exp, maximumFractionDigits: exp }).format(m.amount / 10 ** exp);

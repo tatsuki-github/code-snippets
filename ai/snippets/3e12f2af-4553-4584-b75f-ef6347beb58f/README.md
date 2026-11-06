@@ -1,8 +1,8 @@
 # 全角・半角・かな変換と検索用正規化
 
 ID: 3e12f2af-4553-4584-b75f-ef6347beb58f
-Revision: 1
-Fingerprint: 07d507198eeb697f038705077c197015622bfa5c8aef44396ce81e6609195587
+Revision: 2
+Fingerprint: eae8a59b569a5f665ff99da51431253618d46fb7b090be25f29038a69ade0400
 
 ## 用途
 全角/半角英数、ひらがな/カタカナ、半角カナ（濁点）変換と、名寄せ・検索用の正規化。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/kana.ts",
     "commit": null,
-    "sha256": "b29a542cabb5955c6c56f47708e34bc215e1a99c4f80427fed760d495ae6e92c",
+    "sha256": "44a2dc766d4d448f9a0bb947fae8d947a6240e35c30e78d6236a9e52cb78b5a4",
     "modified": false
   },
   "provenance": [

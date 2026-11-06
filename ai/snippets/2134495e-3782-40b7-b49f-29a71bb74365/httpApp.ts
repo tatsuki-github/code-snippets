@@ -37,6 +37,20 @@ export async function readJson(req: Request, maxBytes = 1_000_000): Promise<unkn
   }
 }
 
+/**
+ * 本文が任意の POST 用。本文が無い（空）ときは undefined を返す。本文があるときは readJson と同じ検査をする。
+ * 「実行」「凍結」「提出」のように本文なしで呼ぶ操作で、Content-Type 不足の 415 になるのを避ける。
+ * curl -X POST や fetch(url, { method: 'POST' }) は Content-Length も Content-Type も付けないので、ヘッダーの有無ではなく実際の本文で判定する。
+ */
+export async function readJsonOptional(req: Request, maxBytes = 1_000_000): Promise<unknown | undefined> {
+  if (req.body === null) return undefined;
+  const declared = Number(req.headers.get('content-length') ?? 0);
+  if (declared > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');
+  const text = await req.clone().text();
+  if (text.trim() === '') return undefined;
+  return readJson(req, maxBytes);
+}
+
 type Route = { method: Method; segments: string[]; handler: Handler };
 const split = (path: string) => path.split('/').filter(Boolean);
 

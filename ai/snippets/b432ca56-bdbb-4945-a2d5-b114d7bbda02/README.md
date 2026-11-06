@@ -1,13 +1,13 @@
 # 監査ログ（トリガーによる変更履歴・追記専用）
 
 ID: b432ca56-bdbb-4945-a2d5-b114d7bbda02
-Revision: 2
-Fingerprint: d29ec10612c8a59bc2787bf33f62b12caac7794d5defa9391c6e259f05e7c752
+Revision: 3
+Fingerprint: 0e58c2e415cde3b8cc00f246cfdb9fe22da5c0a26360f3ca80bfcdd5540d594e
 
 ## 用途
-業務テーブルの insert / update / delete を変更前後の JSON と操作者つきで自動記録し、監査ログの改ざんを禁止する。
+業務テーブルの insert / update / delete を変更前後の JSON と操作者つきで自動記録し、監査ログの更新・削除をトリガーで禁止する（DB 管理者によるトリガー除去・書き換えは検知できない。検知が要る用途は hashChain と併用する）。
 - 監査ログ（トリガーによる変更履歴・追記専用）が必要な案件の立ち上げで。
-- 業務テーブルの insert / update / delete を変更前後の JSON と操作者つきで自動記録し、監査ログの改ざんを禁止する。
+- 業務テーブルの insert / update / delete を変更前後の JSON と操作者つきで自動記録し、監査ログの更新・削除をトリガーで禁止する（DB 管理者によるトリガー除去・書き換えは検知できない。検知が要る用途は hashChain と併用する）。
 
 ## 適さない場面
 - 内容を確認せずそのまま本番へ適用すること
@@ -39,7 +39,7 @@ Runtime: universal; SSR: compatible
 - セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。
 
 ## 制約
-- SQLite で実行確認。PostgreSQL は 1 つのトリガー関数 + to_jsonb で共通化できる（移植メモ参照）。対象テーブルごとにトリガー 3 つが必要。
+- トリガーは DB 管理者が外せるため、「改ざんを防ぐ」ものではなく通常操作での誤更新を防ぐもの。監査・証跡が目的で改ざんの「検知」が要るなら、ハッシュチェーンと外部アンカー（hashChain スニペット）を併用する。SQLite で実行確認。PostgreSQL は 1 つのトリガー関数 + to_jsonb で共通化できる（移植メモ参照）。対象テーブルごとにトリガー 3 つが必要。
 - SQLite（node:sqlite）で記録内容・追記専用・ロールバックを実行して確認済み。PostgreSQL では未実行。
 
 ## 導入先での確認
@@ -48,8 +48,8 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {

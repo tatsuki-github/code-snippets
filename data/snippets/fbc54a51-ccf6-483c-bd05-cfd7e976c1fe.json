@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 2,
+  "id": "fbc54a51-ccf6-483c-bd05-cfd7e976c1fe",
+  "title": "正規化 JSON とハッシュ（凍結・再実行の一致確認・署名の土台）",
+  "description": "キー順・空白に依存しない正規化 JSON（RFC 8785 の部分集合）と SHA-256 ハッシュ、構造の等価判定、JSON Pointer 形式の差分。undefined / NaN / Date / 循環参照 / 壊れた文字列は例外にする。\n前提・注意: 数値は JS の number で、金額は円の整数で持つこと（小数の丸め差を入れない）。配列の順序は意味を持つので並べ替えない（集合を表す配列は呼び出し側で先にソートする）。Date や Map は渡さず、ISO 文字列や配列にして渡す。diffJson の配列比較は添字ごと（挿入があると以降がすべて差分になる）。ハッシュ値は「sha256:」付きで保存し、将来のアルゴリズム変更に備える。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "canonical-json",
+    "sha256",
+    "hash",
+    "diff",
+    "determinism",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "canonicalJson.ts",
+      "language": "typescript",
+      "code": "import { createHash } from 'node:crypto';\n\n/**\n * 正規化 JSON（RFC 8785 JCS 準拠のサブセット）とハッシュ。\n * 「同じ内容なら必ず同じバイト列」にするので、凍結（スナップショット）・再実行の一致確認・署名・ハッシュチェーンの土台になる。\n * - キーは UTF-16 コード単位の昇順（localeCompare は環境で変わるので使わない）、空白なし\n * - undefined / NaN / Infinity / BigInt / 関数 / Date / Map / Set / 循環参照は例外（黙って落とすと、ハッシュが環境で変わる）\n * - -0 は 0、数値は JS の最短表現（JCS と同じ）。金額などは整数で持ち、小数の丸め差を持ち込まない\n * - 配列の順序は意味を持つので並べ替えない（集合を表すなら呼び出し側で先にソートする）\n */\nexport class CanonicalJsonError extends Error {\n  constructor(message: string, readonly path: string) { super(`${message} (at ${path || '$'})`); this.name = 'CanonicalJsonError'; }\n}\n\nexport function canonicalize(value: unknown): string {\n  const seen = new Set<object>();\n  const walk = (x: unknown, path: string): string => {\n    if (x === null) return 'null';\n    switch (typeof x) {\n      case 'string': return JSON.stringify(assertWellFormed(x, path));\n      case 'boolean': return x ? 'true' : 'false';\n      case 'number':\n        if (!Number.isFinite(x)) throw new CanonicalJsonError('non-finite number', path);\n        return Object.is(x, -0) ? '0' : String(x);\n      case 'object': {\n        if (seen.has(x)) throw new CanonicalJsonError('circular reference', path);\n        const proto = Object.getPrototypeOf(x);\n        if (!Array.isArray(x) && proto !== Object.prototype && proto !== null) throw new CanonicalJsonError(`unsupported object (${(x as object).constructor?.name ?? 'unknown'})`, path);\n        seen.add(x);\n        try {\n          if (Array.isArray(x)) return `[${x.map((e, i) => walk(e, `${path}[${i}]`)).join(',')}]`;\n          const keys = Object.keys(x).sort(); // 既定の sort は UTF-16 コード単位順\n          return `{${keys.map((k) => `${JSON.stringify(assertWellFormed(k, path))}:${walk((x as Record<string, unknown>)[k], `${path}.${k}`)}`).join(',')}}`;\n        } finally { seen.delete(x); }\n      }\n      default: throw new CanonicalJsonError(`unsupported type ${typeof x}`, path); // undefined / bigint / function / symbol\n    }\n  };\n  return walk(value, '');\n}\n\nconst LONE_SURROGATE = /[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/;\n/** 単独のサロゲートを含まない（UTF-8 にしても化けない）文字列か。String#isWellFormed は ES2024 なので、古い lib でも動く正規表現で判定する。 */\nexport const isWellFormedString = (s: string): boolean => !LONE_SURROGATE.test(s);\n/** 単独のサロゲート（壊れた文字列）は UTF-8 にすると U+FFFD に化け、環境でハッシュが変わるので拒否する。 */\nfunction assertWellFormed(s: string, path: string): string {\n  if (!isWellFormedString(s)) throw new CanonicalJsonError('string contains a lone surrogate', path);\n  return s;\n}\n\nexport const sha256Hex = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex');\n/** 内容ハッシュ。`sha256:` の接頭辞でアルゴリズムを明示する（将来の変更に備える）。 */\nexport const hashOf = (value: unknown): string => `sha256:${sha256Hex(canonicalize(value))}`;\n\n/** 構造の等価判定（キー順・空白に依存しない）。 */\nexport const deepEqualCanonical = (a: unknown, b: unknown): boolean => canonicalize(a) === canonicalize(b);\n\n/** 追加（add）・削除（remove）・置換（replace）。無い側の値は省略する（undefined を入れると正規化 JSON にできない）。 */\nexport type JsonDiff = { path: string; op: 'add' | 'remove' | 'replace'; before?: unknown; after?: unknown };\n/** 2 つの JSON の差分を JSON Pointer 風のパスで列挙する（再実行の差分比較用）。配列は添字で比較する。 */\nexport function diffJson(before: unknown, after: unknown, path = ''): JsonDiff[] {\n  const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);\n  if (Array.isArray(before) && Array.isArray(after)) {\n    const out: JsonDiff[] = [];\n    for (let i = 0; i < Math.max(before.length, after.length); i++) {\n      if (i >= before.length) out.push({ path: `${path}/${i}`, op: 'add', after: after[i] });\n      else if (i >= after.length) out.push({ path: `${path}/${i}`, op: 'remove', before: before[i] });\n      else out.push(...diffJson(before[i], after[i], `${path}/${i}`));\n    }\n    return out;\n  }\n  if (isObj(before) && isObj(after)) {\n    const out: JsonDiff[] = [];\n    for (const k of [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()) {\n      const p = `${path}/${k.replace(/~/g, '~0').replace(/\\//g, '~1')}`;\n      if (!(k in before)) out.push({ path: p, op: 'add', after: after[k] });\n      else if (!(k in after)) out.push({ path: p, op: 'remove', before: before[k] });\n      else out.push(...diffJson(before[k], after[k], p));\n    }\n    return out;\n  }\n  return canonicalize(before) === canonicalize(after) ? [] : [{ path, op: 'replace', before, after }];\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { canonicalize, deepEqualCanonical, diffJson, hashOf } from './canonicalJson';\n\n// キー順・空白が違っても同じバイト列＝同じハッシュ\nconsole.log(hashOf({ b: 2, a: [1, { y: 1, x: 2 }] }) === hashOf({ a: [1, { x: 2, y: 1 }], b: 2 })); // true\nconsole.log(canonicalize({ n: -0, s: '日本語' })); // {\"n\":0,\"s\":\"日本語\"}\n\n// 黙って落とすとハッシュが環境で変わる値は例外（undefined / NaN / Date / Map / 循環参照 など）\ntry { canonicalize({ at: new Date() }); } catch (e) { console.log((e as Error).message); } // unsupported object (Date) (at .at)\n\n// 凍結した結果と再実行の結果を比べる\nconst before = { overall: 'Passed', items: [1, 2] };\nconst after = { overall: 'Failed', items: [1, 2, 3] };\nconsole.log(deepEqualCanonical(before, after)); // false\nconsole.log(diffJson(before, after)); // [{ path: '/items/2', op: 'add', after: 3 }, { path: '/overall', op: 'replace', before: 'Passed', after: 'Failed' }]\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-06T01:23:34.494Z",
+  "updatedAt": "2026-11-06T01:26:10.762Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "キー順・空白に依存しない正規化 JSON（RFC 8785 の部分集合）と SHA-256 ハッシュ、構造の等価判定、JSON Pointer 形式の差分。undefined / NaN / Date / 循環参照 / 壊れた文字列は例外にする。",
+    "useCases": [
+      "正規化 JSON とハッシュ（凍結・再実行の一致確認・署名の土台）が必要な案件の実装で。",
+      "キー順・空白に依存しない正規化 JSON（RFC 8785 の部分集合）と SHA-256 ハッシュ、構造の等価判定、JSON Pointer 形式の差分。undefined / NaN / Date / 循環参照 / 壊れた文字列は例外にする。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "canonicalJson",
+      "データ・API",
+      "正規化JSON",
+      "JCS",
+      "ハッシュ",
+      "凍結",
+      "スナップショット",
+      "再現性",
+      "差分比較",
+      "同一性",
+      "canonical-json",
+      "sha256",
+      "hash",
+      "diff",
+      "determinism"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "crypto",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "canonicalJson.ts",
+        "name": "CanonicalJsonError",
+        "declaration": "export class CanonicalJsonError"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "canonicalize",
+        "declaration": "export function canonicalize(value: unknown): string;"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "isWellFormedString",
+        "declaration": "export const isWellFormedString"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "sha256Hex",
+        "declaration": "export const sha256Hex"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "hashOf",
+        "declaration": "export const hashOf"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "deepEqualCanonical",
+        "declaration": "export const deepEqualCanonical"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "JsonDiff",
+        "declaration": "export type JsonDiff = { path: string; op: 'add' | 'remove' | 'replace'; before?: unknown; after?: unknown };"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "diffJson",
+        "declaration": "export function diffJson(before: unknown, after: unknown, path = ''): JsonDiff[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル canonicalJson.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "数値は JS の number で、金額は円の整数で持つこと（小数の丸め差を入れない）。配列の順序は意味を持つので並べ替えない（集合を表す配列は呼び出し側で先にソートする）。Date や Map は渡さず、ISO 文字列や配列にして渡す。diffJson の配列比較は添字ごと（挿入があると以降がすべて差分になる）。ハッシュ値は「sha256:」付きで保存し、将来のアルゴリズム変更に備える。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/canonicalJson.ts",
+    "commit": null,
+    "sha256": "6e82a5349108b3af123235020a647317c0fea49b89c8f3099e0342e63f4807a9",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "canonicalJson.ts",
+      "path": "scripts/catalog/biz-library/canonicalJson.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

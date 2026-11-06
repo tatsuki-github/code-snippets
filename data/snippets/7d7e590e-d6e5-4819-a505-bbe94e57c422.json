@@ -1,0 +1,219 @@
+{
+  "schemaVersion": 2,
+  "id": "7d7e590e-d6e5-4819-a505-bbe94e57c422",
+  "title": "改ざん検知つき追記型ログ（ハッシュチェーン・外部アンカー）",
+  "description": "各行のハッシュに直前の行のハッシュを含め、書き換え・削除・差し込みを検証で検出する追記型ログ（SQLite）。更新・削除禁止と連番の飛び検査のトリガー SQL 付き。外部保管のアンカー（seq とハッシュ）で、末尾の切り詰めや全行の作り直しも検出する。\n前提・注意: DB 管理者がトリガーを外して全行を整合するよう作り直すと、DB の中だけでは見抜けない。アンカー（GET で取れる最新の seq とハッシュ）を DB の外（別システム・別アカウントの WORM ストレージ・紙）に定期保管し、verifyChain に渡して照合すること。appendEvent は BEGIN IMMEDIATE のトランザクションの中で呼ぶ（採番の競合防止）。時刻はアプリが渡す。payload に個人情報を入れない（追記専用なので後から消せない。必要なら ID や分類だけにする）。テナントごとに独立したチェーン。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "audit",
+    "hash-chain",
+    "tamper-evident",
+    "append-only",
+    "event-log",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "hashChain.ts",
+      "language": "typescript",
+      "code": "import type { DatabaseSync } from 'node:sqlite';\nimport { canonicalize, sha256Hex } from './canonicalJson';\n\n/** 前提テーブルとトリガー（SQLite）。更新・削除の禁止に加え、連番の飛びと前の行とのつながりの不整合も DB で拒否する。PostgreSQL では同等のトリガー関数にする。 */\nexport const EVENT_LOG_SQL = `\nCREATE TABLE event_log (\n  tenant_id TEXT NOT NULL,\n  seq       INTEGER NOT NULL CHECK (seq >= 1),\n  at        TEXT NOT NULL,\n  actor     TEXT NOT NULL,\n  type      TEXT NOT NULL,\n  subject   TEXT NOT NULL,\n  payload   TEXT NOT NULL CHECK (json_valid(payload)),\n  prev_hash TEXT NOT NULL,\n  hash      TEXT NOT NULL,\n  PRIMARY KEY (tenant_id, seq)\n);\nCREATE TRIGGER event_log_no_update BEFORE UPDATE ON event_log BEGIN SELECT RAISE(ABORT, 'event_log is append-only'); END;\nCREATE TRIGGER event_log_no_delete BEFORE DELETE ON event_log BEGIN SELECT RAISE(ABORT, 'event_log is append-only'); END;\n-- 連番の飛び・前の記録とのつながりの不整合は DB でも拒否する（ハッシュそのものの検証はアプリ側 verifyChain）\nCREATE TRIGGER event_log_chain_check BEFORE INSERT ON event_log\nWHEN NEW.seq <> COALESCE((SELECT MAX(seq) FROM event_log WHERE tenant_id = NEW.tenant_id), 0) + 1\n  OR NEW.prev_hash <> COALESCE((SELECT hash FROM event_log WHERE tenant_id = NEW.tenant_id AND seq = NEW.seq - 1), 'sha256:genesis')\nBEGIN SELECT RAISE(ABORT, 'event_log chain broken'); END;\n`;\n\n/**\n * 改ざん検知つきの追記型ログ（ハッシュチェーン）。\n * 各行のハッシュに「直前の行のハッシュ」を含めるので、途中の行を書き換える・消す・差し込むと以降のハッシュが合わなくなる。\n * DB のトリガーで UPDATE/DELETE を禁止していても、DB 管理者がトリガーごと外せば書き換えられる。\n * そこで verifyChain が全行を再計算し、さらに「外部に保管した先頭ハッシュ（アンカー）」と照合できるようにしている。\n * 末尾までを整合的に作り直された場合はアンカーでしか見抜けないので、アンカーは DB の外（別システム・紙・別アカウントの WORM ストレージ）に定期保管すること。\n *\n * 前提テーブル: event_log(tenant_id, seq, at, actor, type, subject, payload TEXT, prev_hash, hash)（PRIMARY KEY (tenant_id, seq)）。\n * 呼び出しは transaction() の中で行う（BEGIN IMMEDIATE で採番の競合を防ぐ）。\n */\nexport const GENESIS = 'sha256:genesis';\nexport type ChainEvent = { at: string; actor: string; type: string; subject: string; payload: unknown };\nexport type ChainRow = { tenant_id: string; seq: number; at: string; actor: string; type: string; subject: string; payload: string; prev_hash: string; hash: string };\nexport type Anchor = { seq: number; hash: string };\n\nconst hashRow = (tenantId: string, seq: number, prev: string, e: { at: string; actor: string; type: string; subject: string; payload: string }): string =>\n  `sha256:${sha256Hex(canonicalize({ v: 1, tenant: tenantId, seq, prev, at: e.at, actor: e.actor, type: e.type, subject: e.subject, payload: e.payload }))}`;\n\nexport function appendEvent(db: DatabaseSync, tenantId: string, e: ChainEvent, table = 'event_log'): Anchor {\n  if (!/^[a-z_]+$/.test(table)) throw new RangeError('invalid table name');\n  const last = db.prepare(`SELECT seq, hash FROM ${table} WHERE tenant_id = ? ORDER BY seq DESC LIMIT 1`).get(tenantId) as { seq: number; hash: string } | undefined;\n  const seq = (last?.seq ?? 0) + 1;\n  const prev = last?.hash ?? GENESIS;\n  const payload = canonicalize(e.payload); // 文字列として保存し、検証時もこの文字列そのものをハッシュする（JSON の再整形で変わらない）\n  const hash = hashRow(tenantId, seq, prev, { ...e, payload });\n  db.prepare(`INSERT INTO ${table} (tenant_id, seq, at, actor, type, subject, payload, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(tenantId, seq, e.at, e.actor, e.type, e.subject, payload, prev, hash);\n  return { seq, hash };\n}\n\nexport type ChainVerification = { ok: true; count: number; head: Anchor | null } | { ok: false; count: number; brokenAt: number; reason: 'hash_mismatch' | 'prev_mismatch' | 'seq_gap' | 'anchor_mismatch' | 'anchor_missing' };\n/** 全行を seq 順に再計算する。anchor を渡すと、その時点の seq のハッシュが一致するかも確認する（末尾の切り詰め・作り直しの検知）。 */\nexport function verifyChain(db: DatabaseSync, tenantId: string, opts: { anchor?: Anchor; table?: string } = {}): ChainVerification {\n  const table = opts.table ?? 'event_log';\n  if (!/^[a-z_]+$/.test(table)) throw new RangeError('invalid table name');\n  let prev = GENESIS; let expected = 1; let count = 0; let head: Anchor | null = null; let anchorSeen = false;\n  for (const r of db.prepare(`SELECT * FROM ${table} WHERE tenant_id = ? ORDER BY seq`).iterate(tenantId) as Iterable<ChainRow>) {\n    if (r.seq !== expected) return { ok: false, count, brokenAt: expected, reason: 'seq_gap' };\n    if (r.prev_hash !== prev) return { ok: false, count, brokenAt: r.seq, reason: 'prev_mismatch' };\n    if (hashRow(tenantId, r.seq, r.prev_hash, r) !== r.hash) return { ok: false, count, brokenAt: r.seq, reason: 'hash_mismatch' };\n    if (opts.anchor && r.seq === opts.anchor.seq) { if (r.hash !== opts.anchor.hash) return { ok: false, count, brokenAt: r.seq, reason: 'anchor_mismatch' }; anchorSeen = true; }\n    prev = r.hash; expected++; count++; head = { seq: r.seq, hash: r.hash };\n  }\n  if (opts.anchor && !anchorSeen) return { ok: false, count, brokenAt: opts.anchor.seq, reason: 'anchor_missing' }; // アンカーより前で切り詰められた\n  return { ok: true, count, head };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "canonicalJson.ts",
+      "language": "typescript",
+      "code": "import { createHash } from 'node:crypto';\n\n/**\n * 正規化 JSON（RFC 8785 JCS 準拠のサブセット）とハッシュ。\n * 「同じ内容なら必ず同じバイト列」にするので、凍結（スナップショット）・再実行の一致確認・署名・ハッシュチェーンの土台になる。\n * - キーは UTF-16 コード単位の昇順（localeCompare は環境で変わるので使わない）、空白なし\n * - undefined / NaN / Infinity / BigInt / 関数 / Date / Map / Set / 循環参照は例外（黙って落とすと、ハッシュが環境で変わる）\n * - -0 は 0、数値は JS の最短表現（JCS と同じ）。金額などは整数で持ち、小数の丸め差を持ち込まない\n * - 配列の順序は意味を持つので並べ替えない（集合を表すなら呼び出し側で先にソートする）\n */\nexport class CanonicalJsonError extends Error {\n  constructor(message: string, readonly path: string) { super(`${message} (at ${path || '$'})`); this.name = 'CanonicalJsonError'; }\n}\n\nexport function canonicalize(value: unknown): string {\n  const seen = new Set<object>();\n  const walk = (x: unknown, path: string): string => {\n    if (x === null) return 'null';\n    switch (typeof x) {\n      case 'string': return JSON.stringify(assertWellFormed(x, path));\n      case 'boolean': return x ? 'true' : 'false';\n      case 'number':\n        if (!Number.isFinite(x)) throw new CanonicalJsonError('non-finite number', path);\n        return Object.is(x, -0) ? '0' : String(x);\n      case 'object': {\n        if (seen.has(x)) throw new CanonicalJsonError('circular reference', path);\n        const proto = Object.getPrototypeOf(x);\n        if (!Array.isArray(x) && proto !== Object.prototype && proto !== null) throw new CanonicalJsonError(`unsupported object (${(x as object).constructor?.name ?? 'unknown'})`, path);\n        seen.add(x);\n        try {\n          if (Array.isArray(x)) return `[${x.map((e, i) => walk(e, `${path}[${i}]`)).join(',')}]`;\n          const keys = Object.keys(x).sort(); // 既定の sort は UTF-16 コード単位順\n          return `{${keys.map((k) => `${JSON.stringify(assertWellFormed(k, path))}:${walk((x as Record<string, unknown>)[k], `${path}.${k}`)}`).join(',')}}`;\n        } finally { seen.delete(x); }\n      }\n      default: throw new CanonicalJsonError(`unsupported type ${typeof x}`, path); // undefined / bigint / function / symbol\n    }\n  };\n  return walk(value, '');\n}\n\nconst LONE_SURROGATE = /[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/;\n/** 単独のサロゲートを含まない（UTF-8 にしても化けない）文字列か。String#isWellFormed は ES2024 なので、古い lib でも動く正規表現で判定する。 */\nexport const isWellFormedString = (s: string): boolean => !LONE_SURROGATE.test(s);\n/** 単独のサロゲート（壊れた文字列）は UTF-8 にすると U+FFFD に化け、環境でハッシュが変わるので拒否する。 */\nfunction assertWellFormed(s: string, path: string): string {\n  if (!isWellFormedString(s)) throw new CanonicalJsonError('string contains a lone surrogate', path);\n  return s;\n}\n\nexport const sha256Hex = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex');\n/** 内容ハッシュ。`sha256:` の接頭辞でアルゴリズムを明示する（将来の変更に備える）。 */\nexport const hashOf = (value: unknown): string => `sha256:${sha256Hex(canonicalize(value))}`;\n\n/** 構造の等価判定（キー順・空白に依存しない）。 */\nexport const deepEqualCanonical = (a: unknown, b: unknown): boolean => canonicalize(a) === canonicalize(b);\n\n/** 追加（add）・削除（remove）・置換（replace）。無い側の値は省略する（undefined を入れると正規化 JSON にできない）。 */\nexport type JsonDiff = { path: string; op: 'add' | 'remove' | 'replace'; before?: unknown; after?: unknown };\n/** 2 つの JSON の差分を JSON Pointer 風のパスで列挙する（再実行の差分比較用）。配列は添字で比較する。 */\nexport function diffJson(before: unknown, after: unknown, path = ''): JsonDiff[] {\n  const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);\n  if (Array.isArray(before) && Array.isArray(after)) {\n    const out: JsonDiff[] = [];\n    for (let i = 0; i < Math.max(before.length, after.length); i++) {\n      if (i >= before.length) out.push({ path: `${path}/${i}`, op: 'add', after: after[i] });\n      else if (i >= after.length) out.push({ path: `${path}/${i}`, op: 'remove', before: before[i] });\n      else out.push(...diffJson(before[i], after[i], `${path}/${i}`));\n    }\n    return out;\n  }\n  if (isObj(before) && isObj(after)) {\n    const out: JsonDiff[] = [];\n    for (const k of [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()) {\n      const p = `${path}/${k.replace(/~/g, '~0').replace(/\\//g, '~1')}`;\n      if (!(k in before)) out.push({ path: p, op: 'add', after: after[k] });\n      else if (!(k in after)) out.push({ path: p, op: 'remove', before: before[k] });\n      else out.push(...diffJson(before[k], after[k], p));\n    }\n    return out;\n  }\n  return canonicalize(before) === canonicalize(after) ? [] : [{ path, op: 'replace', before, after }];\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { DatabaseSync } from 'node:sqlite';\nimport { appendEvent, EVENT_LOG_SQL, verifyChain } from './hashChain';\n\nconst db = new DatabaseSync(':memory:');\ndb.exec(EVENT_LOG_SQL);\n\n// 書き込みは業務処理と同じトランザクションで（BEGIN IMMEDIATE）。時刻は DB の now ではなくアプリが渡す\ndb.exec('BEGIN IMMEDIATE');\nappendEvent(db, 'tenant-a', { at: '2030-04-10T03:00:00.000Z', actor: 'user:1', type: 'run.executed', subject: 'case-1#1', payload: { overall: 'Passed' } });\nconst anchor = appendEvent(db, 'tenant-a', { at: '2030-04-10T03:01:00.000Z', actor: 'user:2', type: 'submission.accepted', subject: 'case-1#1', payload: { decision: 'Allow' } });\ndb.exec('COMMIT');\n\n// anchor（seq とハッシュ）は DB の外（別システム・別アカウントの保管先）に定期的に保存する\nconsole.log(verifyChain(db, 'tenant-a')); // { ok: true, count: 2, head: {...} }\nconsole.log(verifyChain(db, 'tenant-a', { anchor })); // 保管したアンカーと一致するか（末尾の切り詰め・全行の作り直しを検知）\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-06T01:23:34.494Z",
+  "updatedAt": "2026-11-06T01:26:10.762Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "各行のハッシュに直前の行のハッシュを含め、書き換え・削除・差し込みを検証で検出する追記型ログ（SQLite）。更新・削除禁止と連番の飛び検査のトリガー SQL 付き。外部保管のアンカー（seq とハッシュ）で、末尾の切り詰めや全行の作り直しも検出する。",
+    "useCases": [
+      "改ざん検知つき追記型ログ（ハッシュチェーン・外部アンカー）が必要な案件の実装で。",
+      "各行のハッシュに直前の行のハッシュを含め、書き換え・削除・差し込みを検証で検出する追記型ログ（SQLite）。更新・削除禁止と連番の飛び検査のトリガー SQL 付き。外部保管のアンカー（seq とハッシュ）で、末尾の切り詰めや全行の作り直しも検出する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "hashChain",
+      "認証・セキュリティ",
+      "監査証跡",
+      "改ざん検知",
+      "追記型ログ",
+      "ブロックチェーン風",
+      "イベントログ",
+      "履歴",
+      "証跡",
+      "audit",
+      "hash-chain",
+      "tamper-evident",
+      "append-only",
+      "event-log"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "sqlite",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "crypto",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "hashChain.ts",
+        "name": "EVENT_LOG_SQL",
+        "declaration": "export const EVENT_LOG_SQL"
+      },
+      {
+        "file": "hashChain.ts",
+        "name": "GENESIS",
+        "declaration": "export const GENESIS"
+      },
+      {
+        "file": "hashChain.ts",
+        "name": "ChainEvent",
+        "declaration": "export type ChainEvent = { at: string; actor: string; type: string; subject: string; payload: unknown };"
+      },
+      {
+        "file": "hashChain.ts",
+        "name": "ChainRow",
+        "declaration": "export type ChainRow = { tenant_id: string; seq: number; at: string; actor: string; type: string; subject: string; payload: string; prev_hash: string; hash: string };"
+      },
+      {
+        "file": "hashChain.ts",
+        "name": "Anchor",
+        "declaration": "export type Anchor = { seq: number; hash: string };"
+      },
+      {
+        "file": "hashChain.ts",
+        "name": "appendEvent",
+        "declaration": "export function appendEvent(db: DatabaseSync, tenantId: string, e: ChainEvent, table = 'event_log'): Anchor;"
+      },
+      {
+        "file": "hashChain.ts",
+        "name": "ChainVerification",
+        "declaration": "export type ChainVerification = { ok: true; count: number; head: Anchor | null } | { ok: false; count: number; brokenAt: number; reason: 'hash_mismatch' | 'prev_mismatch' | 'seq_gap' | 'anchor_mismatch' | 'anchor_missing' };"
+      },
+      {
+        "file": "hashChain.ts",
+        "name": "verifyChain",
+        "declaration": "export function verifyChain(db: DatabaseSync, tenantId: string, opts: { anchor?: Anchor; table?: string } = {}): ChainVerification;"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "CanonicalJsonError",
+        "declaration": "export class CanonicalJsonError"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "canonicalize",
+        "declaration": "export function canonicalize(value: unknown): string;"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "isWellFormedString",
+        "declaration": "export const isWellFormedString"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "sha256Hex",
+        "declaration": "export const sha256Hex"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "hashOf",
+        "declaration": "export const hashOf"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "deepEqualCanonical",
+        "declaration": "export const deepEqualCanonical"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "JsonDiff",
+        "declaration": "export type JsonDiff = { path: string; op: 'add' | 'remove' | 'replace'; before?: unknown; after?: unknown };"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "diffJson",
+        "declaration": "export function diffJson(before: unknown, after: unknown, path = ''): JsonDiff[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル hashChain.ts、canonicalJson.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "DB 管理者がトリガーを外して全行を整合するよう作り直すと、DB の中だけでは見抜けない。アンカー（GET で取れる最新の seq とハッシュ）を DB の外（別システム・別アカウントの WORM ストレージ・紙）に定期保管し、verifyChain に渡して照合すること。appendEvent は BEGIN IMMEDIATE のトランザクションの中で呼ぶ（採番の競合防止）。時刻はアプリが渡す。payload に個人情報を入れない（追記専用なので後から消せない。必要なら ID や分類だけにする）。テナントごとに独立したチェーン。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/hashChain.ts",
+    "commit": null,
+    "sha256": "3d4ae2130bb76e84cff7bee28804c26bc2459c3f81f08d4323171e8821f1b8cb",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "hashChain.ts",
+      "path": "scripts/catalog/biz-library/hashChain.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "canonicalJson.ts",
+      "path": "scripts/catalog/biz-library/canonicalJson.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

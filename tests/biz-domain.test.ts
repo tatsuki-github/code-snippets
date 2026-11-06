@@ -319,3 +319,17 @@ describe('parseJpDate / decodeCsvBytes（実案件で見つかった不足）', 
     expect(decodeCsvBytes(new Uint8Array(0)).text).toBe('');
   });
 });
+
+import { parseJpAmount } from '../scripts/catalog/biz-library/money';
+import { normalizeCompanyName } from '../scripts/catalog/biz-library/kana';
+describe('parseJpAmount（帳票・Excel の円表記）', () => {
+  it.each([['1,000円', 1000], ['¥1,000', 1000], ['￥１，０００', 1000], ['△500', -500], ['▲1,500円', -1500], ['(2,000)', -2000], ['-30', -30], ['0', 0], [' 12 ', 12], ['１２３４５６７８', 12345678]])('%s → %s', (t, n) => { expect(parseJpAmount(t)).toBe(n); });
+  it.each(['', '1.5', '1億円', '3万円', '12,34', '1,000.00', 'abc', '1,0000', '--5', '△', '()', '99999999999999999999', '1 000 円x'])('%j は例外（黙って 0 や概算にしない）', (t) => { expect(() => parseJpAmount(t)).toThrow(RangeError); });
+});
+describe('normalizeCompanyName（会社名の名寄せキー）', () => {
+  it.each([['(株)第一銀行', '株式会社第一銀行'], ['㈱第一銀行', '第一銀行'], ['第一銀行株式会社', '株式会社 第一銀行'], ['株式会社　ＡＢＣ・商事', 'abc商事'], ['ｱｲｳ商事（有）', 'アイウ商事'], ['あいう商事', 'アイウ商事'], ['医療法人 さくら会', 'サクラ会']])('%s と %s は同じキー', (a, b) => { expect(normalizeCompanyName(a)).toBe(normalizeCompanyName(b)); });
+  it('別の会社は別のキー。法人格だけの文字列は空', () => {
+    expect(normalizeCompanyName('第一銀行')).not.toBe(normalizeCompanyName('第二銀行'));
+    expect(normalizeCompanyName('株式会社')).toBe('');
+  });
+});

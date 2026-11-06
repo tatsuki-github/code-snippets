@@ -1,8 +1,8 @@
 # API ミドルウェア集（リクエストID・CORS・レート制限・セキュリティヘッダー・Bearer 認証）
 
 ID: 1d8e95cf-a9f1-4ecd-b2cf-06148db74785
-Revision: 2
-Fingerprint: 7c4ac5016c67fac6a4756f5b7505bc66442f7333d123a50615751846640cf8d1
+Revision: 3
+Fingerprint: e7149f0eccb38898bcdafdce375c57f9ce2d22e7be1e6819a0d98acb3abc189f
 
 ## 用途
 requestId / securityHeaders / cors / bodyLimit / rateLimit / bearerAuth / accessLog。
@@ -49,15 +49,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/scaffold-library/middleware.ts",
     "commit": null,
-    "sha256": "83a77f76ef11d538e1ffd4223c1a3c5f34e1d0ccb73cea3d3876c8ef4979bd2a",
+    "sha256": "51eeda9f32aacb2fabb69a91a62e014d23feb91721de34d4d5b83df74cc82e8c",
     "modified": false
   },
   "provenance": [

@@ -32,6 +32,14 @@ export function halfKanaToFull(s: string): string {
 export function normalizeForSearch(s: string): string {
   return hiraganaToKatakana(toHalfWidthAscii(halfKanaToFull(s))).toLowerCase().replace(/\s+/g, '');
 }
+const LEGAL_FORMS = /(株式会社|有限会社|合同会社|合資会社|合名会社|一般社団法人|一般財団法人|公益社団法人|公益財団法人|社会福祉法人|医療法人|学校法人|㈱|㈲|㈳|\(株\)|\(有\)|\(合\)|\(社\)|\(財\))/g;
+/**
+ * 会社名・法人名の名寄せキー: 法人格（株式会社／(株)／㈱ など）・括弧・中黒・句読点・空白の違いと、全角半角・かな・大文字小文字の違いを吸収する。
+ * 前株・後株（「株式会社A」と「A株式会社」）は同じキーになる。同じキーの候補が複数あるときは、先頭を選ばず「曖昧」として人に回すこと。
+ */
+export function normalizeCompanyName(s: string): string {
+  return normalizeForSearch(s.normalize('NFKC').replace(LEGAL_FORMS, '').replace(/[()（）「」・,，.．、。'"]/g, ''));
+}
 /** フリガナ欄の検証（全角カタカナ・長音・空白のみ）。 */
 export const isKatakana = (s: string) => /^[ァ-ヶー・　 ]+$/.test(s);
 export const isHiragana = (s: string) => /^[ぁ-ゖー　 ]+$/.test(s);

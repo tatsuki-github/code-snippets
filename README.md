@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全577件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全581件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -67,6 +67,8 @@ npm run catalog:check    # 正本との一致を確認
 `examples/oyo-trainer` は、YOUTRUST の生成AI受託開発の募集にある案件例をもとにした4本目のダミー案件（応対トレーニングAI）です。AI 系スニペットの実用検証で、`claudeClient`/`claudeStream`（中止・無通信タイムアウト）、`sse`（サーバー側の送信）、`nodeServer`（切断の伝播）、`structuredOutput`（独自検証）、`envConfig`（小数）を修正し、`textSearch`（日本語全文検索）を追加しました。
 
 `examples/fukushi-billing` は、比較ビズの見積依頼（障害福祉サービス向け請求業務）をもとにした5本目のダミー案件です（個人情報の暗号化・Excel 取り込み・請求の確定フロー）。実用検証で `wareki`（全角・表記ゆれ・`parseJpDate`）と `csv`（`decodeCsvBytes`）を改善し、`fieldCrypto`・`xlsxRead`・`tableImport` を追加しました。
+
+`examples/audit-verifier` は、比較ビズ案件 992884（監査手続検証エンジンの RFP）をもとにした6本目のダミー案件です。AI・時刻・乱数に依存しない決定論の判定カーネル（確定／未確定／欠損の3値論理）、仕様書の写像表・決定表の全組合せテスト、評価セットと変異テスト、ルールの版管理・署名、凍結・再実行、ハッシュチェーンの履歴、テナント分離までを実装しています。実用検証で `canonicalJson`・`hashChain`・`ruleExpr`・`rulePackage` を追加し、`money`（`parseJpAmount`）・`kana`（`normalizeCompanyName`）・`validateInput`（`unknown`/`record`）・`httpApp`（`readJsonOptional`）・`apiTestKit`（`put`）・`audit_log.sql`（注意書き）を改善しました。
 
 ## 品質について
 

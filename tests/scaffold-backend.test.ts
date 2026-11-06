@@ -450,3 +450,41 @@ describe('staticFiles', () => {
     expect(await (await a.fetch(new Request('http://x/v1/ping'))).json()).toEqual({ pong: true });
   });
 });
+
+import { readJsonOptional } from '../scripts/catalog/scaffold-library/httpApp';
+import { createTestClient } from '../scripts/catalog/scaffold-library/apiTestKit';
+describe('readJsonOptional（本文が任意の POST）', () => {
+  const app = createApp();
+  app.post('/run', async (c) => json({ body: (await readJsonOptional(c.req)) ?? null }));
+  app.put('/r', () => json({ method: 'put' }));
+  it('本文なし・空文字・空白だけ → undefined。本文あり → JSON。Content-Type 無しの本文・壊れた JSON・大きすぎる本文は拒否', async () => {
+    const call = (init: RequestInit) => app.fetch(req('/run', { method: 'POST', ...init }));
+    expect(await (await call({})).json()).toEqual({ body: null });
+    expect(await (await call({ body: '', headers: { 'content-type': 'application/json' } })).json()).toEqual({ body: null });
+    expect(await (await call({ body: '  \n', headers: { 'content-type': 'application/json' } })).json()).toEqual({ body: null });
+    expect(await (await call({ body: '{"a":1}', headers: { 'content-type': 'application/json' } })).json()).toEqual({ body: { a: 1 } });
+    expect((await call({ body: '{"a":1}' })).status).toBe(415);
+    expect((await call({ body: '{bad', headers: { 'content-type': 'application/json' } })).status).toBe(400);
+    expect((await call({ body: JSON.stringify({ x: 'y'.repeat(2_000_000) }), headers: { 'content-type': 'application/json' } })).status).toBe(413);
+  });
+  it('apiTestKit.put', async () => { const r = await createTestClient(app).put('/r', {}); expect(r.status).toBe(200); expect(r.body).toEqual({ method: 'put' }); });
+});
+describe('validateInput: unknown / record', () => {
+  it('unknown は深さ・要素数の上限だけ検査して通す', () => {
+    expect(parse(v.unknown(), { a: [1, { b: 2 }] })).toMatchObject({ ok: true });
+    let deep: unknown = 1; for (let i = 0; i < 30; i++) deep = [deep];
+    expect(parse(v.unknown(), deep)).toMatchObject({ ok: false });
+    expect(parse(v.unknown({ maxNodes: 5 }), [1, 2, 3, 4, 5, 6])).toMatchObject({ ok: false });
+    expect(parse(v.object({ raw: v.unknown() }), { raw: { x: 1 }, extra: 1 })).toMatchObject({ ok: true, value: { raw: { x: 1 } } });
+  });
+  it('record は値を検証し、危険なキー・多すぎるキーを拒否する', () => {
+    const s = v.record(v.number({ int: true }), { max: 3 });
+    expect(parse(s, { a: 1, b: 2 })).toMatchObject({ ok: true, value: { a: 1, b: 2 } });
+    expect(parse(s, { a: 1.5 })).toMatchObject({ ok: false });
+    expect(parse(s, { a: 1, b: 2, c: 3, d: 4 })).toMatchObject({ ok: false });
+    expect(parse(s, JSON.parse('{"__proto__": 1}'))).toMatchObject({ ok: false });
+    expect(parse(s, [1])).toMatchObject({ ok: false });
+    const out = (parse(s, { a: 1 }) as { value: Record<string, number> }).value;
+    expect(Object.getPrototypeOf(out)).toBeNull();
+  });
+});

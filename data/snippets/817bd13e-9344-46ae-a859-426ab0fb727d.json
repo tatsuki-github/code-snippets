@@ -1,0 +1,275 @@
+{
+  "schemaVersion": 2,
+  "id": "817bd13e-9344-46ae-a859-426ab0fb727d",
+  "title": "3 値論理のルール式（未確定を合格に流さない判定カーネル）",
+  "description": "ルールを JSON のデータで持ち、確定／未確定／欠損の 3 値論理（Kleene）で評価する。未確定は true/false に丸めず、理由として入力パスを返す。比較・整数演算・any/all/count/sum・辞書参照と、人が読める文字列化、ビルダー付き。\n前提・注意: 整数（円）だけを扱う。小数・安全でない整数は入力の検証で拒否しておくこと（評価中の型エラーは KernelError）。外部から来たルール JSON はそのまま評価せず、rulePackage の packageShapeIssues → lintPackage を通す。現在時刻・乱数・外部通信を式に持ち込まない（基準日や期限超過は入力として渡す）。「未確定」を“合格”にしたい例外は、式ではなく承認ワークフロー側で扱う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "rule-engine",
+    "three-valued-logic",
+    "deterministic",
+    "kleene",
+    "dsl",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "ruleExpr.ts",
+      "language": "typescript",
+      "code": "/**\n * 3 値論理（確定／未確定）の式言語と評価器（純粋・決定論的）。ルールを JSON のデータとして持ち、版管理・署名・人間可読化できる。\n * - 実行時刻・乱数・外部通信・環境変数に触れない（test/purity.test.ts が静的に検査する）\n * - 3 値論理（Kleene）: 値が「未確定／欠損」なら結果は unknown。unknown を true/false に“丸めない”。\n *   → 必須入力が欠けた状態が「合格」に流れ込まない（AC-04）。\n * - 整数だけを扱う（金額は円の整数）。小数・安全でない整数は入力検証で拒否する。\n */\nexport type Json = null | boolean | number | string | Json[] | { [k: string]: Json };\n\nexport type Expr =\n  | { lit: Json }\n  | { ref: string }\n  | { op: 'and' | 'or' | 'not' | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge' | 'in' | 'add' | 'sub' | 'abs' | 'len' | 'get' | 'hasKey'; args: Expr[] }\n  | { op: 'any'; over: Expr; as: string; where: Expr }\n  | { op: 'all'; over: Expr; as: string; where: Expr }\n  | { op: 'count'; over: Expr; as: string; where: Expr }\n  | { op: 'sum'; over: Expr; as: string; value: Expr; where?: Expr };\n\n/** 入力値の状態。プレーン値は「確定」、{$state} は未確定／欠損を表す。 */\nexport type Pending = { $state: 'pending'; reason?: string };\nexport type Missing = { $state: 'missing' };\nexport const isTag = (x: unknown): x is Pending | Missing =>\n  typeof x === 'object' && x !== null && !Array.isArray(x) && '$state' in x && ((x as { $state: unknown }).$state === 'pending' || (x as { $state: unknown }).$state === 'missing');\n\nexport type Ev = { known: true; v: Json } | { known: false; pending: string[] };\nconst KNOWN = (v: Json): Ev => ({ known: true, v });\nconst UNKNOWN = (...pending: string[]): Ev => ({ known: false, pending });\n\n/** 式が壊れている／型が合わない。検証済みの入力とルールでは起きない（起きたら結果を返さずに失敗させる）。 */\nexport class KernelError extends Error {\n  constructor(message: string, readonly code: string) { super(message); this.name = 'KernelError'; }\n}\n\nexport type Scope = { roots: Record<string, Json>; vars: Record<string, { path: string; value: Json }>; reads: Set<string> };\n\nconst SEG = /([^.[\\]]+)|\\[(\\d+)\\]/g;\nfunction segments(path: string): (string | number)[] {\n  const out: (string | number)[] = [];\n  for (const m of path.matchAll(SEG)) out.push(m[2] !== undefined ? Number(m[2]) : (m[1] as string));\n  return out;\n}\n\nfunction resolveRef(ref: string, s: Scope): Ev {\n  const [head = '', ...rest] = (ref.startsWith('$') ? ref.slice(1) : ref).split(/(?=[.[])/);\n  const headName = head.replace(/^\\./, '');\n  let cur: Json;\n  let base: string;\n  if (ref.startsWith('$')) {\n    const b = s.vars[headName];\n    if (!b) throw new KernelError(`unbound variable ${ref}`, 'unbound_variable');\n    cur = b.value; base = b.path;\n  } else {\n    if (!(headName in s.roots)) throw new KernelError(`unknown root ${headName}`, 'unknown_root');\n    cur = s.roots[headName] as Json; base = headName;\n  }\n  let path = base;\n  s.reads.add(path);\n  if (isTag(cur)) return UNKNOWN(`${path}:${cur.$state}`);\n  for (const seg of segments(rest.join(''))) {\n    if (cur === null || typeof cur !== 'object') return UNKNOWN(`${path}.${seg}:missing`);\n    const next: Json | undefined = Array.isArray(cur) ? (typeof seg === 'number' ? cur[seg] : undefined) : (cur as { [k: string]: Json })[String(seg)];\n    path = typeof seg === 'number' ? `${path}[${seg}]` : `${path}.${seg}`;\n    if (next === undefined) return UNKNOWN(`${path}:missing`);\n    s.reads.add(path);\n    if (isTag(next)) return UNKNOWN(`${path}:${next.$state}`);\n    cur = next;\n  }\n  return KNOWN(cur);\n}\n\nconst DATE = /^\\d{4}-\\d{2}-\\d{2}$/;\nconst isInt = (x: Json): x is number => typeof x === 'number' && Number.isSafeInteger(x);\nfunction cmp(a: Json, b: Json, op: string): boolean {\n  let c: number;\n  if (isInt(a) && isInt(b)) c = a < b ? -1 : a > b ? 1 : 0;\n  else if (typeof a === 'string' && typeof b === 'string' && DATE.test(a) && DATE.test(b)) c = a < b ? -1 : a > b ? 1 : 0; // ISO 日付は辞書順＝時系列順\n  else throw new KernelError(`cannot order ${typeof a} and ${typeof b}`, 'type_error');\n  return op === 'lt' ? c < 0 : op === 'le' ? c <= 0 : op === 'gt' ? c > 0 : c >= 0;\n}\nconst eqJson = (a: Json, b: Json): boolean => {\n  if (a === b) return true;\n  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') return false;\n  if (Array.isArray(a) !== Array.isArray(b)) return false;\n  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((x, i) => eqJson(x, b[i] as Json));\n  const ka = Object.keys(a as object).sort(); const kb = Object.keys(b as object).sort();\n  return ka.length === kb.length && ka.every((k, i) => k === kb[i] && eqJson((a as Record<string, Json>)[k] as Json, (b as Record<string, Json>)[k] as Json));\n};\nconst safe = (n: number): number => { if (!Number.isSafeInteger(n)) throw new KernelError('integer overflow', 'overflow'); return n; };\nconst uniq = (xs: string[]): string[] => [...new Set(xs)].sort();\n\nexport function evaluate(e: Expr, s: Scope): Ev {\n  if ('lit' in e) return KNOWN(e.lit);\n  if ('ref' in e) return resolveRef(e.ref, s);\n  switch (e.op) {\n    case 'and': case 'or': {\n      // Kleene: and は false が、or は true が他の unknown に優先する\n      const decisive = e.op === 'or';\n      const pend: string[] = [];\n      let unknown = false;\n      for (const a of e.args) {\n        const r = evaluate(a, s);\n        if (!r.known) { unknown = true; pend.push(...r.pending); continue; }\n        if (typeof r.v !== 'boolean') throw new KernelError(`${e.op} expects boolean`, 'type_error');\n        if (r.v === decisive) return KNOWN(decisive);\n      }\n      return unknown ? UNKNOWN(...uniq(pend)) : KNOWN(!decisive);\n    }\n    case 'not': {\n      const r = evaluate(e.args[0] as Expr, s);\n      if (!r.known) return r;\n      if (typeof r.v !== 'boolean') throw new KernelError('not expects boolean', 'type_error');\n      return KNOWN(!r.v);\n    }\n    case 'any': case 'all': case 'count': case 'sum': {\n      const over = evaluate(e.over, s);\n      if (!over.known) return over;\n      if (!Array.isArray(over.v)) throw new KernelError(`${e.op} expects array`, 'type_error');\n      const basePath = 'ref' in e.over ? pathOfRef(e.over.ref, s) : '~';\n      const pend: string[] = []; let unknown = false; let total = 0; let cnt = 0;\n      for (let i = 0; i < over.v.length; i++) {\n        const inner: Scope = { ...s, vars: { ...s.vars, [e.as]: { path: `${basePath}[${i}]`, value: over.v[i] as Json } } };\n        if (e.op === 'sum' && e.where) { // 条件つき合計: 条件が false の要素は足さない（unknown なら合計も unknown）\n          const w = evaluate(e.where, inner);\n          if (!w.known) { unknown = true; pend.push(...w.pending); continue; }\n          if (typeof w.v !== 'boolean') throw new KernelError('sum where must be boolean', 'type_error');\n          if (!w.v) continue;\n        }\n        const r = evaluate(e.op === 'sum' ? e.value : e.where, inner);\n        if (!r.known) { unknown = true; pend.push(...r.pending); continue; }\n        if (e.op === 'sum') { if (!isInt(r.v)) throw new KernelError('sum expects integers', 'type_error'); total = safe(total + r.v); continue; }\n        if (typeof r.v !== 'boolean') throw new KernelError(`${e.op} predicate must be boolean`, 'type_error');\n        if (e.op === 'any' && r.v) return KNOWN(true);\n        if (e.op === 'all' && !r.v) return KNOWN(false);\n        if (e.op === 'count' && r.v) cnt++;\n      }\n      if (e.op === 'count') return unknown ? UNKNOWN(...uniq(pend)) : KNOWN(cnt);\n      if (unknown) return UNKNOWN(...uniq(pend));\n      return KNOWN(e.op === 'any' ? false : e.op === 'all' ? true : total);\n    }\n    default: {\n      const rs = e.args.map((a) => evaluate(a, s));\n      const bad = rs.filter((r): r is Extract<Ev, { known: false }> => !r.known);\n      if (e.op === 'hasKey') { // 辞書にキーがあるか。辞書自体が未確定なら unknown、キーが無いのは「未定義」という確定した事実\n        if (bad.length) return UNKNOWN(...uniq(bad.flatMap((b) => b.pending)));\n        const [o, k] = rs as [Extract<Ev, { known: true }>, Extract<Ev, { known: true }>];\n        if (o.v === null || typeof o.v !== 'object' || Array.isArray(o.v) || typeof k.v !== 'string') throw new KernelError('hasKey expects (object, string)', 'type_error');\n        return KNOWN(Object.prototype.hasOwnProperty.call(o.v, k.v));\n      }\n      if (bad.length) return UNKNOWN(...uniq(bad.flatMap((b) => b.pending)));\n      const a = rs.map((r) => (r as Extract<Ev, { known: true }>).v);\n      switch (e.op) {\n        case 'eq': return KNOWN(eqJson(a[0] as Json, a[1] as Json));\n        case 'ne': return KNOWN(!eqJson(a[0] as Json, a[1] as Json));\n        case 'lt': case 'le': case 'gt': case 'ge': return KNOWN(cmp(a[0] as Json, a[1] as Json, e.op));\n        case 'in': { if (!Array.isArray(a[1])) throw new KernelError('in expects array', 'type_error'); return KNOWN(a[1].some((x) => eqJson(x, a[0] as Json))); }\n        case 'add': { if (!a.every(isInt)) throw new KernelError('add expects integers', 'type_error'); return KNOWN(safe((a as number[]).reduce((x, y) => x + y, 0))); }\n        case 'sub': { if (!isInt(a[0] as Json) || !isInt(a[1] as Json)) throw new KernelError('sub expects integers', 'type_error'); return KNOWN(safe((a[0] as number) - (a[1] as number))); }\n        case 'abs': { if (!isInt(a[0] as Json)) throw new KernelError('abs expects integer', 'type_error'); return KNOWN(Math.abs(a[0] as number)); }\n        case 'len': { const x = a[0]; if (!Array.isArray(x) && typeof x !== 'string') throw new KernelError('len expects array|string', 'type_error'); return KNOWN(x.length); }\n        case 'get': {\n          const [o, k] = a as [Json, Json];\n          if (o === null || typeof o !== 'object' || Array.isArray(o) || typeof k !== 'string') throw new KernelError('get expects (object, string)', 'type_error');\n          return Object.prototype.hasOwnProperty.call(o, k) ? KNOWN((o as Record<string, Json>)[k] as Json) : UNKNOWN(`get:${k}:missing`);\n        }\n        default: throw new KernelError(`unknown op ${(e as { op: string }).op}`, 'unknown_op');\n      }\n    }\n  }\n}\n\nfunction pathOfRef(ref: string, s: Scope): string {\n  if (!ref.startsWith('$')) return ref;\n  const name = ref.slice(1).split(/(?=[.[])/)[0] ?? '';\n  const b = s.vars[name];\n  return b ? b.path + ref.slice(1 + name.length) : ref;\n}\n\n/** 式を人間が読める文字列にする（ルール定義書・根拠表示用）。 */\nexport function exprToText(e: Expr): string {\n  if ('lit' in e) return JSON.stringify(e.lit);\n  if ('ref' in e) return e.ref;\n  if (e.op === 'any' || e.op === 'all') return `${e.op === 'any' ? '少なくとも1件の' : 'すべての'} $${e.as} in ${exprToText(e.over)} で (${exprToText(e.where)})`;\n  if (e.op === 'count') return `件数($${e.as} in ${exprToText(e.over)} where ${exprToText(e.where)})`;\n  if (e.op === 'sum') return `合計($${e.as} in ${exprToText(e.over)}${e.where ? ` where ${exprToText(e.where)}` : ''} of ${exprToText(e.value)})`;\n  if (!('args' in e)) return '?';\n  const t = e.args.map(exprToText);\n  const infix: Record<string, string> = { eq: '＝', ne: '≠', lt: '＜', le: '≦', gt: '＞', ge: '≧', add: '＋', sub: '－', in: '∈' };\n  if (e.op === 'and' || e.op === 'or') return t.map((x) => `(${x})`).join(e.op === 'and' ? ' かつ ' : ' または ');\n  if (e.op === 'not') return `not (${t[0]})`;\n  if (infix[e.op]) return t.join(` ${infix[e.op]} `);\n  return `${e.op}(${t.join(', ')})`;\n}\n\n// ---------------------------------------------------------------- ルール定義を書くためのビルダー（出力は素の JSON なのでそのまま保存できる）\nexport const lit = (v: Json): Expr => ({ lit: v });\nexport const ref = (path: string): Expr => ({ ref: path });\nconst op = (name: Extract<Expr, { args: Expr[] }>['op']) => (...args: Expr[]): Expr => ({ op: name, args });\nexport const and = op('and'), or = op('or'), not = op('not'), eq = op('eq'), ne = op('ne'), lt = op('lt'), le = op('le'), gt = op('gt'), ge = op('ge');\nexport const inList = op('in'), add = op('add'), sub = op('sub'), abs = op('abs'), len = op('len'), get = op('get'), hasKey = op('hasKey');\nexport const any = (over: Expr, as: string, where: Expr): Expr => ({ op: 'any', over, as, where });\nexport const all = (over: Expr, as: string, where: Expr): Expr => ({ op: 'all', over, as, where });\nexport const count = (over: Expr, as: string, where: Expr): Expr => ({ op: 'count', over, as, where });\nexport const sum = (over: Expr, as: string, value: Expr, where?: Expr): Expr => (where ? { op: 'sum', over, as, value, where } : { op: 'sum', over, as, value });\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { abs, and, any, eq, evaluate, exprToText, le, lit, ref, sub, type Scope } from './ruleExpr';\n\n// 「期末日の確認書が 1 件以上あり、帳簿残高との差が 1 円以内」\nconst rule = and(any(ref('item.evidences'), 'e', eq(ref('$e.balanceDate'), ref('case.periodEnd'))), le(abs(sub(ref('item.book'), ref('item.stated'))), lit(1)));\nconsole.log(exprToText(rule)); // 人が読める形（ルール定義書・根拠表示に使う）\n\nconst scope = (item: object): Scope => ({ roots: { case: { periodEnd: '2030-03-31' }, item: item as never }, vars: {}, reads: new Set() });\nconsole.log(evaluate(rule, scope({ evidences: [{ balanceDate: '2030-03-31' }], book: 100, stated: 100 }))); // { known: true, v: true }\n\n// 値が「未確定／欠損」なら unknown。true/false に丸めない（理由として入力パスが付く）\nconsole.log(evaluate(rule, scope({ evidences: [{ balanceDate: '2030-03-31' }], book: { $state: 'pending' }, stated: 100 })));\n// → { known: false, pending: ['item.book:pending'] }\n\n// false が確定していれば、他が unknown でも false（Kleene の論理積）。逆に true が確定していれば論理和は true\nconsole.log(evaluate(and(eq(lit(1), lit(2)), eq(ref('item.x'), lit(1))), scope({ x: { $state: 'missing' } }))); // { known: true, v: false }\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-06T01:23:34.494Z",
+  "updatedAt": "2026-11-06T01:23:34.494Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "ルールを JSON のデータで持ち、確定／未確定／欠損の 3 値論理（Kleene）で評価する。未確定は true/false に丸めず、理由として入力パスを返す。比較・整数演算・any/all/count/sum・辞書参照と、人が読める文字列化、ビルダー付き。",
+    "useCases": [
+      "3 値論理のルール式（未確定を合格に流さない判定カーネル）が必要な案件の実装で。",
+      "ルールを JSON のデータで持ち、確定／未確定／欠損の 3 値論理（Kleene）で評価する。未確定は true/false に丸めず、理由として入力パスを返す。比較・整数演算・any/all/count/sum・辞書参照と、人が読める文字列化、ビルダー付き。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "ruleExpr",
+      "データ・API",
+      "ルールエンジン",
+      "監査ルール",
+      "判定ロジック",
+      "3値論理",
+      "Kleene",
+      "未確定",
+      "決定論的",
+      "検証エンジン",
+      "rule-engine",
+      "three-valued-logic",
+      "deterministic",
+      "kleene",
+      "dsl"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "ruleExpr.ts",
+        "name": "Json",
+        "declaration": "export type Json = null | boolean | number | string | Json[] | { [k: string]: Json };"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "Expr",
+        "declaration": "export type Expr =\n  | { lit: Json }\n  | { ref: string }\n  | { op: 'and' | 'or' | 'not' | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge' | 'in' | 'add' | 'sub' | 'abs' | 'len' | 'get' | 'hasKey'; args: Expr[] }\n  | { op: 'any'; over: Expr; as: string; where: Expr }\n  | { op: 'all'; over: Expr; as: string; where: Expr }\n  | { op: 'count'; over: Expr; as: string; where: Expr }\n  | { op: 'sum'; over: Expr; as: string; value: Expr; where?: Expr };"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "Pending",
+        "declaration": "export type Pending = { $state: 'pending'; reason?: string };"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "Missing",
+        "declaration": "export type Missing = { $state: 'missing' };"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "isTag",
+        "declaration": "export const isTag"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "Ev",
+        "declaration": "export type Ev = { known: true; v: Json } | { known: false; pending: string[] };"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "KernelError",
+        "declaration": "export class KernelError"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "Scope",
+        "declaration": "export type Scope = { roots: Record<string, Json>; vars: Record<string, { path: string; value: Json }>; reads: Set<string> };"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "evaluate",
+        "declaration": "export function evaluate(e: Expr, s: Scope): Ev;"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "exprToText",
+        "declaration": "export function exprToText(e: Expr): string;"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "lit",
+        "declaration": "export const lit"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "ref",
+        "declaration": "export const ref"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "and",
+        "declaration": "export const and"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "or",
+        "declaration": "export const or"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "not",
+        "declaration": "export const not"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "eq",
+        "declaration": "export const eq"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "ne",
+        "declaration": "export const ne"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "lt",
+        "declaration": "export const lt"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "le",
+        "declaration": "export const le"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "gt",
+        "declaration": "export const gt"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "ge",
+        "declaration": "export const ge"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "inList",
+        "declaration": "export const inList"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "add",
+        "declaration": "export const add"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "sub",
+        "declaration": "export const sub"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "abs",
+        "declaration": "export const abs"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "len",
+        "declaration": "export const len"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "get",
+        "declaration": "export const get"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "hasKey",
+        "declaration": "export const hasKey"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "any",
+        "declaration": "export const any"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "all",
+        "declaration": "export const all"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "count",
+        "declaration": "export const count"
+      },
+      {
+        "file": "ruleExpr.ts",
+        "name": "sum",
+        "declaration": "export const sum"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル ruleExpr.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "整数（円）だけを扱う。小数・安全でない整数は入力の検証で拒否しておくこと（評価中の型エラーは KernelError）。外部から来たルール JSON はそのまま評価せず、rulePackage の packageShapeIssues → lintPackage を通す。現在時刻・乱数・外部通信を式に持ち込まない（基準日や期限超過は入力として渡す）。「未確定」を“合格”にしたい例外は、式ではなく承認ワークフロー側で扱う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/ruleExpr.ts",
+    "commit": null,
+    "sha256": "e26e09c1325fe1265a0524860ad118b147a2857b2a29126519f7e551149439a2",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "ruleExpr.ts",
+      "path": "scripts/catalog/biz-library/ruleExpr.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

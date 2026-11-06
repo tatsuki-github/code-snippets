@@ -1,8 +1,8 @@
 # 金額の整数演算・按分・通貨整形
 
 ID: 5aff8a17-fc67-41c6-b869-d41ad20f9c8d
-Revision: 1
-Fingerprint: d9c4237a0bbc99f3f4d5abe159193c0de8e1486fc48f24e2e20a01aa63f0cbc6
+Revision: 2
+Fingerprint: 227926ec0bd02651d01dcfc344241ed5cba55ac1b5046bba6fdedf74392b4ff2
 
 ## 用途
 金額を最小通貨単位の整数で扱い、丸め・按分（最大剰余法）・文字列変換・整形を行う。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/money.ts",
     "commit": null,
-    "sha256": "d64be2f494eca6efbb4ed2f4eec715b3f9f6b9436b7d6962313c7bccab780450",
+    "sha256": "877c84051f5d8d730215fef1ec4f6deeedd1826c267f6570d5b5d71d717060fb",
     "modified": false
   },
   "provenance": [

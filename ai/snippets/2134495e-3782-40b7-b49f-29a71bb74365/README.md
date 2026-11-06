@@ -1,8 +1,8 @@
 # Node.js で fetch ハンドラーを動かすサーバー（グレースフルシャットダウン）
 
 ID: 2134495e-3782-40b7-b49f-29a71bb74365
-Revision: 3
-Fingerprint: 27f2f24cbd2d2e55d194472f8a9fea1176fb44d2cc0218196947b3a093ee87b6
+Revision: 4
+Fingerprint: 455e7d41119ac3f3ee7e20993d1d1086ab1ca025760ae9ea9f2a43068712ed2c
 
 ## 用途
 app.fetch を node:http で配信する。ボディ上限・Set-Cookie 複数・ストリーミング・SIGTERM での停止待ち。
@@ -49,15 +49,15 @@ Runtime: node; SSR: compatible
 - 本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/scaffold-library/nodeServer.ts",
     "commit": null,
-    "sha256": "c96b2f1f0ee219eee2c5be7a7359c5c8f46c3a557697ab1bb21a87e1e8895140",
+    "sha256": "bd12d84b95c4a7f90e7b795bc152650ec16ac4577014e64d0cea15e82321d997",
     "modified": false
   },
   "provenance": [
