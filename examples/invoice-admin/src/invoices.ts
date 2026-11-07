@@ -8,7 +8,8 @@ import { transaction } from './db';
 
 const lineSchema = v.object({ description: v.string({ max: 200 }), quantity: v.number({ int: true, min: 1, max: 100000 }), unitMinor: v.number({ int: true, min: -100_000_000, max: 100_000_000 }), taxRate: v.enum(['10', '8', '0'] as const) });
 const createSchema = v.object({ customerId: v.number({ int: true, min: 1 }), lines: v.array(lineSchema, { min: 1, max: 100 }), issuedAt: v.string({ pattern: /^\d{4}-\d{2}-\d{2}$/ }).optional() });
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10); // 日本時間の日付（UTC だと 0〜9 時発行が前日付け、元日の朝が前年の請求番号になる）
+const isRealDate = (d: string) => new Date(`${d}T00:00:00Z`).toISOString().startsWith(d);
 
 type InvRow = { id: number; number: string; customer_id: number; customer_name: string; status: string; issued_at: string | null };
 type LineRow = { invoice_id: number; description: string; quantity: number; unit_minor: number; tax_rate: number };
@@ -40,6 +41,7 @@ export function registerInvoices(app: App, db: DatabaseSync, base = '/api/invoic
   app.post(base, async (c) => {
     const body = parseOrThrow(createSchema, await readJson(c.req));
     const issuedAt = body.issuedAt ?? today();
+    if (!isRealDate(issuedAt)) throw new HttpError(422, '発行日が正しくありません', 'validation_error');
     const id = transaction(db, () => {
       if (!db.prepare('SELECT 1 FROM customers WHERE id = ?').get(body.customerId)) throw new HttpError(422, '顧客が存在しません', 'validation_error');
       const year = issuedAt.slice(0, 4);

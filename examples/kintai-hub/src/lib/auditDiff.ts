@@ -18,7 +18,18 @@ export function diffObjects(before: unknown, after: unknown, o: { redactKeys?: r
   const ignore = new Set(o.ignoreKeys ?? ['updatedAt']);
   const out: Change[] = [];
   const max = o.maxChanges ?? 500;
-  const mask = (key: string, v: unknown) => (redact.has(key.toLowerCase()) ? REDACTED : v);
+  // 追加・削除されたオブジェクトや配列は丸ごと記録されるので、入れ子の機密キーも伏せる
+  const scrub = (v: unknown, path: WeakSet<object>): unknown => {
+    if (typeof v !== 'object' || v === null || v instanceof Date) return v;
+    const proto = Object.getPrototypeOf(v);
+    if (!Array.isArray(v) && proto !== Object.prototype && proto !== null) return v;
+    if (path.has(v)) return '[Circular]';
+    path.add(v);
+    const out = Array.isArray(v) ? v.map((x) => scrub(x, path)) : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, redact.has(k.toLowerCase()) ? REDACTED : scrub(x, path)]));
+    path.delete(v);
+    return out;
+  };
+  const mask = (key: string, v: unknown) => (redact.has(key.toLowerCase()) ? REDACTED : scrub(v, new WeakSet()));
   const walk = (a: unknown, b: unknown, path: string, key: string, seen: WeakSet<object>) => {
     if (out.length >= max || same(a, b)) return;
     if (isPlain(a) && isPlain(b)) {

@@ -46,11 +46,11 @@ function resolveRef(ref: string, s: Scope): Ev {
   let cur: Json;
   let base: string;
   if (ref.startsWith('$')) {
-    const b = s.vars[headName];
+    const b = Object.hasOwn(s.vars, headName) ? s.vars[headName] : undefined;
     if (!b) throw new KernelError(`unbound variable ${ref}`, 'unbound_variable');
     cur = b.value; base = b.path;
   } else {
-    if (!(headName in s.roots)) throw new KernelError(`unknown root ${headName}`, 'unknown_root');
+    if (!Object.hasOwn(s.roots, headName)) throw new KernelError(`unknown root ${headName}`, 'unknown_root');
     cur = s.roots[headName] as Json; base = headName;
   }
   let path = base;
@@ -58,7 +58,7 @@ function resolveRef(ref: string, s: Scope): Ev {
   if (isTag(cur)) return UNKNOWN(`${path}:${cur.$state}`);
   for (const seg of segments(rest.join(''))) {
     if (cur === null || typeof cur !== 'object') return UNKNOWN(`${path}.${seg}:missing`);
-    const next: Json | undefined = Array.isArray(cur) ? (typeof seg === 'number' ? cur[seg] : undefined) : (cur as { [k: string]: Json })[String(seg)];
+    const next: Json | undefined = Array.isArray(cur) ? (typeof seg === 'number' ? cur[seg] : undefined) : Object.hasOwn(cur, String(seg)) ? (cur as { [k: string]: Json })[String(seg)] : undefined; // 継承プロパティ（toString 等）を値として読まない
     path = typeof seg === 'number' ? `${path}[${seg}]` : `${path}.${seg}`;
     if (next === undefined) return UNKNOWN(`${path}:missing`);
     s.reads.add(path);
@@ -171,7 +171,7 @@ export function evaluate(e: Expr, s: Scope): Ev {
 function pathOfRef(ref: string, s: Scope): string {
   if (!ref.startsWith('$')) return ref;
   const name = ref.slice(1).split(/(?=[.[])/)[0] ?? '';
-  const b = s.vars[name];
+  const b = Object.hasOwn(s.vars, name) ? s.vars[name] : undefined;
   return b ? b.path + ref.slice(1 + name.length) : ref;
 }
 

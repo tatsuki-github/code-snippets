@@ -87,3 +87,14 @@ describe('取込データ → カーネル入力', () => {
     expect(ex['*']!.approval.status).toBe('requested');
   });
 });
+
+describe('対象外指定の重複', () => {
+  it('同じ規則IDの対象外が複数あると issue になり、入力の並び順で結果が変わらない', () => {
+    const a = { ruleId: 'BL-005', status: 'pending', approvedBy: '', approvalRef: '' };
+    const b = { ruleId: 'BL-005', status: 'approved', approvedBy: '部長', approvalRef: 'REF-1' };
+    const make = (xs: typeof a[]) => { const r = rawCase(); r.lenders![0]!.exclusions = xs; return normalizeCase(r, nc); };
+    const x = make([a, b]), y = make([b, a]);
+    expect(x.issues.some((i) => i.message.includes('重複'))).toBe(true);
+    expect(hashOf(x.input)).toBe(hashOf(y.input));
+  });
+});

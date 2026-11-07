@@ -15,7 +15,7 @@ export class ForbiddenError extends Error {
 export function resolvePermissions(roles: RoleMap, roleNames: readonly string[]): Set<Permission> {
   const out = new Set<Permission>();
   const walk = (name: string, trail: string[]) => {
-    const def = roles[name];
+    const def = Object.hasOwn(roles, name) ? roles[name] : undefined; // 'constructor' などの継承プロパティを役割とみなさない
     if (!def) throw new Error(`unknown role: ${name}`);
     if (trail.includes(name)) throw new Error(`circular role inheritance: ${[...trail, name].join(' -> ')}`);
     for (const p of def.permissions) out.add(p);

@@ -87,6 +87,7 @@ export function CommandPalette({ open, onOpenChange, commands, placeholder = "�
             setActive(0);
           }}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return; // 日本語入力の変換確定の Enter でコマンドを実行しない
             if (e.key === "ArrowDown") {
               e.preventDefault();
               setActive((a) => Math.min(a + 1, results.length - 1));

@@ -39,7 +39,7 @@ export function RangeSlider({ value, onChange, min = 0, max = 100, step = 1, min
         <div className="absolute inset-x-0 top-1.5 h-2 rounded-full bg-slate-200" />
         <div className="absolute top-1.5 h-2 rounded-full bg-blue-600" style={{ left: `${pct(lo)}%`, right: `${100 - pct(hi)}%` }} />
         <div className="absolute inset-x-0 top-1.5">
-          <input type="range" aria-labelledby={id} aria-label={label ? undefined : "最小値"} min={min} max={max} step={step} value={lo} onChange={(e) => onChange([Math.min(Number(e.target.value), hi - minGap), hi])} className={thumb} />
+          <input type="range" aria-labelledby={id} aria-label={label ? undefined : "最小値"} min={min} max={max} step={step} value={lo} onChange={(e) => onChange([Math.min(Number(e.target.value), hi - minGap), hi])} style={{ zIndex: lo > (min + max) / 2 ? 2 : undefined }} className={thumb} />
           <input type="range" aria-labelledby={id} aria-label={label ? undefined : "最大値"} min={min} max={max} step={step} value={hi} onChange={(e) => onChange([lo, Math.max(Number(e.target.value), lo + minGap)])} className={thumb} />
         </div>
       </div>

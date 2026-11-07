@@ -1,8 +1,8 @@
 # 消費税・インボイス計算（税率別に端数処理）
 
 ID: 39bb628c-0c02-4f31-9dd2-4fa0d1c8dd98
-Revision: 2
-Fingerprint: ece3899aedb4b6f73deb46fe5d63a5547ed8a92f26b2036aad4b946f76fc898a
+Revision: 3
+Fingerprint: aaa71f4092159b90e6e35902415c95bb5e0ccffabc982f4adb25052cab7b27db
 
 ## 用途
 標準税率 10%・軽減税率 8% の請求書集計。税率ごとに 1 回だけ端数処理する。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/jpTax.ts",
     "commit": null,
-    "sha256": "3ed3a055bf6215f6fffa2207816ba74991f0fe93186a0fda07e1fe8778073fc1",
+    "sha256": "18057cd7119ed36207e96ee6d3f62e04af13427064b2c32abc99fab74a9a05ed",
     "modified": false
   },
   "provenance": [

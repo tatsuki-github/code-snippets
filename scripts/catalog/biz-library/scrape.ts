@@ -25,7 +25,7 @@ export function parseRobots(text: string, userAgent: string): RobotsRules {
     else if (key === 'crawl-delay' && Number.isFinite(Number(val))) cur.rules.crawlDelaySec = Number(val);
   }
   const ua = userAgent.toLowerCase();
-  const specific = groups.filter((g) => g.agents.some((a) => a !== '*' && ua.includes(a)));
+  const specific = groups.filter((g) => g.agents.some((a) => a !== '*' && a !== '' && ua.includes(a)));
   const pick = specific.length ? specific : groups.filter((g) => g.agents.includes('*'));
   return pick.reduce<RobotsRules>((acc, g) => ({ allow: [...acc.allow, ...g.rules.allow], disallow: [...acc.disallow, ...g.rules.disallow], crawlDelaySec: g.rules.crawlDelaySec ?? acc.crawlDelaySec }), { allow: [], disallow: [] });
 }
@@ -111,8 +111,9 @@ export function createPoliteFetcher(o: { userAgent: string; minIntervalMs?: numb
   };
 }
 
+const codePoint = (cp: number, fallback: string) => (Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : fallback); // 範囲外の &#x110000; で例外にしない
 const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
-const decodeEntities = (s: string) => s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => (e[0] === '#' ? String.fromCodePoint(e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : Number(e.slice(1))) : (ENTITIES[e.toLowerCase()] ?? m)));
+const decodeEntities = (s: string) => s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e: string) => (e[0] === '#' ? codePoint(e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : Number(e.slice(1)), m) : Object.hasOwn(ENTITIES, e.toLowerCase()) ? ENTITIES[e.toLowerCase()]! : m));
 const BLOCK_TAGS = new Set(['p', 'div', 'li', 'tr', 'br', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'section', 'article', 'ul', 'ol', 'table']);
 const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template']);
 /** script/style/コメントを除いて可視テキストを取り出す（簡易版）。1 回の走査で完了し、壊れた HTML でも入力長に比例する時間で終わる。 */

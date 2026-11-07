@@ -1,8 +1,8 @@
 # useQuery / useMutation（データ取得キャッシュ）
 
 ID: d062a7c0-a02e-4bd8-91b6-0e59744b1dc8
-Revision: 1
-Fingerprint: b4089398302b0d1a6c0eb4aceea7b483780e0d6af56045d2855c6d07b5f08f90
+Revision: 2
+Fingerprint: e1bc11c2a38d9d1555b6a2b1fa73700cce282346d7f8722063239c32bff94eec
 
 ## 用途
 キー単位のキャッシュ・同時リクエスト統合・stale 管理・無効化・更新系の実行状態を扱う軽量データ取得フック。
@@ -47,15 +47,15 @@ Runtime: browser; SSR: client-only
 - アンマウント後にイベント・タイマーが残らないことを確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/ui-library/useQuery.ts",
     "commit": null,
-    "sha256": "4260efe2936f405ffeb8ff9571d7c529634d49faee417997a14d927b3a065ae3",
+    "sha256": "b7f34b3533f4da86fa49284dfd2b9088e203a58ee58abcecc13b91c5232a54a2",
     "modified": false
   },
   "provenance": [

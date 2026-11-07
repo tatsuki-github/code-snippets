@@ -19,6 +19,12 @@ interface NumberInputProps {
 }
 
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
+const decimals = (n: number) => {
+  const s = String(n);
+  if (s.includes("e-")) return Number(s.split("e-")[1]);
+  const i = s.indexOf(".");
+  return i < 0 ? 0 : s.length - i - 1;
+};
 
 export function NumberInput({
   value,
@@ -34,6 +40,9 @@ export function NumberInput({
   const [text, setText] = useState(String(value));
 
   useEffect(() => setText(String(value)), [value]);
+
+  // step が小数でも 0.1 + 0.2 = 0.30000000000000004 のような誤差を表示に出さない
+  const bump = (dir: 1 | -1) => String(Number((value + dir * step).toFixed(Math.min(20, Math.max(decimals(step), decimals(value))))));
 
   function commit(raw: string) {
     const n = Number(raw);
@@ -57,7 +66,7 @@ export function NumberInput({
           type="button"
           aria-label="減らす"
           disabled={disabled || value <= min}
-          onClick={() => commit(String(value - step))}
+          onClick={() => commit(bump(-1))}
           className={btn}
         >
           −
@@ -72,10 +81,10 @@ export function NumberInput({
           onKeyDown={(e) => {
             if (e.key === "ArrowUp") {
               e.preventDefault();
-              commit(String(value + step));
+              commit(bump(1));
             } else if (e.key === "ArrowDown") {
               e.preventDefault();
-              commit(String(value - step));
+              commit(bump(-1));
             } else if (e.key === "Enter") commit(text);
           }}
           className="w-16 border-x border-slate-300 text-center text-sm tabular-nums text-slate-900 focus:outline-none disabled:bg-slate-50"
@@ -84,7 +93,7 @@ export function NumberInput({
           type="button"
           aria-label="増やす"
           disabled={disabled || value >= max}
-          onClick={() => commit(String(value + step))}
+          onClick={() => commit(bump(1))}
           className={btn}
         >
           ＋

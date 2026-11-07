@@ -60,7 +60,7 @@ export function parseMoney(text: string, currency: string): Money {
   const frac = m[3] ?? '';
   if (frac.length > exp) throw new RangeError(`too many decimal places for ${currency}`);
   const minor = Number(m[2]!.replace(/,/g, '') + frac.padEnd(exp, '0'));
-  return money(m[1] ? -minor : minor, currency);
+  return money(m[1] && minor !== 0 ? -minor : minor, currency);
 }
 
 /**
@@ -77,7 +77,7 @@ export function parseJpAmount(text: string): number {
   if (!/^(\d{1,3}(,\d{3})+|\d+)$/.test(t)) throw new RangeError(`invalid amount: ${text}`);
   const n = Number(t.replace(/,/g, ''));
   if (!Number.isSafeInteger(n)) throw new RangeError(`amount is too large: ${text}`);
-  return neg ? -n : n;
+  return neg && n !== 0 ? -n : n;
 }
 
 export function formatMoney(m: Money, locale = 'ja-JP'): string {

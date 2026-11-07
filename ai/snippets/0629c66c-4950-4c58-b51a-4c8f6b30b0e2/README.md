@@ -1,8 +1,8 @@
 # スクレイピング基盤（robots.txt・丁寧な取得・抽出）
 
 ID: 0629c66c-4950-4c58-b51a-4c8f6b30b0e2
-Revision: 2
-Fingerprint: 116572eb7aca69efea0ddf97b7cda52d75080c34bc7e6a69a4ce16da19be9557
+Revision: 3
+Fingerprint: fd2ec6f09de712a9244351d5dd69bb7a4cad31de99ef9f965a1d49b5738a525e
 
 ## 用途
 robots.txt の解釈、ホスト単位のレート制御付き取得、HTML のテキスト/リンク抽出。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/scrape.ts",
     "commit": null,
-    "sha256": "cbe1c0e72c5c36e9c3bb382f4d51a5857c4462b353eebe904650729a9b78ad35",
+    "sha256": "4ab66c0068b4417e12b72bc1bd19ece9b4335a23ebf6a70af508463f10ab77d8",
     "modified": false
   },
   "provenance": [

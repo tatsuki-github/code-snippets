@@ -40,7 +40,13 @@ export class JobQueue {
     while (this.running < this.concurrency && this.queue.length > 0) {
       const job = this.queue.shift()!;
       this.running++;
-      job.run().then(
+      let started: Promise<unknown>;
+      try {
+        started = Promise.resolve(job.run());
+      } catch (e) {
+        started = Promise.reject(e); // run が同期的に例外を投げても running を戻し、再試行・reject に流す
+      }
+      started.then(
         (v) => {
           this.running--;
           job.resolve(v);

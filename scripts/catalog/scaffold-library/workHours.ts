@@ -125,15 +125,20 @@ export function applyWeeklyLimit(days: readonly DayResult[], opts: { legalHolida
   const out: DayResult[] = [];
   let weekKey = '';
   let regular = 0;
+  let dayKey = '';
+  let dayWork = 0; // 同じ日の勤務が複数あっても（中抜け）、1日8時間は日の合計で判定する
   for (const d of sorted) {
+    if (d.workDate !== dayKey) { dayKey = d.workDate; dayWork = 0; }
     const wd = jstWeekday(d.workDate);
     const key = addDate(d.workDate, -((wd + 6) % 7)); // その週の月曜
     if (key !== weekKey) { weekKey = key; regular = 0; }
     if (d.legalHolidayMinutes > 0) { out.push(d); continue; } // 法定休日の労働は週40時間の計算に入れない
-    const dayRegular = Math.min(d.workMinutes, DAILY_LEGAL_MIN);
+    const dayRegular = Math.min(d.workMinutes, Math.max(0, DAILY_LEGAL_MIN - dayWork));
+    const dailyOver = d.workMinutes - dayRegular;
+    dayWork += d.workMinutes;
     const weeklyOver = Math.max(0, dayRegular - Math.max(0, WEEKLY_LEGAL_MIN - regular));
     regular += dayRegular - weeklyOver;
-    out.push({ ...d, overtimeMinutes: d.overtimeMinutes + weeklyOver });
+    out.push({ ...d, overtimeMinutes: dailyOver + weeklyOver });
   }
   void opts;
   return out;
@@ -157,13 +162,16 @@ export function closingPeriod(month: string, closingDay: number): { from: DateSt
   const m = /^(\d{4})-(\d{2})$/.exec(month);
   if (!m || +m[2]! < 1 || +m[2]! > 12) throw new RangeError('month must be YYYY-MM');
   const y = +m[1]!, mo = +m[2]!;
-  const last = new Date(Date.UTC(y, mo, 0)).getUTCDate();
   const pad = (n: number) => String(n).padStart(2, '0');
-  if (closingDay <= 0 || closingDay >= last) return { from: `${month}-01`, to: `${month}-${pad(last)}` };
-  const prev = new Date(Date.UTC(y, mo - 2, 1));
-  return { from: addDate(`${prev.getUTCFullYear()}-${pad(prev.getUTCMonth() + 1)}-${pad(closingDay)}`, 1), to: `${month}-${pad(closingDay)}` };
+  // その月の締め日（月末より大きい締め日は月末に丸める。30日締めの2月は28日）。前月の締め日の翌日から始めるので、月をまたいで日が抜けない
+  const closeDay = (yy: number, mm: number) => { const last = new Date(Date.UTC(yy, mm, 0)).getUTCDate(); return closingDay <= 0 ? last : Math.min(closingDay, last); };
+  const py = mo === 1 ? y - 1 : y, pm = mo === 1 ? 12 : mo - 1;
+  return { from: addDate(`${py}-${pad(pm)}-${pad(closeDay(py, pm))}`, 1), to: `${month}-${pad(closeDay(y, mo))}` };
 }
 export const weekStartOf = (d: DateStr): DateStr => addDate(d, -((jstWeekday(d) + 6) % 7));
 export const addDays = addDate;
 /** 分 → "H:MM"（給与ソフトの取り込みや目視確認向け）。 */
-export const hhmm = (min: number) => `${Math.floor(min / 60)}:${String(Math.round(min % 60)).padStart(2, '0')}`;
+export const hhmm = (min: number) => {
+  const t = Math.round(min); // 先に分へ丸める（119.6 分が "1:60" にならないように）
+  return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
+};

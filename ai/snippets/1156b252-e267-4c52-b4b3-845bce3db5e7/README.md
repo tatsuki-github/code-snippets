@@ -1,8 +1,8 @@
 # アップロード検証とファイル名の無害化
 
 ID: 1156b252-e267-4c52-b4b3-845bce3db5e7
-Revision: 1
-Fingerprint: 5c407ec55e31e1e3df43f4a43ae28015e4f42e40fc5300dcc511e20d3766bab6
+Revision: 2
+Fingerprint: 3df56c016af0752fa48f1f7500be6ad0986c4a495d643e0813ade517b3df3b2c
 
 ## 用途
 マジックバイトによる種別判定・サイズ上限・拡張子偽装検出と、安全なファイル名/保存キー生成。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/fileValidation.ts",
     "commit": null,
-    "sha256": "a7ce3c078d610fd40639caea09a8b9a42a6aea232e7506071d4338116b7cfeb0",
+    "sha256": "81b7ccf8476465c8695ae491696828cafb9135d294f89a6f5871e43dd47a651d",
     "modified": false
   },
   "provenance": [

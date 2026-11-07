@@ -2,7 +2,7 @@
 export type LineTextMessage = { type: 'text'; text: string };
 export type LineEvent = { type: string; replyToken?: string; source?: { type: string; userId?: string; groupId?: string }; message?: { type: string; id: string; text?: string }; timestamp?: number; webhookEventId?: string; deliveryContext?: { isRedelivery: boolean } };
 
-/** 再送(isRedelivery)や重複を除いたテキストメッセージイベントだけを返す。webhookEventId で冪等化すること。 */
+/** テキストメッセージのイベントだけを返す（再送・重複は除外しない）。再送は deliveryContext.isRedelivery で判別し、webhookEventId で冪等化すること。 */
 export function textEvents(body: { events?: LineEvent[] }): (LineEvent & { replyToken: string; message: { type: 'text'; id: string; text: string } })[] {
   return (body.events ?? []).filter((e): e is LineEvent & { replyToken: string; message: { type: 'text'; id: string; text: string } } => e.type === 'message' && e.message?.type === 'text' && typeof e.message.text === 'string' && !!e.replyToken);
 }

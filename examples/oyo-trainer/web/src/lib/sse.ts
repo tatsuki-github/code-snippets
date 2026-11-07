@@ -48,10 +48,14 @@ export async function* readSse(stream: ReadableStream<Uint8Array>): AsyncGenerat
   const decoder = new TextDecoder();
   const queue: SseMessage[] = [];
   const parser = createSseParser((m) => queue.push(m));
+  let finished = false;
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        finished = true;
+        break;
+      }
       parser.push(decoder.decode(value, { stream: true }));
       while (queue.length) yield queue.shift()!;
     }
@@ -59,6 +63,7 @@ export async function* readSse(stream: ReadableStream<Uint8Array>): AsyncGenerat
     parser.end();
     while (queue.length) yield queue.shift()!;
   } finally {
+    if (!finished) await reader.cancel().catch(() => undefined); // 途中で break / 例外になったら接続も閉じる
     reader.releaseLock();
   }
 }

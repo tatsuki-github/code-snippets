@@ -34,5 +34,5 @@ export function normalizeSnippet(input:unknown):Snippet{
  if(!input||typeof input!=='object')throw Error('スニペットの形式が不正です');
  const s=input as Record<string,unknown>;
  if(s.schemaVersion!==undefined&&s.schemaVersion!==1&&s.schemaVersion!==2)throw Error('未対応のschemaVersionです');
- return snippetSchema.parse({...s,schemaVersion:2,reuse:s.reuse??defaultReuse(typeof s.description==='string'?s.description:''),files:Array.isArray(s.files)?s.files.map(f=>({...f,role:f.role??(/^Preview\.[jt]sx$/.test(f.name)?'preview':'implementation')})):s.files});
+ return snippetSchema.parse({...s,schemaVersion:2,reuse:s.reuse??defaultReuse(typeof s.description==='string'?s.description:''),files:Array.isArray(s.files)?s.files.map(f=>f&&typeof f==='object'?{...f,role:f.role??(/^Preview\.[jt]sx$/.test(f.name)?'preview':'implementation')}:f):s.files});
 }

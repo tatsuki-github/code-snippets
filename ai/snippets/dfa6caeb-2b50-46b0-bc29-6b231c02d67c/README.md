@@ -1,8 +1,8 @@
 # LINE Bot（Webhook・返信・分割送信）
 
 ID: dfa6caeb-2b50-46b0-bc29-6b231c02d67c
-Revision: 1
-Fingerprint: 7b5fc1946ce89d2a0b140f66d1f461d90559a700a4787cfe7c2bbda46c1f2a6a
+Revision: 2
+Fingerprint: 39f25259c89c70dd44d8f681331a7889ca5732556b597e89d26b84b72fa60c7f
 
 ## 用途
 LINE Messaging API の Webhook 受信イベント抽出、返信/プッシュ、5000 文字・5 件制限に合わせた分割。
@@ -49,15 +49,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/lineBot.ts",
     "commit": null,
-    "sha256": "6853d4ade854b5815d795dd37153c256f812fe783b1b445c76426dca53089c45",
+    "sha256": "be45e233051d20992683c1898979c0bef4a2be08744710fee4b4607e7efc76ff",
     "modified": false
   },
   "provenance": [

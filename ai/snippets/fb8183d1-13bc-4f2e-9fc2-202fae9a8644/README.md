@@ -1,8 +1,8 @@
 # ルールパッケージの管理（lint・署名・互換性判定・適用開始日）
 
 ID: fb8183d1-13bc-4f2e-9fc2-202fae9a8644
-Revision: 2
-Fingerprint: 2d6f926503fca6def9cd19dc429fd37da9988b12b2f45fb343464fdc2e5bd0e9
+Revision: 3
+Fingerprint: 45af4e2f3c1be8a099415d724bbe2a5e4d1047a1a8cf3f8f8680265942f8178d
 
 ## 用途
 ルール一式を版つきデータとして扱うための検査と管理: 形式検査、静的 lint（未知の演算・未束縛変数・スコープ違反）、ハッシュと HMAC 署名、意味変更と表示変更の判別、版上げ規則、基準日に有効な版の選択。
@@ -58,7 +58,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/rulePackage.ts",
     "commit": null,
-    "sha256": "a77b2f9f2fc3cec5b924ca751f4c402df2c1dcdaeeb1f663627e74cf4e960fe5",
+    "sha256": "d449b47c0936992107d6ec587f89c6048e5eb7747acc9cc2510782b4d8a418e9",
     "modified": false
   },
   "provenance": [

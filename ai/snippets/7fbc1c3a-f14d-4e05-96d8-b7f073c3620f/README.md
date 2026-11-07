@@ -1,8 +1,8 @@
 # タグ入力
 
 ID: 7fbc1c3a-f14d-4e05-96d8-b7f073c3620f
-Revision: 1
-Fingerprint: ec81834db8ee9ed33bb0fa42720ec96b5b44beae60ea8ab1b292da9c2a37ef79
+Revision: 2
+Fingerprint: c1758b1c4c8c60467d8ed4ef472abf58730e3db40dc2cf286c3c1e597a996a57
 
 ## 用途
 Enter／カンマで確定し、貼り付け・重複排除・上限に対応したタグ入力。
@@ -49,15 +49,15 @@ Runtime: browser; SSR: client-only
 - アンマウント後にイベント・タイマーが残らないことを確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/ui-library/TagInput.tsx",
     "commit": null,
-    "sha256": "fe008a05de4c521a0740b8b3c9451b0c0bf7a7098bae19bdc1e53c5102c60db9",
+    "sha256": "66e4b123a638d4b61044b318c3c9b4f6f965a09cf7fc649d047bce22dc5d729f",
     "modified": false
   },
   "provenance": [

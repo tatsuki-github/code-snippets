@@ -1,8 +1,8 @@
 # 正規化 JSON とハッシュ（凍結・再実行の一致確認・署名の土台）
 
 ID: fbc54a51-ccf6-483c-bd05-cfd7e976c1fe
-Revision: 2
-Fingerprint: aafbd5605bea2e29ec1ed0803c036bec175c84c71a43c902d2f4b97be4555710
+Revision: 3
+Fingerprint: de0f745eb99b2358ca123b76f67bba421614640f7e59869b9d2c0e00078bc7bf
 
 ## 用途
 キー順・空白に依存しない正規化 JSON（RFC 8785 の部分集合）と SHA-256 ハッシュ、構造の等価判定、JSON Pointer 形式の差分。undefined / NaN / Date / 循環参照 / 壊れた文字列は例外にする。
@@ -56,7 +56,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/canonicalJson.ts",
     "commit": null,
-    "sha256": "6e82a5349108b3af123235020a647317c0fea49b89c8f3099e0342e63f4807a9",
+    "sha256": "df7809a21d708906e881d652fe397a00fcd39fb6cdc0c7717003821afb4570b5",
     "modified": false
   },
   "provenance": [

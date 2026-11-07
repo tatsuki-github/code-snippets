@@ -1,8 +1,8 @@
 # 日付ピッカー（入力＋カレンダー）
 
 ID: 27d77b13-6e51-4a6c-9205-8dc114b34088
-Revision: 2
-Fingerprint: 427b7aea1714128245a55557c93af10ac24cf4fe8f406b6c2d2374def04deb62
+Revision: 3
+Fingerprint: 38f39f720c90b1f0dede8154e22cfa32fb4790494227ac18ceaa0463d5a894b4
 
 ## 用途
 手入力とカレンダーポップアップを併用できる日付ピッカー。
@@ -50,15 +50,15 @@ Runtime: browser; SSR: client-only
 - アンマウント後にイベント・タイマーが残らないことを確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/ui-library/DatePicker.tsx",
     "commit": null,
-    "sha256": "5c963e5d5e6dcc83bc105983309279c44738805490b4a62f023f35d837e987ab",
+    "sha256": "2323bdad2c8387a3a3018954765f2e241224a979d5c75641729cd564ae67f026",
     "modified": false
   },
   "provenance": [

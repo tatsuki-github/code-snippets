@@ -1,8 +1,8 @@
 # 労働時間の集計（休憩・深夜・法定外残業・週40時間・法定休日・締め日）
 
 ID: 28622e2d-aca1-403d-86ee-17d0ed2114fb
-Revision: 2
-Fingerprint: 3875acedadfbcfedccd991464dd1d87624ed9463f1854377c30190a89f8db46e
+Revision: 3
+Fingerprint: e5db48beac7b9ae4be8fc1b2594aae4277ebeb137fbaafff2b1bc6a7d34a9017
 
 ## 用途
 打刻列から勤務を組み立て、日ごとの労働時間・休憩・深夜（22時〜5時）・法定外残業・法定休日労働を計算し、週40時間・月60時間超を加えて期間集計する。締め日の期間計算、打刻漏れ・順序の乱れの検出付き。
@@ -49,15 +49,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/scaffold-library/workHours.ts",
     "commit": null,
-    "sha256": "8f7503874947faf427d48261c0f80e1f7acd8e3d20bb97f5ecff6211c07d02a3",
+    "sha256": "b90c3d2d8f0db1edb0f9be3a19dc88f881d60d426179029079000d756a168502",
     "modified": false
   },
   "provenance": [

@@ -16,8 +16,9 @@ export function parseCsv(text: string, options: ParseOptions = {}): string[][] {
     fieldStarted = false;
   };
   const endRow = () => {
+    const quotedEmpty = fieldStarted; // "" だけの行は空行ではなく、空文字の 1 列として残す
     endField();
-    const empty = row.length === 1 && row[0] === '';
+    const empty = row.length === 1 && row[0] === '' && !quotedEmpty;
     if (!(empty && options.skipEmptyLines !== false)) rows.push(row);
     row = [];
     if (options.maxRows && rows.length > options.maxRows) throw new RangeError(`too many rows (> ${options.maxRows})`);

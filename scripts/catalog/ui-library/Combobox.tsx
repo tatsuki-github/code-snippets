@@ -83,12 +83,18 @@ export function Combobox({
         value={open ? query : selected?.label ?? ""}
         placeholder={selected ? selected.label : placeholder}
         onFocus={() => setOpen(true)}
+        onBlur={() => {
+          // Tab で抜けたときも閉じる（候補のクリックは onMouseDown で preventDefault しているのでフォーカスは外れない）
+          setOpen(false);
+          setQuery("");
+        }}
         onChange={(e) => {
           setQuery(e.target.value);
           setOpen(true);
           setActive(0);
         }}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return; // 日本語入力の変換確定の Enter / 矢印を操作として扱わない
           if (e.key === "ArrowDown") {
             e.preventDefault();
             setOpen(true);

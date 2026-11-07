@@ -1,8 +1,8 @@
 # ページネーション（page/limit・カーソル）
 
 ID: 46ac0702-c303-4529-96bb-717c2b735165
-Revision: 1
-Fingerprint: 54f634a335bad7f095fe914a20bbd0573bc481ac8af4c31d989984ed5e1d0568
+Revision: 2
+Fingerprint: 2ce7f3eb04b4b66315a89ed3745e4b5e47542df205f46b591ef57d4fbef4a660
 
 ## 用途
 page/limit の安全な解釈と、不透明カーソル（limit+1 方式）による次ページ判定。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/pagination.ts",
     "commit": null,
-    "sha256": "00fb0aae63931243bf4db5e68fb0ddb60b018a5e8d639d60e82c11464164bad9",
+    "sha256": "c51616493598b76beb1fea7432b93d947046cdc00ca58daa246eb59be79783ae",
     "modified": false
   },
   "provenance": [

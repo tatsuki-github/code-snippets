@@ -1,8 +1,8 @@
 # 3 値論理のルール式（未確定を合格に流さない判定カーネル）
 
 ID: 817bd13e-9344-46ae-a859-426ab0fb727d
-Revision: 1
-Fingerprint: 96da8953e5de46f125babe6e59285c21194a25883d4763486b49b7fc16b9fcf4
+Revision: 2
+Fingerprint: 1fe65996b4dd1c1aab6ff9d4a3ef55d4c6ae0490e4b5d8bf8b5eaadbc35a384c
 
 ## 用途
 ルールを JSON のデータで持ち、確定／未確定／欠損の 3 値論理（Kleene）で評価する。未確定は true/false に丸めず、理由として入力パスを返す。比較・整数演算・any/all/count/sum・辞書参照と、人が読める文字列化、ビルダー付き。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/ruleExpr.ts",
     "commit": null,
-    "sha256": "e26e09c1325fe1265a0524860ad118b147a2857b2a29126519f7e551149439a2",
+    "sha256": "8649f247e2ef8a37d6c05d9964082f7347b5b537a44747e335351ef83f293e02",
     "modified": false
   },
   "provenance": [

@@ -6,7 +6,9 @@ export const env = {
   string: make<string>((s) => s),
   int: make<number>((s) => {
     if (!/^-?\d+$/.test(s.trim())) throw new Error('integer expected');
-    return Number(s);
+    const n = Number(s);
+    if (!Number.isSafeInteger(n)) throw new Error('integer is too large');
+    return n;
   }),
   /** 小数を含む数値（金額の単価・比率・しきい値など）。NaN・Infinity・空文字は拒否する。 */
   number: make<number>((s) => {

@@ -1,8 +1,8 @@
 # 改ざん検知つき追記型ログ（ハッシュチェーン・外部アンカー）
 
 ID: 7d7e590e-d6e5-4819-a505-bbe94e57c422
-Revision: 2
-Fingerprint: 19ea103c1b799b8320d24a8d2e7f30adfe56967f17117a76398906c3282711a1
+Revision: 3
+Fingerprint: cb78d088c9c1350482e282a67f2c99cfc05c3b53fb437e3e1409619dc366615b
 
 ## 用途
 各行のハッシュに直前の行のハッシュを含め、書き換え・削除・差し込みを検証で検出する追記型ログ（SQLite）。更新・削除禁止と連番の飛び検査のトリガー SQL 付き。外部保管のアンカー（seq とハッシュ）で、末尾の切り詰めや全行の作り直しも検出する。
@@ -58,7 +58,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/hashChain.ts",
     "commit": null,
-    "sha256": "3d4ae2130bb76e84cff7bee28804c26bc2459c3f81f08d4323171e8821f1b8cb",
+    "sha256": "6ae060670459cadcb736b622c37338958959236c76ddd22b320b21fca0c5231d",
     "modified": false
   },
   "provenance": [

@@ -1,8 +1,8 @@
 # CSV の読み書き（RFC 4180・Excel/Shift_JIS 対応）
 
 ID: 470d73df-4822-4a5b-83c6-45270688563e
-Revision: 3
-Fingerprint: da5a6e1526aa31dfe8302db8d2e6a5972ef2bb35984a1a285c8109897874bb52
+Revision: 4
+Fingerprint: 28dfd5e94cf033ac123ae6c8afd2757278ea4254d4ed55995a8c3f79cf47cd1f
 
 ## 用途
 引用符・改行・BOM に対応した CSV パーサーと、Excel で開ける CSV 出力（数式インジェクション対策付き）。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/csv.ts",
     "commit": null,
-    "sha256": "b79c062cc982e5a95c0c6f986a6e31fd295b9e3ef918b57fc64dca5a614f6126",
+    "sha256": "492cc3b0dc9bfcd87218d28965bc0dca7d89d443682ea256a680509d7c321b45",
     "modified": false
   },
   "provenance": [

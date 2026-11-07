@@ -80,12 +80,12 @@ function dateStyles(styles: string | undefined): Set<number> {
 }
 function serialToIso(v: number, date1904: boolean): string {
   // 1900 年システムは存在しない 1900-02-29 があるため、61 以上は 1 日ずらす
-  const days = Math.floor(v), frac = v - days;
+  const total = Math.round(v * 86_400); // 秒に丸めてから日付と時刻に分ける（0.99999999 が 24:00:00 にならないように）
+  const days = Math.floor(total / 86_400), secs = total - days * 86_400;
   const ms = Date.UTC(date1904 ? 1904 : 1899, date1904 ? 0 : 11, date1904 ? 1 : 30) + (date1904 ? days : days < 61 ? days + 1 : days) * 86_400_000;
   const d = new Date(ms);
   const date = d.toISOString().slice(0, 10);
-  if (frac < 1e-9) return date;
-  const secs = Math.round(frac * 86_400);
+  if (secs === 0) return date;
   const [h, m, s] = [Math.floor(secs / 3600), Math.floor((secs % 3600) / 60), secs % 60].map((x) => String(x).padStart(2, '0'));
   return `${date}T${h}:${m}:${s}`;
 }

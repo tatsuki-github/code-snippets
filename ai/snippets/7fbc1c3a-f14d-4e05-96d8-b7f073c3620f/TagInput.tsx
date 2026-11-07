@@ -42,6 +42,7 @@ export function TagInput({
   }
 
   function onKeyDown(e: KeyboardEvent<HTMLInputElement>) {
+    if (e.nativeEvent.isComposing) return; // 日本語入力の変換確定の Enter でタグを追加しない
     if ((e.key === "Enter" || e.key === ",") && draft.trim()) {
       e.preventDefault();
       add(draft);

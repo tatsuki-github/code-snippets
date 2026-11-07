@@ -1,8 +1,8 @@
 # オートコンプリート選択
 
 ID: 0918f64b-5bff-4cd7-9fb5-f84c699e02ec
-Revision: 2
-Fingerprint: 6a7834c5139292c68171a2344b6621f76100958a906446bd49fc0e1dd58ab44d
+Revision: 3
+Fingerprint: 861216bf4ee8ad4a4872da8c781033d9ef309eb372620562cdd16446318905f6
 
 ## 用途
 入力で絞り込める ARIA combobox 準拠の選択コンポーネント。
@@ -49,15 +49,15 @@ Runtime: browser; SSR: client-only
 - アンマウント後にイベント・タイマーが残らないことを確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/ui-library/Combobox.tsx",
     "commit": null,
-    "sha256": "b48a142dab23adcbbb6752870554187bc4db40f0ea1d06f931f75226c45e2d5d",
+    "sha256": "b43509b9c5eed3505bd8fcb91a04c3381988cf742bf66d6eea4ff12b36462caf",
     "modified": false
   },
   "provenance": [

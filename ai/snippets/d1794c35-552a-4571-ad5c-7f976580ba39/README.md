@@ -1,8 +1,8 @@
 # インメモリジョブキュー（並列数・再試行・停止）
 
 ID: d1794c35-552a-4571-ad5c-7f976580ba39
-Revision: 1
-Fingerprint: a0189a815b5d0075ae85d8800ef2b8efedee30fff6e3ad08011033a03dfe349c
+Revision: 2
+Fingerprint: 470d462c53394f2b8a58c0296fa50b67be22798a4d97de5ce6d184ec255c9ac1
 
 ## 用途
 同時実行数制限・指数バックオフ再試行・遅延実行・グレースフル停止を持つジョブキュー。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/jobQueue.ts",
     "commit": null,
-    "sha256": "ea5b09c162d039adb3de4cc7edcf462c615cd08fbe829951eee4d77fe64679c3",
+    "sha256": "bfbe101bb6149c55d1f08764427d895d1fc0d2e650e171b419bcbaa71420c932",
     "modified": false
   },
   "provenance": [

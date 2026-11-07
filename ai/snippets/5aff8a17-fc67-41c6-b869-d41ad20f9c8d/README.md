@@ -1,8 +1,8 @@
 # 金額の整数演算・按分・通貨整形
 
 ID: 5aff8a17-fc67-41c6-b869-d41ad20f9c8d
-Revision: 2
-Fingerprint: 227926ec0bd02651d01dcfc344241ed5cba55ac1b5046bba6fdedf74392b4ff2
+Revision: 3
+Fingerprint: 3d6e9743941485e4575189ccaf49f284c09e5edb9833f587daccc9ba78d41cfc
 
 ## 用途
 金額を最小通貨単位の整数で扱い、丸め・按分（最大剰余法）・文字列変換・整形を行う。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/money.ts",
     "commit": null,
-    "sha256": "877c84051f5d8d730215fef1ec4f6deeedd1826c267f6570d5b5d71d717060fb",
+    "sha256": "7f41b8135822e622a06084a20db05c3fdc5f13f53fff2034c54dab38fc3e0094",
     "modified": false
   },
   "provenance": [

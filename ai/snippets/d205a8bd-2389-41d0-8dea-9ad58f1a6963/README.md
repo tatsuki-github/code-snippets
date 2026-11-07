@@ -1,8 +1,8 @@
 # 環境変数の検証と型付き設定
 
 ID: d205a8bd-2389-41d0-8dea-9ad58f1a6963
-Revision: 2
-Fingerprint: 4223e127a7140ef3518049ab9760a0bf94f47aa4fda811fe1c492a0687e10917
+Revision: 3
+Fingerprint: 1aef44e928fb773491a5f01b73b79e8a5e666674a787bac7c5053158ae865e7c
 
 ## 用途
 起動時に環境変数を検証して型付きの設定にする。不足・不正をまとめて報告し秘密値は伏せる。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/envConfig.ts",
     "commit": null,
-    "sha256": "00b214520512a8e33ebd752d68e7762f6b02333e64ee2b9ee9f926c0c41538af",
+    "sha256": "acc777047edba3bd6b530fc32bb0a41ed8ece12faca49bc0862bbda76bc0abbe",
     "modified": false
   },
   "provenance": [

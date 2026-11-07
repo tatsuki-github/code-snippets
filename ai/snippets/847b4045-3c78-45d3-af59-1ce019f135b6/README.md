@@ -1,8 +1,8 @@
 # コマンドパレット
 
 ID: 847b4045-3c78-45d3-af59-1ce019f135b6
-Revision: 1
-Fingerprint: d56d1cab3609e1fc84a34b1d57a4a6645d1640b8a70330b0c3de472d028fb507
+Revision: 2
+Fingerprint: ce00e605ed3e959cc6bf20a3ba9fc8acd2f8e711c3ff19cdb6db30973e3b3fe3
 
 ## 用途
 Ctrl/⌘+K で開くグループ化コマンド検索パレット。
@@ -50,15 +50,15 @@ Runtime: browser; SSR: client-only
 - アンマウント後にイベント・タイマーが残らないことを確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/ui-library/CommandPalette.tsx",
     "commit": null,
-    "sha256": "d3a2bba0e91b57f7f9f0fc9366256782c70eee1a622f6201501d93904fe4a435",
+    "sha256": "ceaeaf1e8d48523db71e23972578a36be152a76377595e9b643369517558d395",
     "modified": false
   },
   "provenance": [

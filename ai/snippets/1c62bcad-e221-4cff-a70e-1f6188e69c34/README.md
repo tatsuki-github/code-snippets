@@ -1,8 +1,8 @@
 # 数値ステッパー入力
 
 ID: 1c62bcad-e221-4cff-a70e-1f6188e69c34
-Revision: 1
-Fingerprint: 3855c92f7bd0b34f2da8c569e093c5280e68a7d4c775f54163061b551f71eeed
+Revision: 2
+Fingerprint: f967923fd84e2f29540243dcb89fe01f58b7a564b3e14ece02edbe537d609701
 
 ## 用途
 ＋／− ボタンと範囲丸めを備えた数値入力。
@@ -49,15 +49,15 @@ Runtime: browser; SSR: client-only
 - アンマウント後にイベント・タイマーが残らないことを確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/ui-library/NumberInput.tsx",
     "commit": null,
-    "sha256": "c333af718a80dd133bd2bab6c3c568aae7d50eb3f6d7e90feb707b19fb4af2ea",
+    "sha256": "9306dc02aba32340ba43e2d827032df9804109031ed65cec26f4d1d6f1bb63d3",
     "modified": false
   },
   "provenance": [

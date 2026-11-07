@@ -75,7 +75,7 @@ function analyzeTextFile(file: SnippetFile, exports: Snippet['reuse']['exports']
     const trimmed = line.trim();
     const pyImport = trimmed.match(/^(?:from\s+(\S+)\s+import|import\s+(\S+))/);
     if (pyImport) {
-      imports.add((pyImport[1] || pyImport[2]).replace(/\.+$/, ''));
+      imports.add((pyImport[1] || pyImport[2]).replace(/[.,;]+$/, '')); // import os, sys の末尾のカンマも除く
       continue;
     }
     const goImport = trimmed.match(/^import\s+(?:\(\s*)?"([^"]+)"/);

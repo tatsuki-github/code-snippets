@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../src/app';
 import { openDb } from '../src/db';
 import { createTestClient, expectApiError } from '../src/lib/apiTestKit';
@@ -137,5 +137,24 @@ describe('請求書の検証と CSV 出力', () => {
     expectApiError(await client.get('/api/invoices/export.csv?month=2026-4'), 422);
     client.setToken(null);
     expectApiError(await client.get('/api/invoices/export.csv'), 401);
+  });
+});
+
+describe('発行日の扱い（日本時間）', () => {
+  it('日本時間の元日の朝（UTC では大晦日）に発行した請求は、新年の番号・発行日になる', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-31T16:00:00Z')); // JST 2027-01-01 01:00
+    try {
+      const { client } = setup();
+      await client.post('/api/auth/register', { email: 'm@example.com', password: PW });
+      await login(client, 'm@example.com', PW);
+      const c = (await client.post('/api/customers', { name: '株式会社A', email: 'a@example.com' })).body;
+      const inv = await client.post('/api/invoices', { customerId: Number(c.id), lines: [{ description: 'x', quantity: 1, unitMinor: 1000, taxRate: '10' }] });
+      expect(inv.status, JSON.stringify(inv.body)).toBe(201);
+      expect(inv.body).toMatchObject({ number: 'INV-2027-0001', issuedAt: '2027-01-01' });
+      expectApiError(await client.post('/api/invoices', { customerId: Number(c.id), issuedAt: '2027-02-30', lines: [{ description: 'x', quantity: 1, unitMinor: 1, taxRate: '10' }] }), 422);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

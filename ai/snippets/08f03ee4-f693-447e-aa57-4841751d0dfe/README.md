@@ -1,8 +1,8 @@
 # ロールベースのアクセス制御（RBAC）
 
 ID: 08f03ee4-f693-447e-aa57-4841751d0dfe
-Revision: 1
-Fingerprint: ab183d2251d3bb45ba2fe6cafc1dcfd58c6b04a93b5b93df42a15b446ebb23fd
+Revision: 2
+Fingerprint: 0e28c40ce5fa59ded7aebe996a8c269ad90e09e05cef55ba8530106133daaf20
 
 ## 用途
 ロール継承・ワイルドカード権限・所有者判定を持つ認可チェック。許可しないものは常に拒否。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/rbac.ts",
     "commit": null,
-    "sha256": "a23ae5ef42f0fbc277bb99d6437f1b400a5ab944cc40f4ec062997c24bde8d4c",
+    "sha256": "b4a28893a74d8ea0a03527552229303d78495510f6776bdc3aa29aa0fcf1ab20",
     "modified": false
   },
   "provenance": [

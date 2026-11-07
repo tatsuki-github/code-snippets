@@ -6,6 +6,7 @@ import { verificationState } from './catalog/analyze';
 import { CatalogService,guide } from './catalog/service';
 const app=express(),store=new CatalogStore(),service=new CatalogService(store);
 app.use(express.json({limit:'5mb'}));
+app.use((req,res,next)=>{const host=(req.get('host')||'').replace(/:\d+$/,'');if(!['127.0.0.1','localhost','[::1]'].includes(host)){res.status(403).json({error:'Invalid host'});return;}next()}); // DNS リバインディング対策: Origin が付かない GET も、ローカル以外の Host は拒否する
 app.use((req,res,next)=>{const origin=req.get('origin');if(origin&&!['http://127.0.0.1:10081','http://localhost:10081'].includes(origin)){res.status(403).json({error:'Invalid origin'});return;}next()});
 const route=(fn:(req:express.Request,res:express.Response)=>Promise<unknown>):express.RequestHandler=>(req,res,next)=>{void fn(req,res).catch(next)};
 app.post('/api/preview',route(async(req,res)=>{if(!validPreviewFiles(req.body?.files))throw new CatalogError('プレビューファイルの形式を確認してください');try{res.json({html:await buildPreview(req.body.files)})}catch(e){const error=e as {message?:string;errors?:{text:string}[]};res.status(422).json({error:error.errors?.map(x=>x.text).join('\n')||error.message||'プレビュー生成失敗'})}}));

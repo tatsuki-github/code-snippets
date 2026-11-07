@@ -24,6 +24,11 @@ function readTable_(sheet) {
     });
 }
 
+/** 文字列が数式として解釈されないようにする（外部入力の =IMPORTXML(...) 等による情報流出・改ざん対策）。数値として読める文字列はそのまま。 */
+function guardFormula_(v) {
+  return typeof v === 'string' && /^[=+\-@]/.test(v) && !/^[+-]?\d+(\.\d+)?$/.test(v) ? "'" + v : v;
+}
+
 /** ヘッダー名に合わせて 1 行追記する。LockService で同時実行時の行の混在・上書きを防ぐ。 */
 function appendRow_(sheet, record) {
   var lock = LockService.getScriptLock();
@@ -31,7 +36,7 @@ function appendRow_(sheet, record) {
   try {
     var header = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].map(String);
     var row = header.map(function (h) {
-      return record[h] === undefined ? '' : record[h];
+      return record[h] === undefined ? '' : guardFormula_(record[h]);
     });
     sheet.appendRow(row);
   } finally {

@@ -1,8 +1,8 @@
 # メール送信の安全な土台（検証・テンプレート・Resend）
 
 ID: 02fe79b2-fd14-45ab-88eb-7fa214628385
-Revision: 1
-Fingerprint: 9825de157891707635f266ed16756de9bde15d13ee8e86aeebe4adf767783967
+Revision: 2
+Fingerprint: 31ddd05e145eb226384d4a1fb5cefca040df7339cb85d1d4087447255938fa07
 
 ## 用途
 アドレス検証、ヘッダーインジェクション対策、HTML エスケープ付きテンプレート、Resend API 送信。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/email.ts",
     "commit": null,
-    "sha256": "8600e67443478989d60ffb76521822b2f58dcc7472c9c146e6fe645ae887d6bf",
+    "sha256": "1ca8ceca982e00d0c672112accc5de96e9824566d1baea9f80b310d2a665b224",
     "modified": false
   },
   "provenance": [

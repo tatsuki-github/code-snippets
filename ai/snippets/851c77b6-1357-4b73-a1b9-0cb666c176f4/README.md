@@ -1,8 +1,8 @@
 # 範囲スライダー（デュアルつまみ）
 
 ID: 851c77b6-1357-4b73-a1b9-0cb666c176f4
-Revision: 1
-Fingerprint: f7fcf8cb88546005a441ed8daed177a2ddb402dbba08ef3d39c876d572dd4fbf
+Revision: 2
+Fingerprint: a9bdeb61d34147f916c3835dec1646cb29c2a705ed02867a9a6e430e254f62d3
 
 ## 用途
 2 つのつまみで最小・最大を選ぶ範囲スライダー。
@@ -49,15 +49,15 @@ Runtime: browser; SSR: client-only
 - アンマウント後にイベント・タイマーが残らないことを確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/ui-library/RangeSlider.tsx",
     "commit": null,
-    "sha256": "728c429a08289513c42dc2b7fb0a3e213d1e490bc00107c2c9e5a646a356b061",
+    "sha256": "85a76a2b1aea215f2226b29b601a95edf61592848008590462862faeb45aa462",
     "modified": false
   },
   "provenance": [

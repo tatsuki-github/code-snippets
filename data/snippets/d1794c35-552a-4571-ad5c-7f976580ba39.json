@@ -19,7 +19,7 @@
     {
       "name": "jobQueue.ts",
       "language": "typescript",
-      "code": "/** インメモリのジョブキュー: 同時実行数の制限・指数バックオフ付き再試行・遅延実行・安全な停止（drain）。再起動で消えるため、重要なジョブは DB/外部キューを使う。 */\nexport type JobOptions = { retries?: number; baseDelayMs?: number; maxDelayMs?: number; delayMs?: number };\ntype Job<T> = { run: () => Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void; attempt: number; o: Required<Omit<JobOptions, 'delayMs'>> };\n\nexport class JobQueue {\n  private queue: Job<unknown>[] = [];\n  private running = 0;\n  private timers = new Set<ReturnType<typeof setTimeout>>();\n  private idleWaiters: (() => void)[] = [];\n  private closed = false;\n\n  constructor(private readonly concurrency = 4, private readonly defaults: JobOptions = {}) {\n    if (!Number.isInteger(concurrency) || concurrency < 1) throw new RangeError('concurrency must be >= 1');\n  }\n\n  /** ジョブを登録し、最終結果（成功値 or 再試行を使い切った最後のエラー）を返す Promise を返す。 */\n  add<T>(run: () => Promise<T>, options: JobOptions = {}): Promise<T> {\n    if (this.closed) return Promise.reject(new Error('queue is closed'));\n    const o = { retries: 3, baseDelayMs: 200, maxDelayMs: 10_000, ...this.defaults, ...options };\n    return new Promise<T>((resolve, reject) => {\n      const job: Job<T> = { run, resolve, reject, attempt: 0, o };\n      if (options.delayMs && options.delayMs > 0) this.later(() => this.enqueue(job as Job<unknown>), options.delayMs);\n      else this.enqueue(job as Job<unknown>);\n    });\n  }\n\n  private later(fn: () => void, ms: number) {\n    const t = setTimeout(() => {\n      this.timers.delete(t);\n      fn();\n      this.notifyIdle();\n    }, ms);\n    this.timers.add(t);\n  }\n  private enqueue(job: Job<unknown>) {\n    this.queue.push(job);\n    this.pump();\n  }\n  private pump() {\n    while (this.running < this.concurrency && this.queue.length > 0) {\n      const job = this.queue.shift()!;\n      this.running++;\n      job.run().then(\n        (v) => {\n          this.running--;\n          job.resolve(v);\n          this.after();\n        },\n        (e) => {\n          this.running--;\n          if (job.attempt < job.o.retries) {\n            const delay = Math.min(job.o.maxDelayMs, job.o.baseDelayMs * 2 ** job.attempt) * (0.5 + Math.random() / 2);\n            job.attempt++;\n            this.later(() => this.enqueue(job), delay);\n          } else job.reject(e);\n          this.after();\n        },\n      );\n    }\n  }\n  private after() {\n    this.pump();\n    this.notifyIdle();\n  }\n  private notifyIdle() {\n    if (this.running === 0 && this.queue.length === 0 && this.timers.size === 0) for (const w of this.idleWaiters.splice(0)) w();\n  }\n\n  get pending() {\n    return this.queue.length + this.running + this.timers.size;\n  }\n  /** 実行中・待機中・再試行待ち・遅延中のジョブがすべて終わるまで待つ。 */\n  onIdle(): Promise<void> {\n    return this.pending === 0 ? Promise.resolve() : new Promise((r) => this.idleWaiters.push(r));\n  }\n  /** 新規受付を止め、既存ジョブの完了を待つ（SIGTERM のグレースフルシャットダウン用）。 */\n  async close(): Promise<void> {\n    this.closed = true;\n    await this.onIdle();\n  }\n}\n",
+      "code": "/** インメモリのジョブキュー: 同時実行数の制限・指数バックオフ付き再試行・遅延実行・安全な停止（drain）。再起動で消えるため、重要なジョブは DB/外部キューを使う。 */\nexport type JobOptions = { retries?: number; baseDelayMs?: number; maxDelayMs?: number; delayMs?: number };\ntype Job<T> = { run: () => Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void; attempt: number; o: Required<Omit<JobOptions, 'delayMs'>> };\n\nexport class JobQueue {\n  private queue: Job<unknown>[] = [];\n  private running = 0;\n  private timers = new Set<ReturnType<typeof setTimeout>>();\n  private idleWaiters: (() => void)[] = [];\n  private closed = false;\n\n  constructor(private readonly concurrency = 4, private readonly defaults: JobOptions = {}) {\n    if (!Number.isInteger(concurrency) || concurrency < 1) throw new RangeError('concurrency must be >= 1');\n  }\n\n  /** ジョブを登録し、最終結果（成功値 or 再試行を使い切った最後のエラー）を返す Promise を返す。 */\n  add<T>(run: () => Promise<T>, options: JobOptions = {}): Promise<T> {\n    if (this.closed) return Promise.reject(new Error('queue is closed'));\n    const o = { retries: 3, baseDelayMs: 200, maxDelayMs: 10_000, ...this.defaults, ...options };\n    return new Promise<T>((resolve, reject) => {\n      const job: Job<T> = { run, resolve, reject, attempt: 0, o };\n      if (options.delayMs && options.delayMs > 0) this.later(() => this.enqueue(job as Job<unknown>), options.delayMs);\n      else this.enqueue(job as Job<unknown>);\n    });\n  }\n\n  private later(fn: () => void, ms: number) {\n    const t = setTimeout(() => {\n      this.timers.delete(t);\n      fn();\n      this.notifyIdle();\n    }, ms);\n    this.timers.add(t);\n  }\n  private enqueue(job: Job<unknown>) {\n    this.queue.push(job);\n    this.pump();\n  }\n  private pump() {\n    while (this.running < this.concurrency && this.queue.length > 0) {\n      const job = this.queue.shift()!;\n      this.running++;\n      let started: Promise<unknown>;\n      try {\n        started = Promise.resolve(job.run());\n      } catch (e) {\n        started = Promise.reject(e); // run が同期的に例外を投げても running を戻し、再試行・reject に流す\n      }\n      started.then(\n        (v) => {\n          this.running--;\n          job.resolve(v);\n          this.after();\n        },\n        (e) => {\n          this.running--;\n          if (job.attempt < job.o.retries) {\n            const delay = Math.min(job.o.maxDelayMs, job.o.baseDelayMs * 2 ** job.attempt) * (0.5 + Math.random() / 2);\n            job.attempt++;\n            this.later(() => this.enqueue(job), delay);\n          } else job.reject(e);\n          this.after();\n        },\n      );\n    }\n  }\n  private after() {\n    this.pump();\n    this.notifyIdle();\n  }\n  private notifyIdle() {\n    if (this.running === 0 && this.queue.length === 0 && this.timers.size === 0) for (const w of this.idleWaiters.splice(0)) w();\n  }\n\n  get pending() {\n    return this.queue.length + this.running + this.timers.size;\n  }\n  /** 実行中・待機中・再試行待ち・遅延中のジョブがすべて終わるまで待つ。 */\n  onIdle(): Promise<void> {\n    return this.pending === 0 ? Promise.resolve() : new Promise((r) => this.idleWaiters.push(r));\n  }\n  /** 新規受付を止め、既存ジョブの完了を待つ（SIGTERM のグレースフルシャットダウン用）。 */\n  async close(): Promise<void> {\n    this.closed = true;\n    await this.onIdle();\n  }\n}\n",
       "role": "implementation"
     },
     {
@@ -31,8 +31,8 @@
   ],
   "favorite": false,
   "createdAt": "2026-11-05T09:34:30.153Z",
-  "updatedAt": "2026-11-05T09:34:30.153Z",
-  "revision": 1,
+  "updatedAt": "2026-11-07T02:48:31.043Z",
+  "revision": 2,
   "reuse": {
     "status": "ready",
     "purpose": "同時実行数制限・指数バックオフ再試行・遅延実行・グレースフル停止を持つジョブキュー。",
@@ -102,7 +102,7 @@
   "source": {
     "path": "scripts/catalog/biz-library/jobQueue.ts",
     "commit": null,
-    "sha256": "ea5b09c162d039adb3de4cc7edcf462c615cd08fbe829951eee4d77fe64679c3",
+    "sha256": "bfbe101bb6149c55d1f08764427d895d1fc0d2e650e171b419bcbaa71420c932",
     "modified": false
   },
   "provenance": [
@@ -112,16 +112,5 @@
       "commit": null,
       "note": "本リポジトリで作成。"
     }
-  ],
-  "verification": {
-    "fingerprint": "a0189a815b5d0075ae85d8800ef2b8efedee30fff6e3ad08011033a03dfe349c",
-    "checkedAt": "2026-11-05T23:34:17.741Z",
-    "checks": [
-      {
-        "kind": "typecheck",
-        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
-        "command": "npm run check:snippets"
-      }
-    ]
-  }
+  ]
 }

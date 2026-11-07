@@ -1,8 +1,8 @@
 # Excel（.xlsx）の読み取り（ライブラリ不要・日付・飛んだセル・上限つき）
 
 ID: 0afcfe26-d59e-4b9f-9b06-bae484047ded
-Revision: 1
-Fingerprint: 798b01e6b6fc014e54cfd84914a4429133e27dff276b530bc7769b7f1ee7c9bc
+Revision: 2
+Fingerprint: b9028cbc4da97a05d3120a9374edad804eb8effd5665c1a984bd009ce301a876
 
 ## 用途
 Excel ファイルをシートごとの行列に読み、日付書式のセルは ISO 日付にする。見出し行からオブジェクト化するヘルパー付き。業務システムへの Excel 取り込みに使う。
@@ -48,15 +48,15 @@ Runtime: node; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/xlsxRead.ts",
     "commit": null,
-    "sha256": "bb8e46970ba7a9b70f09eea3072f6cc88b199a83cfb2e9feaa7d0116c07a3813",
+    "sha256": "aabadf49927e674b7f6ae2347fda370fdd0b9e6cea1ed59e1e5ea4f976358810",
     "modified": false
   },
   "provenance": [

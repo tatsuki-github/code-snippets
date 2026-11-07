@@ -41,9 +41,9 @@ export function validateSchema(value: unknown, schema: Schema, path = '$'): stri
   }
   if (actual === 'object') {
     const obj = value as Record<string, unknown>;
-    for (const r of schema.required ?? []) if (!(r in obj)) errs.push(`${path}.${r}: required`);
-    for (const [k, sub] of Object.entries(schema.properties ?? {})) if (k in obj) errs.push(...validateSchema(obj[k], sub, `${path}.${k}`));
-    if (schema.additionalProperties === false) for (const k of Object.keys(obj)) if (!(k in (schema.properties ?? {}))) errs.push(`${path}.${k}: unexpected property`);
+    for (const r of schema.required ?? []) if (!Object.hasOwn(obj, r)) errs.push(`${path}.${r}: required`);
+    for (const [k, sub] of Object.entries(schema.properties ?? {})) if (Object.hasOwn(obj, k)) errs.push(...validateSchema(obj[k], sub, `${path}.${k}`));
+    if (schema.additionalProperties === false) for (const k of Object.keys(obj)) if (!Object.hasOwn(schema.properties ?? {}, k)) errs.push(`${path}.${k}: unexpected property`);
   }
   return errs;
 }

@@ -82,15 +82,16 @@ export function useMutation<A, R>(fn: (arg: A) => Promise<R>, o: { onSuccess?: (
   onSuccess.current = o.onSuccess;
   const mutate = useCallback(async (arg: A): Promise<R | undefined> => {
     setState({ isPending: true });
+    let data: R;
     try {
-      const data = await fnRef.current(arg);
-      if (mounted.current) setState({ isPending: false, data });
-      onSuccess.current?.(data, arg);
-      return data;
+      data = await fnRef.current(arg);
     } catch (e) {
       if (mounted.current) setState({ isPending: false, error: e instanceof Error ? e : new Error(String(e)) });
       return undefined;
     }
+    if (mounted.current) setState({ isPending: false, data });
+    onSuccess.current?.(data, arg); // 成功後のコールバックの例外を「更新の失敗」として扱わない
+    return data;
   }, []);
   return { ...state, mutate };
 }

@@ -1,8 +1,8 @@
 # SSE（Server-Sent Events）パーサー
 
 ID: c310e097-968b-41a1-8257-5cb450b5ef72
-Revision: 2
-Fingerprint: 50bf771bee200163a41bf9b117eb3de3d6759d9b79aabe7dde288d5ad45d999c
+Revision: 3
+Fingerprint: f470f25266e74606c53814ebc8577ec871fc5f83050125d9baeff6d49640b603
 
 ## 用途
 チャンク境界・CRLF・複数行 data に対応した SSE パーサーと、ReadableStream の非同期イテレーター。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/sse.ts",
     "commit": null,
-    "sha256": "664cef725944fc487beddacdd38d98fb08d96b5286525db760b31e3448f44764",
+    "sha256": "cd4cadd712c31a5dca2101abab8a8970bf4a626825c91f23bd02e114f2653ad8",
     "modified": false
   },
   "provenance": [

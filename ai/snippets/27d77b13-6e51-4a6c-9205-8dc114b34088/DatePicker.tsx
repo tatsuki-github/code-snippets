@@ -22,6 +22,7 @@ interface DatePickerProps {
 const pad = (n: number) => String(n).padStart(2, "0");
 export const formatDate = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
+const dayOnly = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 const COMPLETE = /^\d{4}[-/]\d{2}[-/]\d{2}$/;
 
 export function parseDate(text: string): Date | null {
@@ -58,7 +59,9 @@ export function DatePicker({ value, onChange, label, min, max, placeholder = "YY
     };
   }, [open]);
 
-  const invalid = text !== "" && parseDate(text) === null;
+  const outOfRange = (d: Date) => (min !== undefined && dayOnly(d) < dayOnly(min)) || (max !== undefined && dayOnly(d) > dayOnly(max));
+  const parsed = text === "" ? null : parseDate(text);
+  const invalid = text !== "" && (parsed === null || outOfRange(parsed)); // 手入力でも min / max の範囲外は受け付けない
 
   return (
     <div ref={rootRef} className={["relative inline-block", className].join(" ")}>
@@ -79,14 +82,15 @@ export function DatePicker({ value, onChange, label, min, max, placeholder = "YY
             setText(e.target.value);
             // 入力途中（例: 2026-02-3）を別の日付として確定しないよう、完全な形式になったときだけ反映する
             const d = COMPLETE.test(e.target.value.trim()) ? parseDate(e.target.value) : null;
-            if (d) onChange(d);
+            if (d && !outOfRange(d)) onChange(d);
             else if (e.target.value === "") onChange(null);
           }}
           onBlur={() => {
             // 離脱時は 2026-2-3 のような省略形も受け付け、解釈できなければ直前の値へ戻す
             const d = parseDate(text);
-            if (d && (!value || formatDate(d) !== formatDate(value))) onChange(d);
-            else if (!d) setText(value ? formatDate(value) : "");
+            if (d && !outOfRange(d)) {
+              if (!value || formatDate(d) !== formatDate(value)) onChange(d);
+            } else setText(value ? formatDate(value) : "");
           }}
           className={["w-44 rounded-md border px-3 py-2 pr-10 text-sm text-slate-900 shadow-sm focus:outline-none focus:ring-2", invalid ? "border-red-500 focus:ring-red-500" : "border-slate-300 focus:border-blue-500 focus:ring-blue-500"].join(" ")}
         />

@@ -7,7 +7,7 @@ export function isValidEmail(email: string): boolean {
   const domain = email.slice(at + 1);
   if (local.length > 64 || local.startsWith('.') || local.endsWith('.') || local.includes('..')) return false;
   if (!/^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$/.test(local)) return false;
-  return /^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$/.test(domain);
+  return /^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{1,59})$/.test(domain);
 }
 /** 保存・照合用の正規化（前後空白除去・NFKC・小文字化）。 */
 export const normalizeEmail = (email: string) => email.normalize('NFKC').trim().toLowerCase();
@@ -23,7 +23,7 @@ export const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&
 export function renderTemplate(template: string, vars: Record<string, string | number>): string {
   return template.replace(/\{\{\{\s*(\w+)\s*\}\}\}|\{\{\s*(\w+)\s*\}\}/g, (_m, raw: string | undefined, esc: string | undefined) => {
     const key = raw ?? esc!;
-    if (!(key in vars)) throw new RangeError(`missing template variable: ${key}`);
+    if (!Object.hasOwn(vars, key)) throw new RangeError(`missing template variable: ${key}`);
     return raw ? String(vars[key]) : escapeHtml(String(vars[key]));
   });
 }

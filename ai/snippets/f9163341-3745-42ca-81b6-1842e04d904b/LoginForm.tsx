@@ -30,7 +30,7 @@ export function LoginForm({ onSubmit, providers = [], onForgotPassword, classNam
     e.preventDefault();
     const next: typeof errors = {};
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(values.email)) next.email = "メールアドレスの形式が正しくありません";
-    if (values.password.length < 8) next.password = "パスワードは8文字以上です";
+    if (values.password.length === 0) next.password = "パスワードを入力してください"; // 長さの規則は登録側の責務。既存ユーザーの短いパスワードでもログインできるようにする
     setErrors(next);
     if (next.email || next.password) return;
     setBusy(true);

@@ -144,7 +144,21 @@ export function normalizeCase(raw: RawCase, nc: NormalizeContext): { input: Case
           };
         }),
       },
-      exclusions: Object.fromEntries((l.exclusions ?? []).map((x) => [String(x.ruleId ?? '*'), { approval: { status: cellText(x.status), approvedBy: cellText(x.approvedBy), approvalRef: cellText(x.approvalRef) } }])),
+      exclusions: (() => {
+        // 同じ規則IDの適用除外が複数あると、入力の並び順で結果が変わってしまう。重複は issue にし、正規形が小さい方を残して並び順に依存させない
+        const byRule = new Map<string, Json>();
+        (l.exclusions ?? []).forEach((x, k) => {
+          const ruleId = String(x.ruleId ?? '*');
+          const entry: Json = { approval: { status: cellText(x.status), approvedBy: cellText(x.approvedBy), approvalRef: cellText(x.approvalRef) } };
+          const prev = byRule.get(ruleId);
+          if (prev !== undefined) {
+            ctx.issues.push({ path: `${p}.exclusions[${k}].ruleId`, message: `対象外の規則ID ${ruleId} が重複しています` });
+            if (canonicalize(entry) >= canonicalize(prev)) return;
+          }
+          byRule.set(ruleId, entry);
+        });
+        return Object.fromEntries(byRule);
+      })(),
     });
   });
 

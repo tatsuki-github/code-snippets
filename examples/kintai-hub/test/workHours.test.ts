@@ -83,7 +83,7 @@ describe('締め日と深夜計算', () => {
     expect(closingPeriod('2030-03', 0)).toEqual({ from: '2030-03-01', to: '2030-03-31' });
     expect(closingPeriod('2030-03', 20)).toEqual({ from: '2030-02-21', to: '2030-03-20' });
     expect(closingPeriod('2030-01', 20)).toEqual({ from: '2029-12-21', to: '2030-01-20' });
-    expect(closingPeriod('2030-02', 28)).toEqual({ from: '2030-02-01', to: '2030-02-28' });
+    expect(closingPeriod('2030-02', 28)).toEqual({ from: '2030-01-29', to: '2030-02-28' });
     expect(() => closingPeriod('2030-13', 0)).toThrow();
   });
   it('nightMinutesIn の境界', () => {

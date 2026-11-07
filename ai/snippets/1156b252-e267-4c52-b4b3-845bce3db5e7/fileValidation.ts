@@ -24,7 +24,8 @@ export function validateUpload(file: { name: string; size: number; head: Uint8Ar
   const type = sniffType(file.head);
   if (!type) return { ok: false, reason: 'unknown_type' };
   if (!rules.allowedMimes.includes(type.mime)) return { ok: false, reason: 'type_not_allowed' };
-  const ext = file.name.toLowerCase().split('.').pop() ?? '';
+  const dot = file.name.lastIndexOf('.');
+  const ext = dot < 0 ? '' : file.name.slice(dot + 1).toLowerCase(); // 拡張子のない名前 "png" を拡張子とみなさない
   const allowedExt = rules.allowedExtensions ?? [type.ext, ...(type.ext === 'jpg' ? ['jpeg'] : [])];
   if (!allowedExt.includes(ext)) return { ok: false, reason: 'extension_mismatch' };
   return { ok: true, type };

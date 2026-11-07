@@ -73,8 +73,8 @@ export function diffJson(before: unknown, after: unknown, path = ''): JsonDiff[]
     const out: JsonDiff[] = [];
     for (const k of [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()) {
       const p = `${path}/${k.replace(/~/g, '~0').replace(/\//g, '~1')}`;
-      if (!(k in before)) out.push({ path: p, op: 'add', after: after[k] });
-      else if (!(k in after)) out.push({ path: p, op: 'remove', before: before[k] });
+      if (!Object.hasOwn(before, k)) out.push({ path: p, op: 'add', after: after[k] });
+      else if (!Object.hasOwn(after, k)) out.push({ path: p, op: 'remove', before: before[k] });
       else out.push(...diffJson(before[k], after[k], p));
     }
     return out;

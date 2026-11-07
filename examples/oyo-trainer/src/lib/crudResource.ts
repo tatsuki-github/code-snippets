@@ -67,7 +67,7 @@ export function registerCrud<T extends Entity, C extends Omit<T, 'id' | 'version
     await auth(c, 'update', current);
     const body = (await readJson(c.req)) as Record<string, unknown>;
     const header = c.req.headers.get('if-match');
-    const version = parseOrThrow(v.number({ int: true, min: 0, coerce: true }), header ?? (typeof body === 'object' && body !== null ? body.version : undefined));
+    const version = parseOrThrow(v.number({ int: true, min: 0, coerce: true }), header?.replace(/^W\//, '').replace(/^"(.*)"$/, '$1') ?? (typeof body === 'object' && body !== null ? body.version : undefined));
     const data = parseOrThrow(o.updateSchema, body);
     const result = await o.repo.update(c.params.id!, data, version);
     if (result === null) throw new HttpError(404, '見つかりません', 'not_found');

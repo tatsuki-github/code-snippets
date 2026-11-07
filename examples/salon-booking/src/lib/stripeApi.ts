@@ -32,7 +32,7 @@ export async function stripeRequest<T = Record<string, unknown>>(
   params: StripeParams,
   o: { apiKey: string; idempotencyKey?: string; apiVersion?: string; fetchImpl?: Fetch },
 ): Promise<T> {
-  if (!/^\/v1\/[a-z0-9_/{}.\-]+$/i.test(path)) throw new RangeError('path must start with /v1/');
+  if (!/^\/v1\/[a-z0-9_/{}.\-]+$/i.test(path) || path.includes('..') || path.includes('//')) throw new RangeError('path must start with /v1/');
   const form = encodeStripeForm(params).join('&');
   const headers: Record<string, string> = { Authorization: `Bearer ${o.apiKey}`, 'Content-Type': 'application/x-www-form-urlencoded' };
   if (o.idempotencyKey && method === 'POST') headers['Idempotency-Key'] = o.idempotencyKey;

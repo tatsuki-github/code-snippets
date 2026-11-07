@@ -14,7 +14,9 @@ export function parsePageParams(query: { page?: unknown; limit?: unknown }, o: {
   if (Number.isNaN(page) || Number.isNaN(limit)) throw new RangeError('page and limit must be non-negative integers');
   const p = Math.max(1, page ?? 1);
   const l = Math.min(maxLimit, Math.max(1, limit ?? o.defaultLimit ?? 20));
-  return { page: p, limit: l, offset: (p - 1) * l };
+  const offset = (p - 1) * l;
+  if (!Number.isSafeInteger(offset)) throw new RangeError('page is too large');
+  return { page: p, limit: l, offset };
 }
 export const pageMeta = (total: number, { page, limit }: Pick<PageParams, 'page' | 'limit'>) => ({ total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)), hasNext: page * limit < total, hasPrev: page > 1 });
 

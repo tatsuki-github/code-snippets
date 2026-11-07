@@ -1,8 +1,8 @@
 # 監査ログ用のオブジェクト差分
 
 ID: 6d53436a-c433-4a60-b92c-4cd06b77c25d
-Revision: 1
-Fingerprint: d88175f9c9a779175c2cf9365e8721d7b1a1f092e4b097fdc5c2585c87b72001
+Revision: 2
+Fingerprint: 37025951100f756268f738ae246c66cfa230566dd5ae8a65b22d90a46f37b625
 
 ## 用途
 更新前後のオブジェクト差分を変更点の一覧にし、機密キーを伏せ字にする。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/auditDiff.ts",
     "commit": null,
-    "sha256": "982573e136655e34c52402b72684056e1ddf7dbed0f834a9a2d0c127ce7835be",
+    "sha256": "3f8f721cf335e64db9483bbd294d243d99dff30e4c1b8a8f8cc778710798eca2",
     "modified": false
   },
   "provenance": [

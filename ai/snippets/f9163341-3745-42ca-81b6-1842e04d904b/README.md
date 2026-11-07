@@ -1,8 +1,8 @@
 # ログインフォーム
 
 ID: f9163341-3745-42ca-81b6-1842e04d904b
-Revision: 1
-Fingerprint: 7c0c3be97a4b19cced860cb933c8225e067a3d04e7d7908ea081690fe0dabcc7
+Revision: 2
+Fingerprint: db49b0990d4c11a171ce9b9e8812d235b10275bca62fe9b79501eeda2a3b86e5
 
 ## 用途
 検証・送信中表示・SNS ログイン枠を備えたログインフォーム。
@@ -49,15 +49,15 @@ Runtime: browser; SSR: client-only
 - アンマウント後にイベント・タイマーが残らないことを確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/ui-library/LoginForm.tsx",
     "commit": null,
-    "sha256": "e4ab4c466de94d4388fb50be8df9210d0a3156a2f68ba41cb99744d1dd7c7830",
+    "sha256": "fed3293c78317975da4eb2d1a35a8e0a74d6ff4cadac4b4c22f1350b6857b4e7",
     "modified": false
   },
   "provenance": [
