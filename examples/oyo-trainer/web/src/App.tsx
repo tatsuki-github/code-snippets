@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AuthProvider, RequireAuth, useAuth, type AuthApi } from './lib/AuthProvider';
 import { DashboardLayout } from './lib/DashboardLayout';
+import { clearQueryCache } from './lib/useQuery';
 import { api, tokenStore, type Me } from './api';
 import { LoginPage } from './pages/LoginPage';
 import { TrainPage } from './pages/TrainPage';
@@ -25,4 +26,4 @@ function Shell() {
     </DashboardLayout>
   );
 }
-export function App() { return <AuthProvider api={authApi}><RequireAuth loading={<p className="p-6 text-slate-500">読み込み中…</p>} fallback={<LoginPage />}><Shell /></RequireAuth></AuthProvider>; }
+export function App() { return <AuthProvider api={authApi} onUserChange={() => clearQueryCache()}><RequireAuth loading={<p className="p-6 text-slate-500">読み込み中…</p>} fallback={<LoginPage />}><Shell /></RequireAuth></AuthProvider>; }

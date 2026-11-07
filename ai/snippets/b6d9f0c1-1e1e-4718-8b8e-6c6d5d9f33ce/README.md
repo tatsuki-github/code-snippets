@@ -1,8 +1,8 @@
 # 冪等性キーによる二重実行防止
 
 ID: b6d9f0c1-1e1e-4718-8b8e-6c6d5d9f33ce
-Revision: 1
-Fingerprint: e8ab914e99c18bfe664626be8026ae085b16d4cc5910307b293ecc2fd9a9d6f7
+Revision: 2
+Fingerprint: 393afe95cc79bc57253faf371072af51c09c63577d9ce0b458a1362871f6794e
 
 ## 用途
 同じ Idempotency-Key のリクエストを 1 回だけ実行し、同時実行も統合する。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/idempotency.ts",
     "commit": null,
-    "sha256": "849a714f7cb3ffd6d1c4652c292df3a4378295bd249998ab375d72c1d974e4a0",
+    "sha256": "202e9fa60a99c910f6fd9a1d0c71b2228dd07532fb5366cb14a14dd5956f8a6a",
     "modified": false
   },
   "provenance": [

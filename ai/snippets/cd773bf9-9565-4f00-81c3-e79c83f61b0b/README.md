@@ -1,8 +1,8 @@
 # JWT の署名と検証（HS256）
 
 ID: cd773bf9-9565-4f00-81c3-e79c83f61b0b
-Revision: 1
-Fingerprint: 298a0c61d293c0db5e1c0236613cc8d5c9bb57dcb805ae45999e76a9c27ed6ec
+Revision: 2
+Fingerprint: 01bc53ae5e42a3716cace65c910aff1f72f859eb48f7c07bcd79c7d41905c41f
 
 ## 用途
 HS256 の JWT を署名・検証する。alg 固定・有効期限・iss/aud 検証付き。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/jwt.ts",
     "commit": null,
-    "sha256": "1e0ed6d791c6466caed4d02d0f1a3910b0ca13a35d6aaf4f95c8c31df30a2c9e",
+    "sha256": "151e0fea4b5e148cddc28043dd28b7c23b1ab2a16f29786569c094c7b5e7ee69",
     "modified": false
   },
   "provenance": [

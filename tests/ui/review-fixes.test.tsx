@@ -85,3 +85,21 @@ describe("ui-library のセキュリティ修正", () => {
     expect(screen.getAllByText("Y-Link")[0]!.closest("a")?.getAttribute("href")).toBe("https://example.com/");
   });
 });
+
+import { AuthProvider, useAuth } from "../../scripts/catalog/ui-library/AuthProvider";
+
+describe("AuthProvider.onUserChange", () => {
+  const A = { id: "a", roles: [] }, B = { id: "b", roles: [] };
+  it("起動時の復元では呼ばれず、ログアウト・別の人のログインで呼ばれる", async () => {
+    const calls: (string | null)[] = [];
+    const api = { loadUser: async () => A, login: async () => B, logout: async () => undefined };
+    let auth!: ReturnType<typeof useAuth>;
+    const Probe = () => { auth = useAuth(); return <span>{auth.status}</span>; };
+    render(<AuthProvider api={api} onUserChange={(u) => calls.push(u?.id ?? null)}><Probe /></AuthProvider>);
+    await screen.findByText("authenticated");
+    expect(calls).toEqual([]);
+    await act(async () => { await auth.logout(); });
+    await act(async () => { await auth.login(undefined); });
+    expect(calls).toEqual([null, "b"]);
+  });
+});

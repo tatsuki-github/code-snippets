@@ -23,7 +23,11 @@ export type CrudOptions<T extends Entity, C, U> = {
   sortable: readonly string[];
   filterable?: readonly string[];
   maxLimit?: number;
-  /** 例外を投げると拒否（401/403）。action: list | read | create | update | delete */
+  /**
+   * 例外を投げると拒否（401/403）。action: list | read | create | update | delete。
+   * read / update / delete は 2 回呼ばれる: ①対象を取得する前（entity なし。権限のない人に「ID が存在するか」を 404 と 403 の違いで教えないため）、②取得した対象ごと（entity あり）。
+   * entity を参照する実装は、undefined の場合を許容すること。
+   */
   authorize?: (c: Ctx, action: 'list' | 'read' | 'create' | 'update' | 'delete', entity?: T) => void | Promise<void>;
 };
 
@@ -54,6 +58,7 @@ export function registerCrud<T extends Entity, C extends Omit<T, 'id' | 'version
   });
 
   app.get(`${base}/:id`, async (c) => {
+    await auth(c, 'read');
     const item = await o.repo.get(c.params.id!);
     if (!item) throw new HttpError(404, '見つかりません', 'not_found');
     await auth(c, 'read', item);
@@ -62,6 +67,7 @@ export function registerCrud<T extends Entity, C extends Omit<T, 'id' | 'version
 
   /** 更新時は If-Match: <version> ヘッダー（または本文の version）が必要。他者が先に更新していたら 409。 */
   app.patch(`${base}/:id`, async (c) => {
+    await auth(c, 'update');
     const current = await o.repo.get(c.params.id!);
     if (!current) throw new HttpError(404, '見つかりません', 'not_found');
     await auth(c, 'update', current);
@@ -76,6 +82,7 @@ export function registerCrud<T extends Entity, C extends Omit<T, 'id' | 'version
   });
 
   app.delete(`${base}/:id`, async (c) => {
+    await auth(c, 'delete');
     const current = await o.repo.get(c.params.id!);
     if (!current) throw new HttpError(404, '見つかりません', 'not_found');
     await auth(c, 'delete', current);

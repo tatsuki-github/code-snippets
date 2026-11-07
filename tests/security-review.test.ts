@@ -71,3 +71,47 @@ describe('nodeServer の転送ヘッダー', () => {
     expect(seen.xff).toBe('203.0.113.9');
   });
 });
+
+import { signJwt, verifyJwt } from '../scripts/catalog/biz-library/jwt';
+import { createIdempotency } from '../scripts/catalog/biz-library/idempotency';
+import { createApp } from '../scripts/catalog/scaffold-library/httpApp';
+import { createMemoryRepository, registerCrud } from '../scripts/catalog/scaffold-library/crudResource';
+import { HttpError } from '../scripts/catalog/scaffold-library/httpApp';
+import { v } from '../scripts/catalog/scaffold-library/validateInput';
+
+describe('既定を安全側にした変更', () => {
+  const SECRET = 'k'.repeat(40);
+  it('verifyJwt: exp のないトークンは既定で拒否し、requireExp: false で明示したときだけ通す', async () => {
+    const t = await signJwt({ sub: 'u' }, SECRET); // exp なし
+    await expect(verifyJwt(t, SECRET)).rejects.toMatchObject({ code: 'expired' });
+    expect((await verifyJwt(t, SECRET, { requireExp: false })).sub).toBe('u');
+    expect((await verifyJwt(await signJwt({ sub: 'u' }, SECRET, { expiresInSec: 60 }), SECRET)).sub).toBe('u');
+  });
+
+  it('idempotency: scope を渡すと、別の利用者が同じキーでも結果を共有しない', async () => {
+    const idem = createIdempotency<string>();
+    expect(await idem.run('same-key', 'fp', async () => 'alice-result', 'user:alice')).toBe('alice-result');
+    expect(await idem.run('same-key', 'fp', async () => 'bob-result', 'user:bob')).toBe('bob-result');
+    expect(await idem.run('same-key', 'fp', async () => 'x', 'user:alice')).toBe('alice-result'); // 同じ利用者は再利用
+    // scope とキーの境目をずらしても衝突しない
+    expect(await idem.run('b:c', 'fp', async () => 'one', 'a')).toBe('one');
+    expect(await idem.run('c', 'fp', async () => 'two', 'a:b')).toBe('two');
+  });
+
+  it('crudResource: 権限のない人には、対象が存在してもしなくても同じ応答（ID の存在を推測させない）', async () => {
+    const app = createApp();
+    const repo = createMemoryRepository<{ id: string; version: number; title: string }>();
+    registerCrud(app, '/t', {
+      repo, createSchema: v.object({ title: v.string() }), updateSchema: v.object({ title: v.string().optional() }), sortable: ['title'],
+      authorize: (c, action) => { if (action !== 'list' && c.req.headers.get('x-role') !== 'admin') throw new HttpError(403, 'forbidden', 'forbidden'); },
+    });
+    const admin = { 'content-type': 'application/json', 'x-role': 'admin' };
+    const made = (await (await app.fetch(new Request('http://t/t', { method: 'POST', headers: admin, body: JSON.stringify({ title: 'x' }) }))).json()) as { id: string };
+    for (const method of ['GET', 'PATCH', 'DELETE']) {
+      const body = method === 'PATCH' ? JSON.stringify({ title: 'y', version: 1 }) : undefined;
+      const exists = await app.fetch(new Request(`http://t/t/${made.id}`, { method, headers: { 'content-type': 'application/json' }, body }));
+      const missing = await app.fetch(new Request('http://t/t/no-such-id', { method, headers: { 'content-type': 'application/json' }, body }));
+      expect([method, exists.status, missing.status]).toEqual([method, 403, 403]);
+    }
+  });
+});

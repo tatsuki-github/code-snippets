@@ -25,9 +25,11 @@ export function createIdempotency<T = unknown>(options: { ttlMs?: number; maxEnt
     /**
      * 同じ key + fingerprint（リクエスト内容のハッシュ等）なら結果を再利用する。実行中なら同じ Promise を待つ。
      * 失敗（例外）は記録しない: クライアントが同じキーで再試行できる。
+     * scope には利用者 ID やテナント ID を渡す。キーはクライアントが決める値なので、scope なしだと別の利用者が同じキーで他人の結果を受け取れてしまう（認証済みの操作では必須）。
      */
-    async run(key: string, fingerprint: string, fn: () => Promise<T>): Promise<T> {
-      if (!key || key.length > 255) throw new RangeError('invalid idempotency key');
+    async run(rawKey: string, fingerprint: string, fn: () => Promise<T>, scope?: string): Promise<T> {
+      if (!rawKey || rawKey.length > 255) throw new RangeError('invalid idempotency key');
+      const key = scope === undefined ? rawKey : `${scope.length}:${scope}:${rawKey}`; // 長さ付きにして、scope とキーの境目をずらした衝突を防ぐ
       const hit = entries.get(key);
       if (hit && hit.expiresAt > now()) {
         if (hit.fingerprint !== fingerprint) throw new IdempotencyConflictError();

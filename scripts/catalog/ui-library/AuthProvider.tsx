@@ -13,11 +13,18 @@ type AuthContextValue<U extends AuthUser, C> = { user: U | null; status: AuthSta
 
 const AuthContext = createContext<AuthContextValue<AuthUser, unknown> | null>(null);
 
-export function AuthProvider<U extends AuthUser, C>({ api, children }: { api: AuthApi<U, C>; children: ReactNode }) {
+/**
+ * onUserChange: ログイン中の利用者が変わったとき（ログイン・ログアウト・別の人への切り替え）に呼ばれる。起動時の最初の復元では呼ばれない。
+ * 画面のデータ取得キャッシュは必ずここで消すこと（例: onUserChange={() => clearQueryCache()}）。消さないと、同じタブで次にログインした人に前の人のデータが見える。
+ */
+export function AuthProvider<U extends AuthUser, C>({ api, children, onUserChange }: { api: AuthApi<U, C>; children: ReactNode; onUserChange?: (user: U | null) => void }) {
   const [user, setUser] = useState<U | null>(null);
   const [status, setStatus] = useState<AuthStatus>("loading");
   const apiRef = useRef(api);
   apiRef.current = api;
+  const settledId = useRef<string | null | undefined>(undefined); // undefined: まだ最初の復元が終わっていない
+  const onChangeRef = useRef(onUserChange);
+  onChangeRef.current = onUserChange;
   const seq = useRef(0); // 古い応答（遅れて返ったログイン前の loadUser など）で状態を上書きしない
 
   const refresh = useCallback(async () => {
@@ -34,6 +41,13 @@ export function AuthProvider<U extends AuthUser, C>({ api, children }: { api: Au
     }
   }, []);
   useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    if (status === "loading") return;
+    const id = user?.id ?? null;
+    const prev = settledId.current;
+    settledId.current = id;
+    if (prev !== undefined && prev !== id) onChangeRef.current?.(user);
+  }, [user, status]);
 
   const login = useCallback(async (c: C) => {
     const u = await apiRef.current.login(c); // 失敗時は例外をそのまま呼び出し元（フォーム）へ

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AuthProvider, RequireAuth, useAuth, type AuthApi } from './lib/AuthProvider';
 import { DashboardLayout } from './lib/DashboardLayout';
+import { clearQueryCache } from './lib/useQuery';
 import { api, tokenStore, type Me } from './api';
 import { LoginPage } from './pages/LoginPage';
 import { AttendancePage } from './pages/AttendancePage';
@@ -37,7 +38,7 @@ function Shell() {
 export function App() {
   if (location.pathname.startsWith('/punch')) return <PunchPage />; // 社員の打刻（ログイン方式が別）
   return (
-    <AuthProvider api={authApi}>
+    <AuthProvider api={authApi} onUserChange={() => clearQueryCache()}>
       <RequireAuth loading={<p className="p-6 text-slate-500">読み込み中…</p>} fallback={<LoginPage />}><Shell /></RequireAuth>
     </AuthProvider>
   );

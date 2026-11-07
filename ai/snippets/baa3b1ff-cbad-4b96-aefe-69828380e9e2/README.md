@@ -1,8 +1,8 @@
 # 認証状態の Context とログイン必須ガード
 
 ID: baa3b1ff-cbad-4b96-aefe-69828380e9e2
-Revision: 2
-Fingerprint: 5f9fdb0ee1bfcfc87db07d6ce401d5d43d11e7dcc3dc4e4d94bc0e6cd2fcc157
+Revision: 3
+Fingerprint: 01e7064b4ebadbdc2b740953e4fcaed392e2efbd8591fa437957587e97449e44
 
 ## 用途
 AuthProvider / useAuth / RequireAuth。セッション復元・ログイン・ログアウト・ロール別の表示ガード。
@@ -49,15 +49,15 @@ Runtime: browser; SSR: client-only
 - アンマウント後にイベント・タイマーが残らないことを確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/ui-library/AuthProvider.tsx",
     "commit": null,
-    "sha256": "fc6872f188354b0608c906b21fa117472874bda4990432d3cf783ec82b19d674",
+    "sha256": "0035ab8b0725c83dedc9b470d12196b10f869d8611beda87ce6fca97bcd5c305",
     "modified": false
   },
   "provenance": [

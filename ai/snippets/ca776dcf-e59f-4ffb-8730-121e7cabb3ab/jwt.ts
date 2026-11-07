@@ -49,6 +49,7 @@ export async function signJwt(payload: JwtPayload, secret: string, options: Sign
   return `${data}.${toB64u(new Uint8Array(sig))}`;
 }
 
+/** requireExp は既定 true: exp のないトークンは期限切れとして拒否する（無期限トークンを受け付けない）。外部から渡される exp なしトークンを意図して受け付ける場合だけ false にする。 */
 export type VerifyOptions = { issuer?: string; audience?: string; clockToleranceSec?: number; now?: number; requireExp?: boolean };
 export async function verifyJwt<T extends JwtPayload = JwtPayload>(token: string, secret: string, options: VerifyOptions = {}): Promise<T> {
   const parts = typeof token === 'string' ? token.split('.') : [];
@@ -70,7 +71,7 @@ export async function verifyJwt<T extends JwtPayload = JwtPayload>(token: string
   if (!ok) throw new JwtError('bad_signature', 'signature mismatch');
   const now = Math.floor((options.now ?? Date.now()) / 1000);
   const tol = options.clockToleranceSec ?? 0;
-  if (payload.exp === undefined && options.requireExp) throw new JwtError('expired', 'exp claim is required');
+  if (payload.exp === undefined && (options.requireExp ?? true)) throw new JwtError('expired', 'exp claim is required');
   if (payload.exp !== undefined && (typeof payload.exp !== 'number' || now >= payload.exp + tol)) throw new JwtError('expired', 'token expired');
   if (payload.nbf !== undefined && (typeof payload.nbf !== 'number' || now < payload.nbf - tol)) throw new JwtError('not_yet_valid', 'token not yet valid');
   if (options.issuer !== undefined && payload.iss !== options.issuer) throw new JwtError('bad_issuer', 'unexpected issuer');
