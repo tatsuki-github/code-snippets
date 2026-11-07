@@ -1,8 +1,8 @@
 # 和暦と西暦の相互変換
 
 ID: afd03f19-44b0-435a-b398-8c5f52ac2953
-Revision: 2
-Fingerprint: 30ea9dd16823ac951f8822fa18459db372804467c91f4836374e4b32b054a772
+Revision: 3
+Fingerprint: 4d1e373b0cf68602277c19cc9b6276388f893c4483547714c0853e8985b54808
 
 ## 用途
 令和・平成・昭和・大正・明治（1873 年以降）の和暦と西暦を変換する。元年・表記ゆれ対応。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/wareki.ts",
     "commit": null,
-    "sha256": "c31a3754e3b5d51053dc84a74ffd0d9e0d44c2b1d2aef4cf5fef52167324ed9f",
+    "sha256": "83faf152ce0aed2ca508b2c145e068f83285a43bccdcc92468619d66eefa14fd",
     "modified": false
   },
   "provenance": [

@@ -59,6 +59,5 @@ export function parseJpDate(text: string): string {
     validate(y, mo, d);
     return iso(y, mo, d);
   }
-  m = null;
   return fromWareki(s);
 }
