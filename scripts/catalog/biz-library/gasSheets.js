@@ -29,6 +29,15 @@ function guardFormula_(v) {
   return typeof v === 'string' && /^[=+\-@]/.test(v) && !/^[+-]?\d+(\.\d+)?$/.test(v) ? "'" + v : v;
 }
 
+/** 文字列を一定時間で比較する（トークン照合で、先頭から何文字合っているかを応答時間から推測されないように）。 */
+function safeEqual_(a, b) {
+  a = String(a);
+  b = String(b);
+  var diff = a.length ^ b.length;
+  for (var i = 0; i < Math.max(a.length, b.length); i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return diff === 0;
+}
+
 /** ヘッダー名に合わせて 1 行追記する。LockService で同時実行時の行の混在・上書きを防ぐ。 */
 function appendRow_(sheet, record) {
   var lock = LockService.getScriptLock();
@@ -69,7 +78,8 @@ function doPost(e) {
   try {
     var props = PropertiesService.getScriptProperties();
     var body = JSON.parse(e.postData.contents);
-    if (!body.token || body.token !== props.getProperty('API_TOKEN')) return json_({ ok: false, error: 'unauthorized' });
+    var expected = props.getProperty('API_TOKEN');
+    if (!body.token || !expected || !safeEqual_(body.token, expected)) return json_({ ok: false, error: 'unauthorized' });
     if (typeof body.record !== 'object' || body.record === null) return json_({ ok: false, error: 'record is required' });
     var sheet = SpreadsheetApp.getActive().getSheetByName(props.getProperty('SHEET_NAME'));
     if (!sheet) return json_({ ok: false, error: 'sheet not found' });

@@ -1,8 +1,8 @@
 # build_structural
 
 ID: 4124effe-df3d-4019-af15-cfd08261c2c2
-Revision: 1
-Fingerprint: f6a1fdf63690854872c229db8a268a5b823ae78f66c85ab8bb16bda862622a5c
+Revision: 2
+Fingerprint: 1d5bf11fd17a151184296cf01c25d9d46ca19fa7c10df263cfa307266a79d84d
 
 ## 用途
 /*.md / src/data/ から
@@ -14,7 +14,13 @@ Fingerprint: f6a1fdf63690854872c229db8a268a5b823ae78f66c85ab8bb16bda862622a5c
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-- argparse,: 対応バージョン未確認 (runtime) 元コードに依存。
+- argparse: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- collections: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- glob: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- json: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- os: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- re: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- sys: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Python 3 系で実行できることを確認する。
 
 ## 配置する実装
@@ -43,7 +49,7 @@ Runtime: universal; SSR: compatible
 - 使用例の入出力を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典

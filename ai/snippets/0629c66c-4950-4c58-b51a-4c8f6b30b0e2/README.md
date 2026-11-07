@@ -1,8 +1,8 @@
 # スクレイピング基盤（robots.txt・丁寧な取得・抽出）
 
 ID: 0629c66c-4950-4c58-b51a-4c8f6b30b0e2
-Revision: 3
-Fingerprint: fd2ec6f09de712a9244351d5dd69bb7a4cad31de99ef9f965a1d49b5738a525e
+Revision: 4
+Fingerprint: 9bf09d4c42ad404f53071a760e954e42353f658dd3a1af4ae244de864ebf16a6
 
 ## 用途
 robots.txt の解釈、ホスト単位のレート制御付き取得、HTML のテキスト/リンク抽出。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/scrape.ts",
     "commit": null,
-    "sha256": "4ab66c0068b4417e12b72bc1bd19ece9b4335a23ebf6a70af508463f10ab77d8",
+    "sha256": "addaeff60a03ffc8846e6cb88d82e4740ad6dcb1e0f67dca7b7b15ca467a40fe",
     "modified": false
   },
   "provenance": [

@@ -1,8 +1,8 @@
 # Google Apps Script: シートの読み書きと Web API
 
 ID: 544e043f-62e6-4283-9dea-3c91b5bd9db6
-Revision: 5
-Fingerprint: 613cfce0a61fcab65ec63fc2f926c3d7acc285f9ca4de758daedc3adf1a0e58c
+Revision: 6
+Fingerprint: 98b8da54b46d5cd24d0aaca5acc849eac7e726d661ab2a7bc3a6513b7dfdc153
 
 ## 用途
 スプレッドシートをテーブルとして読み書きし、排他制御つき追記と doPost の簡易 Web API を提供する。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/gasSheets.js",
     "commit": null,
-    "sha256": "7658189298cf9afd9eedf385fc43a003dd4c63abba77c2e746f8b3e8664f1f6d",
+    "sha256": "bb7595febf5ea26f9bda1326b138eefa31147eda92af548fe3006536169d1aeb",
     "modified": false
   },
   "provenance": [

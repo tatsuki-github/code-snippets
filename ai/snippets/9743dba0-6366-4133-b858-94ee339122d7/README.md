@@ -1,8 +1,8 @@
 # アプリバー（ヘッダー）
 
 ID: 9743dba0-6366-4133-b858-94ee339122d7
-Revision: 1
-Fingerprint: 78d7293b3744abd1f1e5c2a497e09486231a4cf8c14f07d1080c3171f42e7ed6
+Revision: 2
+Fingerprint: 5374a9936d379d69bb4854de1f787d092627e58f51542121694a4807c4753724
 
 ## 用途
 モバイルでハンバーガー展開する上部ナビゲーションバー。
@@ -49,15 +49,15 @@ Runtime: browser; SSR: client-only
 - アンマウント後にイベント・タイマーが残らないことを確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/ui-library/AppBar.tsx",
     "commit": null,
-    "sha256": "cb13e5fd18cbf6f3e30110c72ea233dc892df94021d81da5fc6591ac914539c1",
+    "sha256": "79a30b3f02fb1f0a69eaa20a819dc86a456eca6c6e7a918ef228087e825559ee",
     "modified": false
   },
   "provenance": [

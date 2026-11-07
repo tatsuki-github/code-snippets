@@ -8,6 +8,13 @@
 
 import { ReactNode, useState } from "react";
 
+/** javascript: などの危険なスキームを除く（href がデータ由来でも XSS にならないように）。相対パスと http(s)・mailto・tel だけ通す。 */
+const safeHref = (href?: string) => {
+  if (href === undefined) return undefined;
+  const m = /^([a-z][a-z0-9+.-]*):/i.exec(href.replace(/[\u0000-\u0020]/g, ""));
+  return !m || /^(https?|mailto|tel)$/i.test(m[1]!) ? href : undefined;
+};
+
 export interface AppBarLink {
   value: string;
   label: string;
@@ -35,7 +42,7 @@ export function AppBar({ brand, links, current, onNavigate, actions, sticky = fa
         <div className="text-base font-semibold text-slate-900">{brand}</div>
         <nav aria-label="メイン" className="hidden flex-1 items-center gap-1 md:flex">
           {links.map((l) => (
-            <a key={l.value} href={l.href ?? "#"} aria-current={l.value === current ? "page" : undefined} onClick={(e) => { if (!l.href) e.preventDefault(); onNavigate?.(l.value); }} className={linkClass(l.value === current)}>
+            <a key={l.value} href={safeHref(l.href) ?? "#"} aria-current={l.value === current ? "page" : undefined} onClick={(e) => { if (!safeHref(l.href)) e.preventDefault(); onNavigate?.(l.value); }} className={linkClass(l.value === current)}>
               {l.label}
             </a>
           ))}
@@ -48,7 +55,7 @@ export function AppBar({ brand, links, current, onNavigate, actions, sticky = fa
       {open && (
         <nav id="appbar-menu" aria-label="モバイルメニュー" className="space-y-1 border-t border-slate-200 px-4 py-3 md:hidden">
           {links.map((l) => (
-            <a key={l.value} href={l.href ?? "#"} aria-current={l.value === current ? "page" : undefined} onClick={(e) => { if (!l.href) e.preventDefault(); onNavigate?.(l.value); setOpen(false); }} className={linkClass(l.value === current)}>
+            <a key={l.value} href={safeHref(l.href) ?? "#"} aria-current={l.value === current ? "page" : undefined} onClick={(e) => { if (!safeHref(l.href)) e.preventDefault(); onNavigate?.(l.value); setOpen(false); }} className={linkClass(l.value === current)}>
               {l.label}
             </a>
           ))}

@@ -48,6 +48,8 @@ export function sanitizeFilename(name: string, maxLength = 100): string {
 /** 推測不能な保存キー（元のファイル名を含めない）。例: uploads/2026/05/3f2c...-.png */
 export function generateStorageKey(prefix: string, ext: string, now = new Date()): string {
   if (!/^[a-z0-9]{1,8}$/.test(ext)) throw new RangeError('invalid extension');
-  const p = `${prefix.replace(/^\/+|\/+$/g, '')}/${now.getUTCFullYear()}/${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+  const dir = prefix.replace(/^\/+|\/+$/g, '');
+  if (!/^[\w-]+(?:\/[\w-]+)*$/.test(dir)) throw new RangeError('invalid prefix'); // ".." や空の区切りで保存先の外へ出ない
+  const p = `${dir}/${now.getUTCFullYear()}/${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
   return `${p}/${crypto.randomUUID()}.${ext}`;
 }

@@ -73,9 +73,25 @@ function analyzeTextFile(file: SnippetFile, exports: Snippet['reuse']['exports']
   const lines = file.code.split(/\r?\n/);
   for (const line of lines) {
     const trimmed = line.trim();
+    if (file.name.endsWith('.py')) {
+      // Python: `import os, sys as s` はカンマ区切りで複数のモジュール。`from a.b import c` は a.b
+      const from = trimmed.match(/^from\s+(\S+)\s+import\b/);
+      const plain = !from && trimmed.match(/^import\s+(.+)$/);
+      if (from) {
+        imports.add(from[1]!.replace(/\.+$/, ''));
+        continue;
+      }
+      if (plain) {
+        for (const part of plain[1]!.split(',')) {
+          const name = part.trim().split(/\s+/)[0]?.replace(/\.+$/, '');
+          if (name) imports.add(name);
+        }
+        continue;
+      }
+    }
     const pyImport = trimmed.match(/^(?:from\s+(\S+)\s+import|import\s+(\S+))/);
     if (pyImport) {
-      imports.add((pyImport[1] || pyImport[2]).replace(/[.,;]+$/, '')); // import os, sys の末尾のカンマも除く
+      imports.add((pyImport[1] || pyImport[2]).replace(/\.+$/, ''));
       continue;
     }
     const goImport = trimmed.match(/^import\s+(?:\(\s*)?"([^"]+)"/);

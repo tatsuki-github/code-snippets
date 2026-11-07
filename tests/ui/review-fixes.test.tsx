@@ -70,3 +70,18 @@ describe("ui-library のレビュー修正", () => {
     void r;
   });
 });
+
+import { AppBar } from "../../scripts/catalog/ui-library/AppBar";
+import { Breadcrumb } from "../../scripts/catalog/ui-library/Breadcrumb";
+
+describe("ui-library のセキュリティ修正", () => {
+  it("リンクの href に javascript: などが入っていても出力しない（http(s)・相対パスは通す）", () => {
+    render(<Breadcrumb items={[{ label: "悪", href: "javascript:alert(1)" }, { label: "改行", href: "java\tscript:alert(1)" }, { label: "良", href: "/ok" }, { label: "現在" }]} />);
+    expect(screen.getByText("悪").closest("a")?.getAttribute("href") ?? null).toBeNull();
+    expect(screen.getByText("改行").closest("a")?.getAttribute("href") ?? null).toBeNull();
+    expect(screen.getByText("良").closest("a")?.getAttribute("href")).toBe("/ok");
+    render(<AppBar brand="b" links={[{ value: "x", label: "X-Link", href: "data:text/html,<script>1</script>" }, { value: "y", label: "Y-Link", href: "https://example.com/" }]} current="y" />);
+    expect(screen.getAllByText("X-Link")[0]!.closest("a")?.getAttribute("href")).toBe("#");
+    expect(screen.getAllByText("Y-Link")[0]!.closest("a")?.getAttribute("href")).toBe("https://example.com/");
+  });
+});

@@ -1,8 +1,8 @@
 # Excel / CSV 一括取り込みの下ごしらえ（文字コード判定・見出しゆれ・日付・先頭0・行エラー集約）
 
 ID: 47fcaba0-535c-4f17-bf80-a287b2736f08
-Revision: 3
-Fingerprint: 0d2d169c746e9f20418d857705f3d8a38a7e60efd4030c10616e910d58957b5a
+Revision: 4
+Fingerprint: ffa5091f57e863de9579d5286634c8c2723f8b8d40c1d19d246bd7d2ea55573c
 
 ## 用途
 アップロードされた xlsx / CSV を見出し付きの行にし、見出しの別名、和暦を含む日付、Excel で先頭の 0 が落ちた番号の補正、行ごとのエラー・警告の集約を行う。「1 行でもエラーなら全件登録しない」運用の部品。
@@ -59,7 +59,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/tableImport.ts",
     "commit": null,
-    "sha256": "8b857b566822887e9fb132ad9a33f4f5b479beb530c6cbda1b2197729fc4d116",
+    "sha256": "a35e4ae739524ee2e3b44895dde29a13823bcec47ad5bb72f26bdc7c6e8937dc",
     "modified": false
   },
   "provenance": [

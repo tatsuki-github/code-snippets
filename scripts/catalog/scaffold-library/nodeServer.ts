@@ -21,6 +21,11 @@ async function handle(app: FetchHandler, req: IncomingMessage, res: ServerRespon
     const proto = o.trustProxy && req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
     const headers = new Headers();
     for (const [k, val] of Object.entries(req.headers)) if (val !== undefined) headers.set(k, Array.isArray(val) ? val.join(', ') : val);
+    if (!o.trustProxy) {
+      // プロキシを挟まない公開では、クライアントが付けた転送ヘッダー（レート制限や監査ログの IP 偽装）を信用せず、実際の接続元に置き換える
+      headers.delete('cf-connecting-ip');
+      headers.set('x-forwarded-for', req.socket.remoteAddress ?? 'unknown');
+    }
     const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
     const body = hasBody ? await readBody(req, o.maxBodyBytes ?? 1_000_000) : undefined;
     if (body === null) {

@@ -1,5 +1,12 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
+/** javascript: などの危険なスキームを除く（href がデータ由来でも XSS にならないように）。相対パスと http(s)・mailto・tel だけ通す。 */
+const safeHref = (href?: string) => {
+  if (href === undefined) return undefined;
+  const m = /^([a-z][a-z0-9+.-]*):/i.exec(href.replace(/[\u0000-\u0020]/g, ""));
+  return !m || /^(https?|mailto|tel)$/i.test(m[1]!) ? href : undefined;
+};
+
 export type NavItem = { label: string; href: string; icon?: ReactNode; active?: boolean };
 export type DashboardLayoutProps = {
   title: string;
@@ -31,7 +38,7 @@ export function DashboardLayout({ title, nav, actions, children, renderLink }: D
     <div ref={firstLink} className="flex flex-col gap-1">
       {nav.map((item) => {
         const props = { className: linkClass(item.active), onClick: () => setOpen(false), ...(item.active ? { "aria-current": "page" as const } : {}) };
-        return renderLink ? <div key={item.href}>{renderLink(item, props)}</div> : <a key={item.href} href={item.href} {...props}>{item.icon}{item.label}</a>;
+        return renderLink ? <div key={item.href}>{renderLink(item, props)}</div> : <a key={item.href} href={safeHref(item.href)} {...props}>{item.icon}{item.label}</a>;
       })}
     </div>
   );

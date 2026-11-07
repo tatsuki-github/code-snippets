@@ -59,8 +59,9 @@ const decodeEntities = (s: string) => s.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|qu
   return ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" } as Record<string, string>)[e.toLowerCase()]!;
 });
 const attr = (tag: string, name: string) => new RegExp(`\\b${name}="([^"]*)"`).exec(tag)?.[1];
+// 正規表現は閉じタグを探すとき、次の開始タグを越えない（閉じていないタグを大量に並べた悪意あるファイルで、全体を何度も走査する二乗時間にならないように）
 /** <t>…</t> の本文をすべて連結する（リッチテキストの <r> 分割・ふりがな <rPh> は除く）。 */
-const textOf = (xml: string) => decodeEntities([...xml.replace(/<rPh\b[\s\S]*?<\/rPh>/g, '').matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map((m) => m[1]).join(''));
+const textOf = (xml: string) => decodeEntities([...xml.replace(/<rPh\b(?:(?!<\/rPh>|<rPh\b)[\s\S])*<\/rPh>/g, '').matchAll(/<t\b[^>]*>((?:(?!<\/t>|<t\b)[\s\S])*)<\/t>/g)].map((m) => m[1]).join(''));
 
 const colIndex = (ref: string) => { let n = 0; for (const ch of /^[A-Z]+/.exec(ref)?.[0] ?? '') n = n * 26 + ch.charCodeAt(0) - 64; return n - 1; };
 
@@ -97,7 +98,7 @@ export function readXlsx(bytes: Uint8Array, o: XlsxOptions = {}): Sheet[] {
   const wb = get('xl/workbook.xml');
   if (!wb) throw new XlsxError('xlsx ファイルではありません（workbook.xml がありません）');
   const rels = new Map([...(get('xl/_rels/workbook.xml.rels') ?? '').matchAll(/<Relationship\b[^>]*>/g)].map((m) => [attr(m[0], 'Id')!, attr(m[0], 'Target')!]));
-  const shared = [...(get('xl/sharedStrings.xml') ?? '').matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/g)].map((m) => textOf(m[1]!));
+  const shared = [...(get('xl/sharedStrings.xml') ?? '').matchAll(/<si\b[^>]*>((?:(?!<\/si>|<si\b)[\s\S])*)<\/si>/g)].map((m) => textOf(m[1]!));
   const isDate = dateStyles(get('xl/styles.xml'));
   const date1904 = /<workbookPr\b[^>]*date1904="(?:1|true)"/.test(wb);
   const sheets: Sheet[] = [];
@@ -108,13 +109,13 @@ export function readXlsx(bytes: Uint8Array, o: XlsxOptions = {}): Sheet[] {
     if (xml === undefined) continue;
     const rows: Cell[][] = [];
     let lastRow = -1;
-    for (const rm of xml.matchAll(/<row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/row>)/g)) {
+    for (const rm of xml.matchAll(/<row\b([^>]*?)(?:\/>|>((?:(?!<\/row>|<row\b)[\s\S])*)<\/row>)/g)) {
       const r = (Number(attr(rm[1]!, 'r')) || lastRow + 2) - 1;
       lastRow = r;
       if (r >= maxRows) throw new XlsxError(`行数が多すぎます（上限 ${maxRows} 行）`);
       const row: Cell[] = [];
       let lastCol = -1;
-      for (const cm of (rm[2] ?? '').matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+      for (const cm of (rm[2] ?? '').matchAll(/<c\b([^>]*?)(?:\/>|>((?:(?!<\/c>|<c\b)[\s\S])*)<\/c>)/g)) {
         const tag = cm[1]!, body = cm[2] ?? '';
         const ref = attr(tag, 'r');
         const c = ref ? colIndex(ref) : lastCol + 1;

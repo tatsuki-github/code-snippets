@@ -1,8 +1,8 @@
 # アップロード検証とファイル名の無害化
 
 ID: 1156b252-e267-4c52-b4b3-845bce3db5e7
-Revision: 2
-Fingerprint: 3df56c016af0752fa48f1f7500be6ad0986c4a495d643e0813ade517b3df3b2c
+Revision: 3
+Fingerprint: 3c0cf03caa7f260e6208334ef7898a577536a22f2b31ff579b507852c5893dd1
 
 ## 用途
 マジックバイトによる種別判定・サイズ上限・拡張子偽装検出と、安全なファイル名/保存キー生成。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/fileValidation.ts",
     "commit": null,
-    "sha256": "81b7ccf8476465c8695ae491696828cafb9135d294f89a6f5871e43dd47a651d",
+    "sha256": "af4803fa12afb1116773723db40ffe77ce96e083a8efc5baecb68ba6ebb24308",
     "modified": false
   },
   "provenance": [

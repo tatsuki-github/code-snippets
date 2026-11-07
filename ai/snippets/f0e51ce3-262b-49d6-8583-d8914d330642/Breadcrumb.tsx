@@ -8,6 +8,13 @@
 
 import { ReactNode, useState } from "react";
 
+/** javascript: などの危険なスキームを除く（href がデータ由来でも XSS にならないように）。相対パスと http(s)・mailto・tel だけ通す。 */
+const safeHref = (href?: string) => {
+  if (href === undefined) return undefined;
+  const m = /^([a-z][a-z0-9+.-]*):/i.exec(href.replace(/[\u0000-\u0020]/g, ""));
+  return !m || /^(https?|mailto|tel)$/i.test(m[1]!) ? href : undefined;
+};
+
 export interface BreadcrumbItem {
   label: ReactNode;
   href?: string;
@@ -43,7 +50,7 @@ export function Breadcrumb({ items, maxItems = 4, separator = "/", className = "
                   {item.label}
                 </span>
               ) : item.href ? (
-                <a href={item.href} className="hover:text-slate-900 hover:underline">
+                <a href={safeHref(item.href)} className="hover:text-slate-900 hover:underline">
                   {item.label}
                 </a>
               ) : (

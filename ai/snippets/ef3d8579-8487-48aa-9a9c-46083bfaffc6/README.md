@@ -1,8 +1,8 @@
 # 管理画面レイアウト（サイドバー・モバイルドロワー）
 
 ID: ef3d8579-8487-48aa-9a9c-46083bfaffc6
-Revision: 1
-Fingerprint: 0673ec356a7719ccacfd9c9510b04c42dab7fdfdbc331af46be3834ba7e38ed4
+Revision: 2
+Fingerprint: b3a418a9d10e72d7a0cef06723dc57ba8aafe791715c4184bec94ccfb558f854
 
 ## 用途
 サイドバー + ヘッダー + メインの管理画面レイアウト。スマホではドロワー、スキップリンク・Esc・フォーカス復帰に対応。
@@ -49,15 +49,15 @@ Runtime: browser; SSR: client-only
 - アンマウント後にイベント・タイマーが残らないことを確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/ui-library/DashboardLayout.tsx",
     "commit": null,
-    "sha256": "8de9257ff8a8e1d99aafe9575c6327ff0d73d429ee4ea154b0e2b047821ea7fe",
+    "sha256": "40886933917741c48d67abb3f7ca01c77154d63d6ef44ced785fd31777c85b95",
     "modified": false
   },
   "provenance": [

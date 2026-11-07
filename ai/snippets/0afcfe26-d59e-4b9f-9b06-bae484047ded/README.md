@@ -1,8 +1,8 @@
 # Excel（.xlsx）の読み取り（ライブラリ不要・日付・飛んだセル・上限つき）
 
 ID: 0afcfe26-d59e-4b9f-9b06-bae484047ded
-Revision: 2
-Fingerprint: b9028cbc4da97a05d3120a9374edad804eb8effd5665c1a984bd009ce301a876
+Revision: 3
+Fingerprint: 49b73de9a922e031983baf12f5cfc9c5137c06f573d17fe3243c97cf90345c74
 
 ## 用途
 Excel ファイルをシートごとの行列に読み、日付書式のセルは ISO 日付にする。見出し行からオブジェクト化するヘルパー付き。業務システムへの Excel 取り込みに使う。
@@ -56,7 +56,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/xlsxRead.ts",
     "commit": null,
-    "sha256": "aabadf49927e674b7f6ae2347fda370fdd0b9e6cea1ed59e1e5ea4f976358810",
+    "sha256": "1758a5429ee0c458998b147c640c9f2925b59f3278cd2ea62b697cb1bc3c28e4",
     "modified": false
   },
   "provenance": [

@@ -94,3 +94,14 @@ describe('xlsxRead', () => {
     expect(performance.now() - t0).toBeLessThan(2000);
   });
 });
+
+describe('悪意あるファイル（セキュリティ）', () => {
+  it('閉じていないセルを大量に並べても二乗時間にならない', () => {
+    const t0 = Date.now();
+    // 圧縮率の検査（ZIP 爆弾対策）に先に引っかからないよう、1MB 未満・参照がすべて異なる内容にする
+    const cells = Array.from({ length: 50_000 }, (_, i) => `<c r="A${i + 1}">`).join('');
+    const bytes = xlsx([{ name: 'S', xml: `<row r="1">${cells}</row>` }]);
+    try { readXlsx(bytes); } catch { /* 上限エラーでもよい。時間だけを見る */ }
+    expect(Date.now() - t0).toBeLessThan(500);
+  });
+});

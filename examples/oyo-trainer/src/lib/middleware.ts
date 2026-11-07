@@ -44,7 +44,17 @@ export const bodyLimit = (maxBytes: number): Middleware => async (c, next) => {
   return next();
 };
 
-export type RateLimitOptions = { limit: number; windowMs: number; key?: (c: Ctx) => string; now?: () => number; maxKeys?: number };
+/**
+ * 利用者の IP を取り出す。cf-connecting-ip（Cloudflare 配下でのみ信頼できる）を優先し、なければ X-Forwarded-For の「右から proxyHops 番目」を使う。
+ * 左端はクライアントが自由に書ける値で、プロキシは右に足していくだけなので、左端を使うと IP を変えるだけで制限を回避できる。
+ */
+export const clientIp = (c: Ctx, proxyHops = 1): string => {
+  const cf = c.req.headers.get('cf-connecting-ip');
+  if (cf) return cf.trim();
+  const parts = (c.req.headers.get('x-forwarded-for') ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  return parts[Math.max(0, parts.length - proxyHops)] ?? 'unknown';
+};
+export type RateLimitOptions = { limit: number; windowMs: number; key?: (c: Ctx) => string; /** 手前にあるプロキシの段数（既定 1） */ proxyHops?: number; now?: () => number; maxKeys?: number };
 /** 固定窓のレート制限（メモリ内）。複数台構成では Redis / Durable Objects / API Gateway 側で行うこと。 */
 export const rateLimit = (o: RateLimitOptions): Middleware => {
   const now = o.now ?? Date.now;
@@ -52,7 +62,7 @@ export const rateLimit = (o: RateLimitOptions): Middleware => {
   const maxKeys = o.maxKeys ?? 10_000;
   return async (c, next) => {
     const t = now();
-    const key = (o.key ?? ((x) => x.req.headers.get('cf-connecting-ip') ?? x.req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown'))(c);
+    const key = (o.key ?? ((x) => clientIp(x, o.proxyHops)))(c);
     if (buckets.size >= maxKeys) for (const [k, b] of buckets) if (b.resetAt <= t) buckets.delete(k);
     if (buckets.size >= maxKeys) buckets.delete(buckets.keys().next().value as string);
     let b = buckets.get(key);

@@ -1,8 +1,8 @@
 # パンくずリスト
 
 ID: f0e51ce3-262b-49d6-8583-d8914d330642
-Revision: 2
-Fingerprint: 004d38b9f9390ec208ae224de93bbef721a440e02cd993f8228a45529efb669a
+Revision: 3
+Fingerprint: 9070147982d09942f2d6db1895e4675fc8c53127412bf1f3043c25dc565fd15a
 
 ## 用途
 長い階層を省略できるパンくずナビゲーション。
@@ -49,15 +49,15 @@ Runtime: browser; SSR: client-only
 - アンマウント後にイベント・タイマーが残らないことを確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/ui-library/Breadcrumb.tsx",
     "commit": null,
-    "sha256": "8fd360cf5843c2542821c80d53fe0452bc8dfc2ca08dee133824b30a13aa773c",
+    "sha256": "145cf345a420a628a9ed49e9cc4845f4b7feb0cae0e05bb0cb198d3c30a897d4",
     "modified": false
   },
   "provenance": [
