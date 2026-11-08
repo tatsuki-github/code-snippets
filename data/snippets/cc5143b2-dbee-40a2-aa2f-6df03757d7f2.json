@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 2,
+  "id": "cc5143b2-dbee-40a2-aa2f-6df03757d7f2",
+  "title": "Google API（サービスアカウント認証・Sheets・Calendar）",
+  "description": "サービスアカウントの JWT 署名→アクセストークン取得（キャッシュ・同時取得の統合）、googleapis.com 限定の呼び出し、Sheets/Calendar の補助。\n前提・注意: 秘密鍵は環境変数／シークレットで管理する。対象のシートやカレンダーをサービスアカウントのメールに共有する必要がある。Sheets への書き込みは既定で RAW（数式の注入を防ぐ）。実接続は未検証。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "google",
+    "sheets",
+    "calendar",
+    "service-account",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "googleApi.ts",
+      "language": "typescript",
+      "code": "/** Google API（Sheets / Calendar など）をサービスアカウントで呼ぶ最小クライアント。RS256 の JWT 署名 → アクセストークン取得（キャッシュ・同時取得の統合）→ googleapis.com 限定の fetch。SDK 不要。 */\ntype Fetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;\n\nexport class GoogleApiError extends Error {\n  constructor(public readonly status: number, message: string) {\n    super(message);\n    this.name = 'GoogleApiError';\n  }\n}\nexport type GoogleClientOptions = {\n  /** サービスアカウント JSON の client_email / private_key。private_key は環境変数で `\\n` が文字列のまま入ることがあるため補正する。 */\n  clientEmail: string; privateKey: string;\n  scopes: string[];\n  /** ドメイン全体の委任を使う場合の代理ユーザー（カレンダー等）。 */\n  subject?: string;\n  fetchImpl?: Fetch; now?: () => number;\n};\n\nconst b64url = (bytes: Uint8Array | string) => {\n  const u = typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes;\n  let s = '';\n  for (const b of u) s += String.fromCharCode(b);\n  return btoa(s).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');\n};\nasync function importPrivateKey(pem: string) {\n  const body = pem.replace(/\\\\n/g, '\\n').replace(/-----(BEGIN|END) PRIVATE KEY-----/g, '').replace(/\\s+/g, '');\n  if (!body) throw new RangeError('privateKey must be a PKCS#8 PEM (\"BEGIN PRIVATE KEY\")');\n  return crypto.subtle.importKey('pkcs8', Uint8Array.from(atob(body), (c) => c.charCodeAt(0)), { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);\n}\n\nexport function createGoogleClient(o: GoogleClientOptions) {\n  const f = o.fetchImpl ?? (fetch as unknown as Fetch);\n  const now = o.now ?? Date.now;\n  let key: Promise<CryptoKey> | null = null;\n  let cached: { token: string; expiresAt: number } | null = null;\n  let pending: Promise<string> | null = null;\n\n  async function accessToken(): Promise<string> {\n    if (cached && cached.expiresAt - 60_000 > now()) return cached.token;\n    pending ??= (async () => {\n      const iat = Math.floor(now() / 1000);\n      const claim = { iss: o.clientEmail, scope: o.scopes.join(' '), aud: 'https://oauth2.googleapis.com/token', iat, exp: iat + 3600, ...(o.subject ? { sub: o.subject } : {}) };\n      const input = `${b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))}.${b64url(JSON.stringify(claim))}`;\n      key ??= importPrivateKey(o.privateKey);\n      const sig = new Uint8Array(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', await key, new TextEncoder().encode(input)));\n      const res = await f('https://oauth2.googleapis.com/token', {\n        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },\n        body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: `${input}.${b64url(sig)}` }).toString(),\n      });\n      const text = await res.text();\n      if (!res.ok) throw new GoogleApiError(res.status, `Google token request failed: HTTP ${res.status} ${text.slice(0, 200)}`);\n      const j = JSON.parse(text) as { access_token: string; expires_in: number };\n      cached = { token: j.access_token, expiresAt: now() + j.expires_in * 1000 };\n      return j.access_token;\n    })().finally(() => { pending = null; });\n    return pending;\n  }\n\n  /** https://*.googleapis.com のみ許可（トークンを他のホストへ送らないため）。 */\n  async function request<T>(method: string, url: string, body?: unknown): Promise<T> {\n    const u = new URL(url);\n    if (u.protocol !== 'https:' || !(u.hostname === 'googleapis.com' || u.hostname.endsWith('.googleapis.com'))) throw new RangeError('url must be https://*.googleapis.com/');\n    const res = await f(url, { method, headers: { Authorization: `Bearer ${await accessToken()}`, 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });\n    const text = await res.text();\n    if (!res.ok) throw new GoogleApiError(res.status, `Google API failed: HTTP ${res.status} ${text.slice(0, 200)}`);\n    return (text ? JSON.parse(text) : {}) as T;\n  }\n  const enc = encodeURIComponent;\n  return {\n    request,\n    /** シートの範囲を読む（A1 記法、例: 'Sheet1!A1:D100'）。 */\n    sheetsGet: (spreadsheetId: string, range: string) => request<{ values?: string[][] }>('GET', `https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}/values/${enc(range)}`),\n    /** 末尾に行を追加する。USER_ENTERED だと \"=SUM(...)\" が数式として解釈されるため、利用者入力は RAW（既定）で書く。 */\n    sheetsAppend: (spreadsheetId: string, range: string, values: (string | number | boolean)[][], valueInputOption: 'RAW' | 'USER_ENTERED' = 'RAW') =>\n      request('POST', `https://sheets.googleapis.com/v4/spreadsheets/${enc(spreadsheetId)}/values/${enc(range)}:append?valueInputOption=${valueInputOption}&insertDataOption=INSERT_ROWS`, { values }),\n    /** カレンダーに予定を作る。start/end は RFC3339（例: 2026-11-10T10:00:00+09:00）。 */\n    calendarInsert: (calendarId: string, event: { summary: string; start: string; end: string; description?: string; attendees?: string[] }) =>\n      request<{ id: string; htmlLink: string }>('POST', `https://www.googleapis.com/calendar/v3/calendars/${enc(calendarId)}/events`, {\n        summary: event.summary, description: event.description,\n        start: { dateTime: event.start }, end: { dateTime: event.end },\n        attendees: event.attendees?.map((email) => ({ email })),\n      }),\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createGoogleClient } from './googleApi';\n\n// サービスアカウントの JSON から client_email / private_key だけを環境変数へ入れる（スプレッドシートはそのメールアドレスに共有しておく）\nconst google = createGoogleClient({\n  clientEmail: process.env.GOOGLE_CLIENT_EMAIL!,\n  privateKey: process.env.GOOGLE_PRIVATE_KEY!,\n  scopes: ['https://www.googleapis.com/auth/spreadsheets', 'https://www.googleapis.com/auth/calendar'],\n});\n\nconst sheetId = process.env.SHEET_ID!;\nawait google.sheetsAppend(sheetId, 'Sheet1!A:D', [[new Date().toISOString(), '山田太郎', 'yamada@example.com', '=HYPERLINK(\"http://evil\")']]); // RAW なので数式は文字列のまま\nconsole.log((await google.sheetsGet(sheetId, 'Sheet1!A1:D10')).values);\n\nawait google.calendarInsert('primary', { summary: '打ち合わせ', start: '2026-11-10T10:00:00+09:00', end: '2026-11-10T11:00:00+09:00' });\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-08T01:04:35.161Z",
+  "updatedAt": "2026-11-08T01:04:35.161Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "サービスアカウントの JWT 署名→アクセストークン取得（キャッシュ・同時取得の統合）、googleapis.com 限定の呼び出し、Sheets/Calendar の補助。",
+    "useCases": [
+      "Google API（サービスアカウント認証・Sheets・Calendar）が必要な案件の実装で。",
+      "サービスアカウントの JWT 署名→アクセストークン取得（キャッシュ・同時取得の統合）、googleapis.com 限定の呼び出し、Sheets/Calendar の補助。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "googleApi",
+      "外部連携",
+      "Googleスプレッドシート連携",
+      "Googleカレンダー",
+      "サービスアカウント",
+      "google",
+      "sheets",
+      "calendar",
+      "service-account"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "googleApi.ts",
+        "name": "GoogleApiError",
+        "declaration": "export class GoogleApiError"
+      },
+      {
+        "file": "googleApi.ts",
+        "name": "GoogleClientOptions",
+        "declaration": "export type GoogleClientOptions = {\n  /** サービスアカウント JSON の client_email / private_key。private_key は環境変数で `\\n` が文字列のまま入ることがあるため補正する。 */\n  clientEmail: string; privateKey: string;\n  scopes: string[];\n  /** ドメイン全体の委任を使う場合の代理ユーザー（カレンダー等）。 */\n  subject?: string;\n  fetchImpl?: Fetch; now?: () => number;\n};"
+      },
+      {
+        "file": "googleApi.ts",
+        "name": "createGoogleClient",
+        "declaration": "export function createGoogleClient(o: GoogleClientOptions);"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル googleApi.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "秘密鍵は環境変数／シークレットで管理する。対象のシートやカレンダーをサービスアカウントのメールに共有する必要がある。Sheets への書き込みは既定で RAW（数式の注入を防ぐ）。実接続は未検証。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/googleApi.ts",
+    "commit": null,
+    "sha256": "5021c2ad9051e7d837fc615c58f404762fb3c4b02825983c26749c76cb564d63",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "googleApi.ts",
+      "path": "scripts/catalog/biz-library/googleApi.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

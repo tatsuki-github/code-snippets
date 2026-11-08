@@ -1,0 +1,141 @@
+{
+  "schemaVersion": 2,
+  "id": "1dd9b618-7198-4f7c-afbb-be04d74c1576",
+  "title": "マジックリンク（メールのログインリンク）",
+  "description": "推測不能なトークンの発行（保存はハッシュのみ）、有効期限、1 回限りの消費、メールとの紐付け、リダイレクト先の検証。\n前提・注意: take は取得と削除を原子的に実装すること。メール送信側にレート制限を付け、アカウントの有無を応答で漏らさない。メールの先読みでリンクが消費されないよう、GET は確認画面にして POST で消費する構成を推奨。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "magic-link",
+    "passwordless",
+    "email",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "magicLink.ts",
+      "language": "typescript",
+      "code": "/** メールの「ログインリンク」（マジックリンク）用トークン。推測不能な乱数を発行し、保存するのはハッシュのみ。有効期限・1 回限りの消費・メールアドレスとの紐付け・リダイレクト先の検証付き。保存先は注入式。 */\nexport type MagicRecord = { email: string; expiresAt: number; redirect?: string };\nexport interface MagicStore {\n  put(hash: string, rec: MagicRecord): Promise<void>;\n  /** 取得と削除を不可分に行う（同じリンクの同時クリックで二重にログインさせないため）。無ければ null。DB なら DELETE ... RETURNING。 */\n  take(hash: string): Promise<MagicRecord | null>;\n}\nexport class MagicLinkError extends Error {\n  constructor(public readonly code: 'invalid' | 'expired', message: string) {\n    super(message);\n    this.name = 'MagicLinkError';\n  }\n}\n\nconst toHex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');\nconst sha256Hex = async (s: string) => toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s))));\nconst toB64u = (b: Uint8Array) => btoa(String.fromCharCode(...b)).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');\n\n/** サイト内の相対パスだけを許可する（オープンリダイレクト対策）。`//evil.com` や `/\\evil.com`、`https://...` は拒否して fallback を返す。 */\nexport function safeRedirect(path: string | null | undefined, fallback = '/'): string {\n  if (!path || !path.startsWith('/') || path.startsWith('//') || path.includes('\\\\') || /[\\u0000-\\u001f]/.test(path)) return fallback;\n  return path;\n}\n\n/** メモリ上のストア（開発・テスト用）。本番は DB／KV で take を原子的に実装する。 */\nexport function memoryMagicStore(): MagicStore & { size(): number } {\n  const m = new Map<string, MagicRecord>();\n  return { put: async (h, r) => void m.set(h, r), take: async (h) => { const r = m.get(h) ?? null; m.delete(h); return r; }, size: () => m.size };\n}\n\n/** トークンを発行して URL に埋め込む文字列を返す。保存されるのはハッシュなので、DB が漏れてもリンクは作れない。有効期限の既定は 15 分。 */\nexport async function createMagicToken(email: string, store: MagicStore, o: { ttlSec?: number; redirect?: string; now?: number } = {}): Promise<string> {\n  const normalized = email.normalize('NFKC').trim().toLowerCase();\n  if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(normalized)) throw new RangeError('invalid email');\n  const token = toB64u(crypto.getRandomValues(new Uint8Array(32)));\n  await store.put(await sha256Hex(token), { email: normalized, expiresAt: (o.now ?? Date.now()) + (o.ttlSec ?? 900) * 1000, redirect: o.redirect === undefined ? undefined : safeRedirect(o.redirect) });\n  return token;\n}\n\n/** リンクを開いたときの検証。一度でも呼ぶとトークンは消える（期限切れでも消える）。成功時は確認済みのメールアドレスと遷移先を返す。 */\nexport async function consumeMagicToken(token: string, store: MagicStore, o: { now?: number } = {}): Promise<{ email: string; redirect: string }> {\n  if (!/^[A-Za-z0-9_-]{20,128}$/.test(token)) throw new MagicLinkError('invalid', 'invalid token');\n  const rec = await store.take(await sha256Hex(token));\n  if (!rec) throw new MagicLinkError('invalid', 'unknown or already used token');\n  if ((o.now ?? Date.now()) > rec.expiresAt) throw new MagicLinkError('expired', 'token expired');\n  return { email: rec.email, redirect: safeRedirect(rec.redirect) };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { consumeMagicToken, createMagicToken, memoryMagicStore } from './magicLink';\n\nconst store = memoryMagicStore(); // 本番は DB／KV（take は DELETE ... RETURNING など原子的に）\n\n// 「ログインリンクを送る」: 存在しないメールでも同じ応答を返す（アカウントの有無を教えない）。送信にはレート制限も付ける\nconst token = await createMagicToken('Taro@Example.com', store, { redirect: '/dashboard' });\nconst link = `https://app.example.com/auth/magic?token=${token}`; // メール本文に入れる\nconsole.log(link);\n\n// リンクを開いた側\nconst { email, redirect } = await consumeMagicToken(token, store);\nconsole.log(email, redirect); // 'taro@example.com' '/dashboard' → ここでセッションを発行する\nawait consumeMagicToken(token, store).catch((e) => console.log(e.code)); // 'invalid'（2 回目は使えない）\n// メールのリンクをセキュリティソフトが先に開く場合があるため、GET では確認画面を出し、POST でここの consume を呼ぶ構成が安全\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-08T01:04:35.161Z",
+  "updatedAt": "2026-11-08T01:04:35.161Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "推測不能なトークンの発行（保存はハッシュのみ）、有効期限、1 回限りの消費、メールとの紐付け、リダイレクト先の検証。",
+    "useCases": [
+      "マジックリンク（メールのログインリンク）が必要な案件の実装で。",
+      "推測不能なトークンの発行（保存はハッシュのみ）、有効期限、1 回限りの消費、メールとの紐付け、リダイレクト先の検証。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "magicLink",
+      "認証・セキュリティ",
+      "メールでログイン",
+      "パスワードレス",
+      "ログインリンク",
+      "magic-link",
+      "passwordless",
+      "email"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "magicLink.ts",
+        "name": "MagicRecord",
+        "declaration": "export type MagicRecord = { email: string; expiresAt: number; redirect?: string };"
+      },
+      {
+        "file": "magicLink.ts",
+        "name": "MagicStore",
+        "declaration": "export interface MagicStore {\n  put(hash: string, rec: MagicRecord): Promise<void>;\n  /** 取得と削除を不可分に行う（同じリンクの同時クリックで二重にログインさせないため）。無ければ null。DB なら DELETE ... RETURNING。 */\n  take(hash: string): Promise<MagicRecord | null>;\n}"
+      },
+      {
+        "file": "magicLink.ts",
+        "name": "MagicLinkError",
+        "declaration": "export class MagicLinkError"
+      },
+      {
+        "file": "magicLink.ts",
+        "name": "safeRedirect",
+        "declaration": "export function safeRedirect(path: string | null | undefined, fallback = '/'): string;"
+      },
+      {
+        "file": "magicLink.ts",
+        "name": "memoryMagicStore",
+        "declaration": "export function memoryMagicStore(): MagicStore & { size(): number };"
+      },
+      {
+        "file": "magicLink.ts",
+        "name": "createMagicToken",
+        "declaration": "export async function createMagicToken(email: string, store: MagicStore, o: { ttlSec?: number; redirect?: string; now?: number } = {}): Promise<string>;"
+      },
+      {
+        "file": "magicLink.ts",
+        "name": "consumeMagicToken",
+        "declaration": "export async function consumeMagicToken(token: string, store: MagicStore, o: { now?: number } = {}): Promise<{ email: string; redirect: string }>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル magicLink.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "take は取得と削除を原子的に実装すること。メール送信側にレート制限を付け、アカウントの有無を応答で漏らさない。メールの先読みでリンクが消費されないよう、GET は確認画面にして POST で消費する構成を推奨。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/magicLink.ts",
+    "commit": null,
+    "sha256": "21a4e0f783e03b98df64d55f83b002e0b99fe2f8c6517d4533a0a1fd085d3776",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "magicLink.ts",
+      "path": "scripts/catalog/biz-library/magicLink.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

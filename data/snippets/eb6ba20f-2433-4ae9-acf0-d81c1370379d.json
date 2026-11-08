@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 2,
+  "id": "eb6ba20f-2433-4ae9-acf0-d81c1370379d",
+  "title": "freee API（トークン自動更新・全件取得）",
+  "description": "OAuth2 アクセストークンを 401 で自動更新（使い捨てのリフレッシュトークンの同時更新を 1 回に統合）、ページング全件取得、429 の再試行。\n前提・注意: リフレッシュトークンは更新のたびに新しくなるため saveTokens で必ず永続化する。API のエンドポイント・項目は freee の最新ドキュメントで確認すること。実接続は未検証。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "freee",
+    "accounting",
+    "oauth",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "freeeApi.ts",
+      "language": "typescript",
+      "code": "/** freee API（会計・人事労務など）クライアント。OAuth2 のアクセストークンを 401 で自動更新（リフレッシュトークンは使い捨てのため、同時更新を 1 回にまとめて保存）、ページング全件取得、レート制限(429)の再試行。 */\ntype Fetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string }) => Promise<{ ok: boolean; status: number; headers: { get(n: string): string | null }; text(): Promise<string> }>;\n\nexport class FreeeError extends Error {\n  constructor(public readonly status: number, message: string) {\n    super(message);\n    this.name = 'FreeeError';\n  }\n}\nexport type FreeeTokens = { accessToken: string; refreshToken: string; expiresAt?: number };\nexport type FreeeClientOptions = {\n  clientId: string; clientSecret: string;\n  /** 保存済みトークンの取得・保存。リフレッシュトークンは更新のたびに新しくなるため、更新後は必ず保存すること（保存に失敗すると以後ログインし直しになる）。 */\n  loadTokens: () => Promise<FreeeTokens>;\n  saveTokens: (t: FreeeTokens) => Promise<void>;\n  fetchImpl?: Fetch; sleep?: (ms: number) => Promise<void>; now?: () => number; maxRetries?: number;\n};\n\nexport function createFreeeClient(o: FreeeClientOptions) {\n  const f = o.fetchImpl ?? (fetch as unknown as Fetch);\n  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));\n  const now = o.now ?? Date.now;\n  let refreshing: Promise<FreeeTokens> | null = null;\n\n  async function refresh(old: FreeeTokens): Promise<FreeeTokens> {\n    // 同時に複数のリクエストが 401 になっても更新は 1 回だけ（使い捨てのリフレッシュトークンを二重に使わない）\n    refreshing ??= (async () => {\n      const res = await f('https://accounts.secure.freee.co.jp/public_api/token', {\n        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },\n        body: new URLSearchParams({ grant_type: 'refresh_token', client_id: o.clientId, client_secret: o.clientSecret, refresh_token: old.refreshToken }).toString(),\n      });\n      const text = await res.text();\n      if (!res.ok) throw new FreeeError(res.status, `freee token refresh failed: HTTP ${res.status} ${text.slice(0, 200)}`);\n      const j = JSON.parse(text) as { access_token: string; refresh_token: string; expires_in?: number };\n      const t: FreeeTokens = { accessToken: j.access_token, refreshToken: j.refresh_token, expiresAt: j.expires_in ? now() + j.expires_in * 1000 : undefined };\n      await o.saveTokens(t);\n      return t;\n    })().finally(() => { refreshing = null; });\n    return refreshing;\n  }\n\n  /** path は `/api/1/...`（会計）や `/hr/api/v1/...`（人事労務）の形式のみ許可。 */\n  async function request<T>(method: string, path: string, init: { query?: Record<string, string | number | undefined>; body?: unknown } = {}): Promise<T> {\n    if (!/^\\/(api\\/\\d+|hr\\/api\\/v\\d+)\\//.test(path) || path.includes('..') || path.includes('//')) throw new RangeError('path must start with /api/<n>/ or /hr/api/v<n>/');\n    const qs = new URLSearchParams();\n    for (const [k, v] of Object.entries(init.query ?? {})) if (v !== undefined) qs.set(k, String(v));\n    const url = `https://api.freee.co.jp${path}${qs.size ? `?${qs}` : ''}`;\n    let tokens = await o.loadTokens();\n    let refreshed = false;\n    for (let attempt = 0; ; attempt++) {\n      const res = await f(url, { method, headers: { Authorization: `Bearer ${tokens.accessToken}`, 'Content-Type': 'application/json' }, body: init.body === undefined ? undefined : JSON.stringify(init.body) });\n      if (res.status === 401 && !refreshed) {\n        tokens = await refresh(tokens);\n        refreshed = true;\n        continue;\n      }\n      if (res.status === 429 && attempt < (o.maxRetries ?? 3)) {\n        const wait = Number(res.headers.get('retry-after'));\n        await sleep(Number.isFinite(wait) && wait > 0 ? Math.min(wait, 60) * 1000 : 1000 * 2 ** attempt);\n        continue;\n      }\n      const text = await res.text();\n      if (!res.ok) throw new FreeeError(res.status, `freee API failed: HTTP ${res.status} ${text.slice(0, 200)}`);\n      return (text ? JSON.parse(text) : {}) as T;\n    }\n  }\n\n  /** offset/limit 形式の一覧を最後まで取得する。key はレスポンス内の配列名（例: 'deals'）。上限 maxItems で打ち切り（暴走防止）。 */\n  async function listAll<T>(path: string, key: string, query: Record<string, string | number | undefined> = {}, maxItems = 100_000): Promise<T[]> {\n    const limit = 100;\n    const out: T[] = [];\n    for (let offset = 0; out.length < maxItems; offset += limit) {\n      const page = (await request<Record<string, T[]>>('GET', path, { query: { ...query, limit, offset } }))[key] ?? [];\n      out.push(...page);\n      if (page.length < limit) break;\n    }\n    return out.slice(0, maxItems);\n  }\n  return { request, listAll };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createFreeeClient } from './freeeApi';\n\n// トークンの保存先は DB など永続化できる場所にする（ここでは例としてメモリ）\nlet stored = { accessToken: process.env.FREEE_ACCESS_TOKEN!, refreshToken: process.env.FREEE_REFRESH_TOKEN! };\nconst freee = createFreeeClient({\n  clientId: process.env.FREEE_CLIENT_ID!,\n  clientSecret: process.env.FREEE_CLIENT_SECRET!,\n  loadTokens: async () => stored,\n  saveTokens: async (t) => { stored = t; },\n});\n\nconst companyId = 123456;\nconst deals = await freee.listAll<{ id: number; issue_date: string }>('/api/1/deals', 'deals', { company_id: companyId, start_issue_date: '2026-04-01' });\nconsole.log(deals.length);\n\nawait freee.request('POST', '/api/1/deals', {\n  body: { company_id: companyId, issue_date: '2026-11-01', type: 'income', details: [{ account_item_id: 1, tax_code: 1, amount: 11000 }] },\n});\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-08T01:04:35.161Z",
+  "updatedAt": "2026-11-08T01:04:35.161Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "OAuth2 アクセストークンを 401 で自動更新（使い捨てのリフレッシュトークンの同時更新を 1 回に統合）、ページング全件取得、429 の再試行。",
+    "useCases": [
+      "freee API（トークン自動更新・全件取得）が必要な案件の実装で。",
+      "OAuth2 アクセストークンを 401 で自動更新（使い捨てのリフレッシュトークンの同時更新を 1 回に統合）、ページング全件取得、429 の再試行。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "freeeApi",
+      "外部連携",
+      "freee連携",
+      "会計ソフト連携",
+      "マネーフォワード類似",
+      "OAuth更新",
+      "freee",
+      "accounting",
+      "oauth"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "freeeApi.ts",
+        "name": "FreeeError",
+        "declaration": "export class FreeeError"
+      },
+      {
+        "file": "freeeApi.ts",
+        "name": "FreeeTokens",
+        "declaration": "export type FreeeTokens = { accessToken: string; refreshToken: string; expiresAt?: number };"
+      },
+      {
+        "file": "freeeApi.ts",
+        "name": "FreeeClientOptions",
+        "declaration": "export type FreeeClientOptions = {\n  clientId: string; clientSecret: string;\n  /** 保存済みトークンの取得・保存。リフレッシュトークンは更新のたびに新しくなるため、更新後は必ず保存すること（保存に失敗すると以後ログインし直しになる）。 */\n  loadTokens: () => Promise<FreeeTokens>;\n  saveTokens: (t: FreeeTokens) => Promise<void>;\n  fetchImpl?: Fetch; sleep?: (ms: number) => Promise<void>; now?: () => number; maxRetries?: number;\n};"
+      },
+      {
+        "file": "freeeApi.ts",
+        "name": "createFreeeClient",
+        "declaration": "export function createFreeeClient(o: FreeeClientOptions);"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル freeeApi.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "リフレッシュトークンは更新のたびに新しくなるため saveTokens で必ず永続化する。API のエンドポイント・項目は freee の最新ドキュメントで確認すること。実接続は未検証。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/freeeApi.ts",
+    "commit": null,
+    "sha256": "273dae74b4dc13c664aca90abb9c6d27c1969d10fbea2da31c3e5006c1e48f2d",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "freeeApi.ts",
+      "path": "scripts/catalog/biz-library/freeeApi.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

@@ -1,0 +1,176 @@
+{
+  "schemaVersion": 2,
+  "id": "3bb27323-9a0c-4cf3-aec1-19fbd8f6a7ed",
+  "title": "自作 MCP サーバーの最小テンプレート（stdio）",
+  "description": "JSON-RPC 2.0 の initialize/ping/tools/list/tools/call を実装し、引数をスキーマ検証、例外は isError で返す。stdio 待受つき。\n前提・注意: stdout はプロトコル専用でログは stderr へ。resources/prompts・認証付きの HTTP 接続が必要なら公式 SDK を使う。副作用のあるツールは run 内で権限確認を行う。\n動作環境: Node.js 20 以上（serveStdio は process.stdin/stdout を使用）。createMcpServer 自体は Web 標準のみ。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "mcp",
+    "agent",
+    "tools",
+    "json-rpc",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "mcpServerTemplate.ts",
+      "language": "typescript",
+      "code": "import { validateSchema, type Schema } from './structuredOutput';\n\n/** 自作 MCP サーバー（stdio）の最小テンプレート。JSON-RPC 2.0 の initialize / ping / tools/list / tools/call を実装し、引数をスキーマで検証、ツールの例外は isError の結果として返す。外部 SDK 不要（本格運用や resources/prompts が必要なら公式 SDK を使う）。 */\nexport type McpTool = {\n  name: string; description: string;\n  inputSchema: Schema & { type: 'object' };\n  /** 戻り値は文字列、またはそのまま JSON にして返すオブジェクト。 */\n  run: (args: Record<string, unknown>) => Promise<unknown> | unknown;\n};\nexport type JsonRpcRequest = { jsonrpc: '2.0'; id?: string | number | null; method: string; params?: Record<string, unknown> };\nexport type JsonRpcResponse = { jsonrpc: '2.0'; id: string | number | null; result?: unknown; error?: { code: number; message: string } };\n\nconst SUPPORTED = ['2025-06-18', '2025-03-26', '2024-11-05'];\nconst rpcError = (id: JsonRpcResponse['id'], code: number, message: string): JsonRpcResponse => ({ jsonrpc: '2.0', id, error: { code, message } });\n\nexport function createMcpServer(info: { name: string; version: string }, tools: McpTool[], o: { maxResultChars?: number } = {}) {\n  const byName = new Map(tools.map((t) => [t.name, t]));\n  if (byName.size !== tools.length) throw new RangeError('duplicate tool names');\n  const maxChars = o.maxResultChars ?? 100_000;\n\n  /** 1 件のメッセージを処理する。通知（id なし）には null を返す（応答してはいけない）。 */\n  async function handle(msg: unknown): Promise<JsonRpcResponse | null> {\n    if (typeof msg !== 'object' || msg === null || Array.isArray(msg) || (msg as JsonRpcRequest).jsonrpc !== '2.0' || typeof (msg as JsonRpcRequest).method !== 'string') return rpcError(null, -32600, 'Invalid Request');\n    const req = msg as JsonRpcRequest;\n    const isNotification = !('id' in req) || req.id === undefined;\n    const id = req.id ?? null;\n    const ok = (result: unknown): JsonRpcResponse | null => (isNotification ? null : { jsonrpc: '2.0', id, result });\n    switch (req.method) {\n      case 'initialize': {\n        const asked = String(req.params?.protocolVersion ?? '');\n        return ok({ protocolVersion: SUPPORTED.includes(asked) ? asked : SUPPORTED[0], capabilities: { tools: {} }, serverInfo: info });\n      }\n      case 'ping': return ok({});\n      case 'tools/list': return ok({ tools: tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) });\n      case 'tools/call': {\n        const name = req.params?.name;\n        const tool = typeof name === 'string' && byName.has(name) ? byName.get(name)! : undefined;\n        if (!tool) return isNotification ? null : rpcError(id, -32602, `Unknown tool: ${String(name)}`);\n        const args = req.params?.arguments ?? {};\n        if (typeof args !== 'object' || args === null || Array.isArray(args)) return isNotification ? null : rpcError(id, -32602, 'arguments must be an object');\n        const problems = validateSchema(args, tool.inputSchema);\n        if (problems.length) return ok({ isError: true, content: [{ type: 'text', text: `引数が不正です:\\n- ${problems.slice(0, 10).join('\\n- ')}` }] });\n        try {\n          const out = await tool.run(args as Record<string, unknown>);\n          const text = typeof out === 'string' ? out : JSON.stringify(out) ?? 'null';\n          return ok({ content: [{ type: 'text', text: text.length > maxChars ? `${text.slice(0, maxChars)}\\n…(truncated)` : text }] });\n        } catch (e) {\n          return ok({ isError: true, content: [{ type: 'text', text: `Tool error: ${(e as Error).message}` }] }); // 例外はモデルに返して自己修正させる（内部情報を含む文言は整形する）\n        }\n      }\n      default:\n        if (req.method.startsWith('notifications/')) return null; // initialized 等\n        return isNotification ? null : rpcError(id, -32601, `Method not found: ${req.method}`);\n    }\n  }\n  /** 1 行（1 メッセージ）の文字列を処理して、返す行（無ければ null）を作る。バッチ（配列）にも対応。 */\n  async function handleLine(line: string): Promise<string | null> {\n    let parsed: unknown;\n    try { parsed = JSON.parse(line); } catch { return JSON.stringify(rpcError(null, -32700, 'Parse error')); }\n    if (Array.isArray(parsed)) {\n      if (parsed.length === 0) return JSON.stringify(rpcError(null, -32600, 'Invalid Request'));\n      const rs = (await Promise.all(parsed.map(handle))).filter((r): r is JsonRpcResponse => r !== null);\n      return rs.length ? JSON.stringify(rs) : null;\n    }\n    const r = await handle(parsed);\n    return r ? JSON.stringify(r) : null;\n  }\n  return { handle, handleLine };\n}\n\n/**\n * 標準入出力で待ち受ける（Claude Desktop／Claude Code の stdio 接続用）。Node.js 専用。\n * 重要: stdout はプロトコル専用。ログは console.error（stderr）へ。console.log を使うと接続が壊れる。\n */\nexport async function serveStdio(server: ReturnType<typeof createMcpServer>, io: { input: AsyncIterable<string | Uint8Array>; write: (s: string) => void } = { input: process.stdin, write: (s) => void process.stdout.write(s) }): Promise<void> {\n  const decoder = new TextDecoder();\n  let buf = '';\n  const pending = new Set<Promise<void>>();\n  const run = async (line: string) => {\n    const out = await server.handleLine(line);\n    if (out) io.write(`${out}\\n`);\n  };\n  for await (const chunk of io.input) {\n    buf += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });\n    let nl: number;\n    while ((nl = buf.indexOf('\\n')) >= 0) {\n      const line = buf.slice(0, nl).trim();\n      buf = buf.slice(nl + 1);\n      if (line) { const p = run(line).finally(() => pending.delete(p)); pending.add(p); }\n    }\n  }\n  if (buf.trim()) await run(buf.trim());\n  await Promise.all(pending);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "structuredOutput.ts",
+      "language": "typescript",
+      "code": "/** LLM の出力から JSON を取り出して検証し、不正なら検証エラーを伝えて再生成させる。小さな JSON Schema 互換バリデーター付き（外部ライブラリ不要）。 */\nexport type Schema = {\n  type?: 'string' | 'number' | 'integer' | 'boolean' | 'object' | 'array' | 'null';\n  enum?: readonly unknown[];\n  properties?: Record<string, Schema>;\n  required?: readonly string[];\n  additionalProperties?: boolean;\n  items?: Schema;\n  minItems?: number;\n  maxItems?: number;\n  minLength?: number;\n  maxLength?: number;\n  minimum?: number;\n  maximum?: number;\n  pattern?: string;\n  nullable?: boolean;\n};\n\n/** 検証エラーの一覧（空なら OK）。パスは $.a.b[0] 形式。 */\nexport function validateSchema(value: unknown, schema: Schema, path = '$'): string[] {\n  if (value === null && schema.nullable) return [];\n  const errs: string[] = [];\n  const t = schema.type;\n  const actual = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;\n  if (t && !(t === actual || (t === 'integer' && Number.isInteger(value)))) return [`${path}: expected ${t} but got ${actual}`];\n  if (schema.enum && !schema.enum.some((e) => Object.is(e, value))) errs.push(`${path}: must be one of ${JSON.stringify(schema.enum)}`);\n  if (typeof value === 'string') {\n    if (schema.minLength !== undefined && value.length < schema.minLength) errs.push(`${path}: shorter than ${schema.minLength}`);\n    if (schema.maxLength !== undefined && value.length > schema.maxLength) errs.push(`${path}: longer than ${schema.maxLength}`);\n    if (schema.pattern && !new RegExp(schema.pattern).test(value)) errs.push(`${path}: does not match ${schema.pattern}`);\n  }\n  if (typeof value === 'number') {\n    if (!Number.isFinite(value)) errs.push(`${path}: must be finite`);\n    if (schema.minimum !== undefined && value < schema.minimum) errs.push(`${path}: less than ${schema.minimum}`);\n    if (schema.maximum !== undefined && value > schema.maximum) errs.push(`${path}: greater than ${schema.maximum}`);\n  }\n  if (Array.isArray(value)) {\n    if (schema.minItems !== undefined && value.length < schema.minItems) errs.push(`${path}: fewer than ${schema.minItems} items`);\n    if (schema.maxItems !== undefined && value.length > schema.maxItems) errs.push(`${path}: more than ${schema.maxItems} items`);\n    if (schema.items) value.forEach((v, i) => errs.push(...validateSchema(v, schema.items!, `${path}[${i}]`)));\n  }\n  if (actual === 'object') {\n    const obj = value as Record<string, unknown>;\n    for (const r of schema.required ?? []) if (!Object.hasOwn(obj, r)) errs.push(`${path}.${r}: required`);\n    for (const [k, sub] of Object.entries(schema.properties ?? {})) if (Object.hasOwn(obj, k)) errs.push(...validateSchema(obj[k], sub, `${path}.${k}`));\n    if (schema.additionalProperties === false) for (const k of Object.keys(obj)) if (!Object.hasOwn(schema.properties ?? {}, k)) errs.push(`${path}.${k}: unexpected property`);\n  }\n  return errs;\n}\n\n/** コードフェンス・前置き文・後書きを許容して、最初の完結した JSON オブジェクト/配列を取り出す。見つからなければ null。 */\nexport function extractJson(text: string): unknown | null {\n  const fenced = /```(?:json)?\\s*([\\s\\S]*?)```/i.exec(text);\n  const candidates = fenced ? [fenced[1]!, text] : [text];\n  for (const src of candidates) {\n    const next = (from: number) => {\n      const m = /[{[]/.exec(src.slice(from));\n      return m ? from + m.index : -1;\n    };\n    // 閉じられない '{' が大量にある入力で二乗時間にならないよう、試す開始位置を制限する\n    for (let start = next(0), tries = 0; start >= 0 && tries < 100; start = next(start + 1), tries++) {\n      const end = matchEnd(src, start);\n      if (end < 0) continue;\n      try {\n        return JSON.parse(src.slice(start, end + 1));\n      } catch {\n        /* 次の開始位置を試す */\n      }\n    }\n  }\n  return null;\n}\n/** 文字列リテラル内の括弧を無視して、対応する閉じ括弧の位置を返す。 */\nfunction matchEnd(s: string, start: number): number {\n  let depth = 0, inStr = false, esc = false;\n  for (let i = start; i < s.length; i++) {\n    const c = s[i]!;\n    if (inStr) {\n      if (esc) esc = false;\n      else if (c === '\\\\') esc = true;\n      else if (c === '\"') inStr = false;\n    } else if (c === '\"') inStr = true;\n    else if (c === '{' || c === '[') depth++;\n    else if (c === '}' || c === ']') {\n      depth--;\n      if (depth === 0) return i;\n    }\n  }\n  return -1;\n}\n\nexport class StructuredOutputError extends Error {\n  constructor(message: string, public readonly lastText: string, public readonly errors: string[]) {\n    super(message);\n    this.name = 'StructuredOutputError';\n  }\n}\nexport type Ask = (prompt: string) => Promise<string>;\n\n/** ask(prompt) -> モデルのテキスト。検証（スキーマ + 任意の validate）に失敗したらエラー内容を添えて retries 回まで再依頼する。 */\nexport async function generateStructured<T>(ask: Ask, prompt: string, schema: Schema, o: { retries?: number; validate?: (value: T) => string[] } = {}): Promise<T> {\n  let last = '';\n  let errors: string[] = [];\n  let current = `${prompt}\\n\\n次の JSON スキーマに従う JSON のみを出力してください。説明文は不要です。\\n${JSON.stringify(schema)}`;\n  for (let i = 0; i <= (o.retries ?? 2); i++) {\n    last = await ask(current);\n    const json = extractJson(last);\n    errors = json === null ? ['出力から JSON を取り出せませんでした'] : validateSchema(json, schema);\n    // スキーマで表せない検証（引用が原文に実在するか、ID が依頼した一覧と一致するか、合計が合うか 等）。エラーは再生成の指示に含まれる\n    if (json !== null && errors.length === 0 && o.validate) errors = o.validate(json as T);\n    if (json !== null && errors.length === 0) return json as T;\n    current = `${prompt}\\n\\n前回の出力は無効でした。\\n問題点:\\n- ${errors.slice(0, 10).join('\\n- ')}\\n\\nスキーマ: ${JSON.stringify(schema)}\\nJSON のみを出力し直してください。`;\n  }\n  throw new StructuredOutputError('structured output validation failed', last, errors);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createMcpServer, serveStdio } from './mcpServerTemplate';\n\nconst server = createMcpServer({ name: 'order-lookup', version: '1.0.0' }, [\n  {\n    name: 'get_order',\n    description: '注文番号から注文の状態を返す（読み取り専用）',\n    inputSchema: { type: 'object', required: ['orderId'], properties: { orderId: { type: 'string', pattern: '^[A-Z0-9-]{4,20}$' } } },\n    run: async ({ orderId }) => ({ orderId, status: 'shipped', shippedAt: '2026-11-05' }), // 実際は DB／API を呼ぶ\n  },\n]);\n\n// Claude Desktop の設定例: { \"mcpServers\": { \"orders\": { \"command\": \"npx\", \"args\": [\"tsx\", \"server.ts\"] } } }\nconsole.error('order-lookup MCP server started'); // ログは stderr\nawait serveStdio(server);\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-08T01:04:35.161Z",
+  "updatedAt": "2026-11-08T01:04:35.161Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "JSON-RPC 2.0 の initialize/ping/tools/list/tools/call を実装し、引数をスキーマ検証、例外は isError で返す。stdio 待受つき。",
+    "useCases": [
+      "自作 MCP サーバーの最小テンプレート（stdio）が必要な案件の実装で。",
+      "JSON-RPC 2.0 の initialize/ping/tools/list/tools/call を実装し、引数をスキーマ検証、例外は isError で返す。stdio 待受つき。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "mcpServerTemplate",
+      "生成AI",
+      "MCPサーバー",
+      "ツールサーバー",
+      "AIエージェント連携",
+      "Claude Desktop連携",
+      "mcp",
+      "agent",
+      "tools",
+      "json-rpc"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "mcpServerTemplate.ts",
+        "name": "McpTool",
+        "declaration": "export type McpTool = {\n  name: string; description: string;\n  inputSchema: Schema & { type: 'object' };\n  /** 戻り値は文字列、またはそのまま JSON にして返すオブジェクト。 */\n  run: (args: Record<string, unknown>) => Promise<unknown> | unknown;\n};"
+      },
+      {
+        "file": "mcpServerTemplate.ts",
+        "name": "JsonRpcRequest",
+        "declaration": "export type JsonRpcRequest = { jsonrpc: '2.0'; id?: string | number | null; method: string; params?: Record<string, unknown> };"
+      },
+      {
+        "file": "mcpServerTemplate.ts",
+        "name": "JsonRpcResponse",
+        "declaration": "export type JsonRpcResponse = { jsonrpc: '2.0'; id: string | number | null; result?: unknown; error?: { code: number; message: string } };"
+      },
+      {
+        "file": "mcpServerTemplate.ts",
+        "name": "createMcpServer",
+        "declaration": "export function createMcpServer(info: { name: string; version: string }, tools: McpTool[], o: { maxResultChars?: number } = {});"
+      },
+      {
+        "file": "mcpServerTemplate.ts",
+        "name": "serveStdio",
+        "declaration": "export async function serveStdio(server: ReturnType<typeof createMcpServer>, io: { input: AsyncIterable<string | Uint8Array>; write: (s: string) => void } = { input: process.stdin, write: (s) => void process.stdout.write(s) }): Promise<void>;"
+      },
+      {
+        "file": "structuredOutput.ts",
+        "name": "Schema",
+        "declaration": "export type Schema = {\n  type?: 'string' | 'number' | 'integer' | 'boolean' | 'object' | 'array' | 'null';\n  enum?: readonly unknown[];\n  properties?: Record<string, Schema>;\n  required?: readonly string[];\n  additionalProperties?: boolean;\n  items?: Schema;\n  minItems?: number;\n  maxItems?: number;\n  minLength?: number;\n  maxLength?: number;\n  minimum?: number;\n  maximum?: number;\n  pattern?: string;\n  nullable?: boolean;\n};"
+      },
+      {
+        "file": "structuredOutput.ts",
+        "name": "validateSchema",
+        "declaration": "export function validateSchema(value: unknown, schema: Schema, path = '$'): string[];"
+      },
+      {
+        "file": "structuredOutput.ts",
+        "name": "extractJson",
+        "declaration": "export function extractJson(text: string): unknown | null;"
+      },
+      {
+        "file": "structuredOutput.ts",
+        "name": "StructuredOutputError",
+        "declaration": "export class StructuredOutputError"
+      },
+      {
+        "file": "structuredOutput.ts",
+        "name": "Ask",
+        "declaration": "export type Ask = (prompt: string) => Promise<string>;"
+      },
+      {
+        "file": "structuredOutput.ts",
+        "name": "generateStructured",
+        "declaration": "export async function generateStructured<T>(ask: Ask, prompt: string, schema: Schema, o: { retries?: number; validate?: (value: T) => string[] } = {}): Promise<T>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル mcpServerTemplate.ts、structuredOutput.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "stdout はプロトコル専用でログは stderr へ。resources/prompts・認証付きの HTTP 接続が必要なら公式 SDK を使う。副作用のあるツールは run 内で権限確認を行う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/mcpServerTemplate.ts",
+    "commit": null,
+    "sha256": "01ab1986dc5571accbad964a04ef712dc9a0c6f27cf20caec0fa1bdb6620b852",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "mcpServerTemplate.ts",
+      "path": "scripts/catalog/biz-library/mcpServerTemplate.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "structuredOutput.ts",
+      "path": "scripts/catalog/biz-library/structuredOutput.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

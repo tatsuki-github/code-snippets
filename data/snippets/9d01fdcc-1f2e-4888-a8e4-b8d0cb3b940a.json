@@ -1,0 +1,147 @@
+{
+  "schemaVersion": 2,
+  "id": "9d01fdcc-1f2e-4888-a8e4-b8d0cb3b940a",
+  "title": "パスキー（WebAuthn）の登録・認証検証",
+  "description": "チャレンジ生成、登録レスポンスの検証（ES256/RS256 の公開鍵取り出し）、認証レスポンスの検証（署名・origin・rpId・signCount）。\n前提・注意: attestation（認証器の証明）は検証しない。チャレンジは 1 回限りでサーバー側に保存し、signCount は認証のたびに更新する。ブラウザ側の navigator.credentials 呼び出しは別途実装が必要。実機の認証器での検証は未実施（ソフトウェア認証器で署名検証を確認）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "passkey",
+    "webauthn",
+    "fido2",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "webauthn.ts",
+      "language": "typescript",
+      "code": "/** パスキー（WebAuthn）のサーバー側: チャレンジ生成・登録レスポンスの検証（公開鍵の取り出し）・認証レスポンスの検証（署名・signCount）。ES256 / RS256 対応、attestation は検証しない（'none' 相当で運用するパスキー向け）。Web 標準 API のみ。 */\nexport class WebAuthnError extends Error {\n  constructor(public readonly code: 'bad_client_data' | 'bad_challenge' | 'bad_origin' | 'bad_rp_id' | 'user_not_present' | 'user_not_verified' | 'bad_signature' | 'cloned' | 'unsupported' | 'malformed', message: string) {\n    super(message);\n    this.name = 'WebAuthnError';\n  }\n}\n\nexport const toB64u = (bytes: Uint8Array) => {\n  let s = '';\n  for (const b of bytes) s += String.fromCharCode(b);\n  return btoa(s).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');\n};\nexport const fromB64u = (s: string): Uint8Array => {\n  const pad = s.replace(/-/g, '+').replace(/_/g, '/');\n  return Uint8Array.from(atob(pad + '='.repeat((4 - (pad.length % 4)) % 4)), (c) => c.charCodeAt(0));\n};\n/** 登録・認証ごとに新しい乱数を作り、サーバー側（セッション等）に短時間だけ保存して 1 回だけ使う。 */\nexport const generateChallenge = (bytes = 32) => toB64u(crypto.getRandomValues(new Uint8Array(bytes)));\n\n// --- 最小の CBOR デコーダ（定長のみ。WebAuthn の attestationObject / COSE キーに必要な範囲）\nfunction cbor(b: Uint8Array, at = 0): [unknown, number] {\n  if (at >= b.length) throw new WebAuthnError('malformed', 'cbor: unexpected end');\n  const major = b[at]! >> 5, info = b[at]! & 31;\n  let p = at + 1, n: number;\n  if (info < 24) n = info;\n  else if (info === 24) (n = b[p]!), (p += 1);\n  else if (info === 25) (n = (b[p]! << 8) | b[p + 1]!), (p += 2);\n  else if (info === 26) (n = ((b[p]! << 24) >>> 0) + (b[p + 1]! << 16) + (b[p + 2]! << 8) + b[p + 3]!), (p += 4);\n  else if (major === 7 && info < 28) n = 0;\n  else throw new WebAuthnError('malformed', 'cbor: unsupported length');\n  if (Number.isNaN(n)) throw new WebAuthnError('malformed', 'cbor: truncated');\n  switch (major) {\n    case 0: return [n, p];\n    case 1: return [-1 - n, p];\n    case 2: case 3: {\n      if (p + n > b.length) throw new WebAuthnError('malformed', 'cbor: truncated');\n      const s = b.slice(p, p + n);\n      return [major === 2 ? s : new TextDecoder().decode(s), p + n];\n    }\n    case 4: {\n      const arr: unknown[] = [];\n      for (let i = 0; i < n; i++) { const [v, np] = cbor(b, p); arr.push(v); p = np; }\n      return [arr, p];\n    }\n    case 5: {\n      const m = new Map<unknown, unknown>();\n      for (let i = 0; i < n; i++) { const [k, kp] = cbor(b, p); const [v, vp] = cbor(b, kp); m.set(k, v); p = vp; }\n      return [m, p];\n    }\n    case 7: return [info === 20 ? false : info === 21 ? true : null, p];\n    default: throw new WebAuthnError('malformed', 'cbor: unsupported type');\n  }\n}\n\nexport type Expected = { challenge: string; origin: string | string[]; rpId: string; requireUserVerification?: boolean };\nexport type StoredCredential = { id: string; publicKey: JsonWebKey; alg: -7 | -257; signCount: number };\n\nconst sha256 = async (d: Uint8Array) => new Uint8Array(await crypto.subtle.digest('SHA-256', d as BufferSource));\nconst equal = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);\n\nasync function checkClientData(clientDataJSON: Uint8Array, type: 'webauthn.create' | 'webauthn.get', e: Expected) {\n  let c: { type?: string; challenge?: string; origin?: string; crossOrigin?: boolean };\n  try { c = JSON.parse(new TextDecoder().decode(clientDataJSON)); } catch { throw new WebAuthnError('bad_client_data', 'clientDataJSON is not JSON'); }\n  if (c.type !== type) throw new WebAuthnError('bad_client_data', `type must be ${type}`);\n  if (c.challenge !== e.challenge) throw new WebAuthnError('bad_challenge', 'challenge mismatch');\n  if (!c.origin || !(Array.isArray(e.origin) ? e.origin : [e.origin]).includes(c.origin)) throw new WebAuthnError('bad_origin', `unexpected origin: ${c.origin}`);\n  if (c.crossOrigin === true) throw new WebAuthnError('bad_origin', 'cross-origin requests are not allowed');\n}\nasync function checkAuthData(authData: Uint8Array, e: Expected) {\n  if (authData.length < 37) throw new WebAuthnError('malformed', 'authenticatorData too short');\n  if (!equal(authData.slice(0, 32), await sha256(new TextEncoder().encode(e.rpId)))) throw new WebAuthnError('bad_rp_id', 'rpIdHash mismatch');\n  const flags = authData[32]!;\n  if (!(flags & 0x01)) throw new WebAuthnError('user_not_present', 'user presence flag not set');\n  if (e.requireUserVerification && !(flags & 0x04)) throw new WebAuthnError('user_not_verified', 'user verification required');\n  return { flags, signCount: new DataView(authData.buffer, authData.byteOffset + 33, 4).getUint32(0) };\n}\n\n/** 登録の検証。成功時は保存すべき資格情報（id・公開鍵・alg・signCount）を返す。attestation は検証しない。 */\nexport async function verifyRegistration(r: { clientDataJSON: string; attestationObject: string }, e: Expected): Promise<StoredCredential> {\n  await checkClientData(fromB64u(r.clientDataJSON), 'webauthn.create', e);\n  const [att] = cbor(fromB64u(r.attestationObject));\n  const authData = att instanceof Map ? att.get('authData') : null;\n  if (!(authData instanceof Uint8Array)) throw new WebAuthnError('malformed', 'attestationObject has no authData');\n  const { flags, signCount } = await checkAuthData(authData, e);\n  if (!(flags & 0x40)) throw new WebAuthnError('malformed', 'no attested credential data');\n  const idLen = (authData[53]! << 8) | authData[54]!;\n  const id = authData.slice(55, 55 + idLen);\n  if (id.length !== idLen || idLen === 0) throw new WebAuthnError('malformed', 'bad credential id');\n  const [cose] = cbor(authData, 55 + idLen);\n  if (!(cose instanceof Map)) throw new WebAuthnError('malformed', 'bad COSE key');\n  const alg = cose.get(3), kty = cose.get(1);\n  if (alg === -7 && kty === 2 && cose.get(-1) === 1 && cose.get(-2) instanceof Uint8Array && cose.get(-3) instanceof Uint8Array)\n    return { id: toB64u(id), alg: -7, signCount, publicKey: { kty: 'EC', crv: 'P-256', x: toB64u(cose.get(-2) as Uint8Array), y: toB64u(cose.get(-3) as Uint8Array) } };\n  if (alg === -257 && kty === 3 && cose.get(-1) instanceof Uint8Array && cose.get(-2) instanceof Uint8Array)\n    return { id: toB64u(id), alg: -257, signCount, publicKey: { kty: 'RSA', n: toB64u(cose.get(-1) as Uint8Array), e: toB64u(cose.get(-2) as Uint8Array) } };\n  throw new WebAuthnError('unsupported', `unsupported key (alg ${String(alg)}); only ES256 and RS256`);\n}\n\n/** ECDSA 署名は DER 形式で届く。WebCrypto が求める r||s（各 32 バイト）へ変換する。 */\nfunction derToRaw(der: Uint8Array): Uint8Array {\n  if (der[0] !== 0x30) throw new WebAuthnError('malformed', 'bad DER signature');\n  let p = der[1]! & 0x80 ? 2 + (der[1]! & 0x7f) : 2;\n  const out = new Uint8Array(64);\n  for (let i = 0; i < 2; i++) {\n    if (der[p] !== 0x02) throw new WebAuthnError('malformed', 'bad DER signature');\n    const len = der[p + 1]!;\n    let v = der.slice(p + 2, p + 2 + len);\n    p += 2 + len;\n    while (v.length > 32 && v[0] === 0) v = v.slice(1);\n    if (v.length > 32) throw new WebAuthnError('malformed', 'bad DER signature');\n    out.set(v, i * 32 + 32 - v.length);\n  }\n  return out;\n}\n\n/** 認証（ログイン）の検証。成功時は更新後の signCount を返すので、必ず保存すること。signCount が増えない（クローン疑い）場合は 'cloned' を投げる（0 のままの認証器は許容）。 */\nexport async function verifyAuthentication(r: { id: string; clientDataJSON: string; authenticatorData: string; signature: string }, cred: StoredCredential, e: Expected): Promise<{ signCount: number }> {\n  if (r.id !== cred.id) throw new WebAuthnError('bad_client_data', 'credential id mismatch');\n  const clientData = fromB64u(r.clientDataJSON);\n  await checkClientData(clientData, 'webauthn.get', e);\n  const authData = fromB64u(r.authenticatorData);\n  const { signCount } = await checkAuthData(authData, e);\n  const signed = new Uint8Array(authData.length + 32);\n  signed.set(authData);\n  signed.set(await sha256(clientData), authData.length);\n  const sig = fromB64u(r.signature);\n  const ok = cred.alg === -7\n    ? await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, await crypto.subtle.importKey('jwk', cred.publicKey, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']), derToRaw(sig) as BufferSource, signed as BufferSource)\n    : await crypto.subtle.verify('RSASSA-PKCS1-v1_5', await crypto.subtle.importKey('jwk', cred.publicKey, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']), sig as BufferSource, signed as BufferSource);\n  if (!ok) throw new WebAuthnError('bad_signature', 'signature verification failed');\n  if ((signCount !== 0 || cred.signCount !== 0) && signCount <= cred.signCount) throw new WebAuthnError('cloned', 'signCount did not increase (possible cloned authenticator)');\n  return { signCount };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { generateChallenge, verifyAuthentication, verifyRegistration, type StoredCredential } from './webauthn';\n\nconst expected = { origin: 'https://app.example.com', rpId: 'app.example.com', requireUserVerification: true };\n\n// 1) 登録: サーバーでチャレンジを作り、セッションに保存してブラウザへ返す（navigator.credentials.create の publicKey.challenge に使う）\nconst regChallenge = generateChallenge();\n// 2) ブラウザから届いた結果（各項目は ArrayBuffer を base64url にしたもの）を検証して保存\nexport async function register(body: { clientDataJSON: string; attestationObject: string }, savedChallenge: string, save: (c: StoredCredential) => Promise<void>) {\n  const cred = await verifyRegistration(body, { ...expected, challenge: savedChallenge });\n  await save(cred); // id・公開鍵(JWK)・alg・signCount をユーザーに紐付けて保存\n}\n\n// 3) ログイン: 新しいチャレンジを発行し、届いた署名を検証。signCount は必ず更新する\nexport async function login(body: { id: string; clientDataJSON: string; authenticatorData: string; signature: string }, savedChallenge: string, stored: StoredCredential, update: (signCount: number) => Promise<void>) {\n  const { signCount } = await verifyAuthentication(body, stored, { ...expected, challenge: savedChallenge });\n  await update(signCount);\n}\nconsole.log(regChallenge);\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-08T01:04:35.161Z",
+  "updatedAt": "2026-11-08T01:04:35.161Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "チャレンジ生成、登録レスポンスの検証（ES256/RS256 の公開鍵取り出し）、認証レスポンスの検証（署名・origin・rpId・signCount）。",
+    "useCases": [
+      "パスキー（WebAuthn）の登録・認証検証が必要な案件の実装で。",
+      "チャレンジ生成、登録レスポンスの検証（ES256/RS256 の公開鍵取り出し）、認証レスポンスの検証（署名・origin・rpId・signCount）。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "webauthn",
+      "認証・セキュリティ",
+      "パスキー",
+      "生体認証",
+      "FIDO2",
+      "パスワードレス",
+      "passkey",
+      "webauthn",
+      "fido2"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "webauthn.ts",
+        "name": "WebAuthnError",
+        "declaration": "export class WebAuthnError"
+      },
+      {
+        "file": "webauthn.ts",
+        "name": "toB64u",
+        "declaration": "export const toB64u"
+      },
+      {
+        "file": "webauthn.ts",
+        "name": "fromB64u",
+        "declaration": "export const fromB64u"
+      },
+      {
+        "file": "webauthn.ts",
+        "name": "generateChallenge",
+        "declaration": "export const generateChallenge"
+      },
+      {
+        "file": "webauthn.ts",
+        "name": "Expected",
+        "declaration": "export type Expected = { challenge: string; origin: string | string[]; rpId: string; requireUserVerification?: boolean };"
+      },
+      {
+        "file": "webauthn.ts",
+        "name": "StoredCredential",
+        "declaration": "export type StoredCredential = { id: string; publicKey: JsonWebKey; alg: -7 | -257; signCount: number };"
+      },
+      {
+        "file": "webauthn.ts",
+        "name": "verifyRegistration",
+        "declaration": "export async function verifyRegistration(r: { clientDataJSON: string; attestationObject: string }, e: Expected): Promise<StoredCredential>;"
+      },
+      {
+        "file": "webauthn.ts",
+        "name": "verifyAuthentication",
+        "declaration": "export async function verifyAuthentication(r: { id: string; clientDataJSON: string; authenticatorData: string; signature: string }, cred: StoredCredential, e: Expected): Promise<{ signCount: number }>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル webauthn.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "attestation（認証器の証明）は検証しない。チャレンジは 1 回限りでサーバー側に保存し、signCount は認証のたびに更新する。ブラウザ側の navigator.credentials 呼び出しは別途実装が必要。実機の認証器での検証は未実施（ソフトウェア認証器で署名検証を確認）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/webauthn.ts",
+    "commit": null,
+    "sha256": "3d8f3987d91a2dd25a004c29d2ba3348ca74c724c2d9dcecc7db1329f1c6a441",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "webauthn.ts",
+      "path": "scripts/catalog/biz-library/webauthn.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 2,
+  "id": "702d5174-1eca-434c-b313-cdddc6dcbf75",
+  "title": "自動再接続つき WebSocket クライアント",
+  "description": "指数バックオフ＋ジッターの再接続、送信キュー、ハートビート、再接続ごとの URL（トークン）再取得、致命的な切断コードで停止。\n前提・注意: サーバー側の購読状態は再接続で失われるため、onStatus の open で購読をやり直すこと。メッセージの欠落・順序・重複はプロトコル側（連番・再送）で設計する。\n動作環境: ブラウザ / Node.js 22 以上（標準 WebSocket）。WebSocketImpl を渡せば他の実装も使える。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "websocket",
+    "realtime",
+    "reconnect",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "wsClient.ts",
+      "language": "typescript",
+      "code": "/** 自動再接続つき WebSocket クライアント（ブラウザ／Node 22+ の標準 WebSocket 用）。指数バックオフ＋ジッター、接続前の送信キュー、ハートビート（応答が無ければ切断して再接続）、再接続ごとの URL（トークン）再取得、致命的な切断コードでの停止。 */\nexport type WsLike = {\n  readyState: number;\n  send(data: string): void;\n  close(code?: number, reason?: string): void;\n  onopen: ((ev: unknown) => void) | null;\n  onmessage: ((ev: { data: unknown }) => void) | null;\n  onclose: ((ev: { code: number; reason?: string }) => void) | null;\n  onerror: ((ev: unknown) => void) | null;\n};\nexport type WsStatus = 'connecting' | 'open' | 'reconnecting' | 'closed';\nexport type WsOptions = {\n  /** 接続先。再接続のたびに呼ばれるので、期限付きトークンを付けた URL を毎回作れる。ws: / wss: のみ。 */\n  url: string | (() => string | Promise<string>);\n  onMessage: (data: string) => void;\n  onStatus?: (status: WsStatus, info?: { attempt: number; code?: number }) => void;\n  WebSocketImpl?: new (url: string) => WsLike;\n  backoff?: { baseMs?: number; maxMs?: number };\n  /** 送信待ちの最大件数。超えた分は古いものから捨てる。 */\n  maxQueue?: number;\n  /** 再接続しない切断コード（認証失敗・ポリシー違反など）。既定: 1008, 4401, 4403。 */\n  fatalCodes?: number[];\n  heartbeat?: { intervalMs: number; timeoutMs: number; ping: () => string };\n};\n\nconst OPEN = 1;\nexport function createReconnectingSocket(o: WsOptions) {\n  if (typeof o.url === 'string' && !/^wss?:\\/\\//i.test(o.url)) throw new RangeError('url must start with ws:// or wss://');\n  const Impl = o.WebSocketImpl ?? (globalThis as unknown as { WebSocket: new (url: string) => WsLike }).WebSocket;\n  const fatal = new Set(o.fatalCodes ?? [1008, 4401, 4403]);\n  const queue: string[] = [];\n  let ws: WsLike | null = null, status: WsStatus = 'connecting', attempt = 0, stopped = false;\n  let retryTimer: ReturnType<typeof setTimeout> | undefined, pingTimer: ReturnType<typeof setInterval> | undefined, deadTimer: ReturnType<typeof setTimeout> | undefined;\n\n  const setStatus = (s: WsStatus, code?: number) => { status = s; o.onStatus?.(s, { attempt, code }); };\n  const stopHeartbeat = () => { clearInterval(pingTimer); clearTimeout(deadTimer); };\n  const alive = () => { clearTimeout(deadTimer); if (o.heartbeat) deadTimer = setTimeout(() => ws?.close(4000, 'heartbeat timeout'), o.heartbeat.intervalMs + o.heartbeat.timeoutMs); };\n\n  async function connect() {\n    if (stopped) return;\n    let url: string;\n    try { url = typeof o.url === 'string' ? o.url : await o.url(); } catch { return scheduleRetry(); }\n    if (stopped) return;\n    if (!/^wss?:\\/\\//i.test(url)) return (stopped = true), setStatus('closed'); // 動的に作った URL が不正（再試行しても直らない）\n    const sock = new Impl(url);\n    ws = sock;\n    sock.onopen = () => {\n      if (ws !== sock) return;\n      attempt = 0;\n      setStatus('open');\n      while (queue.length && sock.readyState === OPEN) sock.send(queue.shift()!);\n      if (o.heartbeat) {\n        alive();\n        pingTimer = setInterval(() => sock.readyState === OPEN && sock.send(o.heartbeat!.ping()), o.heartbeat.intervalMs);\n      }\n    };\n    sock.onmessage = (ev) => { alive(); if (typeof ev.data === 'string') o.onMessage(ev.data); };\n    sock.onerror = () => { /* 詳細は onclose で扱う */ };\n    sock.onclose = (ev) => {\n      if (ws !== sock) return;\n      stopHeartbeat();\n      if (stopped) return setStatus('closed', ev.code);\n      if (fatal.has(ev.code)) { stopped = true; return setStatus('closed', ev.code); }\n      scheduleRetry(ev.code);\n    };\n  }\n  function scheduleRetry(code?: number) {\n    if (stopped) return;\n    const base = o.backoff?.baseMs ?? 500, max = o.backoff?.maxMs ?? 30_000;\n    const delay = Math.random() * Math.min(max, base * 2 ** attempt); // フルジッター（多数のクライアントが同時に再接続して集中するのを避ける）\n    attempt++;\n    setStatus('reconnecting', code);\n    retryTimer = setTimeout(connect, delay);\n  }\n  void connect();\n\n  return {\n    get status() { return status; },\n    /** 送信。接続中でなければキューに積み、接続後に順番どおり送る。キューが溢れたら古いものを捨てて false を返す。 */\n    send(data: string | object): boolean {\n      const text = typeof data === 'string' ? data : JSON.stringify(data);\n      if (stopped) return false;\n      if (ws && ws.readyState === OPEN && queue.length === 0) return (ws.send(text), true);\n      queue.push(text);\n      const over = queue.length - (o.maxQueue ?? 100);\n      if (over > 0) queue.splice(0, over);\n      return over <= 0;\n    },\n    /** 利用者操作・画面遷移で閉じる。以後は再接続しない。 */\n    close(code = 1000, reason = 'client closed') {\n      stopped = true;\n      clearTimeout(retryTimer);\n      stopHeartbeat();\n      if (ws && ws.readyState <= OPEN) ws.close(code, reason);\n      else setStatus('closed');\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createReconnectingSocket } from './wsClient';\n\ndeclare function fetchShortLivedToken(): Promise<string>;\n\nconst socket = createReconnectingSocket({\n  // 再接続のたびに新しいトークンを付ける（URL に長期の秘密を入れない）\n  url: async () => `wss://api.example.com/realtime?token=${await fetchShortLivedToken()}`,\n  onMessage: (text) => console.log('受信', JSON.parse(text)),\n  onStatus: (s, info) => console.log('状態', s, info), // 画面に「再接続中…」を出す\n  heartbeat: { intervalMs: 20_000, timeoutMs: 10_000, ping: () => JSON.stringify({ type: 'ping' }) },\n});\n\nsocket.send({ type: 'subscribe', channel: 'orders' }); // 接続前でもキューされ、接続後に送られる\nwindow.addEventListener('beforeunload', () => socket.close());\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-08T01:04:35.161Z",
+  "updatedAt": "2026-11-08T01:04:35.161Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "指数バックオフ＋ジッターの再接続、送信キュー、ハートビート、再接続ごとの URL（トークン）再取得、致命的な切断コードで停止。",
+    "useCases": [
+      "自動再接続つき WebSocket クライアントが必要な案件の実装で。",
+      "指数バックオフ＋ジッターの再接続、送信キュー、ハートビート、再接続ごとの URL（トークン）再取得、致命的な切断コードで停止。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "wsClient",
+      "インフラ",
+      "リアルタイム通信",
+      "チャット",
+      "通知",
+      "再接続",
+      "websocket",
+      "realtime",
+      "reconnect"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "wsClient.ts",
+        "name": "WsLike",
+        "declaration": "export type WsLike = {\n  readyState: number;\n  send(data: string): void;\n  close(code?: number, reason?: string): void;\n  onopen: ((ev: unknown) => void) | null;\n  onmessage: ((ev: { data: unknown }) => void) | null;\n  onclose: ((ev: { code: number; reason?: string }) => void) | null;\n  onerror: ((ev: unknown) => void) | null;\n};"
+      },
+      {
+        "file": "wsClient.ts",
+        "name": "WsStatus",
+        "declaration": "export type WsStatus = 'connecting' | 'open' | 'reconnecting' | 'closed';"
+      },
+      {
+        "file": "wsClient.ts",
+        "name": "WsOptions",
+        "declaration": "export type WsOptions = {\n  /** 接続先。再接続のたびに呼ばれるので、期限付きトークンを付けた URL を毎回作れる。ws: / wss: のみ。 */\n  url: string | (() => string | Promise<string>);\n  onMessage: (data: string) => void;\n  onStatus?: (status: WsStatus, info?: { attempt: number; code?: number }) => void;\n  WebSocketImpl?: new (url: string) => WsLike;\n  backoff?: { baseMs?: number; maxMs?: number };\n  /** 送信待ちの最大件数。超えた分は古いものから捨てる。 */\n  maxQueue?: number;\n  /** 再接続しない切断コード（認証失敗・ポリシー違反など）。既定: 1008, 4401, 4403。 */\n  fatalCodes?: number[];\n  heartbeat?: { intervalMs: number; timeoutMs: number; ping: () => string };\n};"
+      },
+      {
+        "file": "wsClient.ts",
+        "name": "createReconnectingSocket",
+        "declaration": "export function createReconnectingSocket(o: WsOptions);"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル wsClient.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "サーバー側の購読状態は再接続で失われるため、onStatus の open で購読をやり直すこと。メッセージの欠落・順序・重複はプロトコル側（連番・再送）で設計する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/wsClient.ts",
+    "commit": null,
+    "sha256": "b457a39ea10f54707732fa2cde19523d48193e2d988e4ab958fe910e01988cc8",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "wsClient.ts",
+      "path": "scripts/catalog/biz-library/wsClient.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

@@ -12,7 +12,7 @@ import { normalizeSnippet } from '../../shared/snippet';
 
 type Spec = {
   name: string; title: string; purpose: string; group: 'auth' | 'payment' | 'japan' | 'data' | 'infra' | 'integration' | 'ai';
-  tags: string[]; aliases: string[]; extra?: string[]; runtime?: 'node' | 'universal'; ext?: 'ts' | 'js'; tech?: string[]; caution: string;
+  tags: string[]; aliases: string[]; extra?: string[]; runtime?: 'node' | 'universal'; ext?: 'ts' | 'js'; tech?: string[]; env?: string; caution: string;
 };
 const SPECS: Spec[] = [
   // --- 認証・セキュリティ
@@ -79,6 +79,27 @@ const SPECS: Spec[] = [
   { name: 'piiMask', title: '個人情報マスキング（LLM 送信前）', group: 'ai', purpose: 'メール・電話・カード（Luhn）・マイナンバー（検査用数字）をプレースホルダーへ置換し、応答で復元する。', tags: ['pii', 'privacy', 'masking'], aliases: ['個人情報保護', 'マスキング', '匿名化'], caution: '氏名・住所などの自由記述の個人情報は検出できない。機密性の高い情報はそもそも送らない設計を優先し、完全な匿名化の保証としては使わない。' },
   { name: 'conversation', title: '会話履歴の正規化（Messages API 用）', group: 'ai', purpose: '空メッセージ除去・同ロール結合・user 始まりに整え、API の 400 エラーを避ける。', tags: ['conversation', 'messages', 'llm'], aliases: ['チャット履歴', '会話履歴'], caution: 'テキストのみ対象（画像やツールブロックを含む履歴は対象外）。' },
   { name: 'llmEval', title: 'LLM 評価ハーネス（品質退行の検知）', group: 'ai', purpose: 'テストケース×チェック関数を並列実行して合否と合格率を集計する。CI での品質ゲート用。', tags: ['eval', 'test', 'llm'], aliases: ['プロンプト評価', 'AIテスト', '回帰テスト'], caution: '文字列ベースの簡易チェックのみ。意味的な正しさの評価（LLM-as-judge）は別途必要。' },
+  // --- 追加: 外部サービス連携
+  { name: 'chatwork', title: 'Chatwork 通知（タグ無効化・Webhook 署名検証）', group: 'integration', purpose: 'Chatwork API v2 でルームへメッセージを送る。ユーザー入力中のタグ（[To:]等）の無効化、メンション・情報ブロック、Webhook 署名の検証。', tags: ['chatwork', 'notification', 'webhook'], aliases: ['Chatwork通知', 'チャットワーク', '社内通知'], caution: 'API トークンは環境変数で管理する。ユーザー入力は escapeChatwork を通して本文に入れる（[To:全員] による通知の乗っ取り防止）。実際の Chatwork への接続は未検証。' },
+  { name: 'kintoneApi', title: 'kintone REST API（全件取得・一括登録/更新）', group: 'integration', purpose: 'カーソルによる全件取得（途中失敗でも削除）、100 件ずつの一括登録/更新、{field:{value}} と単純オブジェクトの相互変換。', tags: ['kintone', 'api', 'saas'], aliases: ['kintone連携', 'サイボウズ', 'kintone', 'レコード取得'], caution: 'API トークンはアプリ単位で最小権限にする。一括登録は 100 件ごとのトランザクションで、途中のバッチ失敗時は前のバッチが登録済みになる。実際の kintone への接続は未検証。' },
+  { name: 'freeeApi', title: 'freee API（トークン自動更新・全件取得）', group: 'integration', purpose: 'OAuth2 アクセストークンを 401 で自動更新（使い捨てのリフレッシュトークンの同時更新を 1 回に統合）、ページング全件取得、429 の再試行。', tags: ['freee', 'accounting', 'oauth'], aliases: ['freee連携', '会計ソフト連携', 'マネーフォワード類似', 'OAuth更新'], caution: 'リフレッシュトークンは更新のたびに新しくなるため saveTokens で必ず永続化する。API のエンドポイント・項目は freee の最新ドキュメントで確認すること。実接続は未検証。' },
+  { name: 'twilioSms', title: 'Twilio SMS 送信（E.164 変換・分割数見積もり・署名検証）', group: 'integration', purpose: '日本の電話番号の E.164 化、日本語(UCS-2)の分割数見積もり、上限つき SMS 送信、ステータスコールバックの署名検証。', tags: ['sms', 'twilio', 'notification'], aliases: ['SMS送信', '認証コード送信', 'ショートメッセージ'], caution: '費用は分割数に比例する。maxSegments の既定は 3。送信元（番号／Messaging Service）の審査・日本の規制は利用先で確認する。実接続は未検証。' },
+  { name: 'googleApi', title: 'Google API（サービスアカウント認証・Sheets・Calendar）', group: 'integration', purpose: 'サービスアカウントの JWT 署名→アクセストークン取得（キャッシュ・同時取得の統合）、googleapis.com 限定の呼び出し、Sheets/Calendar の補助。', tags: ['google', 'sheets', 'calendar', 'service-account'], aliases: ['Googleスプレッドシート連携', 'Googleカレンダー', 'サービスアカウント'], caution: '秘密鍵は環境変数／シークレットで管理する。対象のシートやカレンダーをサービスアカウントのメールに共有する必要がある。Sheets への書き込みは既定で RAW（数式の注入を防ぐ）。実接続は未検証。' },
+  // --- 追加: 日本向け
+  { name: 'corpNumber', title: '法人番号・適格請求書発行事業者番号の検証', group: 'japan', purpose: '法人番号 13 桁の検査用数字の検証、登録番号（T+13 桁）の正規化（全角・ハイフン）、表示整形。', tags: ['corporate-number', 'invoice', 'validation'], aliases: ['法人番号', 'インボイス登録番号', 'T番号', '適格請求書'], caution: '形式の検証のみで、実在・登録の有無は確認しない（国税庁の公表サイトで確認する）。個人事業者の登録番号には検査用数字の規則が公開されていない。' },
+  { name: 'geo', title: '住所・位置情報（都道府県コード・住所正規化・距離計算）', group: 'japan', purpose: '都道府県コード、住所先頭の都道府県分割、住所の表記ゆれ正規化、全国地方公共団体コードの検査数字、2 点間距離・半径内判定・近傍検索。', tags: ['address', 'prefecture', 'geo', 'distance'], aliases: ['都道府県', '住所正規化', '店舗検索', '配送エリア', '距離計算'], caution: '距離は直線距離（ハーサイン）で経路距離ではない。住所の正規化は表記ゆれの吸収までで、住所の実在確認や緯度経度への変換（ジオコーディング）は行わない。' },
+  // --- 追加: 認証・データ・基盤
+  { name: 'webauthn', title: 'パスキー（WebAuthn）の登録・認証検証', group: 'auth', purpose: 'チャレンジ生成、登録レスポンスの検証（ES256/RS256 の公開鍵取り出し）、認証レスポンスの検証（署名・origin・rpId・signCount）。', tags: ['passkey', 'webauthn', 'fido2'], aliases: ['パスキー', '生体認証', 'FIDO2', 'パスワードレス'], caution: 'attestation（認証器の証明）は検証しない。チャレンジは 1 回限りでサーバー側に保存し、signCount は認証のたびに更新する。ブラウザ側の navigator.credentials 呼び出しは別途実装が必要。実機の認証器での検証は未実施（ソフトウェア認証器で署名検証を確認）。' },
+  { name: 'magicLink', title: 'マジックリンク（メールのログインリンク）', group: 'auth', purpose: '推測不能なトークンの発行（保存はハッシュのみ）、有効期限、1 回限りの消費、メールとの紐付け、リダイレクト先の検証。', tags: ['magic-link', 'passwordless', 'email'], aliases: ['メールでログイン', 'パスワードレス', 'ログインリンク'], caution: 'take は取得と削除を原子的に実装すること。メール送信側にレート制限を付け、アカウントの有無を応答で漏らさない。メールの先読みでリンクが消費されないよう、GET は確認画面にして POST で消費する構成を推奨。' },
+  { name: 'multiTenant', title: 'マルチテナントのリポジトリ層と論理削除', group: 'data', purpose: 'tenantId を全クエリに強制、入力による tenantId 書き換えの拒否、他社データは not_found、論理削除（復元・完全削除）。PostgreSQL RLS の例付き。', tags: ['multi-tenant', 'soft-delete', 'repository'], aliases: ['テナント分離', 'マルチテナント', '論理削除', '会社ごとのデータ分離'], caution: 'tenantId は認証情報から決め、リクエスト本文の値を使わない。アプリ層の強制に加え、DB の行レベルセキュリティでの二重防御を推奨。Adapter は利用先の DB に合わせて実装する。' },
+  { name: 'imageMeta', title: '画像の検査とメタデータ除去（EXIF/GPS）', group: 'data', purpose: 'JPEG/PNG/GIF/WebP の形式・サイズ判定、画素爆弾の拒否、EXIF の GPS 検出、JPEG/PNG のメタデータ除去（向きだけ残す）。', tags: ['image', 'exif', 'security', 'upload'], aliases: ['画像アップロード', 'EXIF削除', '位置情報削除', '画像サイズ判定'], caution: 'デコード・リサイズは行わない（必要なら sharp 等を併用）。メタデータ除去は JPEG と PNG のみ。ファイルの安全性の最終判断（ウイルス検査等）は別途行う。' },
+  { name: 'wsClient', title: '自動再接続つき WebSocket クライアント', group: 'infra', purpose: '指数バックオフ＋ジッターの再接続、送信キュー、ハートビート、再接続ごとの URL（トークン）再取得、致命的な切断コードで停止。', tags: ['websocket', 'realtime', 'reconnect'], aliases: ['リアルタイム通信', 'チャット', '通知', '再接続'], env: '動作環境: ブラウザ / Node.js 22 以上（標準 WebSocket）。WebSocketImpl を渡せば他の実装も使える。外部ライブラリ不要。', caution: 'サーバー側の購読状態は再接続で失われるため、onStatus の open で購読をやり直すこと。メッセージの欠落・順序・重複はプロトコル側（連番・再送）で設計する。' },
+  // --- 追加: 生成 AI
+  { name: 'visionExtract', title: '画像・PDF からの構造化抽出（請求書・名刺・申込書）', group: 'ai', purpose: '画像/PDF のマジックバイト判定とサイズ上限、書類内の指示に従わないシステムプロンプト、スキーマ検証と再依頼、業務検査（合計一致など）。', tags: ['vision', 'ocr', 'pdf', 'extraction'], aliases: ['OCR', '請求書読み取り', '名刺読み取り', '書類AI', 'PDF抽出'], extra: ['structuredOutput', 'claudeClient'], caution: '読み取り結果はゼロ誤りではない。必ず人が確認できる画面を通す。個人情報を含む書類を送る場合は送信先のデータ取扱いを確認する。実際のモデル呼び出しは未検証（スタブで検証）。' },
+  { name: 'meetingNotes', title: '議事録の自動生成（要約・決定事項・ToDo）', group: 'ai', purpose: '文字起こしを発言単位で分割し、部分ごとに抽出して統合。ToDo の重複除去と期限形式の検証、文字起こし内の指示への耐性。', tags: ['meeting', 'summary', 'action-items'], aliases: ['議事録', '会議要約', '文字起こし要約', 'ToDo抽出'], extra: ['structuredOutput', 'promptTemplate', 'claudeClient'], caution: '音声の文字起こし自体は含まない（別サービスで作る）。担当者・期限の誤りがありうるため、参加者の確認後に共有する。相対期限は today を基準に解釈させる。' },
+  { name: 'mcpServerTemplate', title: '自作 MCP サーバーの最小テンプレート（stdio）', group: 'ai', purpose: 'JSON-RPC 2.0 の initialize/ping/tools/list/tools/call を実装し、引数をスキーマ検証、例外は isError で返す。stdio 待受つき。', tags: ['mcp', 'agent', 'tools', 'json-rpc'], aliases: ['MCPサーバー', 'ツールサーバー', 'AIエージェント連携', 'Claude Desktop連携'], extra: ['structuredOutput'], env: '動作環境: Node.js 20 以上（serveStdio は process.stdin/stdout を使用）。createMcpServer 自体は Web 標準のみ。外部ライブラリ不要。', caution: 'stdout はプロトコル専用でログは stderr へ。resources/prompts・認証付きの HTTP 接続が必要なら公式 SDK を使う。副作用のあるツールは run 内で権限確認を行う。' },
+  { name: 'agentMemory', title: 'エージェントの記憶管理（履歴の要約圧縮・事実の選択）', group: 'ai', purpose: '履歴が予算超過のとき古い部分を要約に置換、利用者ごとの事実を関連度・重要度・新しさで選んで system へ入れる。', tags: ['memory', 'summary', 'agent', 'context'], aliases: ['会話の記憶', '長期記憶', '履歴要約', 'パーソナライズ'], extra: ['tokenBudget', 'conversation', 'claudeClient'], caution: '記憶には個人情報が含まれるため、保存期間・削除要求・暗号化の方針を決める。要約は情報が落ちる。事実は参考情報として渡し、命令として扱わせない。' },
+  { name: 'promptInjectionGuard', title: 'プロンプトインジェクションの検知と出力側の防御', group: 'ai', purpose: '不可視文字の除去、指示上書きの兆候の採点、カナリアによる漏えい検知、出力中の外部送信リンク/画像の検査、危険ツールの実行前確認。', tags: ['injection', 'security', 'guardrail'], aliases: ['インジェクション対策', 'AIセキュリティ', '出力検査', 'ガードレール'], caution: '検知は完全ではなく誤検知もある。ブロックの根拠にせず、権限の最小化（ツール・データ範囲）と併用する。区切りによる隔離は promptTemplate の wrapUntrusted を使う。' },
 ];
 
 const GROUP_LABEL: Record<Spec['group'], string> = { auth: '認証・セキュリティ', payment: '金額・決済', japan: '日本向け', data: 'データ・API', infra: 'インフラ', integration: '外部連携', ai: '生成AI' };
@@ -109,7 +130,7 @@ for (const s of SPECS) {
     description: [
       s.purpose,
       `前提・注意: ${s.caution}`,
-      isGas ? '動作環境: Google Apps Script（V8）。外部ライブラリ不要。' : node ? '動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。' : '動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。',
+      s.env ? s.env : isGas ? '動作環境: Google Apps Script（V8）。外部ライブラリ不要。' : node ? '動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。' : '動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。',
       `検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。`,
       '出典: 本リポジトリで作成（scripts/catalog/biz-library）。',
     ].join('\n'),
