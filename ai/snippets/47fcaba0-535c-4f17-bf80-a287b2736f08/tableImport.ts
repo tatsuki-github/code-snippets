@@ -51,6 +51,21 @@ export function dateCell(c: Cell): string | null | undefined {
   try { return parseJpDate(s); } catch { return undefined; }
 }
 /**
+ * 金額のセル（Excel の数値 / "¥12,800" / "12800円" / 全角 / "△500"・"▲500"・"(500)" の負数）を円の整数にする。空は null、読めない・小数が付く値は undefined。
+ * 数値セルに小数があるときも undefined（円未満を黙って切り捨てない）。
+ */
+export function yenCell(c: Cell): number | null | undefined {
+  if (typeof c === 'number') return Number.isSafeInteger(c) ? c : undefined;
+  const raw = ascii(c);
+  if (!raw) return null;
+  const neg = /^[△▲]/.test(raw) || /^\(.*\)$/.test(raw) || raw.startsWith('-') || raw.startsWith('\u2212');
+  const digits = raw.replace(/^[△▲\-\u2212]/, '').replace(/^\((.*)\)$/, '$1').replace(/[¥￥円\s]/g, '');
+  if (!/^\d{1,3}(,\d{3})*$|^\d+$/.test(digits)) return undefined;
+  const n = Number(digits.replace(/,/g, ''));
+  return Number.isSafeInteger(n) ? (neg ? -n : n) : undefined;
+}
+
+/**
  * 固定桁の番号（受給者証番号・郵便番号・社員番号など）。Excel が数値として保存して先頭の 0 が落ちている場合は桁数まで補い padded:true を返す
  * （呼び出し側で警告を出す）。文字列のセルは補わない。ハイフン・空白は除く。
  */

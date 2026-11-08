@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ascii, createRowIssues, dateCell, digitsCell, pick, readTable, TableImportError, text } from '../scripts/catalog/biz-library/tableImport';
+import { ascii, createRowIssues, dateCell, digitsCell, pick, readTable, TableImportError, text, yenCell } from '../scripts/catalog/biz-library/tableImport';
 import { encodeShiftJis } from '../scripts/catalog/biz-library/csv';
 
 describe('tableImport', () => {
@@ -51,5 +51,11 @@ describe('tableImport', () => {
     expect(i.errors()).toHaveLength(2);
     expect(i.warnings()).toEqual([{ row: 3, message: 'w' }]);
     expect(createRowIssues().hasErrors).toBe(false);
+  });
+  it('yenCell: ¥・円・カンマ・全角・負数の表記を整数にし、空は null、小数・読めない値は undefined', () => {
+    expect([yenCell('¥12,800'), yenCell('￥１２，８００'), yenCell('12800円'), yenCell(' 12 800 '), yenCell(12800), yenCell('0')]).toEqual([12800, 12800, 12800, 12800, 12800, 0]);
+    expect([yenCell('△500'), yenCell('▲1,500'), yenCell('(500)'), yenCell('-500'), yenCell('−500')]).toEqual([-500, -1500, -500, -500, -500]);
+    expect([yenCell(''), yenCell(null)]).toEqual([null, null]);
+    expect([yenCell('12,800.5'), yenCell(12800.5), yenCell('abc'), yenCell('1,28,00'), yenCell('12,80'), yenCell('9'.repeat(20))]).toEqual([undefined, undefined, undefined, undefined, undefined, undefined]);
   });
 });

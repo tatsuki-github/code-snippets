@@ -1,0 +1,139 @@
+{
+  "schemaVersion": 2,
+  "id": "747cfa1b-012b-4c79-9676-56f0813644ea",
+  "title": "取り込みデータの差分と異常検知（価格フィード・マスタ更新）",
+  "description": "外部から取り込む価格表・マスタを前回と突き合わせ、追加・変更・削除に分類し、桁違い・急変・同じカテゴリ内の外れ値・重複キー・価格の欠損・ファイルの欠け（大量の削除）を検知する純粋関数。error は反映を止め、warning は人の確認で承認する運用向け。\n前提・注意: 外れ値は同じグループの価格（対数）の中央値と MAD からの離れ具合で判定するため、グループの件数が少ない（既定 5 件未満）と行わない。しきい値（急変 30%、外れ値 3.5、削除 20%）は取り扱う商品に合わせて調整する。指摘は新規・変更された行だけに出し、承認済みの据え置き価格は繰り返し指摘しない。DB への反映・承認の記録・同じファイルの二重取り込みの防止は呼び出し側で行う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "import",
+    "diff",
+    "anomaly",
+    "price",
+    "master-data",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "feedDiff.ts",
+      "language": "typescript",
+      "code": "/**\n * 外部から取り込む価格表・マスタ（仕入れ価格フィード、相場データ、取引先の商品一覧）の「前回との差分」と「異常の検知」。\n * 追加・変更・削除に分け、桁違い・急変・同じカテゴリ内での外れ値・重複キー・価格の欠損・ファイルの欠け（大量の削除）を見つける。\n * error が 1 件でもあれば blocked（そのまま反映してはいけない）、warning は人が確認して承認する。DB には触れない純粋関数。\n */\nexport type FeedItem = { /** 商品コードなど、前回と突き合わせる一意なキー。 */ key: string; /** 価格（円の整数）。欠損は null。 */ price: number | null; /** 外れ値の比較に使うまとまり（カテゴリ・メーカーなど）。 */ group?: string };\nexport type Anomaly = { key: string; kind: 'duplicate_key' | 'invalid_price' | 'jump' | 'outlier' | 'mass_removal'; severity: 'error' | 'warning'; message: string };\nexport type FeedDiff = {\n  added: { key: string; price: number }[];\n  changed: { key: string; before: number; after: number; ratio: number }[];\n  removed: { key: string; before: number }[];\n  unchanged: number;\n  anomalies: Anomaly[];\n  blocked: boolean;\n};\nexport type FeedOptions = {\n  /** 前回比がこの割合を超えたら warning（既定 0.3 = 30%）。 */ maxChangeRatio?: number;\n  /** 同じグループ内の外れ値とみなす修正 z スコア（既定 3.5）。 */ outlierZ?: number;\n  /** 外れ値の判定に必要なグループの最小件数（既定 5）。 */ minGroup?: number;\n  /** 前回の件数に対する削除の割合がこれを超えたら error（既定 0.2。ファイルが途中で切れた疑い）。前回が 10 件未満なら見ない。 */ maxRemovedRatio?: number;\n};\n\nconst median = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); const m = s.length >> 1; return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2; };\n\nexport function diffFeed(previous: ReadonlyMap<string, number>, incoming: readonly FeedItem[], o: FeedOptions = {}): FeedDiff {\n  const maxChange = o.maxChangeRatio ?? 0.3, zLimit = o.outlierZ ?? 3.5, minGroup = o.minGroup ?? 5, maxRemoved = o.maxRemovedRatio ?? 0.2;\n  const anomalies: Anomaly[] = [];\n\n  // 重複キーは、どちらが正しいか分からないので両方とも取り込み対象から外す\n  const seen = new Map<string, number>();\n  for (const it of incoming) seen.set(it.key, (seen.get(it.key) ?? 0) + 1);\n  const dupKeys = new Set([...seen].filter(([, n]) => n > 1).map(([k]) => k));\n  for (const k of dupKeys) anomalies.push({ key: k, kind: 'duplicate_key', severity: 'error', message: `キー ${k} がファイル内に ${seen.get(k)} 回あります` });\n\n  const valid: (FeedItem & { price: number })[] = [];\n  for (const it of incoming) {\n    if (dupKeys.has(it.key)) continue;\n    if (it.price === null || !Number.isSafeInteger(it.price) || it.price <= 0) { anomalies.push({ key: it.key, kind: 'invalid_price', severity: 'error', message: `価格が正しくありません: ${it.price}` }); continue; }\n    valid.push(it as FeedItem & { price: number });\n  }\n\n  const added: FeedDiff['added'] = [], changed: FeedDiff['changed'] = [];\n  let unchanged = 0;\n  for (const it of valid) {\n    const before = previous.get(it.key);\n    if (before === undefined) added.push({ key: it.key, price: it.price });\n    else if (before === it.price) unchanged++;\n    else {\n      const ratio = (it.price - before) / before;\n      changed.push({ key: it.key, before, after: it.price, ratio });\n      if (Math.abs(ratio) > maxChange) anomalies.push({ key: it.key, kind: 'jump', severity: 'warning', message: `前回 ${before} 円から ${(ratio * 100).toFixed(1)}% 変わっています` });\n    }\n  }\n  // 重複・不正な行は「消えた」のではなく「読めなかった」ので、削除には数えない\n  const unreadable = new Set(incoming.filter((i) => !valid.some((v) => v.key === i.key)).map((i) => i.key));\n  const present = new Set(valid.map((v) => v.key));\n  const removed = [...previous].filter(([k]) => !present.has(k) && !unreadable.has(k)).map(([key, before]) => ({ key, before }));\n  if (previous.size >= 10 && removed.length / previous.size > maxRemoved) anomalies.push({ key: '*', kind: 'mass_removal', severity: 'error', message: `前回の ${previous.size} 件のうち ${removed.length} 件が無くなっています（ファイルが途中で切れている可能性）` });\n\n  // 外れ値: 同じグループの価格（対数）の中央値からの離れ具合。新規・変更された行だけを報告する（承認済みの値を毎回指摘しない）\n  const touched = new Set([...added.map((a) => a.key), ...changed.map((c) => c.key)]);\n  const groups = new Map<string, (FeedItem & { price: number })[]>();\n  for (const it of valid) if (it.group) (groups.get(it.group) ?? groups.set(it.group, []).get(it.group)!).push(it);\n  for (const [g, items] of groups) {\n    if (items.length < minGroup) continue;\n    const logs = items.map((i) => Math.log(i.price));\n    const med = median(logs);\n    let mad = median(logs.map((x) => Math.abs(x - med)));\n    let scale = 0.6745 / (mad || 1);\n    if (mad === 0) { const meanAd = logs.reduce((s, x) => s + Math.abs(x - med), 0) / logs.length; if (meanAd === 0) continue; mad = meanAd; scale = 1 / (1.253314 * meanAd); }\n    for (const it of items) {\n      if (!touched.has(it.key)) continue;\n      const z = (Math.log(it.price) - med) * scale;\n      if (Math.abs(z) > zLimit) anomalies.push({ key: it.key, kind: 'outlier', severity: 'warning', message: `グループ「${g}」の他の商品と比べて価格が大きく外れています（中央値 約${Math.round(Math.exp(med))} 円、この商品 ${it.price} 円）` });\n    }\n  }\n  return { added, changed, removed, unchanged, anomalies, blocked: anomalies.some((a) => a.severity === 'error') };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { diffFeed } from './feedDiff';\n\nconst previous = new Map([['A-001', 12_000], ['A-002', 8_500], ['A-003', 30_000]]);\nconst d = diffFeed(previous, [\n  { key: 'A-001', price: 12_000, group: 'monitor' },   // 変更なし\n  { key: 'A-002', price: 12_900, group: 'monitor' },   // +51.8% → warning(急変)\n  { key: 'A-004', price: 9_800, group: 'monitor' },    // 新規\n  { key: 'A-005', price: 0, group: 'monitor' },        // 価格が 0 → error\n]);\nconsole.log(d.added, d.changed, d.removed); // 追加 / 変更(前回比つき) / 削除(A-003)\nconsole.log(d.anomalies.map((a) => `${a.severity}:${a.kind}:${a.key}`));\nconsole.log(d.blocked); // error があるので true → 反映せず、元データを直してから取り込み直す\n// warning だけなら、担当者が内容を確認して「承認」したときに反映する(確認した事実と担当者を記録する)\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-08T02:34:41.652Z",
+  "updatedAt": "2026-11-08T02:34:41.652Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "外部から取り込む価格表・マスタを前回と突き合わせ、追加・変更・削除に分類し、桁違い・急変・同じカテゴリ内の外れ値・重複キー・価格の欠損・ファイルの欠け（大量の削除）を検知する純粋関数。error は反映を止め、warning は人の確認で承認する運用向け。",
+    "useCases": [
+      "取り込みデータの差分と異常検知（価格フィード・マスタ更新）が必要な案件の実装で。",
+      "外部から取り込む価格表・マスタを前回と突き合わせ、追加・変更・削除に分類し、桁違い・急変・同じカテゴリ内の外れ値・重複キー・価格の欠損・ファイルの欠け（大量の削除）を検知する純粋関数。error は反映を止め、warning は人の確認で承認する運用向け。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "feedDiff",
+      "データ・API",
+      "価格取り込み",
+      "相場データ",
+      "仕入れ価格",
+      "マスタ更新",
+      "差分取り込み",
+      "異常値検知",
+      "価格フィード",
+      "import",
+      "diff",
+      "anomaly",
+      "price",
+      "master-data"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "feedDiff.ts",
+        "name": "FeedItem",
+        "declaration": "export type FeedItem = { /** 商品コードなど、前回と突き合わせる一意なキー。 */ key: string; /** 価格（円の整数）。欠損は null。 */ price: number | null; /** 外れ値の比較に使うまとまり（カテゴリ・メーカーなど）。 */ group?: string };"
+      },
+      {
+        "file": "feedDiff.ts",
+        "name": "Anomaly",
+        "declaration": "export type Anomaly = { key: string; kind: 'duplicate_key' | 'invalid_price' | 'jump' | 'outlier' | 'mass_removal'; severity: 'error' | 'warning'; message: string };"
+      },
+      {
+        "file": "feedDiff.ts",
+        "name": "FeedDiff",
+        "declaration": "export type FeedDiff = {\n  added: { key: string; price: number }[];\n  changed: { key: string; before: number; after: number; ratio: number }[];\n  removed: { key: string; before: number }[];\n  unchanged: number;\n  anomalies: Anomaly[];\n  blocked: boolean;\n};"
+      },
+      {
+        "file": "feedDiff.ts",
+        "name": "FeedOptions",
+        "declaration": "export type FeedOptions = {\n  /** 前回比がこの割合を超えたら warning（既定 0.3 = 30%）。 */ maxChangeRatio?: number;\n  /** 同じグループ内の外れ値とみなす修正 z スコア（既定 3.5）。 */ outlierZ?: number;\n  /** 外れ値の判定に必要なグループの最小件数（既定 5）。 */ minGroup?: number;\n  /** 前回の件数に対する削除の割合がこれを超えたら error（既定 0.2。ファイルが途中で切れた疑い）。前回が 10 件未満なら見ない。 */ maxRemovedRatio?: number;\n};"
+      },
+      {
+        "file": "feedDiff.ts",
+        "name": "diffFeed",
+        "declaration": "export function diffFeed(previous: ReadonlyMap<string, number>, incoming: readonly FeedItem[], o: FeedOptions = {}): FeedDiff;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル feedDiff.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "外れ値は同じグループの価格（対数）の中央値と MAD からの離れ具合で判定するため、グループの件数が少ない（既定 5 件未満）と行わない。しきい値（急変 30%、外れ値 3.5、削除 20%）は取り扱う商品に合わせて調整する。指摘は新規・変更された行だけに出し、承認済みの据え置き価格は繰り返し指摘しない。DB への反映・承認の記録・同じファイルの二重取り込みの防止は呼び出し側で行う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/feedDiff.ts",
+    "commit": null,
+    "sha256": "0a2b8e4d2f45cccf28af13508d983a6077a8ad6d4221b267471f75cf256094ed",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "feedDiff.ts",
+      "path": "scripts/catalog/biz-library/feedDiff.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
