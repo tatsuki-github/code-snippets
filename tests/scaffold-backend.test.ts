@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createApp, HttpError, json, readJson } from '../scripts/catalog/scaffold-library/httpApp';
-import { accessLog, bearerAuth, bodyLimit, cors, rateLimit, requestId, securityHeaders } from '../scripts/catalog/scaffold-library/middleware';
+import { accessLog, bearerAuth, bodyLimit, cors, onPath, rateLimit, requestId, securityHeaders } from '../scripts/catalog/scaffold-library/middleware';
 import { parse, parseOrThrow, queryObject, v } from '../scripts/catalog/scaffold-library/validateInput';
 import { createMemoryRepository, registerCrud, type Entity } from '../scripts/catalog/scaffold-library/crudResource';
 import { createAuth, createMemoryUserStore } from '../scripts/catalog/scaffold-library/authApi';
@@ -16,6 +16,25 @@ const jsonReq = (path: string, method: string, body: unknown, headers: Record<st
 
 describe('scaffold copies of biz-library files stay identical', () => {
   for (const f of ['jwt.ts', 'passwordHash.ts']) it(f, () => expect(readFileSync(join(__dirname, '../scripts/catalog/scaffold-library', f), 'utf8')).toBe(readFileSync(join(__dirname, '../scripts/catalog/biz-library', f), 'utf8')));
+});
+
+describe('onPath', () => {
+  const mk = () => createApp({ onError: () => undefined }).use(onPath('/api/shared', rateLimit({ limit: 2, windowMs: 60_000, key: () => 'k' })))
+    .get('/api/shared/:t', () => json({ ok: 1 })).get('/api/sharedx', () => json({ ok: 1 })).get('/api/other', () => json({ ok: 1 })).get('/api/shared', () => json({ ok: 1 }));
+  it('対象のパス配下だけに適用し、状態(回数)はリクエストをまたいで保持される', async () => {
+    const a = mk();
+    const codes: number[] = [];
+    for (let i = 0; i < 4; i++) codes.push((await a.fetch(req('/api/shared/abc'))).status);
+    expect(codes).toEqual([200, 200, 429, 429]);
+    expect((await a.fetch(req('/api/shared'))).status).toBe(429); // prefix 自身も対象
+  });
+  it('別のパス(前方一致するだけの /api/sharedx を含む)には影響しない', async () => {
+    const a = mk();
+    for (let i = 0; i < 10; i++) {
+      expect((await a.fetch(req('/api/other'))).status).toBe(200);
+      expect((await a.fetch(req('/api/sharedx'))).status).toBe(200);
+    }
+  });
 });
 
 describe('httpApp', () => {

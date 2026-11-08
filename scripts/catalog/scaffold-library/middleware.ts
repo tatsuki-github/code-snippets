@@ -77,6 +77,15 @@ export const rateLimit = (o: RateLimitOptions): Middleware => {
   };
 };
 
+/**
+ * 特定のパス配下（prefix 自身とその下）だけにミドルウェアを適用する。例: 未認証の入口 /api/shared/ だけ厳しいレート制限をかける。
+ * mw は **1 回だけ作ったもの**を渡すこと。rateLimit のように状態（回数）を持つミドルウェアを、リクエストごとに作ると毎回リセットされて効かない。
+ */
+export const onPath = (prefix: string, mw: Middleware): Middleware => {
+  const dir = prefix.endsWith('/') ? prefix : `${prefix}/`;
+  return (c, next) => (c.url.pathname === dir.slice(0, -1) || c.url.pathname.startsWith(dir) ? mw(c, next) : next());
+};
+
 /** Authorization: Bearer を検証し、c.state.user に格納する。verify は無効なら null を返す。 */
 export const bearerAuth = <U>(verify: (token: string) => Promise<U | null>, o: { optional?: boolean } = {}): Middleware => async (c, next) => {
   const m = /^Bearer ([\w.~+/=-]+)$/.exec(c.req.headers.get('authorization') ?? '');

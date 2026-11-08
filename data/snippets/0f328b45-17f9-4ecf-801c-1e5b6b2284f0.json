@@ -1,0 +1,273 @@
+{
+  "schemaVersion": 2,
+  "id": "0f328b45-17f9-4ecf-801c-1e5b6b2284f0",
+  "title": "GeoJSON の検証と空間計算（範囲・包含・長さ・面積）",
+  "description": "GeoJSON(RFC 7946)の座標・リング・頂点数の検証、bbox と半径の矩形、点が図形(穴あき・凹型)に含まれるか、点から図形までの距離、線の長さ、面積、重心、座標の丸め。\n前提・注意: 座標は [経度, 緯度] の順。日付変更線をまたぐ図形と、数十 km を超える広域の面積・極付近は不向き(面積は重心まわりの正距円筒図法による近似)。DB の空間索引(PostGIS 等)が使えるなら重い判定は DB に任せ、ここは入力検証と小規模な判定に使う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "日本向け",
+    "geojson",
+    "gis",
+    "polygon",
+    "bbox",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "geoJson.ts",
+      "language": "typescript",
+      "code": "import { distanceMeters, type LatLng } from './geo';\n\n/** GeoJSON（RFC 7946）の検証と空間計算の基本: 座標・リングの検証（頂点数の上限つき）、範囲(bbox)、点が図形に含まれるか(穴あきポリゴン対応)、線の長さ、面積、重心。座標は [経度, 緯度]。日付変更線をまたぐ図形は未対応。 */\nexport type Position = [number, number] | [number, number, number];\nexport type Geometry =\n  | { type: 'Point'; coordinates: Position }\n  | { type: 'MultiPoint'; coordinates: Position[] }\n  | { type: 'LineString'; coordinates: Position[] }\n  | { type: 'MultiLineString'; coordinates: Position[][] }\n  | { type: 'Polygon'; coordinates: Position[][] }\n  | { type: 'MultiPolygon'; coordinates: Position[][][] };\nexport type Feature<P = Record<string, unknown>> = { type: 'Feature'; id?: string | number; geometry: Geometry; properties: P | null };\nexport type FeatureCollection<P = Record<string, unknown>> = { type: 'FeatureCollection'; features: Feature<P>[] };\nexport type BBox = [minLng: number, minLat: number, maxLng: number, maxLat: number];\n\nconst TYPES = new Set(['Point', 'MultiPoint', 'LineString', 'MultiLineString', 'Polygon', 'MultiPolygon']);\nconst isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);\n\nfunction checkPosition(p: unknown, path: string, errs: string[]): boolean {\n  if (!Array.isArray(p) || (p.length !== 2 && p.length !== 3) || !p.every((n) => typeof n === 'number' && Number.isFinite(n))) return (errs.push(`${path}: 座標は [経度, 緯度] の数値です`), false);\n  if (Math.abs(p[0] as number) > 180) errs.push(`${path}: 経度が範囲外です(${p[0]})`);\n  if (Math.abs(p[1] as number) > 90) errs.push(`${path}: 緯度が範囲外です(${p[1]}) ※経度と緯度の順序を確認してください`);\n  return true;\n}\nfunction checkLine(c: unknown, path: string, errs: string[], count: { n: number }, max: number, min = 2): void {\n  if (!Array.isArray(c) || c.length < min) return void errs.push(`${path}: ${min} 点以上が必要です`);\n  count.n += c.length;\n  if (count.n > max) return void errs.push(`頂点数が上限(${max})を超えています`);\n  c.forEach((p, i) => checkPosition(p, `${path}[${i}]`, errs));\n}\nfunction checkRing(r: unknown, path: string, errs: string[], count: { n: number }, max: number): void {\n  checkLine(r, path, errs, count, max, 4);\n  if (Array.isArray(r) && r.length >= 4) {\n    const a = r[0] as number[], b = r[r.length - 1] as number[];\n    if (Array.isArray(a) && Array.isArray(b) && (a[0] !== b[0] || a[1] !== b[1])) errs.push(`${path}: リングが閉じていません(最初と最後の点が違います)`);\n  }\n}\n\n/** ジオメトリの検証。エラーの一覧(空なら OK)。頂点数が maxVertices(既定 10,000)を超える図形は拒否(巨大入力による処理の占有を防ぐ)。GeometryCollection は未対応。 */\nexport function validateGeometry(g: unknown, o: { maxVertices?: number } = {}, path = '$.geometry', count = { n: 0 }): string[] {\n  const errs: string[] = [];\n  const max = o.maxVertices ?? 10_000;\n  if (!isObj(g) || typeof g.type !== 'string') return [`${path}: ジオメトリではありません`];\n  if (!TYPES.has(g.type)) return [`${path}: 未対応の type です(${String(g.type).slice(0, 30)})`];\n  const c = g.coordinates;\n  const each = (v: unknown, f: (x: unknown, p: string) => void) => (Array.isArray(v) ? v.forEach((x, i) => f(x, `${path}.coordinates[${i}]`)) : errs.push(`${path}.coordinates: 配列が必要です`));\n  switch (g.type) {\n    case 'Point': count.n++; checkPosition(c, `${path}.coordinates`, errs); break;\n    case 'MultiPoint': each(c, (p, pp) => (count.n++, count.n <= max && checkPosition(p, pp, errs))); break;\n    case 'LineString': checkLine(c, `${path}.coordinates`, errs, count, max); break;\n    case 'MultiLineString': each(c, (l, p) => checkLine(l, p, errs, count, max)); break;\n    case 'Polygon': each(c, (r, p) => checkRing(r, p, errs, count, max)); if (Array.isArray(c) && c.length === 0) errs.push(`${path}.coordinates: リングが必要です`); break;\n    case 'MultiPolygon': each(c, (poly, pp) => { if (!Array.isArray(poly) || poly.length === 0) errs.push(`${pp}: リングが必要です`); else poly.forEach((r, i) => checkRing(r, `${pp}[${i}]`, errs, count, max)); }); break;\n  }\n  if (count.n > max && !errs.some((e) => e.includes('上限'))) errs.push(`頂点数が上限(${max})を超えています`);\n  return errs.slice(0, 20);\n}\n\n/** FeatureCollection の検証。features の件数と、全体の頂点数に上限を設ける。 */\nexport function validateFeatureCollection(fc: unknown, o: { maxFeatures?: number; maxVertices?: number } = {}): string[] {\n  if (!isObj(fc) || fc.type !== 'FeatureCollection' || !Array.isArray(fc.features)) return ['$: FeatureCollection ではありません'];\n  const maxF = o.maxFeatures ?? 5000;\n  if (fc.features.length > maxF) return [`features が上限(${maxF}件)を超えています`];\n  const errs: string[] = [];\n  const count = { n: 0 };\n  for (const [i, f] of fc.features.entries()) {\n    if (!isObj(f) || f.type !== 'Feature') { errs.push(`$.features[${i}]: Feature ではありません`); continue; }\n    if (f.properties !== null && f.properties !== undefined && !isObj(f.properties)) errs.push(`$.features[${i}].properties: オブジェクトか null です`);\n    errs.push(...validateGeometry(f.geometry, { maxVertices: o.maxVertices }, `$.features[${i}].geometry`, count));\n    if (errs.length >= 20) break;\n  }\n  return errs.slice(0, 20);\n}\n\nconst positions = (g: Geometry): Position[] => {\n  switch (g.type) {\n    case 'Point': return [g.coordinates];\n    case 'MultiPoint': case 'LineString': return g.coordinates;\n    case 'MultiLineString': case 'Polygon': return g.coordinates.flat();\n    case 'MultiPolygon': return g.coordinates.flat(2);\n  }\n};\n/** 図形を囲む最小の矩形 [minLng, minLat, maxLng, maxLat]。検証済みの図形を渡すこと。 */\nexport function bboxOf(g: Geometry): BBox {\n  let [a, b, c, d] = [Infinity, Infinity, -Infinity, -Infinity];\n  for (const [x, y] of positions(g)) (a = Math.min(a, x), b = Math.min(b, y), c = Math.max(c, x), d = Math.max(d, y));\n  return [a, b, c, d];\n}\nexport const bboxIntersects = (p: BBox, q: BBox) => p[0] <= q[2] && p[2] >= q[0] && p[1] <= q[3] && p[3] >= q[1];\nexport const bboxContainsPoint = (b: BBox, [x, y]: Position) => x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3];\n/** 中心と半径(m)を囲む矩形。緯度が高いほど経度方向が広がる点を補正する。極付近・日付変更線は未対応。 */\nexport function bboxAround(center: LatLng, meters: number): BBox {\n  const dLat = (meters / 6_371_008.8) * (180 / Math.PI);\n  const dLng = dLat / Math.max(Math.cos((center.lat * Math.PI) / 180), 1e-6);\n  return [center.lng - dLng, center.lat - dLat, center.lng + dLng, center.lat + dLat];\n}\n\nfunction inRing(pt: Position, ring: Position[]): boolean {\n  const [x, y] = pt;\n  let inside = false;\n  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {\n    const [xi, yi] = ring[i]!, [xj, yj] = ring[j]!;\n    // 境界上は「含む」として扱う\n    const cross = (x - xi) * (yj - yi) - (y - yi) * (xj - xi);\n    if (cross === 0 && x >= Math.min(xi, xj) && x <= Math.max(xi, xj) && y >= Math.min(yi, yj) && y <= Math.max(yi, yj)) return true;\n    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;\n  }\n  return inside;\n}\n/** 点がポリゴンに含まれるか(外周の内側で、穴の内側ではない。境界上は含む)。 */\nexport const pointInPolygon = (pt: Position, rings: Position[][]): boolean => rings.length > 0 && inRing(pt, rings[0]!) && !rings.slice(1).some((h) => inRing(pt, h) && !onRingEdge(pt, h));\nfunction onRingEdge([x, y]: Position, ring: Position[]): boolean {\n  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {\n    const [xi, yi] = ring[i]!, [xj, yj] = ring[j]!;\n    if ((x - xi) * (yj - yi) - (y - yi) * (xj - xi) === 0 && x >= Math.min(xi, xj) && x <= Math.max(xi, xj) && y >= Math.min(yi, yj) && y <= Math.max(yi, yj)) return true;\n  }\n  return false;\n}\n/** 面を持つ図形(Polygon / MultiPolygon)が点を含むか。Point・Line は常に false。 */\nexport function geometryContainsPoint(g: Geometry, pt: Position): boolean {\n  if (g.type === 'Polygon') return pointInPolygon(pt, g.coordinates);\n  if (g.type === 'MultiPolygon') return g.coordinates.some((p) => pointInPolygon(pt, p));\n  return false;\n}\n\n/** 線の長さ(m)。LineString / MultiLineString。 */\nexport function lengthMeters(g: Geometry): number {\n  const len = (c: Position[]) => c.slice(1).reduce((s, p, i) => s + distanceMeters({ lng: c[i]![0], lat: c[i]![1] }, { lng: p[0], lat: p[1] }), 0);\n  if (g.type === 'LineString') return len(g.coordinates);\n  if (g.type === 'MultiLineString') return g.coordinates.reduce((s, l) => s + len(l), 0);\n  return 0;\n}\n// 重心まわりの正距円筒図法で面積を求める。数十 km 程度までの図形なら誤差は小さい(広域・極付近は不向き)\nfunction ringArea(ring: Position[], lat0: number): number {\n  const R = 6_371_008.8, k = Math.cos((lat0 * Math.PI) / 180);\n  let s = 0;\n  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {\n    const [xi, yi] = ring[i]!, [xj, yj] = ring[j]!;\n    s += xj * k * yi - xi * k * yj;\n  }\n  return Math.abs(s / 2) * ((Math.PI / 180) * R) ** 2;\n}\n/** 面積(平方メートル)。外周から穴を引く。Polygon / MultiPolygon 以外は 0。 */\nexport function areaSquareMeters(g: Geometry): number {\n  const poly = (rings: Position[][]) => {\n    const lat0 = (rings[0]!.reduce((s, p) => s + p[1], 0)) / rings[0]!.length;\n    return ringArea(rings[0]!, lat0) - rings.slice(1).reduce((s, h) => s + ringArea(h, lat0), 0);\n  };\n  if (g.type === 'Polygon') return poly(g.coordinates);\n  if (g.type === 'MultiPolygon') return g.coordinates.reduce((s, p) => s + poly(p), 0);\n  return 0;\n}\n/** 代表点。Point はそのもの、他は頂点の平均(凹型の図形では図形の外に出ることがある)。 */\nexport function centroid(g: Geometry): LatLng {\n  const ps = g.type === 'Polygon' || g.type === 'MultiPolygon' ? positions(g).slice(0, -1) : positions(g);\n  return { lng: ps.reduce((s, p) => s + p[0], 0) / ps.length, lat: ps.reduce((s, p) => s + p[1], 0) / ps.length };\n}\n/** 座標の小数桁を丸める(既定 6 桁 ≒ 0.1m)。保存サイズと比較の安定のため。 */\nexport function roundCoordinates<G extends Geometry>(g: G, digits = 6): G {\n  const f = 10 ** digits, r = (n: number) => Math.round(n * f) / f;\n  const walk = (c: unknown): unknown => (typeof (c as number[])[0] === 'number' ? (c as number[]).map(r) : (c as unknown[]).map(walk));\n  return { ...g, coordinates: walk(g.coordinates) } as G;\n}\n\n/**\n * 点から図形までの最短距離(m)。面の内側(穴の中は除く)なら 0、点・線・面の外側なら最も近い頂点または辺までの距離。\n * 点を原点とする局所の平面(正距円筒図法)で辺との距離を求めるので、数十 km 程度までなら誤差は小さい。\n */\nexport function distanceToGeometryMeters(g: Geometry, p: LatLng): number {\n  if (g.type === 'Point') return distanceMeters(p, { lng: g.coordinates[0], lat: g.coordinates[1] });\n  if (g.type === 'MultiPoint') return Math.min(...g.coordinates.map((c) => distanceMeters(p, { lng: c[0], lat: c[1] })));\n  if (geometryContainsPoint(g, [p.lng, p.lat])) return 0; // 面の内側(境界上を含む)\n  const m = (Math.PI / 180) * 6_371_008.8, k = Math.cos((p.lat * Math.PI) / 180);\n  const xy = (c: Position): [number, number] => [(c[0] - p.lng) * k * m, (c[1] - p.lat) * m];\n  const seg = (a: Position, b: Position) => {\n    const [ax, ay] = xy(a), [bx, by] = xy(b);\n    const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;\n    const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)); // 原点(=点 p)から線分への射影\n    return Math.hypot(ax + t * dx, ay + t * dy);\n  };\n  const lines: Position[][] = g.type === 'LineString' ? [g.coordinates] : g.type === 'MultiLineString' ? g.coordinates : g.type === 'Polygon' ? g.coordinates : g.coordinates.flat();\n  let best = Infinity;\n  for (const l of lines) for (let i = 1; i < l.length; i++) best = Math.min(best, seg(l[i - 1]!, l[i]!));\n  return best;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "geo.ts",
+      "language": "typescript",
+      "code": "/** 日本の住所・位置情報の基本部品: 都道府県コード（JIS X 0401）と住所の先頭分割、全国地方公共団体コード（検査数字）、住所の表記ゆれ正規化、2 点間距離・半径内判定・近傍検索。 */\nexport const PREFECTURES = [\n  '北海道', '青森県', '岩手県', '宮城県', '秋田県', '山形県', '福島県', '茨城県', '栃木県', '群馬県', '埼玉県', '千葉県', '東京都', '神奈川県', '新潟県', '富山県', '石川県', '福井県', '山梨県', '長野県', '岐阜県', '静岡県', '愛知県', '三重県',\n  '滋賀県', '京都府', '大阪府', '兵庫県', '奈良県', '和歌山県', '鳥取県', '島根県', '岡山県', '広島県', '山口県', '徳島県', '香川県', '愛媛県', '高知県', '福岡県', '佐賀県', '長崎県', '熊本県', '大分県', '宮崎県', '鹿児島県', '沖縄県',\n] as const;\n\n/** 都道府県コード 1〜47 → 名称。範囲外は null。 */\nexport const prefectureName = (code: number): string | null => (Number.isInteger(code) && code >= 1 && code <= 47 ? PREFECTURES[code - 1]! : null);\n/** 名称（「東京」「東京都」どちらも可）→ コード。曖昧（京都/東京の部分一致など）は完全一致を優先。無ければ null。 */\nexport function prefectureCode(name: string): number | null {\n  const s = name.normalize('NFKC').trim();\n  const i = PREFECTURES.findIndex((p) => p === s || (s.length >= 2 && p.slice(0, -1) === s)); // 「東京」→東京都、「京都」→京都府\n  return i >= 0 ? i + 1 : null;\n}\n\n/** 住所の先頭の都道府県を分ける。先頭が都道府県でなければ prefecture は null で address をそのまま返す。 */\nexport function splitPrefecture(address: string): { prefecture: (typeof PREFECTURES)[number] | null; rest: string } {\n  const s = address.normalize('NFKC').trim();\n  const p = PREFECTURES.find((x) => s.startsWith(x));\n  return p ? { prefecture: p, rest: s.slice(p.length).trim() } : { prefecture: null, rest: s };\n}\n\n/** 住所の表記ゆれ（全角英数・各種ハイフン・空白・「丁目/番/号」）を揃える。例: \"東京都千代田区１－２－３\" → \"東京都千代田区1-2-3\"。 */\nexport function normalizeAddress(address: string): string {\n  return address\n    .normalize('NFKC')\n    .replace(/[‐‑–—−─━]/g, '-') // 各種ダッシュをハイフンへ\n    .replace(/(?<=\\d)[ーｰ](?=\\d)/g, '-') // 数字に挟まれた長音はハイフン扱い（カタカナ語の「ー」は触らない）\n    .replace(/(\\d+)丁目(\\d+)番(?:地)?(\\d+)号/g, '$1-$2-$3')\n    .replace(/(\\d+)丁目(\\d+)番(?:地)?/g, '$1-$2')\n    .replace(/(\\d+)番地?(\\d+)号/g, '$1-$2')\n    .replace(/[\\s　]+/g, ' ')\n    .trim();\n}\n\n/** 全国地方公共団体コード 5 桁に検査数字を付けた 6 桁が正しいか。例: 131016（千代田区）。 */\nexport function isValidLocalGovCode(code: string): boolean {\n  if (!/^\\d{6}$/.test(code)) return false;\n  const w = [6, 5, 4, 3, 2];\n  const sum = w.reduce((a, x, i) => a + x * Number(code[i]), 0);\n  return Number(code[5]) === (11 - (sum % 11)) % 10;\n}\n/** 5 桁のコードへ検査数字を付けて 6 桁にする。 */\nexport function withLocalGovCheckDigit(code5: string): string {\n  if (!/^\\d{5}$/.test(code5)) throw new RangeError('code must be 5 digits');\n  const w = [6, 5, 4, 3, 2];\n  const sum = w.reduce((a, x, i) => a + x * Number(code5[i]), 0);\n  return code5 + String((11 - (sum % 11)) % 10);\n}\n\nexport type LatLng = { lat: number; lng: number };\nexport const isValidLatLng = (p: LatLng) => Number.isFinite(p.lat) && Number.isFinite(p.lng) && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180;\n\n/** 2 点間の大円距離（メートル、ハーサイン公式）。誤差は最大 0.5% 程度で、店舗検索・配送エリア判定には十分。経路距離ではない。 */\nexport function distanceMeters(a: LatLng, b: LatLng): number {\n  if (!isValidLatLng(a) || !isValidLatLng(b)) throw new RangeError('invalid coordinates');\n  const R = 6_371_008.8;\n  const rad = (d: number) => (d * Math.PI) / 180;\n  const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);\n  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;\n  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));\n}\nexport const withinRadius = (center: LatLng, p: LatLng, meters: number) => distanceMeters(center, p) <= meters;\n\n/** 近い順に limit 件（maxMeters 以内）。距離を付けて返す。数千件までの全件走査向け。 */\nexport function nearest<T extends LatLng>(origin: LatLng, items: readonly T[], o: { limit?: number; maxMeters?: number } = {}): (T & { distance: number })[] {\n  return items\n    .map((it) => ({ ...it, distance: distanceMeters(origin, it) }))\n    .filter((x) => x.distance <= (o.maxMeters ?? Infinity))\n    .sort((a, b) => a.distance - b.distance)\n    .slice(0, o.limit ?? 10);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { areaSquareMeters, bboxAround, bboxIntersects, bboxOf, geometryContainsPoint, lengthMeters, validateFeatureCollection, type Feature, type Geometry } from './geoJson';\n\n// 1) 取り込み: 利用者がアップロードした GeoJSON は必ず検証する(緯度経度の取り違え・閉じていないリング・巨大入力)\nconst input: unknown = JSON.parse('{\"type\":\"FeatureCollection\",\"features\":[{\"type\":\"Feature\",\"properties\":{\"name\":\"公園\"},\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[[[130.70,32.80],[130.72,32.80],[130.72,32.82],[130.70,32.82],[130.70,32.80]]]}}]}');\nconst errors = validateFeatureCollection(input, { maxFeatures: 1000, maxVertices: 50_000 });\nif (errors.length) throw new Error(errors.join('\\n'));\n\n// 2) 範囲検索: まず bbox で絞り(DB の索引を使える)、必要なものだけ厳密に判定する\nconst park = (input as { features: Feature[] }).features[0]!.geometry as Geometry;\nconst around = bboxAround({ lat: 32.81, lng: 130.71 }, 500);\nconsole.log(bboxIntersects(bboxOf(park), around)); // true → 次に厳密判定\nconsole.log(geometryContainsPoint(park, [130.71, 32.81])); // true(公園の中)\nconsole.log(Math.round(areaSquareMeters(park)), 'm2'); // 約 4,000,000 m2\nconsole.log(Math.round(lengthMeters({ type: 'LineString', coordinates: [[130.70, 32.80], [130.72, 32.80]] })), 'm');\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-08T01:17:47.535Z",
+  "updatedAt": "2026-11-08T01:18:25.888Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "GeoJSON(RFC 7946)の座標・リング・頂点数の検証、bbox と半径の矩形、点が図形(穴あき・凹型)に含まれるか、点から図形までの距離、線の長さ、面積、重心、座標の丸め。",
+    "useCases": [
+      "GeoJSON の検証と空間計算（範囲・包含・長さ・面積）が必要な案件の実装で。",
+      "GeoJSON(RFC 7946)の座標・リング・頂点数の検証、bbox と半径の矩形、点が図形(穴あき・凹型)に含まれるか、点から図形までの距離、線の長さ、面積、重心、座標の丸め。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "geoJson",
+      "日本向け",
+      "地図データ",
+      "空間情報",
+      "位置情報の検証",
+      "範囲検索",
+      "GIS",
+      "ポリゴン判定",
+      "geojson",
+      "gis",
+      "polygon",
+      "bbox"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "geoJson.ts",
+        "name": "Position",
+        "declaration": "export type Position = [number, number] | [number, number, number];"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "Geometry",
+        "declaration": "export type Geometry =\n  | { type: 'Point'; coordinates: Position }\n  | { type: 'MultiPoint'; coordinates: Position[] }\n  | { type: 'LineString'; coordinates: Position[] }\n  | { type: 'MultiLineString'; coordinates: Position[][] }\n  | { type: 'Polygon'; coordinates: Position[][] }\n  | { type: 'MultiPolygon'; coordinates: Position[][][] };"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "Feature",
+        "declaration": "export type Feature<P = Record<string, unknown>> = { type: 'Feature'; id?: string | number; geometry: Geometry; properties: P | null };"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "FeatureCollection",
+        "declaration": "export type FeatureCollection<P = Record<string, unknown>> = { type: 'FeatureCollection'; features: Feature<P>[] };"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "BBox",
+        "declaration": "export type BBox = [minLng: number, minLat: number, maxLng: number, maxLat: number];"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "validateGeometry",
+        "declaration": "export function validateGeometry(g: unknown, o: { maxVertices?: number } = {}, path = '$.geometry', count = { n: 0 }): string[];"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "validateFeatureCollection",
+        "declaration": "export function validateFeatureCollection(fc: unknown, o: { maxFeatures?: number; maxVertices?: number } = {}): string[];"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "bboxOf",
+        "declaration": "export function bboxOf(g: Geometry): BBox;"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "bboxIntersects",
+        "declaration": "export const bboxIntersects"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "bboxContainsPoint",
+        "declaration": "export const bboxContainsPoint"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "bboxAround",
+        "declaration": "export function bboxAround(center: LatLng, meters: number): BBox;"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "pointInPolygon",
+        "declaration": "export const pointInPolygon"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "geometryContainsPoint",
+        "declaration": "export function geometryContainsPoint(g: Geometry, pt: Position): boolean;"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "lengthMeters",
+        "declaration": "export function lengthMeters(g: Geometry): number;"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "areaSquareMeters",
+        "declaration": "export function areaSquareMeters(g: Geometry): number;"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "centroid",
+        "declaration": "export function centroid(g: Geometry): LatLng;"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "roundCoordinates",
+        "declaration": "export function roundCoordinates<G extends Geometry>(g: G, digits = 6): G;"
+      },
+      {
+        "file": "geoJson.ts",
+        "name": "distanceToGeometryMeters",
+        "declaration": "export function distanceToGeometryMeters(g: Geometry, p: LatLng): number;"
+      },
+      {
+        "file": "geo.ts",
+        "name": "PREFECTURES",
+        "declaration": "export const PREFECTURES"
+      },
+      {
+        "file": "geo.ts",
+        "name": "prefectureName",
+        "declaration": "export const prefectureName"
+      },
+      {
+        "file": "geo.ts",
+        "name": "prefectureCode",
+        "declaration": "export function prefectureCode(name: string): number | null;"
+      },
+      {
+        "file": "geo.ts",
+        "name": "splitPrefecture",
+        "declaration": "export function splitPrefecture(address: string): { prefecture: (typeof PREFECTURES)[number] | null; rest: string };"
+      },
+      {
+        "file": "geo.ts",
+        "name": "normalizeAddress",
+        "declaration": "export function normalizeAddress(address: string): string;"
+      },
+      {
+        "file": "geo.ts",
+        "name": "isValidLocalGovCode",
+        "declaration": "export function isValidLocalGovCode(code: string): boolean;"
+      },
+      {
+        "file": "geo.ts",
+        "name": "withLocalGovCheckDigit",
+        "declaration": "export function withLocalGovCheckDigit(code5: string): string;"
+      },
+      {
+        "file": "geo.ts",
+        "name": "LatLng",
+        "declaration": "export type LatLng = { lat: number; lng: number };"
+      },
+      {
+        "file": "geo.ts",
+        "name": "isValidLatLng",
+        "declaration": "export const isValidLatLng"
+      },
+      {
+        "file": "geo.ts",
+        "name": "distanceMeters",
+        "declaration": "export function distanceMeters(a: LatLng, b: LatLng): number;"
+      },
+      {
+        "file": "geo.ts",
+        "name": "withinRadius",
+        "declaration": "export const withinRadius"
+      },
+      {
+        "file": "geo.ts",
+        "name": "nearest",
+        "declaration": "export function nearest<T extends LatLng>(origin: LatLng, items: readonly T[], o: { limit?: number; maxMeters?: number } = {}): (T & { distance: number })[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル geoJson.ts、geo.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "座標は [経度, 緯度] の順。日付変更線をまたぐ図形と、数十 km を超える広域の面積・極付近は不向き(面積は重心まわりの正距円筒図法による近似)。DB の空間索引(PostGIS 等)が使えるなら重い判定は DB に任せ、ここは入力検証と小規模な判定に使う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/geoJson.ts",
+    "commit": null,
+    "sha256": "c30c9458f794724fb2467776d65100843a93505682ee443a2752b8817676e94c",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "geoJson.ts",
+      "path": "scripts/catalog/biz-library/geoJson.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "geo.ts",
+      "path": "scripts/catalog/biz-library/geo.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
