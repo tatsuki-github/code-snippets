@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import { formatNumber, issueNumber, parseNumber, periodKey, SEQUENCES_SQL } from '../scripts/catalog/scaffold-library/documentNumber';
+import { formatNumber, issueNumber, nextSequence, parseNumber, periodKey, SEQUENCES_SQL } from '../scripts/catalog/scaffold-library/documentNumber';
 import { transaction } from '../scripts/catalog/scaffold-library/sqliteDb';
 
 const mk = () => { const db = new DatabaseSync(':memory:'); db.exec(SEQUENCES_SQL); return db; };
@@ -37,6 +37,13 @@ describe('documentNumber', () => {
     for (const bad of [0, -1, 1.5, NaN]) expect(() => formatNumber(F, new Date(), bad)).toThrow(RangeError);
     for (const p of ['inv', '', '1A', 'A-B', 'A'.repeat(11), "A'--"]) expect(() => formatNumber({ prefix: p }, new Date(), 1)).toThrow(RangeError);
     expect(() => issueNumber(mk(), { prefix: 'bad prefix' }, new Date())).toThrow(RangeError);
+  });
+  it('nextSequence: 名前ごとに 1 から。ロールバックで戻る。名前の検証', () => {
+    const db = mk();
+    expect([nextSequence(db, 'sample'), nextSequence(db, 'sample'), nextSequence(db, 'other')]).toEqual([1, 2, 1]);
+    expect(() => transaction(db, () => { nextSequence(db, 'sample'); throw new Error('x'); })).toThrow('x');
+    expect(nextSequence(db, 'sample')).toBe(3);
+    for (const bad of ['', 'a b', "a'; DROP TABLE sequences;--", 'x'.repeat(81)]) expect(() => nextSequence(db, bad), bad).toThrow(RangeError);
   });
   it('分解', () => {
     expect(parseNumber('INV-202611-0001')).toEqual({ prefix: 'INV', period: '202611', seq: 1 });

@@ -22,11 +22,15 @@ export function formatNumber(f: NumberFormat, date: Date, seq: number): string {
   return [f.prefix, key, String(seq).padStart(f.width ?? 4, '0')].filter(Boolean).join('-');
 }
 
+/** 名前つきの連番を 1 つ進めて返す（1 から）。検体 ID のように「接頭辞や年月を付けない素の連番」が欲しいとき用。呼び出し元のトランザクションが取り消されれば番号も戻る。 */
+export function nextSequence(db: DatabaseSync, name: string): number {
+  if (!/^[A-Za-z0-9_.:-]{1,80}$/.test(name)) throw new RangeError('invalid sequence name');
+  return (db.prepare('INSERT INTO sequences (name, next_value) VALUES (?, 2) ON CONFLICT (name) DO UPDATE SET next_value = next_value + 1 RETURNING next_value - 1 AS seq').get(name) as { seq: number }).seq;
+}
 /** 次の番号を 1 つ取る。トランザクション内で呼び、書類の登録と同じトランザクションで確定させること（失敗すれば番号も戻る）。 */
 export function issueNumber(db: DatabaseSync, f: NumberFormat, date: Date): { number: string; seq: number } {
-  const name = [f.prefix, periodKey(date, f.period, f.utcOffsetHours)].filter(Boolean).join('-');
-  const row = db.prepare('INSERT INTO sequences (name, next_value) VALUES (?, 2) ON CONFLICT (name) DO UPDATE SET next_value = next_value + 1 RETURNING next_value - 1 AS seq').get(name) as { seq: number };
-  return { number: formatNumber(f, date, row.seq), seq: row.seq };
+  const seq = nextSequence(db, [f.prefix, periodKey(date, f.period, f.utcOffsetHours)].filter(Boolean).join('-'));
+  return { number: formatNumber(f, date, seq), seq };
 }
 /** 番号を分解する。形式が違えば null（取り込んだ番号の検証用）。 */
 export function parseNumber(text: string): { prefix: string; period: string; seq: number } | null {

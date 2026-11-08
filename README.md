@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全609件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全611件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -85,6 +85,8 @@ npm run catalog:check    # 正本との一致を確認
 `examples/msg-delivery` は、Relance の「アドテク・マーケティングプロダクト新規開発」をもとにした13本目のダミー案件（MFA・招待・組織/アカウントのロール・ポップアップ配信の判定・配信結果の集計）です。実用検証で `urlMatch`・`frequencyCap` を新規に追加し、`magicLink`（`payload`）を改善しました。
 
 `examples/invoice-inbox` は、PE-BANK の「AIバックオフィスSaaS開発」（CQRS・Event Sourcing）をもとにした14本目のダミー案件（AI 請求書読み取り・承認・支払い、追記専用のイベントと参照用の表）です。実用検証で `eventStore` を新規に追加し、`httpApp`（`readBytes`: 読みながら上限を確認）と `validateInput`（`oneOf`）を改善しました。
+
+`examples/lab-pipeline` は、BizDev Tech の「遺伝子解析業務向けシステム機能追加・設計改善支援」をもとにした15本目のダミー案件（検体の受付・プレート配置・解析パイプラインの実行管理・承認・廃棄）です。実用検証で `workflowDag`（依存関係つき処理の実行管理）と `labIds`（ウェル位置・検体 ID の検査文字）を新規に追加し、`documentNumber`（`nextSequence`）を改善しました。
 
 ## 品質について
 

@@ -1,8 +1,8 @@
 # 書類番号の採番（請求書・注文番号。欠番なし・月/年ごとの振り直し・JST）
 
 ID: 1bf1829c-cc10-4a07-b836-86fe29b776c8
-Revision: 2
-Fingerprint: cd7852464942353bf143e7bc0c9e0bf76b4d6a4c2fc95dac12476a16c794a9ec
+Revision: 3
+Fingerprint: 981c8c37d183ff7f2c520ce34c070fd8d944dff5770bb204a793e759c6116a4d
 
 ## 用途
 INV-202611-0001 形式の番号をカウンター表の 1 文アップサート（RETURNING）で採番する。同時採番でも重複せず、登録と同じトランザクションで取り消せば番号も戻る。月・年ごとに 1 から振り直し、年月は JST で判定する。
@@ -57,7 +57,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/documentNumber.ts",
     "commit": null,
-    "sha256": "0d6c038170bbadd76edefbad711206ebb3dfc53faf9e84135525fbeb81e3b219",
+    "sha256": "3abdb619bf892d1f157d0b6fb50f474e9b3747220176a6691cd29ecf8b6b1b39",
     "modified": false
   },
   "provenance": [
