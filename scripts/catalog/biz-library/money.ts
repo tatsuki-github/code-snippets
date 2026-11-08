@@ -18,8 +18,8 @@ const same = (a: Money, b: Money) => {
 export const add = (a: Money, b: Money): Money => (same(a, b), money(a.amount + b.amount, a.currency));
 export const subtract = (a: Money, b: Money): Money => (same(a, b), money(a.amount - b.amount, a.currency));
 
-export type Rounding = 'round' | 'floor' | 'ceil' | 'trunc';
-/** 分数 num/den を整数に丸める（浮動小数を使わず剰余で判定）。'round' は絶対値で四捨五入（0.5 は遠い側）。 */
+export type Rounding = 'round' | 'floor' | 'ceil' | 'trunc' | 'halfDown' | 'halfEven';
+/** 分数 num/den を整数に丸める（浮動小数を使わず剰余で判定）。'round' は絶対値で四捨五入（0.5 は遠い側）、'halfDown' はちょうど 0.5 のときだけ 0 に近い側（社会保険料の「50 銭以下切り捨て・50 銭超切り上げ」）、'halfEven' はちょうど 0.5 のときだけ偶数側（銀行丸め）。 */
 export function divideRound(num: number, den: number, mode: Rounding = 'round'): number {
   if (!Number.isSafeInteger(num) || !Number.isSafeInteger(den) || den === 0) throw new RangeError('num/den must be safe integers, den != 0');
   if (den < 0) (num = -num), (den = -den);
@@ -30,7 +30,10 @@ export function divideRound(num: number, den: number, mode: Rounding = 'round'):
   if (mode === 'trunc') return q;
   if (mode === 'floor') return neg ? q - 1 : q;
   if (mode === 'ceil') return neg ? q : q + 1;
-  return Math.abs(rem) * 2 >= den ? (neg ? q - 1 : q + 1) : q;
+  const twice = Math.abs(rem) * 2;
+  if (mode === 'halfDown') return twice > den ? (neg ? q - 1 : q + 1) : q;
+  if (mode === 'halfEven') return twice > den || (twice === den && q % 2 !== 0) ? (neg ? q - 1 : q + 1) : q;
+  return twice >= den ? (neg ? q - 1 : q + 1) : q;
 }
 export const multiply = (m: Money, num: number, den = 1, mode: Rounding = 'round'): Money => money(divideRound(m.amount * num, den, mode), m.currency);
 

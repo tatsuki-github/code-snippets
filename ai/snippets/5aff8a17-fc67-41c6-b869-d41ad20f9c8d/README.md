@@ -1,13 +1,13 @@
 # 金額の整数演算・按分・通貨整形
 
 ID: 5aff8a17-fc67-41c6-b869-d41ad20f9c8d
-Revision: 3
-Fingerprint: 3d6e9743941485e4575189ccaf49f284c09e5edb9833f587daccc9ba78d41cfc
+Revision: 5
+Fingerprint: 0c7860b449d15efcb5dfa4fbaeba77f306497f84eed966a5b98dafc74d7ef0bd
 
 ## 用途
-金額を最小通貨単位の整数で扱い、丸め・按分（最大剰余法）・文字列変換・整形を行う。
+金額を最小通貨単位の整数で扱い、丸め（四捨五入・切り捨て・切り上げ・五捨六入・銀行丸め）・按分（最大剰余法）・文字列変換・整形を行う。
 - 金額の整数演算・按分・通貨整形が必要な案件の実装で。
-- 金額を最小通貨単位の整数で扱い、丸め・按分（最大剰余法）・文字列変換・整形を行う。
+- 金額を最小通貨単位の整数で扱い、丸め（四捨五入・切り捨て・切り上げ・五捨六入・銀行丸め）・按分（最大剰余法）・文字列変換・整形を行う。
 
 ## 適さない場面
 - 実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/money.ts",
     "commit": null,
-    "sha256": "7f41b8135822e622a06084a20db05c3fdc5f13f53fff2034c54dab38fc3e0094",
+    "sha256": "ba20bab03218ba93e1079f1777ce87699ec0fbf00213a99dee2aa2dbfb7f1837",
     "modified": false
   },
   "provenance": [

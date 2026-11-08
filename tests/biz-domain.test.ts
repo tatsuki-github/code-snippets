@@ -79,7 +79,7 @@ describe('jpTax', () => {
     expect(summarizeInvoice([{ amount: 500, rate: 0 }]).total).toBe(500);
     expect(summarizeInvoice([]).total).toBe(0);
     expect(() => summarizeInvoice([{ amount: 1.5, rate: 10 }])).toThrow();
-    expect(() => summarizeInvoice([{ amount: 1, rate: 5 as never }])).toThrow();
+    expect(() => summarizeInvoice([{ amount: 1, rate: 5.5 }])).toThrow();
   });
 });
 
