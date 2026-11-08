@@ -18,6 +18,32 @@ describe('scaffold copies of biz-library files stay identical', () => {
   for (const f of ['jwt.ts', 'passwordHash.ts']) it(f, () => expect(readFileSync(join(__dirname, '../scripts/catalog/scaffold-library', f), 'utf8')).toBe(readFileSync(join(__dirname, '../scripts/catalog/biz-library', f), 'utf8')));
 });
 
+describe('cors(判定関数)', () => {
+  const mk = () => createApp({ onError: () => undefined })
+    .use(cors({ origins: (origin, c) => (c.url.pathname.startsWith('/shop-a/') ? origin === 'https://a.example.com' : origin === 'https://b.example.com') }))
+    .get('/shop-a/x', () => json({ ok: 1 })).get('/shop-b/x', () => json({ ok: 1 }));
+  const call = (path: string, origin: string, method = 'GET') => mk().fetch(req(path, { method, headers: { origin, ...(method === 'OPTIONS' ? { 'access-control-request-method': 'GET' } : {}) } }));
+  it('パスごと(店舗ごと)に許可するオリジンを変えられる。許可外にはヘッダーを付けない', async () => {
+    expect((await call('/shop-a/x', 'https://a.example.com')).headers.get('access-control-allow-origin')).toBe('https://a.example.com');
+    expect((await call('/shop-a/x', 'https://b.example.com')).headers.get('access-control-allow-origin')).toBeNull();
+    expect((await call('/shop-b/x', 'https://b.example.com')).headers.get('access-control-allow-origin')).toBe('https://b.example.com');
+    expect((await call('/shop-b/x', 'https://a.example.com')).headers.get('access-control-allow-origin')).toBeNull();
+    expect((await call('/shop-a/x', 'https://a.example.com')).headers.get('vary')).toBe('Origin');
+  });
+  it('プリフライト: 許可されれば 204、許可外は 403。Origin なしは素通し。非同期の判定も可', async () => {
+    expect((await call('/shop-a/x', 'https://a.example.com', 'OPTIONS')).status).toBe(204);
+    expect((await call('/shop-a/x', 'https://evil.example', 'OPTIONS')).status).toBe(403);
+    expect((await mk().fetch(req('/shop-a/x'))).status).toBe(200);
+    const a = createApp().use(cors({ origins: async (o) => o === 'https://async.example.com' })).get('/x', () => json({}));
+    expect((await a.fetch(req('/x', { headers: { origin: 'https://async.example.com' } }))).headers.get('access-control-allow-origin')).toBe('https://async.example.com');
+  });
+  it('一覧の指定は従来どおり。"*" と credentials の併用は拒否', async () => {
+    expect(() => cors({ origins: ['*'], credentials: true })).toThrow();
+    const a = createApp().use(cors({ origins: ['*'] })).get('/x', () => json({}));
+    expect((await a.fetch(req('/x', { headers: { origin: 'https://any.example' } }))).headers.get('access-control-allow-origin')).toBe('*');
+  });
+});
+
 describe('onPath', () => {
   const mk = () => createApp({ onError: () => undefined }).use(onPath('/api/shared', rateLimit({ limit: 2, windowMs: 60_000, key: () => 'k' })))
     .get('/api/shared/:t', () => json({ ok: 1 })).get('/api/sharedx', () => json({ ok: 1 })).get('/api/other', () => json({ ok: 1 })).get('/api/shared', () => json({ ok: 1 }));

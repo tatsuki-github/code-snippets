@@ -339,3 +339,16 @@ describe('envConfig', () => {
     expect(() => loadConfig({ A: env.string({ required: true }) }, { A: '' })).toThrow(/A is required/);
   });
 });
+
+describe('createCheckoutSession: expiresAt の範囲(Stripe は 30 分〜24 時間)', () => {
+  const base = { apiKey: 'sk_test', mode: 'payment' as const, priceData: { currency: 'JPY', unitAmount: 1000, name: 'x' }, successUrl: 'https://a/s', cancelUrl: 'https://a/c', nowSec: 1_700_000_000 };
+  const ok = () => ({ ok: true, status: 200, headers: { get: () => null }, json: async () => ({ id: 'cs_1', url: 'https://c/1' }) });
+  it.each([[1800, true], [1799, false], [86400, true], [86401, false], [0, false], [-10, false]])('作成から %i 秒後 → 許可=%s', async (offset, allowed) => {
+    const call = () => createCheckoutSession({ ...base, expiresAt: 1_700_000_000 + offset, fetchImpl: (async () => ok()) as never });
+    if (allowed) await expect(call()).resolves.toMatchObject({ id: 'cs_1' });
+    else expect(call).toThrow(RangeError); // 送る前に例外(Stripe に拒否されるのを待たない)
+  });
+  it('未指定なら検査しない', async () => {
+    await expect(createCheckoutSession({ ...base, fetchImpl: (async () => ok()) as never })).resolves.toBeDefined();
+  });
+});

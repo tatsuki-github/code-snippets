@@ -1,8 +1,8 @@
 # Stripe API クライアント（Checkout・サブスク状態）
 
 ID: e74016b9-3981-422b-afa3-3ca1f50e9db3
-Revision: 3
-Fingerprint: cb2f8b2f5c29d14112efd081bbb2ae8a010936102197fb5ab659fbdc9b5edeca
+Revision: 4
+Fingerprint: 3030cc477bfb7a84ae50e74840645b83903c5b2ac020bdaf824cd6df806ed716
 
 ## 用途
 SDK なしで Stripe を呼ぶ最小クライアント。フォームエンコード・冪等性キー・Checkout 作成・利用可否判定。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/stripeApi.ts",
     "commit": null,
-    "sha256": "8ebab79eee7e561e114f0b1d5be7b0f91dbb3568d081b96bcd255928a23f206d",
+    "sha256": "191b34f6a754d2d59e4edfbd6bba9e423d6adb7cd5f395a748faed728bba3b91",
     "modified": false
   },
   "provenance": [

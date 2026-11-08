@@ -1,13 +1,13 @@
 # API ミドルウェア集（リクエストID・CORS・レート制限・セキュリティヘッダー・Bearer 認証）
 
 ID: 1d8e95cf-a9f1-4ecd-b2cf-06148db74785
-Revision: 5
-Fingerprint: 59ad5654dda5a5acd7346a951af3b2aa18b383bbb60ab20f8cdec06ed5becf9c
+Revision: 6
+Fingerprint: e0e9079c1462eb5287107a4425a253ae8405e5786347d41ffe14ee118d0cc94e
 
 ## 用途
-requestId / securityHeaders / cors / bodyLimit / rateLimit / bearerAuth / accessLog / onPath(特定のパス配下だけに適用)。
+requestId / securityHeaders / cors(一覧または判定関数) / bodyLimit / rateLimit / bearerAuth / accessLog / onPath(特定のパス配下だけに適用)。
 - API ミドルウェア集（リクエストID・CORS・レート制限・セキュリティヘッダー・Bearer 認証）が必要な案件の立ち上げで。
-- requestId / securityHeaders / cors / bodyLimit / rateLimit / bearerAuth / accessLog / onPath(特定のパス配下だけに適用)。
+- requestId / securityHeaders / cors(一覧または判定関数) / bodyLimit / rateLimit / bearerAuth / accessLog / onPath(特定のパス配下だけに適用)。
 
 ## 適さない場面
 - 内容を確認せずそのまま本番へ適用すること
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/middleware.ts",
     "commit": null,
-    "sha256": "6aa598419716cffa87b9504861ac7ac9b8b1eac1bbc207b0c7b539c22ddeb207",
+    "sha256": "a443cd5325c8df47909bb6e0f59845ae98af90afac83a423d2097b48154aff5f",
     "modified": false
   },
   "provenance": [

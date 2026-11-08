@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全603件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全605件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -77,6 +77,8 @@ npm run catalog:check    # 正本との一致を確認
 `examples/geo-share` は、IT求人ナビの「GIS空間情報共有プラットフォーム開発」をもとにした9本目のダミー案件（レイヤーと図形の共有・空間検索・共有リンク・履歴）です。実用検証で `geoJson` を新規に追加し、`middleware`（`onPath`: 状態を持つミドルウェアを特定パスだけに適用）を改善しました。
 
 `examples/b2b-market` は、フリーランスHub の「B2B マーケットプレイス（フィンテック組込み）」をもとにした10本目のダミー案件（与信枠・受注フロー・月次請求・入金消込・ブランドへの支払い）です。実用検証で `stateMachine`・`documentNumber`・`sqliteIdempotency` を新規に追加し、`kana`（銀行の振込人名義）と `sqliteDb`（`transaction` の入れ子）を改善、重複していた `corpNumber` を `invoiceNumber` へ統合しました。
+
+`examples/ec-saas` は、レバテックフリーランスの「EC系SaaS改修案件」をもとにした11本目のダミー案件（店舗ごとのデータ分離・税込価格とクーポン・Stripe の通知検証・店舗の外部システムへの Webhook 配信）です。実用検証で `webhookDelivery`・`safeUrl` を新規に追加し、`cors`（判定関数）と `stripeApi`（`expiresAt` の範囲検査）を改善しました。
 
 ## 品質について
 

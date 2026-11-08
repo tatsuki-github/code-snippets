@@ -1,8 +1,8 @@
 # スクレイピング基盤（robots.txt・丁寧な取得・抽出）
 
 ID: 0629c66c-4950-4c58-b51a-4c8f6b30b0e2
-Revision: 4
-Fingerprint: 9bf09d4c42ad404f53071a760e954e42353f658dd3a1af4ae244de864ebf16a6
+Revision: 5
+Fingerprint: 007d37b8b9b3dec00052c41e7d2b52c37282336b899e6cd1666062db7b3f56ed
 
 ## 用途
 robots.txt の解釈、ホスト単位のレート制御付き取得、HTML のテキスト/リンク抽出。
@@ -20,10 +20,11 @@ Runtime: universal; SSR: compatible
 
 ## 配置する実装
 - scrape.ts
+- safeUrl.ts
 
 ## 導入手順
 1. 対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。
-2. 実装ファイル scrape.ts を同じフォルダへ配置し、import パスを調整する。
+2. 実装ファイル scrape.ts、safeUrl.ts を同じフォルダへ配置し、import パスを調整する。
 3. example.ts を参考に呼び出しを組み込む。
 4. 前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。
 
@@ -56,13 +57,19 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/scrape.ts",
     "commit": null,
-    "sha256": "addaeff60a03ffc8846e6cb88d82e4740ad6dcb1e0f67dca7b7b15ca467a40fe",
+    "sha256": "de33e5198f1ae0a504168159599431a685cfa01fba70ac4dac5506c8e28ef98c",
     "modified": false
   },
   "provenance": [
     {
       "file": "scrape.ts",
       "path": "scripts/catalog/biz-library/scrape.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "safeUrl.ts",
+      "path": "scripts/catalog/biz-library/safeUrl.ts",
       "commit": null,
       "note": "本リポジトリで作成。"
     }

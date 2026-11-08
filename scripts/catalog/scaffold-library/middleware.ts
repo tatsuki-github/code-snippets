@@ -16,18 +16,19 @@ export const securityHeaders = (o: { hsts?: boolean; csp?: string } = {}): Middl
   return withHeaders(await next(), h);
 };
 
-export type CorsOptions = { origins: readonly string[]; methods?: string[]; headers?: string[]; credentials?: boolean; maxAgeSec?: number };
-/** 許可リスト方式の CORS。'*' と credentials の併用は禁止。許可外のオリジンには CORS ヘッダーを付けない（プリフライトは 403）。 */
+export type CorsOptions = { /** 許可するオリジンの一覧。店舗ごとに許可先が違うなど動的に決める場合は、(origin, ctx) => 許可するか を返す関数を渡す。 */ origins: readonly string[] | ((origin: string, c: Ctx) => boolean | Promise<boolean>); methods?: string[]; headers?: string[]; credentials?: boolean; maxAgeSec?: number };
+/** 許可リスト方式の CORS（一覧または判定関数）。'*' と credentials の併用は禁止。許可外のオリジンには CORS ヘッダーを付けない（プリフライトは 403）。 */
 export const cors = (o: CorsOptions): Middleware => {
-  if (o.credentials && o.origins.includes('*')) throw new Error('credentials と "*" は併用できません');
+  const list = typeof o.origins === 'function' ? null : o.origins;
+  if (o.credentials && list?.includes('*')) throw new Error('credentials と "*" は併用できません');
   const methods = (o.methods ?? ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).join(', ');
   const headers = (o.headers ?? ['content-type', 'authorization']).join(', ');
   return async (c, next) => {
     const origin = c.req.headers.get('origin');
-    const allowed = origin !== null && (o.origins.includes('*') || o.origins.includes(origin));
+    const allowed = origin !== null && (list ? list.includes('*') || list.includes(origin) : await (o.origins as (origin: string, c: Ctx) => boolean | Promise<boolean>)(origin, c));
     const base: Record<string, string> = { vary: 'Origin' };
     if (allowed) {
-      base['access-control-allow-origin'] = o.origins.includes('*') ? '*' : origin;
+      base['access-control-allow-origin'] = list?.includes('*') ? '*' : origin;
       if (o.credentials) base['access-control-allow-credentials'] = 'true';
     }
     if (c.req.method === 'OPTIONS' && c.req.headers.has('access-control-request-method')) {

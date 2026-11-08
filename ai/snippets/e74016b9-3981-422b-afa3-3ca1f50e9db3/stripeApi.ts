@@ -47,9 +47,14 @@ export async function stripeRequest<T = Record<string, unknown>>(
 /**
  * Checkout セッション作成（金額はクライアントから受け取らず、サーバー側で決める）。
  * 価格は登録済みの priceId、または予約など都度決まる金額なら priceData（税込の最小通貨単位）で指定する。
- * expiresAt は UNIX 秒（Stripe の制約: 作成から 30 分〜24 時間後）。metadata は Webhook で突き合わせるキーを入れる。
+ * expiresAt は UNIX 秒（Stripe の制約: 作成から 30 分〜24 時間後。範囲外は送る前に例外にする）。明細は 1 行のみ（複数明細・割引の内訳は自社の注文データで管理し、合計を 1 行にまとめるか、stripeRequest で line_items を直接指定する）。metadata は Webhook で突き合わせるキーを入れる。
  */
-export const createCheckoutSession = (o: { apiKey: string; priceId?: string; priceData?: { currency: string; unitAmount: number; name: string }; quantity?: number; mode: 'payment' | 'subscription'; successUrl: string; cancelUrl: string; customerId?: string; customerEmail?: string; clientReferenceId?: string; expiresAt?: number; metadata?: Record<string, string>; idempotencyKey?: string; fetchImpl?: Fetch }) => {
+export const createCheckoutSession = (o: { apiKey: string; priceId?: string; priceData?: { currency: string; unitAmount: number; name: string }; quantity?: number; mode: 'payment' | 'subscription'; successUrl: string; cancelUrl: string; customerId?: string; customerEmail?: string; clientReferenceId?: string; expiresAt?: number; metadata?: Record<string, string>; idempotencyKey?: string; fetchImpl?: Fetch; /** expiresAt の検査に使う現在時刻(UNIX 秒)。テストで時計を固定するときに渡す。 */ nowSec?: number }) => {
+  if (o.expiresAt !== undefined) {
+    // Stripe は「作成から 30 分以上 24 時間以内」しか受け付けない。注文作成時刻から 30 分ちょうどに設定すると、セッション作成が少し遅れただけで拒否される
+    const left = o.expiresAt - (o.nowSec ?? Date.now() / 1000);
+    if (!(left >= 30 * 60 && left <= 24 * 3600)) throw new RangeError('expiresAt must be between 30 minutes and 24 hours from now (Stripe limit)');
+  }
   if (!o.priceId === !o.priceData) throw new RangeError('priceId か priceData のどちらか一方を指定してください');
   const item = o.priceId ? { price: o.priceId, quantity: o.quantity ?? 1 } : { price_data: { currency: o.priceData!.currency.toLowerCase(), unit_amount: o.priceData!.unitAmount, product_data: { name: o.priceData!.name } }, quantity: o.quantity ?? 1 };
   return stripeRequest<{ id: string; url: string; payment_intent?: string | null }>(
