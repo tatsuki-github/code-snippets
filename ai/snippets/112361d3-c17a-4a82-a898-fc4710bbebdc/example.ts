@@ -24,3 +24,6 @@ describe('items API', () => {
     expectApiError(await client.post('/items', {}), 422, 'validation_error');
   });
 });
+
+// 画像などのバイト列はそのまま送れる(Content-Type は自分で指定する)
+//   await client.post('/api/photos', new Uint8Array([0xff, 0xd8, 0xff]), { 'content-type': 'image/jpeg' });

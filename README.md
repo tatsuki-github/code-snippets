@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全605件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全606件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -79,6 +79,8 @@ npm run catalog:check    # 正本との一致を確認
 `examples/b2b-market` は、フリーランスHub の「B2B マーケットプレイス（フィンテック組込み）」をもとにした10本目のダミー案件（与信枠・受注フロー・月次請求・入金消込・ブランドへの支払い）です。実用検証で `stateMachine`・`documentNumber`・`sqliteIdempotency` を新規に追加し、`kana`（銀行の振込人名義）と `sqliteDb`（`transaction` の入れ子）を改善、重複していた `corpNumber` を `invoiceNumber` へ統合しました。
 
 `examples/ec-saas` は、レバテックフリーランスの「EC系SaaS改修案件」をもとにした11本目のダミー案件（店舗ごとのデータ分離・税込価格とクーポン・Stripe の通知検証・店舗の外部システムへの Webhook 配信）です。実用検証で `webhookDelivery`・`safeUrl` を新規に追加し、`cors`（判定関数）と `stripeApi`（`expiresAt` の範囲検査）を改善しました。
+
+`examples/used-car-portal` は、エンゲージの「業務委託 フロントエンド」（案件例: 中古車情報サイト）をもとにした12本目のダミー案件（掲載・審査・写真の GPS 除去・ファセット検索・お気に入り・問い合わせ）です。実用検証で `facetSearch` を新規に追加し、`apiTestKit`（バイナリの本文）を改善しました。
 
 ## 品質について
 

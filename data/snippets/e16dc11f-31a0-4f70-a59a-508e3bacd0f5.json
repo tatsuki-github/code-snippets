@@ -1,0 +1,203 @@
+{
+  "schemaVersion": 2,
+  "id": "e16dc11f-31a0-4f70-a59a-508e3bacd0f5",
+  "title": "絞り込み検索（複数選択・範囲・ファセット件数）の安全な条件組み立て",
+  "description": "URL のクエリを項目定義で検証し、列名の許可リストとプレースホルダーだけで WHERE 句を作る。複数選択(IN)・範囲・真偽・キーワード、他の条件を保ったままの項目別件数（ファセット）と範囲の最小・最大。\n前提・注意: 識別子（列名・テーブル名）は項目定義と呼び出し側の固定値だけを使い、値は常にプレースホルダー。キーワードは LIKE の部分一致で、数万件を超える全文検索には FTS（SQLite の FTS5 trigram など）や検索エンジンを使う。件数の集計は項目ごとに 1 回の SQL を流すため、項目数と対象件数に応じて索引を用意する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "search",
+    "facet",
+    "filter",
+    "sql",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "facetSearch.ts",
+      "language": "typescript",
+      "code": "import { escapeLike } from './listQuery';\n\n/**\n * 絞り込み検索（中古車・不動産・求人など）の部品: URL のクエリを項目定義で検証して条件にし、安全な WHERE 句を組み立て、\n * 「他の条件を保ったまま、各項目の候補ごとの件数」（ファセット件数）を出す。SQL に入る識別子（列名）は項目定義にあるものだけで、値は常にプレースホルダー。\n * 例: ?maker=toyota&maker=honda&price_max=1500000&hybrid=1&q=プリウス\n */\nexport type FieldSpec =\n  | { type: 'enum'; column: string; max?: number }                       // 複数選択（?maker=a&maker=b → IN）\n  | { type: 'range'; column: string; min?: number; max?: number; integer?: boolean } // ?price_min= / ?price_max=\n  | { type: 'boolean'; column: string }                                   // ?hybrid=1\n  | { type: 'text'; columns: readonly string[]; normalize?: (s: string) => string }; // ?q=（部分一致）。normalize で検索語を列の保存形式にそろえる（空白で区切った語ごとに適用する。例: ひらがな→カタカナ）。FTS を使う場合は別途\nexport type Spec = Record<string, FieldSpec>;\nexport type Filters = Record<string, string[] | { min?: number; max?: number } | boolean | string>;\nexport type ParseResult = { filters: Filters; errors: string[] };\n\nconst IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;\nconst all = (q: URLSearchParams | Record<string, string | string[] | undefined>, key: string): string[] => {\n  if (q instanceof URLSearchParams) return q.getAll(key);\n  const v = q[key];\n  return v === undefined ? [] : Array.isArray(v) ? v : [v];\n};\nconst num = (s: string) => (s.trim() !== '' && /^-?\\d+(\\.\\d+)?$/.test(s.trim()) ? Number(s) : NaN);\n\n/** 検索条件の検証。定義にない項目は無視（SQL に渡らない）、値の誤りは errors に集める。 */\nexport function parseSearch(q: URLSearchParams | Record<string, string | string[] | undefined>, spec: Spec): ParseResult {\n  const filters: Filters = {};\n  const errors: string[] = [];\n  for (const [name, f] of Object.entries(spec)) {\n    if (f.type === 'enum') {\n      const vals = [...new Set(all(q, name).flatMap((v) => v.split(',')).map((v) => v.trim()).filter(Boolean))];\n      if (vals.length > (f.max ?? 20)) errors.push(`${name}: 選択は ${f.max ?? 20} 個までです`);\n      else if (vals.some((v) => v.length > 100)) errors.push(`${name}: 値が長すぎます`);\n      else if (vals.length) filters[name] = vals;\n    } else if (f.type === 'range') {\n      const r: { min?: number; max?: number } = {};\n      for (const side of ['min', 'max'] as const) {\n        const raw = all(q, `${name}_${side}`)[0];\n        if (raw === undefined || raw === '') continue;\n        const n = num(raw);\n        if (!Number.isFinite(n) || (f.integer && !Number.isInteger(n)) || n < (f.min ?? -Infinity) || n > (f.max ?? Infinity)) errors.push(`${name}_${side}: 数値が正しくありません`);\n        else r[side] = n;\n      }\n      if (r.min !== undefined && r.max !== undefined && r.min > r.max) errors.push(`${name}: 下限が上限を超えています`);\n      else if (r.min !== undefined || r.max !== undefined) filters[name] = r;\n    } else if (f.type === 'boolean') {\n      const raw = all(q, name)[0];\n      if (raw === undefined || raw === '') continue;\n      if (raw === '1' || raw === 'true') filters[name] = true;\n      else if (raw !== '0' && raw !== 'false') errors.push(`${name}: 1 または 0 で指定してください`);\n      // 0 / false は「条件なし」（未指定と同じ）。「ハイブリッドでない車」を探す用途は enum で別に定義する\n    } else {\n      const raw = all(q, name)[0]?.trim();\n      if (raw && raw.length > 100) errors.push(`${name}: 検索語が長すぎます`);\n      else if (raw) {\n        // 語ごとに正規化する（かな正規化の関数は空白を取り除くことが多く、全体に掛けると「ホンダ white」が 1 語になってしまう）\n        const words = raw.split(/\\s+/).filter(Boolean).slice(0, 5).map((w) => (f.normalize ? f.normalize(w) : w.normalize('NFKC'))).filter(Boolean);\n        if (words.length) filters[name] = words.join(' ');\n      }\n    }\n  }\n  return { filters, errors };\n}\n\nexport type Where = { sql: string; args: (string | number)[] };\n/** 条件を WHERE 句（\"WHERE\" は付けない。条件が無ければ \"1 = 1\"）にする。exclude に項目名を渡すと、その項目の条件だけを除く（ファセット件数用）。 */\nexport function buildWhere(filters: Filters, spec: Spec, o: { exclude?: string; base?: Where } = {}): Where {\n  const parts: string[] = o.base ? [`(${o.base.sql})`] : [];\n  const args: (string | number)[] = o.base ? [...o.base.args] : [];\n  for (const [name, value] of Object.entries(filters)) {\n    const f = spec[name];\n    if (!f || name === o.exclude) continue; // 定義にない項目は条件にしない\n    if (f.type === 'enum') {\n      const vals = value as string[];\n      parts.push(`${col(f.column)} IN (${vals.map(() => '?').join(', ')})`);\n      args.push(...vals);\n    } else if (f.type === 'range') {\n      const r = value as { min?: number; max?: number };\n      if (r.min !== undefined) (parts.push(`${col(f.column)} >= ?`), args.push(r.min));\n      if (r.max !== undefined) (parts.push(`${col(f.column)} <= ?`), args.push(r.max));\n    } else if (f.type === 'boolean') {\n      parts.push(`${col(f.column)} = 1`);\n    } else {\n      // 空白区切りの語をすべて含む（AND）。LIKE のワイルドカードは無効化\n      const words = String(value).split(/\\s+/).filter(Boolean).slice(0, 5);\n      for (const w of words) {\n        parts.push(`(${f.columns.map((c) => `${col(c)} LIKE ? ESCAPE '\\\\'`).join(' OR ')})`);\n        args.push(...f.columns.map(() => `%${escapeLike(w)}%`));\n      }\n    }\n  }\n  return { sql: parts.length ? parts.join(' AND ') : '1 = 1', args };\n}\nfunction col(name: string): string {\n  if (!IDENT.test(name)) throw new RangeError(`invalid column name: ${name}`);\n  return name;\n}\n\nexport type Executor = (sql: string, ...args: (string | number)[]) => Record<string, unknown>[];\nexport type FacetValue = { value: string; count: number };\n/**\n * 各項目（enum）の候補ごとの件数。ある項目の件数は「その項目自身の条件を除いた」絞り込み結果で数える\n * （「トヨタ」を選んでいても、ホンダの件数が 0 にならず、選び直せる）。range 項目は現在の絞り込みでの最小・最大を返す。\n */\nexport function facetCounts(run: Executor, table: string, filters: Filters, spec: Spec, fields: readonly string[], o: { base?: Where; limit?: number } = {}): Record<string, FacetValue[] | { min: number | null; max: number | null }> {\n  const out: Record<string, FacetValue[] | { min: number | null; max: number | null }> = {};\n  for (const name of fields) {\n    const f = spec[name];\n    if (!f || (f.type !== 'enum' && f.type !== 'range')) throw new RangeError(`not a facet field: ${name}`);\n    const w = buildWhere(filters, spec, { exclude: name, base: o.base });\n    if (f.type === 'enum') {\n      const rows = run(`SELECT ${col(f.column)} AS value, COUNT(*) AS count FROM ${col(table)} WHERE ${w.sql} AND ${col(f.column)} IS NOT NULL GROUP BY ${col(f.column)} ORDER BY count DESC, value LIMIT ${Math.min(o.limit ?? 50, 200)}`, ...w.args);\n      out[name] = rows.map((r) => ({ value: String(r.value), count: Number(r.count) }));\n    } else {\n      const r = run(`SELECT MIN(${col(f.column)}) AS min, MAX(${col(f.column)}) AS max FROM ${col(table)} WHERE ${w.sql}`, ...w.args)[0] ?? {};\n      out[name] = { min: (r.min as number | null) ?? null, max: (r.max as number | null) ?? null };\n    }\n  }\n  return out;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "listQuery.ts",
+      "language": "typescript",
+      "code": "/** 一覧 API の sort / filter クエリを許可リストで解釈する。許可されていない列名は SQL に渡らないため、ORDER BY インジェクションを防げる。 */\nexport type SortSpec = { field: string; direction: 'asc' | 'desc' };\n\n/** \"-createdAt,name\" → [{createdAt, desc}, {name, asc}]。allowed にない列は例外。 */\nexport function parseSort(raw: string | undefined | null, allowed: readonly string[], fallback: SortSpec[] = []): SortSpec[] {\n  if (!raw) return fallback;\n  const out: SortSpec[] = [];\n  for (const part of raw.split(',')) {\n    const t = part.trim();\n    if (!t) continue;\n    const desc = t.startsWith('-');\n    const field = t.replace(/^[-+]/, '');\n    if (!allowed.includes(field)) throw new RangeError(`cannot sort by \"${field}\"`);\n    if (out.some((s) => s.field === field)) continue;\n    out.push({ field, direction: desc ? 'desc' : 'asc' });\n  }\n  return out.length ? out.slice(0, 5) : fallback;\n}\n\nexport type FilterType = 'string' | 'number' | 'boolean' | 'date' | { enum: readonly string[] };\nexport type FilterResult<T> = { value: T; errors: string[] };\n\n/** 型付きでクエリを解釈する。未定義のキーは無視し、型不一致は errors に集める。 */\nexport function parseFilters(query: Record<string, string | undefined>, spec: Record<string, FilterType>): FilterResult<Record<string, string | number | boolean>> {\n  const value: Record<string, string | number | boolean> = {};\n  const errors: string[] = [];\n  for (const [key, type] of Object.entries(spec)) {\n    const raw = query[key];\n    if (raw === undefined || raw === '') continue;\n    if (type === 'string') value[key] = raw.slice(0, 200);\n    else if (type === 'number') {\n      const n = Number(raw);\n      if (raw.trim() === '' || !Number.isFinite(n)) errors.push(`${key}: number expected`);\n      else value[key] = n;\n    } else if (type === 'boolean') {\n      if (raw === 'true' || raw === '1') value[key] = true;\n      else if (raw === 'false' || raw === '0') value[key] = false;\n      else errors.push(`${key}: boolean expected`);\n    } else if (type === 'date') {\n      const ok = /^\\d{4}-\\d{2}-\\d{2}$/.test(raw) && !Number.isNaN(Date.parse(raw)) && new Date(raw).toISOString().startsWith(raw);\n      if (ok) value[key] = raw;\n      else errors.push(`${key}: YYYY-MM-DD expected`);\n    } else if (type.enum.includes(raw)) value[key] = raw;\n    else errors.push(`${key}: one of ${type.enum.join('|')}`);\n  }\n  return { value, errors };\n}\n\n/** LIKE 検索用に % _ \\ をエスケープする（ESCAPE '\\\\' と併用）。 */\nexport const escapeLike = (s: string) => s.replace(/[\\\\%_]/g, (c) => `\\\\${c}`);\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { DatabaseSync } from 'node:sqlite';\nimport { buildWhere, facetCounts, parseSearch, type Spec } from './facetSearch';\n\nconst db = new DatabaseSync(':memory:');\ndb.exec('CREATE TABLE cars (id INTEGER PRIMARY KEY, maker TEXT, model TEXT, price INTEGER, year INTEGER, hybrid INTEGER, active INTEGER)');\nconst run = (sql: string, ...args: (string | number)[]) => db.prepare(sql).all(...args) as Record<string, unknown>[];\n\n// 画面の絞り込み項目を定義する(ここにある列だけが SQL に入る)\nconst spec: Spec = {\n  maker: { type: 'enum', column: 'maker' },\n  price: { type: 'range', column: 'price', min: 0, max: 100_000_000, integer: true },\n  year: { type: 'range', column: 'year', integer: true },\n  hybrid: { type: 'boolean', column: 'hybrid' },\n  q: { type: 'text', columns: ['maker', 'model'] },\n};\nconst { filters, errors } = parseSearch(new URLSearchParams('maker=toyota&maker=honda&price_max=1500000&hybrid=1&q=プリウス'), spec);\nif (errors.length) throw new Error(errors.join('\\n')); // 422 で返す\n\nconst base = { sql: 'active = 1', args: [] }; // 常に付ける条件(公開中の車だけ、など)\nconst where = buildWhere(filters, spec, { base });\nconst rows = run(`SELECT id, maker, model, price FROM cars WHERE ${where.sql} ORDER BY price LIMIT 20`, ...where.args);\nconst facets = facetCounts(run, 'cars', filters, spec, ['maker', 'price'], { base }); // メーカー別の件数・価格の最小/最大\nconsole.log(rows, facets);\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-08T01:46:39.960Z",
+  "updatedAt": "2026-11-08T01:51:39.819Z",
+  "revision": 3,
+  "reuse": {
+    "status": "ready",
+    "purpose": "URL のクエリを項目定義で検証し、列名の許可リストとプレースホルダーだけで WHERE 句を作る。複数選択(IN)・範囲・真偽・キーワード、他の条件を保ったままの項目別件数（ファセット）と範囲の最小・最大。",
+    "useCases": [
+      "絞り込み検索（複数選択・範囲・ファセット件数）の安全な条件組み立てが必要な案件の実装で。",
+      "URL のクエリを項目定義で検証し、列名の許可リストとプレースホルダーだけで WHERE 句を作る。複数選択(IN)・範囲・真偽・キーワード、他の条件を保ったままの項目別件数（ファセット）と範囲の最小・最大。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "facetSearch",
+      "データ・API",
+      "絞り込み検索",
+      "ファセット検索",
+      "中古車検索",
+      "商品検索",
+      "検索条件",
+      "件数つき絞り込み",
+      "search",
+      "facet",
+      "filter",
+      "sql"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "facetSearch.ts",
+        "name": "FieldSpec",
+        "declaration": "export type FieldSpec =\n  | { type: 'enum'; column: string; max?: number }                       // 複数選択（?maker=a&maker=b → IN）\n  | { type: 'range'; column: string; min?: number; max?: number; integer?: boolean } // ?price_min= / ?price_max=\n  | { type: 'boolean'; column: string }                                   // ?hybrid=1\n  | { type: 'text'; columns: readonly string[]; normalize?: (s: string) => string };"
+      },
+      {
+        "file": "facetSearch.ts",
+        "name": "Spec",
+        "declaration": "export type Spec = Record<string, FieldSpec>;"
+      },
+      {
+        "file": "facetSearch.ts",
+        "name": "Filters",
+        "declaration": "export type Filters = Record<string, string[] | { min?: number; max?: number } | boolean | string>;"
+      },
+      {
+        "file": "facetSearch.ts",
+        "name": "ParseResult",
+        "declaration": "export type ParseResult = { filters: Filters; errors: string[] };"
+      },
+      {
+        "file": "facetSearch.ts",
+        "name": "parseSearch",
+        "declaration": "export function parseSearch(q: URLSearchParams | Record<string, string | string[] | undefined>, spec: Spec): ParseResult;"
+      },
+      {
+        "file": "facetSearch.ts",
+        "name": "Where",
+        "declaration": "export type Where = { sql: string; args: (string | number)[] };"
+      },
+      {
+        "file": "facetSearch.ts",
+        "name": "buildWhere",
+        "declaration": "export function buildWhere(filters: Filters, spec: Spec, o: { exclude?: string; base?: Where } = {}): Where;"
+      },
+      {
+        "file": "facetSearch.ts",
+        "name": "Executor",
+        "declaration": "export type Executor = (sql: string, ...args: (string | number)[]) => Record<string, unknown>[];"
+      },
+      {
+        "file": "facetSearch.ts",
+        "name": "FacetValue",
+        "declaration": "export type FacetValue = { value: string; count: number };"
+      },
+      {
+        "file": "facetSearch.ts",
+        "name": "facetCounts",
+        "declaration": "export function facetCounts(run: Executor, table: string, filters: Filters, spec: Spec, fields: readonly string[], o: { base?: Where; limit?: number } = {}): Record<string, FacetValue[] | { min: number | null; max: number | null }>;"
+      },
+      {
+        "file": "listQuery.ts",
+        "name": "SortSpec",
+        "declaration": "export type SortSpec = { field: string; direction: 'asc' | 'desc' };"
+      },
+      {
+        "file": "listQuery.ts",
+        "name": "parseSort",
+        "declaration": "export function parseSort(raw: string | undefined | null, allowed: readonly string[], fallback: SortSpec[] = []): SortSpec[];"
+      },
+      {
+        "file": "listQuery.ts",
+        "name": "FilterType",
+        "declaration": "export type FilterType = 'string' | 'number' | 'boolean' | 'date' | { enum: readonly string[] };"
+      },
+      {
+        "file": "listQuery.ts",
+        "name": "FilterResult",
+        "declaration": "export type FilterResult<T> = { value: T; errors: string[] };"
+      },
+      {
+        "file": "listQuery.ts",
+        "name": "parseFilters",
+        "declaration": "export function parseFilters(query: Record<string, string | undefined>, spec: Record<string, FilterType>): FilterResult<Record<string, string | number | boolean>>;"
+      },
+      {
+        "file": "listQuery.ts",
+        "name": "escapeLike",
+        "declaration": "export const escapeLike"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル facetSearch.ts、listQuery.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "識別子（列名・テーブル名）は項目定義と呼び出し側の固定値だけを使い、値は常にプレースホルダー。キーワードは LIKE の部分一致で、数万件を超える全文検索には FTS（SQLite の FTS5 trigram など）や検索エンジンを使う。件数の集計は項目ごとに 1 回の SQL を流すため、項目数と対象件数に応じて索引を用意する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/facetSearch.ts",
+    "commit": null,
+    "sha256": "8fd54d1613028f077ef8e4f0fc61d1715b5babf1bc401d39e84ea1707d71011a",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "facetSearch.ts",
+      "path": "scripts/catalog/biz-library/facetSearch.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "listQuery.ts",
+      "path": "scripts/catalog/biz-library/listQuery.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

@@ -18,6 +18,23 @@ describe('scaffold copies of biz-library files stay identical', () => {
   for (const f of ['jwt.ts', 'passwordHash.ts']) it(f, () => expect(readFileSync(join(__dirname, '../scripts/catalog/scaffold-library', f), 'utf8')).toBe(readFileSync(join(__dirname, '../scripts/catalog/biz-library', f), 'utf8')));
 });
 
+describe('apiTestKit: バイト列の本文', () => {
+  it('Uint8Array / Blob / FormData / URLSearchParams はそのまま送り、オブジェクトは JSON にする', async () => {
+    const { createTestClient } = await import('../scripts/catalog/scaffold-library/apiTestKit');
+    const app = createApp().post('/echo', async (c) => json({ type: c.req.headers.get('content-type'), bytes: [...new Uint8Array(await c.req.arrayBuffer())].slice(0, 8) }));
+    const c = createTestClient(app);
+    const bin = await c.post('/echo', Uint8Array.of(0xff, 0xd8, 0xff, 0x00), { 'content-type': 'image/jpeg' });
+    expect(bin.body).toEqual({ type: 'image/jpeg', bytes: [0xff, 0xd8, 0xff, 0x00] }); // 0xff が UTF-8 に化けない(文字列化されていない)
+    expect((await c.post('/echo', new Blob([Uint8Array.of(1, 2, 3)]), { 'content-type': 'application/octet-stream' })).body.bytes).toEqual([1, 2, 3]);
+    expect((await c.post('/echo', new URLSearchParams({ a: '1' }))).body.type).toContain('application/x-www-form-urlencoded');
+    expect((await c.post('/echo', new FormData())).body.type).toContain('multipart/form-data');
+    const json1 = await c.post('/echo', { a: 1 });
+    expect(json1.body.type).toBe('application/json');
+    expect(json1.body.bytes).toEqual([...new TextEncoder().encode('{"a":1}')]);
+    expect((await c.post('/echo', 'text')).body.bytes).toEqual([...new TextEncoder().encode('"text"')]); // 文字列は従来どおり JSON として送る
+  });
+});
+
 describe('cors(判定関数)', () => {
   const mk = () => createApp({ onError: () => undefined })
     .use(cors({ origins: (origin, c) => (c.url.pathname.startsWith('/shop-a/') ? origin === 'https://a.example.com' : origin === 'https://b.example.com') }))

@@ -1,6 +1,6 @@
 import type { App } from './httpApp';
 
-/** httpApp のアプリを HTTP サーバーなしでテストするクライアント。JSON の送受信・認証ヘッダー・Cookie の引き継ぎを簡略化する。 */
+/** httpApp のアプリを HTTP サーバーなしでテストするクライアント。JSON の送受信・認証ヘッダー・Cookie の引き継ぎを簡略化する。画像などのバイト列・Blob・FormData の本文はそのまま送る。 */
 /** body は Response#text() の結果（UTF-8 の BOM は取り除かれる）。BOM などバイト列の確認は raw.clone().arrayBuffer() を使う。 */
 export type TestResponse<T = unknown> = { status: number; headers: Headers; body: T; raw: Response };
 export type TestClient = {
@@ -22,10 +22,15 @@ export function createTestClient(app: Pick<App, 'fetch'>, baseUrl = 'http://test
     const h = new Headers(headers);
     if (token && !h.has('authorization')) h.set('authorization', `Bearer ${token}`);
     if (cookies.size && !h.has('cookie')) h.set('cookie', [...cookies].map(([k, v]) => `${k}=${v}`).join('; '));
-    let payload: string | undefined;
+    // バイト列・Blob・フォームはそのまま送る(Content-Type は呼び出し側が指定。FormData は自動)。それ以外は JSON にする
+    const rawBody = body instanceof Uint8Array || body instanceof ArrayBuffer || body instanceof Blob || body instanceof FormData || body instanceof URLSearchParams;
+    let payload: BodyInit | undefined;
     if (body !== undefined) {
-      payload = JSON.stringify(body);
-      if (!h.has('content-type')) h.set('content-type', 'application/json');
+      if (rawBody) payload = body as BodyInit;
+      else {
+        payload = JSON.stringify(body);
+        if (!h.has('content-type')) h.set('content-type', 'application/json');
+      }
     }
     const raw = await app.fetch(new Request(`${baseUrl}${path}`, { method, headers: h, body: payload }));
     for (const c of raw.headers.getSetCookie()) {
