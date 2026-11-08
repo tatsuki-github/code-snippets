@@ -1,8 +1,8 @@
 # API ミドルウェア集（リクエストID・CORS・レート制限・セキュリティヘッダー・Bearer 認証）
 
 ID: 1d8e95cf-a9f1-4ecd-b2cf-06148db74785
-Revision: 6
-Fingerprint: e0e9079c1462eb5287107a4425a253ae8405e5786347d41ffe14ee118d0cc94e
+Revision: 7
+Fingerprint: e7055cbfca239d9acd0e5457f964d73778cf9200ef4fe2915e52f002cc1ca134
 
 ## 用途
 requestId / securityHeaders / cors(一覧または判定関数) / bodyLimit / rateLimit / bearerAuth / accessLog / onPath(特定のパス配下だけに適用)。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/middleware.ts",
     "commit": null,
-    "sha256": "a443cd5325c8df47909bb6e0f59845ae98af90afac83a423d2097b48154aff5f",
+    "sha256": "7bb69dd1a62212b49e10f3eff05533f7b2dbf502d24239af573cbd69cd00f09a",
     "modified": false
   },
   "provenance": [

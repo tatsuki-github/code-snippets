@@ -1,8 +1,8 @@
 # 認証 API（登録・ログイン・本人情報・ロール確認）
 
 ID: ca776dcf-e59f-4ffb-8730-121e7cabb3ab
-Revision: 6
-Fingerprint: 65d35e1e885c0d76710e46d4c21a536655ee8f54794b0268ed4fb3e732584f43
+Revision: 7
+Fingerprint: 33c61a5dda1157bcf744af14c9647fb26f4e2b71c45c8b098af653735621263b
 
 ## 用途
 メール+パスワードの登録/ログイン、短命 JWT、ログイン試行のロック、ユーザー不在でも同じ応答・同程度の処理時間、ロール確認ミドルウェア。
@@ -60,7 +60,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/authApi.ts",
     "commit": null,
-    "sha256": "38d840733c26577ca4259e77b79744781342207d76b88b75043d481289f584da",
+    "sha256": "bc8f1cd914d2d677618fedfb56b32849672f015dfa7721f3cd6e535bec2bc1b3",
     "modified": false
   },
   "provenance": [

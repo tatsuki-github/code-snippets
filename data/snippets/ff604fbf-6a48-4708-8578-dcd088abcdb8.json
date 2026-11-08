@@ -1,0 +1,178 @@
+{
+  "schemaVersion": 2,
+  "id": "ff604fbf-6a48-4708-8578-dcd088abcdb8",
+  "title": "イベントソーシングの保存層（追記専用・楽観的同時実行・冪等・プロジェクション）",
+  "description": "状態を更新せず「起きたこと」を追記専用で保存する SQLite の保存層。読んだ版を指定した追記（衝突は ConcurrencyError）、冪等キーでの再送対策、スナップショット、チェックポイントと同一トランザクションで参照用の表を更新するプロジェクション（再構築つき）。\n前提・注意: イベントの形（data の構造）を後から変える場合は、読み込み時に古い形を新しい形へ変換する（アップキャスト）層を reducer の前に置く。イベントは削除できないため、個人情報は data に直接入れず別の表の参照にするか暗号化する（消去要求に備える）。SQLite の単一ライターを前提とし、複数台に分ける場合は PostgreSQL 等で同じ設計（版の一意制約）にする。プロジェクションの handler は同じ入力に同じ結果を返す関数にする。\n動作環境: Node.js 20 以上。\n検証: 統合テスト（ダミー案件 invoice-inbox）と tests/scaffold-event-store.test.ts で、衝突・冪等な追記・追記専用のトリガー・スナップショットの同値性・プロジェクションの二重反映なし/再構築を確認済み。\n出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。",
+  "technologies": [
+    "TypeScript",
+    "SQLite"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "バックエンド",
+    "event-sourcing",
+    "cqrs",
+    "sqlite",
+    "projection",
+    "audit",
+    "authored",
+    "scaffold"
+  ],
+  "files": [
+    {
+      "name": "eventStore.ts",
+      "language": "typescript",
+      "code": "import type { DatabaseSync } from 'node:sqlite';\nimport { transaction } from './sqliteDb';\n\n/**\n * イベントソーシングの最小の保存層（SQLite）。状態を直接更新せず「起きたこと（イベント）」を追記専用で保存し、現在の状態はイベントを順に適用して求める。\n * - 楽観的同時実行制御: 追記時に「読んだときの版」を指定し、他の誰かが先に追記していたら ConcurrencyError（二重承認などを防ぐ）\n * - 冪等な追記: idempotencyKey が同じなら二重に追記せず、前回の結果を返す（通信の再送）\n * - スナップショット: 長いストリームの読み込みを速くする（なくても結果は同じ）\n * - プロジェクション: 全イベントを順に読んで参照用の表を作る。チェックポイントの更新と表の更新が同じトランザクションなので、途中で落ちても二重反映・欠落がない\n * イベントは更新も削除もしない（DB のトリガーでも禁止）。誤りの訂正は「訂正のイベント」を追記する。\n */\nexport const EVENT_STORE_SQL = `\nCREATE TABLE IF NOT EXISTS events (\n  seq INTEGER PRIMARY KEY AUTOINCREMENT,                -- 全体で一意な追記順（プロジェクションが順に読む）\n  stream_id TEXT NOT NULL, version INTEGER NOT NULL,    -- ストリーム内の通し番号（1 から。欠番なし）\n  type TEXT NOT NULL, data TEXT NOT NULL CHECK (json_valid(data)), meta TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(meta)),\n  idempotency_key TEXT, batch_size INTEGER,             -- 冪等キーは追記のまとまりの先頭イベントにだけ付け、まとまりの件数を持たせる\n  at TEXT NOT NULL,\n  UNIQUE (stream_id, version)\n);\nCREATE UNIQUE INDEX IF NOT EXISTS ux_events_idem ON events (stream_id, idempotency_key) WHERE idempotency_key IS NOT NULL;\nCREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;\nCREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;\nCREATE TABLE IF NOT EXISTS snapshots (stream_id TEXT PRIMARY KEY, version INTEGER NOT NULL, state TEXT NOT NULL CHECK (json_valid(state)));\nCREATE TABLE IF NOT EXISTS projection_checkpoints (name TEXT PRIMARY KEY, seq INTEGER NOT NULL);`;\n\nexport type NewEvent = { type: string; data: unknown; meta?: Record<string, unknown> };\nexport type StoredEvent<D = unknown> = { seq: number; streamId: string; version: number; type: string; data: D; meta: Record<string, unknown>; at: string };\nexport class ConcurrencyError extends Error {\n  constructor(public readonly streamId: string, public readonly expected: number | 'no_stream', public readonly actual: number) {\n    super(`stream ${streamId}: expected version ${expected} but was ${actual}`);\n    this.name = 'ConcurrencyError';\n  }\n}\ntype Row = { seq: number; stream_id: string; version: number; type: string; data: string; meta: string; at: string };\nconst toEvent = (r: Row): StoredEvent => ({ seq: r.seq, streamId: r.stream_id, version: r.version, type: r.type, data: JSON.parse(r.data), meta: JSON.parse(r.meta), at: r.at });\n\nexport function eventStore(db: DatabaseSync, o: { now?: () => Date; snapshotEvery?: number } = {}) {\n  const now = o.now ?? (() => new Date());\n  const current = (streamId: string) => (db.prepare('SELECT COALESCE(MAX(version), 0) AS v FROM events WHERE stream_id = ?').get(streamId) as { v: number }).v;\n\n  /**\n   * 追記する。expectedVersion は「読んだときの版」（新規ストリームは 0）。実際の版と違えば ConcurrencyError。'any' は版を検査しない（衝突しても構わない記録だけに使う）。\n   * idempotencyKey を付けると、同じキーでの再実行は何も追記せず、前回の結果（replayed: true）を返す。\n   */\n  function append(streamId: string, expectedVersion: number | 'any', events: readonly NewEvent[], opts: { idempotencyKey?: string } = {}): { version: number; seqs: number[]; replayed: boolean } {\n    if (!streamId || streamId.length > 200) throw new RangeError('invalid streamId');\n    if (events.length === 0 || events.length > 100) throw new RangeError('events must be 1..100');\n    return transaction(db, () => {\n      if (opts.idempotencyKey) {\n        const first = db.prepare('SELECT version, batch_size FROM events WHERE stream_id = ? AND idempotency_key = ?').get(streamId, opts.idempotencyKey) as { version: number; batch_size: number } | undefined;\n        if (first) {\n          const rows = db.prepare('SELECT seq FROM events WHERE stream_id = ? AND version >= ? AND version < ? ORDER BY version').all(streamId, first.version, first.version + first.batch_size) as { seq: number }[];\n          return { version: first.version + first.batch_size - 1, seqs: rows.map((r) => r.seq), replayed: true };\n        }\n      }\n      const cur = current(streamId);\n      if (expectedVersion !== 'any' && expectedVersion !== cur) throw new ConcurrencyError(streamId, expectedVersion, cur);\n      const seqs: number[] = [];\n      events.forEach((e, i) => {\n        if (!/^[A-Za-z][A-Za-z0-9_.]{0,80}$/.test(e.type)) throw new RangeError(`invalid event type: ${e.type}`);\n        const r = db.prepare('INSERT INTO events (stream_id, version, type, data, meta, idempotency_key, batch_size, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')\n          .run(streamId, cur + i + 1, e.type, JSON.stringify(e.data ?? null), JSON.stringify(e.meta ?? {}), i === 0 ? opts.idempotencyKey ?? null : null, i === 0 && opts.idempotencyKey ? events.length : null, now().toISOString());\n        seqs.push(Number(r.lastInsertRowid));\n      });\n      return { version: cur + events.length, seqs, replayed: false };\n    });\n  }\n  const read = (streamId: string, fromVersion = 1): StoredEvent[] => (db.prepare('SELECT * FROM events WHERE stream_id = ? AND version >= ? ORDER BY version').all(streamId, fromVersion) as Row[]).map(toEvent);\n  const readAll = (afterSeq = 0, limit = 500): StoredEvent[] => (db.prepare('SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?').all(afterSeq, Math.min(limit, 5000)) as Row[]).map(toEvent);\n\n  /** 現在の状態をイベントから組み立てる（reducer は副作用のない関数）。スナップショットがあればそこから続きだけを適用する。 */\n  function load<S>(streamId: string, reducer: (state: S, e: StoredEvent) => S, initial: S): { state: S; version: number } {\n    const snap = db.prepare('SELECT version, state FROM snapshots WHERE stream_id = ?').get(streamId) as { version: number; state: string } | undefined;\n    let state = snap ? (JSON.parse(snap.state) as S) : initial;\n    let version = snap?.version ?? 0;\n    for (const e of read(streamId, version + 1)) { state = reducer(state, e); version = e.version; }\n    if (o.snapshotEvery && version - (snap?.version ?? 0) >= o.snapshotEvery) {\n      db.prepare('INSERT INTO snapshots (stream_id, version, state) VALUES (?, ?, ?) ON CONFLICT (stream_id) DO UPDATE SET version = excluded.version, state = excluded.state WHERE excluded.version > version').run(streamId, version, JSON.stringify(state));\n    }\n    return { state, version };\n  }\n\n  /**\n   * プロジェクション（参照用の表）を最新にする。handler が参照用の表を更新し、そのトランザクションの中でチェックポイントも進めるので、\n   * handler が例外を投げればイベントごと取り消され、再実行で同じ位置からやり直せる。処理した件数を返す。\n   * reset を渡すと、チェックポイントを 0 に戻して表を作り直す（バグ修正後の再構築）。\n   */\n  function project(name: string, handler: (e: StoredEvent) => void, opts: { batch?: number; reset?: () => void } = {}): number {\n    if (!/^[a-z_][a-z0-9_]*$/.test(name)) throw new RangeError('invalid projection name');\n    if (opts.reset) transaction(db, () => { opts.reset!(); db.prepare('INSERT INTO projection_checkpoints (name, seq) VALUES (?, 0) ON CONFLICT (name) DO UPDATE SET seq = 0').run(name); });\n    let total = 0;\n    for (;;) {\n      const n = transaction(db, () => {\n        const seq = (db.prepare('SELECT seq FROM projection_checkpoints WHERE name = ?').get(name) as { seq: number } | undefined)?.seq ?? 0;\n        const batch = readAll(seq, opts.batch ?? 200);\n        for (const e of batch) handler(e);\n        if (batch.length) db.prepare('INSERT INTO projection_checkpoints (name, seq) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET seq = excluded.seq').run(name, batch[batch.length - 1]!.seq);\n        return batch.length;\n      });\n      total += n;\n      if (n < (opts.batch ?? 200)) return total;\n    }\n  }\n  return { append, read, readAll, load, project, version: current };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "sqliteDb.ts",
+      "language": "typescript",
+      "code": "import { DatabaseSync } from 'node:sqlite';\n\n/** node:sqlite（Node.js 22.13 以上）の接続設定・トランザクション・監査用の操作者設定・Webhook の 1 回だけ処理。すべて同期処理で、await を挟まない関数だけを渡すこと。 */\n\n/** 接続を開き、WAL・外部キー・ロック待ちを設定する。 */\nexport function openSqlite(path: string): DatabaseSync {\n  const db = new DatabaseSync(path);\n  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');\n  return db;\n}\n\nconst depth = new WeakMap<DatabaseSync, number>();\n/**\n * BEGIN IMMEDIATE で書き込みロックを先に取る（読んでから書く処理の競合を防ぐ）。例外ならロールバック。fn は同期関数のみ。\n * 入れ子で呼ぶと SAVEPOINT になる: 内側が例外で失敗したら内側の変更だけ取り消され（例外はそのまま外へ伝わる）、外側が続行・失敗は外側の判断。\n * 「注文処理」と「冪等キーの記録」のように、別々の部品がそれぞれ transaction() を使っても、全体を 1 つのトランザクションにできる。\n */\nexport function transaction<T>(db: DatabaseSync, fn: () => T): T {\n  const d = depth.get(db) ?? 0;\n  const sp = `sp_${d}`;\n  db.exec(d === 0 ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${sp}`);\n  depth.set(db, d + 1);\n  try {\n    const r = fn();\n    db.exec(d === 0 ? 'COMMIT' : `RELEASE ${sp}`);\n    return r;\n  } catch (e) {\n    db.exec(d === 0 ? 'ROLLBACK' : `ROLLBACK TO ${sp}; RELEASE ${sp}`);\n    throw e;\n  } finally {\n    depth.set(db, d);\n  }\n}\n\n/**\n * audit_log.sql のトリガーが記録する操作者（app_context.actor）を設定して fn を実行する。\n * node:sqlite は同期なので、fn の実行中に他のリクエストの書き込みが混ざらない。fn 内で await してはいけない。\n */\nexport function withActor<T>(db: DatabaseSync, actor: string, fn: () => T): T {\n  db.prepare('UPDATE app_context SET actor = ? WHERE id = 1').run(actor);\n  try {\n    return fn();\n  } finally {\n    db.prepare('UPDATE app_context SET actor = NULL WHERE id = 1').run();\n  }\n}\n\n/**\n * Webhook など「同じイベントが再送・重複して届く」処理を 1 回だけ実行する。\n * events テーブル（source, event_id が主キー）への記録と fn を同じトランザクションで行うため、fn が失敗すれば記録も戻り、再送で再処理できる。\n * 戻り値: 初回なら { first: true, value }、処理済みなら { first: false }。\n */\nexport function processOnce<T>(db: DatabaseSync, source: string, eventId: string, fn: () => T, table = 'webhook_events'): { first: true; value: T } | { first: false } {\n  if (!/^[a-z_]+$/.test(table)) throw new RangeError('invalid table name');\n  return transaction(db, () => {\n    const r = db.prepare(`INSERT OR IGNORE INTO ${table} (source, event_id) VALUES (?, ?)`).run(source, eventId);\n    return r.changes === 0 ? { first: false as const } : { first: true as const, value: fn() };\n  });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { DatabaseSync } from 'node:sqlite';\nimport { ConcurrencyError, EVENT_STORE_SQL, eventStore, type StoredEvent } from './eventStore';\n\nconst db = new DatabaseSync(':memory:');\ndb.exec(EVENT_STORE_SQL);\ndb.exec('CREATE TABLE balances (account TEXT PRIMARY KEY, amount INTEGER NOT NULL)'); // 参照用の表(プロジェクション)\nconst store = eventStore(db, { snapshotEvery: 50 });\n\n// 状態 = イベントを順に適用した結果(reducer は副作用なし)\ntype Account = { balance: number; closed: boolean };\nconst reduce = (s: Account, e: StoredEvent): Account =>\n  e.type === 'Deposited' ? { ...s, balance: s.balance + (e.data as { amount: number }).amount }\n  : e.type === 'Withdrawn' ? { ...s, balance: s.balance - (e.data as { amount: number }).amount } : e.type === 'Closed' ? { ...s, closed: true } : s;\n\n// コマンド: 状態を読み、ルールを確認し、読んだ版を指定して追記する(同時に別の人が追記していたら衝突)\nfunction withdraw(id: string, amount: number, requestId: string) {\n  const { state, version } = store.load(id, reduce, { balance: 0, closed: false });\n  if (state.closed || state.balance < amount) throw new Error('残高不足または解約済み');\n  return store.append(id, version, [{ type: 'Withdrawn', data: { amount } }], { idempotencyKey: requestId }); // 再送されても 1 回だけ\n}\nstore.append('acct-1', 0, [{ type: 'Deposited', data: { amount: 1000 } }]);\nconsole.log(withdraw('acct-1', 300, 'req-1'), withdraw('acct-1', 300, 'req-1').replayed); // 2 回目は replayed: true\ntry { store.append('acct-1', 1, [{ type: 'Deposited', data: { amount: 1 } }]); } catch (e) { console.log(e instanceof ConcurrencyError); } // 古い版 → 衝突\n\n// 参照用の表を最新にする(何度呼んでも二重に反映されない)\nstore.project('balances', (e) => {\n  const d = (e.data as { amount?: number }).amount ?? 0;\n  if (e.type === 'Deposited' || e.type === 'Withdrawn') db.prepare('INSERT INTO balances (account, amount) VALUES (?, ?) ON CONFLICT (account) DO UPDATE SET amount = amount + excluded.amount').run(e.streamId, e.type === 'Deposited' ? d : -d);\n});\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-08T02:11:35.905Z",
+  "updatedAt": "2026-11-08T02:11:35.905Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "状態を更新せず「起きたこと」を追記専用で保存する SQLite の保存層。読んだ版を指定した追記（衝突は ConcurrencyError）、冪等キーでの再送対策、スナップショット、チェックポイントと同一トランザクションで参照用の表を更新するプロジェクション（再構築つき）。",
+    "useCases": [
+      "イベントソーシングの保存層（追記専用・楽観的同時実行・冪等・プロジェクション）が必要な案件の立ち上げで。",
+      "状態を更新せず「起きたこと」を追記専用で保存する SQLite の保存層。読んだ版を指定した追記（衝突は ConcurrencyError）、冪等キーでの再送対策、スナップショット、チェックポイントと同一トランザクションで参照用の表を更新するプロジェクション（再構築つき）。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え"
+    ],
+    "aliases": [
+      "eventStore.ts",
+      "バックエンド",
+      "イベントソーシング",
+      "CQRS",
+      "イベントストア",
+      "追記専用",
+      "監査証跡",
+      "リードモデル",
+      "event-sourcing",
+      "cqrs",
+      "sqlite",
+      "projection",
+      "audit"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "sqlite",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "対象プロジェクトに合わせて配置する。",
+      "TypeScript（strict）。"
+    ],
+    "exports": [
+      {
+        "file": "eventStore.ts",
+        "name": "EVENT_STORE_SQL",
+        "declaration": "export const EVENT_STORE_SQL"
+      },
+      {
+        "file": "eventStore.ts",
+        "name": "NewEvent",
+        "declaration": "export type NewEvent = { type: string; data: unknown; meta?: Record<string, unknown> };"
+      },
+      {
+        "file": "eventStore.ts",
+        "name": "StoredEvent",
+        "declaration": "export type StoredEvent<D = unknown> = { seq: number; streamId: string; version: number; type: string; data: D; meta: Record<string, unknown>; at: string };"
+      },
+      {
+        "file": "eventStore.ts",
+        "name": "ConcurrencyError",
+        "declaration": "export class ConcurrencyError"
+      },
+      {
+        "file": "eventStore.ts",
+        "name": "eventStore",
+        "declaration": "export function eventStore(db: DatabaseSync, o: { now?: () => Date; snapshotEvery?: number } = {});"
+      },
+      {
+        "file": "sqliteDb.ts",
+        "name": "openSqlite",
+        "declaration": "export function openSqlite(path: string): DatabaseSync;"
+      },
+      {
+        "file": "sqliteDb.ts",
+        "name": "transaction",
+        "declaration": "export function transaction<T>(db: DatabaseSync, fn: () => T): T;"
+      },
+      {
+        "file": "sqliteDb.ts",
+        "name": "withActor",
+        "declaration": "export function withActor<T>(db: DatabaseSync, actor: string, fn: () => T): T;"
+      },
+      {
+        "file": "sqliteDb.ts",
+        "name": "processOnce",
+        "declaration": "export function processOnce<T>(db: DatabaseSync, source: string, eventId: string, fn: () => T, table = 'webhook_events'): { first: true; value: T } | { first: false };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの規約・既存の構成を確認する。",
+      "実装ファイル eventStore.ts、sqliteDb.ts を配置する。",
+      "example.ts を参考に組み込む。",
+      "前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。"
+    ],
+    "adaptations": [
+      "名前・パス・ポート・バージョンを対象プロジェクトに合わせる。",
+      "ログ・環境変数・認証の方式を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。"
+    ],
+    "limitations": [
+      "イベントの形（data の構造）を後から変える場合は、読み込み時に古い形を新しい形へ変換する（アップキャスト）層を reducer の前に置く。イベントは削除できないため、個人情報は data に直接入れず別の表の参照にするか暗号化する（消去要求に備える）。SQLite の単一ライターを前提とし、複数台に分ける場合は PostgreSQL 等で同じ設計（版の一意制約）にする。プロジェクションの handler は同じ入力に同じ結果を返す関数にする。",
+      "統合テスト（ダミー案件 invoice-inbox）と tests/scaffold-event-store.test.ts で、衝突・冪等な追記・追記専用のトリガー・スナップショットの同値性・プロジェクションの二重反映なし/再構築を確認済み。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド・型検査・テストを実行する。",
+      "example.ts の内容を実際に試す。",
+      "本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/scaffold-library/eventStore.ts",
+    "commit": null,
+    "sha256": "fcfe3b2037640605ff41a9a2e1c6cf0867af8aceb55c3fa402e56d38b1c59e4f",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "eventStore.ts",
+      "path": "scripts/catalog/scaffold-library/eventStore.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "sqliteDb.ts",
+      "path": "scripts/catalog/scaffold-library/sqliteDb.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

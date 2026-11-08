@@ -23,13 +23,37 @@ export const withHeaders = (res: Response, extra: Record<string, string>): Respo
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 };
 
-/** JSON ボディを読む。Content-Type・サイズ上限・構文エラーを 415/413/400 で返す。 */
-export async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown> {
-  if (!/^application\/(?:[\w.+-]+\+)?json\b/i.test(req.headers.get('content-type') ?? '')) throw new HttpError(415, 'Content-Type は application/json にしてください', 'unsupported_media_type');
+/**
+ * 本文をバイト列で読む（ファイルのアップロードなど）。宣言された長さ（Content-Length）と、実際に読んだ量の両方で上限を確認し、
+ * 上限を超えた時点で読み取りを打ち切って 413 にする。チャンク転送で Content-Length が無い場合でも、巨大な本文を丸ごとメモリに載せない。
+ */
+export async function readBytes(req: Request, maxBytes: number): Promise<Uint8Array> {
   const declared = Number(req.headers.get('content-length') ?? 0);
   if (declared > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');
-  const text = await req.text();
-  if (new TextEncoder().encode(text).byteLength > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');
+  if (!req.body) return new Uint8Array(0);
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) (out.set(c, at), (at += c.byteLength));
+  return out;
+}
+
+/** JSON ボディを読む。Content-Type・サイズ上限・構文エラーを 415/413/400 で返す。サイズは読み取りながら確認する（readBytes）。 */
+export async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown> {
+  if (!/^application\/(?:[\w.+-]+\+)?json\b/i.test(req.headers.get('content-type') ?? '')) throw new HttpError(415, 'Content-Type は application/json にしてください', 'unsupported_media_type');
+  const text = new TextDecoder().decode(await readBytes(req, maxBytes));
   try {
     return JSON.parse(text);
   } catch {

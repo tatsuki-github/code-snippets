@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { createApp, HttpError, json, readJson } from '../scripts/catalog/scaffold-library/httpApp';
+import { createApp, HttpError, json, readBytes, readJson } from '../scripts/catalog/scaffold-library/httpApp';
 import { accessLog, bearerAuth, bodyLimit, cors, onPath, rateLimit, requestId, securityHeaders } from '../scripts/catalog/scaffold-library/middleware';
 import { parse, parseOrThrow, queryObject, v } from '../scripts/catalog/scaffold-library/validateInput';
 import { createMemoryRepository, registerCrud, type Entity } from '../scripts/catalog/scaffold-library/crudResource';
@@ -16,6 +16,41 @@ const jsonReq = (path: string, method: string, body: unknown, headers: Record<st
 
 describe('scaffold copies of biz-library files stay identical', () => {
   for (const f of ['jwt.ts', 'passwordHash.ts']) it(f, () => expect(readFileSync(join(__dirname, '../scripts/catalog/scaffold-library', f), 'utf8')).toBe(readFileSync(join(__dirname, '../scripts/catalog/biz-library', f), 'utf8')));
+});
+
+describe('readBytes / readJson: 上限は読みながら確認する', () => {
+  const streamOf = (chunks: Uint8Array[], onPull?: () => void) => new ReadableStream<Uint8Array>({ pull(c) { onPull?.(); const x = chunks.shift(); x ? c.enqueue(x) : c.close(); } });
+  const post = (body: BodyInit, headers: Record<string, string> = {}) => new Request('http://localhost/x', { method: 'POST', body, headers, duplex: 'half' } as RequestInit);
+  it('Content-Length が無くても、上限を超えた時点で読み取りを打ち切って 413', async () => {
+    let pulled = 0;
+    const chunks = Array.from({ length: 1000 }, () => new Uint8Array(1024)); // 合計 1MB
+    const req = post(streamOf(chunks, () => pulled++));
+    await expect(readBytes(req, 10 * 1024)).rejects.toMatchObject({ status: 413, code: 'payload_too_large' });
+    expect(pulled).toBeLessThan(50); // 1000 個すべては読んでいない
+  });
+  it('宣言された長さが上限を超えていれば本文を読まずに 413。上限内なら全体を返す', async () => {
+    await expect(readBytes(post('x', { 'content-length': '999999' }), 100)).rejects.toMatchObject({ status: 413 });
+    expect([...(await readBytes(post(Uint8Array.of(1, 2, 3)), 10))]).toEqual([1, 2, 3]);
+    expect((await readBytes(new Request('http://localhost/x'), 10)).length).toBe(0); // 本文なし
+    expect((await readBytes(post(new Uint8Array(100)), 100)).length).toBe(100); // ちょうど上限は通る
+    await expect(readBytes(post(new Uint8Array(101)), 100)).rejects.toMatchObject({ status: 413 });
+  });
+  it('readJson も同様(チャンク転送の巨大な JSON を拒否)。Content-Type と構文の検査は従来どおり', async () => {
+    const big = new TextEncoder().encode(JSON.stringify({ a: 'x'.repeat(5000) }));
+    await expect(readJson(post(streamOf([big]), { 'content-type': 'application/json' }), 1000)).rejects.toMatchObject({ status: 413 });
+    expect(await readJson(post('{"a":1}', { 'content-type': 'application/json' }))).toEqual({ a: 1 });
+    await expect(readJson(post('{', { 'content-type': 'application/json' }))).rejects.toMatchObject({ status: 400 });
+    await expect(readJson(post('{}', { 'content-type': 'text/plain' }))).rejects.toMatchObject({ status: 415 });
+  });
+});
+
+describe('validateInput: oneOf(決まった数値のどれか)', () => {
+  it('税率 8 / 10 だけを通し、9・文字列・NaN を拒否', () => {
+    const s = v.object({ rate: v.oneOf([8, 10] as const) });
+    expect(parse(s, { rate: 8 })).toMatchObject({ ok: true });
+    expect(parse(s, { rate: 10 })).toMatchObject({ ok: true });
+    for (const bad of [9, '10', NaN, null, undefined, 0, 8.5]) expect(parse(s, { rate: bad }), String(bad)).toMatchObject({ ok: false });
+  });
 });
 
 describe('apiTestKit: バイト列の本文', () => {

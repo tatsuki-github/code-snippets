@@ -48,6 +48,9 @@ export const v = {
     }),
   enum: <const T extends readonly string[]>(values: T) =>
     make<T[number]>((i, p, is) => (typeof i === 'string' && values.includes(i) ? (i as T[number]) : fail(is, p, `${values.join(' / ')} のいずれかを指定してください`))),
+  /** 決まった数値のどれか（税率 8 / 10 など）。範囲指定では 9 が通ってしまう値に使う。 */
+  oneOf: <const T extends readonly number[]>(values: T) =>
+    make<T[number]>((i, p, is) => (typeof i === 'number' && values.includes(i) ? (i as T[number]) : fail(is, p, `${values.join(' / ')} のいずれかを指定してください`))),
   /** 中身を問わない値（取込データなど、形が可変なもの）。深さと件数の上限だけ検査する。中身は呼び出し側で検証すること（ここを通った値を信用しない）。 */
   unknown: (o: { maxDepth?: number; maxNodes?: number } = {}) =>
     make<unknown>((i, p, is) => {

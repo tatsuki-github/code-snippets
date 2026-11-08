@@ -1,8 +1,8 @@
 # 静的ファイル配信（SPA フォールバック・トラバーサル対策）
 
 ID: 996dfb18-6833-49a9-8a7b-88cbea79cb8c
-Revision: 3
-Fingerprint: 2a2ad9ac810f9edeaba5b25f14ae296702ceba487332f80379821b3763c24130
+Revision: 4
+Fingerprint: e40441fd1ba8ff8cc37c071492f42afc12a972899c78f30379ac71950bac6446
 
 ## 用途
 ビルド済みフロントを配信するミドルウェア。未知の画面パスは index.html へ、拡張子付きの未存在ファイルは 404、ハッシュ付き assets は長期キャッシュ。
@@ -58,7 +58,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/staticFiles.ts",
     "commit": null,
-    "sha256": "11701f78a384e2ec8c4b83d8e4481677c147e47aec985188fa154cb83a11b476",
+    "sha256": "0bcbc54a7526b0145ffcc8cf74d9657bbebaffaaedf6838fb01354dead2c5b7f",
     "modified": false
   },
   "provenance": [

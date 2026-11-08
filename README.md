@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全608件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全609件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -83,6 +83,8 @@ npm run catalog:check    # 正本との一致を確認
 `examples/used-car-portal` は、エンゲージの「業務委託 フロントエンド」（案件例: 中古車情報サイト）をもとにした12本目のダミー案件（掲載・審査・写真の GPS 除去・ファセット検索・お気に入り・問い合わせ）です。実用検証で `facetSearch` を新規に追加し、`apiTestKit`（バイナリの本文）を改善しました。
 
 `examples/msg-delivery` は、Relance の「アドテク・マーケティングプロダクト新規開発」をもとにした13本目のダミー案件（MFA・招待・組織/アカウントのロール・ポップアップ配信の判定・配信結果の集計）です。実用検証で `urlMatch`・`frequencyCap` を新規に追加し、`magicLink`（`payload`）を改善しました。
+
+`examples/invoice-inbox` は、PE-BANK の「AIバックオフィスSaaS開発」（CQRS・Event Sourcing）をもとにした14本目のダミー案件（AI 請求書読み取り・承認・支払い、追記専用のイベントと参照用の表）です。実用検証で `eventStore` を新規に追加し、`httpApp`（`readBytes`: 読みながら上限を確認）と `validateInput`（`oneOf`）を改善しました。
 
 ## 品質について
 
