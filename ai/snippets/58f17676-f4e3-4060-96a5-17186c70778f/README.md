@@ -1,13 +1,13 @@
 # 法人番号・インボイス登録番号の検証
 
 ID: 58f17676-f4e3-4060-96a5-17186c70778f
-Revision: 1
-Fingerprint: 0c7d171b7a0805a3b5e69329d50a48f1a1d29756750ae6eb374cca4dfaad2b96
+Revision: 2
+Fingerprint: 3db649093a35a5cedded9e893d200989cb28451596a5a52f91b8d74096f354a4
 
 ## 用途
-法人番号のチェックデジット検証と、T+13桁の適格請求書発行事業者番号の正規化。
+法人番号のチェックデジット検証、入力欄向けの正規化(全角・ハイフン除去)と 4-4-5 桁の表示整形、T+13桁の適格請求書発行事業者番号の正規化。
 - 法人番号・インボイス登録番号の検証が必要な案件の実装で。
-- 法人番号のチェックデジット検証と、T+13桁の適格請求書発行事業者番号の正規化。
+- 法人番号のチェックデジット検証、入力欄向けの正規化(全角・ハイフン除去)と 4-4-5 桁の表示整形、T+13桁の適格請求書発行事業者番号の正規化。
 
 ## 適さない場面
 - 実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/invoiceNumber.ts",
     "commit": null,
-    "sha256": "f368d4bc9698019e542cf733a8573d8a8e2c619962d988499f167265397fc324",
+    "sha256": "1d760d33373690871515bfa507420fdcbb60f0a023be9285e68bd880451f875d",
     "modified": false
   },
   "provenance": [

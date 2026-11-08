@@ -5,7 +5,7 @@ import { addRecords, fetchAllRecords, flattenRecord, KintoneError, toKintoneReco
 import { createFreeeClient, FreeeError } from '../scripts/catalog/biz-library/freeeApi';
 import { estimateSegments, sendSms, toE164Jp, TwilioError, verifyTwilioSignature } from '../scripts/catalog/biz-library/twilioSms';
 import { createGoogleClient, GoogleApiError } from '../scripts/catalog/biz-library/googleApi';
-import { formatCorporateNumber, isValidCorporateNumber, parseCorporateNumber, parseInvoiceNumber } from '../scripts/catalog/biz-library/corpNumber';
+import { formatCorporateNumber, isValidCorporateNumber, parseCorporateNumber, parseInvoiceNumber } from '../scripts/catalog/biz-library/invoiceNumber';
 import { distanceMeters, isValidLocalGovCode, nearest, normalizeAddress, prefectureCode, prefectureName, splitPrefecture, withinRadius, withLocalGovCheckDigit } from '../scripts/catalog/biz-library/geo';
 
 type Call = { url: string; init: { method: string; headers: Record<string, string>; body?: string } };
@@ -269,7 +269,7 @@ describe('googleApi', () => {
   });
 });
 
-describe('corpNumber', () => {
+describe('invoiceNumber(法人番号の入力欄向け関数)', () => {
   /** 検査用数字を独立に計算してテスト用の番号を作る。 */
   const make = (twelve: string) => {
     let sum = 0;
@@ -289,11 +289,11 @@ describe('corpNumber', () => {
   it('正規化: 全角・ハイフン・空白・小文字', () => {
     expect(parseCorporateNumber('７０００-０１２０-５０００２')).toBe('7000012050002');
     expect(parseCorporateNumber('7000012050003')).toBeNull();
-    expect(parseInvoiceNumber('Ｔ７００００１２０５０００２')).toEqual({ value: 'T7000012050002', digits: '7000012050002', corporateCheckOk: true });
-    expect(parseInvoiceNumber(' t7000-0120-50002 ')?.value).toBe('T7000012050002');
-    expect(parseInvoiceNumber('T7000012050003')?.corporateCheckOk).toBe(false); // 形式は正しいが検査用数字が合わない（個人の可能性）
-    expect(parseInvoiceNumber('7000012050002')).toBeNull(); // T が無い
-    expect(parseInvoiceNumber('T700001205000')).toBeNull();
+    expect(parseInvoiceNumber('Ｔ７００００１２０５０００２')).toEqual({ valid: true, normalized: 'T7000012050002', digits: '7000012050002', kind: 'corporation' });
+    expect(parseInvoiceNumber(' t7000-0120-50002 ')).toMatchObject({ valid: true, normalized: 'T7000012050002' });
+    expect(parseInvoiceNumber('T7000012050003')).toMatchObject({ valid: true, kind: 'other' }); // 形式は正しいが検査用数字が合わない（個人の可能性）
+    expect(parseInvoiceNumber('7000012050002')).toEqual({ valid: false, reason: 'format' }); // T が無い
+    expect(parseInvoiceNumber('T700001205000')).toEqual({ valid: false, reason: 'format' });
     expect(formatCorporateNumber('7000012050002')).toBe('7000-0120-50002');
     expect(formatCorporateNumber('abc')).toBe('abc');
   });

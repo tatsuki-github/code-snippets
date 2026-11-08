@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全601件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全600件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -70,7 +70,7 @@ npm run catalog:check    # 正本との一致を確認
 
 `examples/audit-verifier` は、比較ビズ案件 992884（監査手続検証エンジンの RFP）をもとにした6本目のダミー案件です。AI・時刻・乱数に依存しない決定論の判定カーネル（確定／未確定／欠損の3値論理）、仕様書の写像表・決定表の全組合せテスト、評価セットと変異テスト、ルールの版管理・署名、凍結・再実行、ハッシュチェーンの履歴、テナント分離までを実装しています。実用検証で `canonicalJson`・`hashChain`・`ruleExpr`・`rulePackage` を追加し、`money`（`parseJpAmount`）・`kana`（`normalizeCompanyName`）・`validateInput`（`unknown`/`record`）・`httpApp`（`readJsonOptional`）・`apiTestKit`（`put`）・`audit_log.sql`（注意書き）を改善しました。
 
-案件の幅を広げる追加部品（17種、タグ `authored`）も収録しています。外部連携は `chatwork`・`kintoneApi`・`freeeApi`・`twilioSms`・`googleApi`、日本向けは `corpNumber`（法人番号・インボイス登録番号）と `geo`（都道府県・住所正規化・距離）、認証・データ・基盤は `webauthn`（パスキー）・`magicLink`・`multiTenant`（テナント分離と論理削除）・`imageMeta`（画像検査と EXIF 除去）・`wsClient`（自動再接続の WebSocket）、生成 AI は `visionExtract`（画像・PDF の構造化抽出）・`meetingNotes`（議事録）・`mcpServerTemplate`（自作 MCP サーバー）・`agentMemory`（履歴の要約と記憶）・`promptInjectionGuard`（インジェクションの検知と出力検査）です。いずれも `tests/biz-extended-*.test.ts` で境界値・異常系・攻撃的入力を検証しています。外部サービスへの実接続は未検証です。
+案件の幅を広げる追加部品（16種、タグ `authored`）も収録しています。外部連携は `chatwork`・`kintoneApi`・`freeeApi`・`twilioSms`・`googleApi`、日本向けは `geo`（都道府県・住所正規化・距離）、認証・データ・基盤は `webauthn`（パスキー）・`magicLink`・`multiTenant`（テナント分離と論理削除）・`imageMeta`（画像検査と EXIF 除去）・`wsClient`（自動再接続の WebSocket）、生成 AI は `visionExtract`（画像・PDF の構造化抽出）・`meetingNotes`（議事録）・`mcpServerTemplate`（自作 MCP サーバー）・`agentMemory`（履歴の要約と記憶）・`promptInjectionGuard`（インジェクションの検知と出力検査）です。いずれも `tests/biz-extended-*.test.ts` で境界値・異常系・攻撃的入力を検証しています。外部サービスへの実接続は未検証です。
 
 `examples/knowledge-chat` は、Wantedly の募集（LLM×検索/生成の新規事業）をもとにした8本目のダミー案件（社内ナレッジ検索チャット: テナント分離・取り込み文書の隔離・出力検査・費用上限）です。実用検証で `sqliteTenantAdapter`・`sqliteUserStore` を新規に追加し、`rag`（`refused`）と `llmCost`（注意書き）を改善しました。
 

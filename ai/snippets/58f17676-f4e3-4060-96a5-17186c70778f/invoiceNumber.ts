@@ -28,3 +28,11 @@ export function parseInvoiceNumber(input: string): InvoiceNumberResult {
   if (isValidCorporateNumber(digits)) return { valid: true, normalized: `T${digits}`, digits, kind: 'corporation' };
   return { valid: true, normalized: `T${digits}`, digits, kind: 'other' };
 }
+
+/** 入力欄の正規化: 全角・ハイフン・空白を除いて法人番号 13 桁を返す。検査用数字が合わなければ null。 */
+export function parseCorporateNumber(input: string): string | null {
+  const n = toAscii(input);
+  return isValidCorporateNumber(n) ? n : null;
+}
+/** 表示用に 4-4-5 桁で区切る（例: 7000-0120-50002）。13 桁でなければそのまま返す。 */
+export const formatCorporateNumber = (n: string) => (/^\d{13}$/.test(n) ? `${n.slice(0, 4)}-${n.slice(4, 8)}-${n.slice(8)}` : n);
