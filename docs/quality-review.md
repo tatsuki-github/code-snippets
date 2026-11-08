@@ -98,6 +98,23 @@ MCP サーバー経由でスニペットを取得し、「会員登録・ログ�
 | アクセストークン失効後の画面の扱いが不明 | `AuthProvider` の例に 401 → `refresh()` のパターンを追記 |
 | （ダミー案件側）Tailwind の `content` と設定ファイルの場所（`vite build web` では作業ディレクトリが異なる） | 案件側で `postcss.config.js` に config パスを明示（スニペットの問題ではない） |
 
+### 4b. 追加の案件（8〜12 本目: knowledge-chat・geo-share・b2b-market・ec-saas・used-car-portal）で見つかった問題
+
+| 見つかった問題 | 対応 |
+|---|---|
+| `multiTenant` を SQLite につなぐ部品が無い／`UserStore` の SQL を全案件でコピーしていた | 新規 `sqliteTenantAdapter`・`sqliteUserStore`（作成と所属を同一トランザクションに） |
+| `answerWithSources` が「資料なし」と「モデルの拒否」を区別できない | `refused` を追加 |
+| 登録スクリプトが依存関係・制限事項だけの変更では再登録しなかった | 判定に `dependencies` / `limitations` を追加 |
+| GeoJSON の検証・包含・距離・面積の部品が無い | 新規 `geoJson`（`distanceToGeometryMeters` を含む） |
+| 状態を持つミドルウェア（`rateLimit`）を特定パスだけに使おうとしてリクエストごとに作り、**カウンターが毎回リセットされた** | `middleware.onPath` を追加し、注意書きを明記 |
+| `corpNumber`（前回追加）が既存の `invoiceNumber` と同じ処理の重複だった | `invoiceNumber` に統合して削除 |
+| 状態遷移・欠番なしの採番・銀行の振込人名義の照合・再起動をまたぐ冪等キーが無い／`transaction()` が入れ子にできない | 新規 `stateMachine`・`documentNumber`・`sqliteIdempotency`、`kana.normalizePayerName`、`transaction` を SAVEPOINT で入れ子対応 |
+| 顧客のサーバーへ Webhook を送る部品が無い／SSRF 対策が `scrape` の内部にあった | 新規 `webhookDelivery`、`safeUrl`（DNS 解決後の IP も検査）に切り出し |
+| `cors` が固定の許可一覧しか受け付けず、店舗ごとに許可先が違う構成を作れない | 判定関数を指定可能に |
+| `createCheckoutSession` の `expiresAt` は「作成から 30 分以上」なのに、注文時刻から 30 分ちょうどにして Stripe に拒否される実装ミスを防げない | 範囲外は送る前に例外 |
+| 複数選択・範囲・ファセット件数つきの検索条件の組み立てが無い／かな正規化が空白を除くため複数語の検索が崩れる | 新規 `facetSearch`（語ごとに正規化） |
+| `apiTestKit` が JSON しか送れず、画像アップロードをテストできない | バイト列・Blob・FormData をそのまま送れるように |
+
 未確認: PostgreSQL・GitHub Actions・実クラウドへのデプロイ。リフレッシュトークン／HttpOnly Cookie 認証は未実装（`authApi` の制限として記載済み）。
 
 ## 5. 再実行
