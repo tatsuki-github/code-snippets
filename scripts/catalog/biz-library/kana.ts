@@ -43,3 +43,19 @@ export function normalizeCompanyName(s: string): string {
 /** フリガナ欄の検証（全角カタカナ・長音・空白のみ）。 */
 export const isKatakana = (s: string) => /^[ァ-ヶー・　 ]+$/.test(s);
 export const isHiragana = (s: string) => /^[ぁ-ゖー　 ]+$/.test(s);
+
+const SMALL_KANA: Record<string, string> = { ァ: 'ア', ィ: 'イ', ゥ: 'ウ', ェ: 'エ', ォ: 'オ', ッ: 'ツ', ャ: 'ヤ', ュ: 'ユ', ョ: 'ヨ', ヮ: 'ワ', ヵ: 'カ', ヶ: 'ケ' };
+/** 小書きのカナを大きいカナにそろえる（ャ→ヤ）。銀行の振込明細は小書き文字を使えない（ショウテン → ｼﾖｳﾃﾝ）ため、照合の前に両方へ適用する。 */
+export const foldSmallKana = (s: string) => s.replace(/[ァィゥェォッャュョヮヵヶ]/g, (c) => SMALL_KANA[c]!);
+// 振込人名義の法人格の略記: 先頭の「ｶ)」(株式会社)「ﾕ)」(有限会社)「ﾄﾞ)」(合同会社) など、末尾の「(ｶ」
+const BANK_FORM = '(?:カ|ユ|ド|シャ|ザイ|イ|ガク|フク|ノウ|ソウ|ゴウ)';
+const BANK_PREFIX = new RegExp(`^${BANK_FORM}[)]`);
+const BANK_SUFFIX = new RegExp(`[(]${BANK_FORM}[)]?$`);
+/**
+ * 銀行の入金明細の振込人名義を、登録済みのフリガナと照合できる形にする: 半角カナ→全角、法人格の略記(ｶ) など)の除去、小書きカナの統一、
+ * 空白・記号の除去。照合は「正規化した同士の完全一致」で行い、同じキーが複数あるときは自動で消し込まず人に回すこと。
+ */
+export function normalizePayerName(s: string): string {
+  const t = halfKanaToFull(s).normalize('NFKC').replace(/\s+/g, '');
+  return foldSmallKana(hiraganaToKatakana(t.replace(BANK_PREFIX, '').replace(BANK_SUFFIX, '').replace(/[()・,，.．、。'"\-ー]/g, ''))).toUpperCase();
+}

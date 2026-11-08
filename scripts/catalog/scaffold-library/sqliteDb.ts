@@ -9,16 +9,26 @@ export function openSqlite(path: string): DatabaseSync {
   return db;
 }
 
-/** BEGIN IMMEDIATE で書き込みロックを先に取る（読んでから書く処理の競合を防ぐ）。例外ならロールバック。fn は同期関数のみ。 */
+const depth = new WeakMap<DatabaseSync, number>();
+/**
+ * BEGIN IMMEDIATE で書き込みロックを先に取る（読んでから書く処理の競合を防ぐ）。例外ならロールバック。fn は同期関数のみ。
+ * 入れ子で呼ぶと SAVEPOINT になる: 内側が例外で失敗したら内側の変更だけ取り消され（例外はそのまま外へ伝わる）、外側が続行・失敗は外側の判断。
+ * 「注文処理」と「冪等キーの記録」のように、別々の部品がそれぞれ transaction() を使っても、全体を 1 つのトランザクションにできる。
+ */
 export function transaction<T>(db: DatabaseSync, fn: () => T): T {
-  db.exec('BEGIN IMMEDIATE');
+  const d = depth.get(db) ?? 0;
+  const sp = `sp_${d}`;
+  db.exec(d === 0 ? 'BEGIN IMMEDIATE' : `SAVEPOINT ${sp}`);
+  depth.set(db, d + 1);
   try {
     const r = fn();
-    db.exec('COMMIT');
+    db.exec(d === 0 ? 'COMMIT' : `RELEASE ${sp}`);
     return r;
   } catch (e) {
-    db.exec('ROLLBACK');
+    db.exec(d === 0 ? 'ROLLBACK' : `ROLLBACK TO ${sp}; RELEASE ${sp}`);
     throw e;
+  } finally {
+    depth.set(db, d);
   }
 }
 

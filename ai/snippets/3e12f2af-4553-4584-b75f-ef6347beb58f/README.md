@@ -1,13 +1,13 @@
 # 全角・半角・かな変換と検索用正規化
 
 ID: 3e12f2af-4553-4584-b75f-ef6347beb58f
-Revision: 2
-Fingerprint: eae8a59b569a5f665ff99da51431253618d46fb7b090be25f29038a69ade0400
+Revision: 3
+Fingerprint: 96b49b1c7d08fdda18d7ab70abf38381116f7eefcff41367dc5a494663acd6e2
 
 ## 用途
-全角/半角英数、ひらがな/カタカナ、半角カナ（濁点）変換と、名寄せ・検索用の正規化。
+全角/半角英数、ひらがな/カタカナ、半角カナ（濁点）変換と、名寄せ・検索用の正規化。銀行の振込人名義の正規化(法人格の略記ｶ)・半角カナ・小書き文字)にも対応。
 - 全角・半角・かな変換と検索用正規化が必要な案件の実装で。
-- 全角/半角英数、ひらがな/カタカナ、半角カナ（濁点）変換と、名寄せ・検索用の正規化。
+- 全角/半角英数、ひらがな/カタカナ、半角カナ（濁点）変換と、名寄せ・検索用の正規化。銀行の振込人名義の正規化(法人格の略記ｶ)・半角カナ・小書き文字)にも対応。
 
 ## 適さない場面
 - 実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/kana.ts",
     "commit": null,
-    "sha256": "44a2dc766d4d448f9a0bb947fae8d947a6240e35c30e78d6236a9e52cb78b5a4",
+    "sha256": "3b442dfdd3e778862b82d5abc6f67431f86dade13293d2acd6ed1a48bce73b75",
     "modified": false
   },
   "provenance": [

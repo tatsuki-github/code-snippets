@@ -1,8 +1,8 @@
 # SQLite（node:sqlite）の接続・トランザクション・監査用操作者・Webhook 1回処理
 
 ID: 8b90b808-7895-41ec-8938-4ab2945ae487
-Revision: 1
-Fingerprint: e6000acaf7e59748bba43bd6518dd95b2070dfbefa9a446aa65d8d829119fe59
+Revision: 2
+Fingerprint: 527d9a1d7fe76aff137a628d4504aed08480ff2983339f5bf6fa3f03e4248a0d
 
 ## 用途
 WAL・外部キー・ロック待ちの設定、BEGIN IMMEDIATE のトランザクション、監査ログ用の操作者設定（withActor）、Webhook など重複して届くイベントを 1 回だけ処理する processOnce。
@@ -48,15 +48,15 @@ Runtime: node; SSR: compatible
 - 本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/scaffold-library/sqliteDb.ts",
     "commit": null,
-    "sha256": "915a4c891e0c93d391aca9899eca1067a5ed308046636fbe8debc71d012670f5",
+    "sha256": "e6557ac88453e50d60d8693b2a7e75a62c738562f34d662ac4d2445c8dfdc358",
     "modified": false
   },
   "provenance": [

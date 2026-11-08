@@ -321,7 +321,7 @@ describe('parseJpDate / decodeCsvBytes（実案件で見つかった不足）', 
 });
 
 import { parseJpAmount } from '../scripts/catalog/biz-library/money';
-import { normalizeCompanyName } from '../scripts/catalog/biz-library/kana';
+import { foldSmallKana, normalizeCompanyName, normalizePayerName } from '../scripts/catalog/biz-library/kana';
 describe('parseJpAmount（帳票・Excel の円表記）', () => {
   it.each([['1,000円', 1000], ['¥1,000', 1000], ['￥１，０００', 1000], ['△500', -500], ['▲1,500円', -1500], ['(2,000)', -2000], ['-30', -30], ['0', 0], [' 12 ', 12], ['１２３４５６７８', 12345678]])('%s → %s', (t, n) => { expect(parseJpAmount(t)).toBe(n); });
   it.each(['', '1.5', '1億円', '3万円', '12,34', '1,000.00', 'abc', '1,0000', '--5', '△', '()', '99999999999999999999', '1 000 円x'])('%j は例外（黙って 0 や概算にしない）', (t) => { expect(() => parseJpAmount(t)).toThrow(RangeError); });
@@ -331,5 +331,23 @@ describe('normalizeCompanyName（会社名の名寄せキー）', () => {
   it('別の会社は別のキー。法人格だけの文字列は空', () => {
     expect(normalizeCompanyName('第一銀行')).not.toBe(normalizeCompanyName('第二銀行'));
     expect(normalizeCompanyName('株式会社')).toBe('');
+  });
+});
+
+describe('normalizePayerName（銀行の振込人名義）', () => {
+  it('法人格の略記・半角カナ・小書き文字の違いを吸収して同じキーになる', () => {
+    const key = normalizePayerName('ヤマダショウテン');
+    for (const bank of ['ｶ)ﾔﾏﾀﾞｼﾖｳﾃﾝ', 'ﾔﾏﾀﾞｼﾖｳﾃﾝ(ｶ', 'ﾕ)ﾔﾏﾀﾞｼﾖｳﾃﾝ', 'ヤマダ　ショウテン', 'やまだしょうてん', 'ﾔﾏﾀﾞ ｼﾖｳﾃﾝ', 'ｶ)ヤマダシヨウテン']) expect(normalizePayerName(bank), bank).toBe(key);
+  });
+  it('長音・濁点・別の名前は区別する', () => {
+    expect(normalizePayerName('ﾋﾞｰﾙｺｳﾎﾞｳ')).toBe(normalizePayerName('ビールコウボウ'));
+    expect(normalizePayerName('ビールコウボウ')).not.toBe(normalizePayerName('ヒルコウボウ'));
+    expect(normalizePayerName('ﾔﾏﾀﾞ')).not.toBe(normalizePayerName('ヤマタ'));
+    expect(normalizePayerName('ｶ)ﾔﾏﾀﾞ')).not.toBe(normalizePayerName('ﾔﾏﾀﾞｶ'));
+    expect(normalizePayerName('')).toBe('');
+  });
+  it('foldSmallKana', () => {
+    expect(foldSmallKana('ショウテン ッ ァィゥェォ ヶ')).toBe('シヨウテン ツ アイウエオ ケ');
+    expect(foldSmallKana('abc あいう')).toBe('abc あいう');
   });
 });
