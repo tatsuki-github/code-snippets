@@ -12,3 +12,7 @@ const { email, redirect } = await consumeMagicToken(token, store);
 console.log(email, redirect); // 'taro@example.com' '/dashboard' → ここでセッションを発行する
 await consumeMagicToken(token, store).catch((e) => console.log(e.code)); // 'invalid'（2 回目は使えない）
 // メールのリンクをセキュリティソフトが先に開く場合があるため、GET では確認画面を出し、POST でここの consume を呼ぶ構成が安全
+
+// 招待リンク: payload に「許可する内容」を入れる(リンクを開いた人がロールなどを書き換えられない)
+const inviteToken = await createMagicToken('new@example.com', store, { ttlSec: 72 * 3600, payload: { orgId: 'org-1', role: 'editor' } });
+console.log((await consumeMagicToken(inviteToken, store)).payload); // { orgId: 'org-1', role: 'editor' }

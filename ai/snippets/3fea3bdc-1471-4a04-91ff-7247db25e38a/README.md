@@ -1,8 +1,8 @@
 # SQLite 用の UserStore（認証 API とロール付与・テナント所属を同一トランザクションで）
 
 ID: 3fea3bdc-1471-4a04-91ff-7247db25e38a
-Revision: 3
-Fingerprint: d80876625504f6378b0cf229179c97cf5ef04cc5c5cc0ee45b36116c58df0818
+Revision: 4
+Fingerprint: 1dda114ea2badeed72693eed88bac405db7b728ece238e4654000612ed808b80
 
 ## 用途
 authApi の UserStore を rbac_schema.sql に対して実装する。作成とロール付与を 1 トランザクションにし、onCreate で案件固有の追加処理（テナント所属など）も同じトランザクションに入れる。
@@ -46,7 +46,7 @@ Runtime: node; SSR: compatible
 - セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。
 
 ## 制約
-- rbac_schema.sql（users / roles / user_roles）が前提。roles に無いロール名は例外にする（黙って無権限のユーザーを作らない）。複数ロールの優先順は rolePriority で指定する。
+- rbac_schema.sql（users / roles / user_roles）が前提。roles に無いロール名は例外にする（黙って無権限のユーザーを作らない）。メールの重複は例外ではなく戻り値 email_taken で返す点に注意（外側のトランザクションの中で呼ぶ場合は、email_taken のときに自分で例外を投げて全体を取り消す。投げないと、同じトランザクションで作った組織などの行だけが残る）。複数ロールの優先順は rolePriority で指定する。
 - 統合テスト（ダミー案件 knowledge-chat）と tests/scaffold-sqlite-users.test.ts で、ロール優先・重複メール・未知のロール・onCreate の取り消しを確認済み。
 
 ## 導入先での確認

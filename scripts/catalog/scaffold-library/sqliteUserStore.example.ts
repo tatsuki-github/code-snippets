@@ -21,3 +21,6 @@ users.createWithRole('admin@example.com', await hashPassword('long-enough-passwo
 db.exec('CREATE TABLE memberships (user_id INTEGER PRIMARY KEY REFERENCES users (id), tenant_id TEXT NOT NULL)');
 const tenantUsers = sqliteUserStore<string>(db, { defaultRole: 'member', onCreate: (d, userId, tenantId) => void d.prepare('INSERT INTO memberships VALUES (?, ?)').run(userId, tenantId) });
 tenantUsers.createWithRole('taro@example.com', await hashPassword('long-enough-password'), 'member', 'tenant-acme');
+
+// 注意: createWithRole は重複メールで例外を投げず 'email_taken' を返す。他の行と同じトランザクションで作るときは、自分で投げて全体を取り消す
+//   transaction(db, () => { db.prepare('INSERT INTO orgs ...').run(...); const r = users.createWithRole(...); if (r === 'email_taken') throw new Error('email_taken'); });

@@ -132,6 +132,17 @@ describe('webauthn', () => {
 });
 
 // ---------- マジックリンク
+describe('magicLink: payload(招待リンク)', () => {
+  it('発行時の内容がそのまま返り、リンクを開く側は書き換えられない。消費は 1 回', async () => {
+    const store = memoryMagicStore();
+    const token = await createMagicToken('new@example.com', store, { payload: { orgId: 'o1', role: 'editor' }, ttlSec: 60 });
+    expect(await consumeMagicToken(token, store)).toMatchObject({ email: 'new@example.com', payload: { orgId: 'o1', role: 'editor' } });
+    await expect(consumeMagicToken(token, store)).rejects.toMatchObject({ code: 'invalid' });
+    const plain = await createMagicToken('a@example.com', store);
+    expect((await consumeMagicToken(plain, store)).payload).toBeUndefined();
+  });
+});
+
 describe('magicLink', () => {
   it('発行 → 1 回だけ消費。保存されるのはハッシュ、メールは正規化', async () => {
     const store = memoryMagicStore();

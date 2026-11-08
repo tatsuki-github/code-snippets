@@ -1,8 +1,8 @@
 # マジックリンク（メールのログインリンク）
 
 ID: 1dd9b618-7198-4f7c-afbb-be04d74c1576
-Revision: 1
-Fingerprint: ae69726d3b5c337bd37226c190bed8d3bae191f245f7780bca3fdf6ad5c6ef8f
+Revision: 2
+Fingerprint: d2df4b8cc8682d370223e154c97444a427482a779a1c65442e8475991602236d
 
 ## 用途
 推測不能なトークンの発行（保存はハッシュのみ）、有効期限、1 回限りの消費、メールとの紐付け、リダイレクト先の検証。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/magicLink.ts",
     "commit": null,
-    "sha256": "21a4e0f783e03b98df64d55f83b002e0b99fe2f8c6517d4533a0a1fd085d3776",
+    "sha256": "d7e6c2e802a6e6e11c7297c4b075fc226a945c38391ede2cf91d5c661f8e98cb",
     "modified": false
   },
   "provenance": [

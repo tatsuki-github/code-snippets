@@ -1,0 +1,134 @@
+{
+  "schemaVersion": 2,
+  "id": "09f9b882-2789-4465-8b98-f5c53b169e6e",
+  "title": "表示頻度の上限（ポップアップ・バナーを出し過ぎない）",
+  "description": "過去の表示時刻から、いま表示してよいかと次に出せる時刻を返す。毎回・生涯 1 回・一定期間あける・期間内に N 回まで・訪問ごとに N 回まで。履歴の剪定つき。\n前提・注意: 履歴の保存先（Cookie・端末の保存領域・DB）は呼び出し側で決める。端末の履歴は利用者が消せるため、厳密に守る必要がある通知はサーバー側で数える。未来の時刻の履歴は無視する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "frequency-cap",
+    "popup",
+    "banner",
+    "marketing",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "frequencyCap.ts",
+      "language": "typescript",
+      "code": "/**\n * 表示頻度の上限（ポップアップ・バナー・通知を同じ人に何度も出さない）。過去の表示時刻の一覧と現在時刻から「いま出してよいか」と「次に出せる時刻」を返す純粋関数。\n * 保存先（Cookie・端末の保存領域・DB）は呼び出し側で決める。表示のたびに pruneImpressions で古い履歴を捨てて、履歴が増え続けないようにする。\n */\nexport type CapRule =\n  | { mode: 'always' }                                         // 毎回\n  | { mode: 'once' }                                           // 生涯で 1 回\n  | { mode: 'per_period'; periodSec: number }                  // 前回の表示から periodSec 秒あける\n  | { mode: 'max_per_window'; max: number; windowSec: number } // 直近 windowSec 秒の間に max 回まで\n  | { mode: 'per_session'; max: number; sessionGapSec?: number }; // 1 回の訪問（表示の間隔が sessionGapSec=30 分以上あくと別の訪問）につき max 回まで\nexport type CapResult = { ok: true } | { ok: false; reason: 'once' | 'period' | 'window' | 'session'; nextEligibleAt: number | null };\n\nconst positive = (n: number) => Number.isFinite(n) && n > 0;\n/** 規則の検証（保存前に呼ぶ）。誤りの一覧（空なら OK）。 */\nexport function validateRule(rule: CapRule): string[] {\n  switch (rule.mode) {\n    case 'always': case 'once': return [];\n    case 'per_period': return positive(rule.periodSec) && rule.periodSec <= 3.2e8 ? [] : ['periodSec must be a positive number (up to 10 years)'];\n    case 'max_per_window': return Number.isInteger(rule.max) && rule.max >= 1 && positive(rule.windowSec) && rule.windowSec <= 3.2e8 ? [] : ['max must be an integer >= 1 and windowSec positive'];\n    case 'per_session': return Number.isInteger(rule.max) && rule.max >= 1 && (rule.sessionGapSec === undefined || positive(rule.sessionGapSec)) ? [] : ['max must be an integer >= 1'];\n    default: return ['unknown mode'];\n  }\n}\n\n/** いま表示してよいか。impressions は過去の表示時刻（ミリ秒）。未来の時刻（端末の時計ずれ・改ざん）は無視する。 */\nexport function canShow(rule: CapRule, impressions: readonly number[], nowMs: number): CapResult {\n  const errs = validateRule(rule);\n  if (errs.length) throw new RangeError(errs[0]);\n  const past = impressions.filter((t) => Number.isFinite(t) && t <= nowMs).sort((a, b) => a - b);\n  switch (rule.mode) {\n    case 'always': return { ok: true };\n    case 'once': return past.length === 0 ? { ok: true } : { ok: false, reason: 'once', nextEligibleAt: null };\n    case 'per_period': {\n      const last = past[past.length - 1];\n      if (last === undefined || nowMs - last >= rule.periodSec * 1000) return { ok: true };\n      return { ok: false, reason: 'period', nextEligibleAt: last + rule.periodSec * 1000 };\n    }\n    case 'max_per_window': {\n      const from = nowMs - rule.windowSec * 1000;\n      const inside = past.filter((t) => t > from);\n      if (inside.length < rule.max) return { ok: true };\n      return { ok: false, reason: 'window', nextEligibleAt: inside[inside.length - rule.max]! + rule.windowSec * 1000 }; // 古い方から数えて窓を出る時刻\n    }\n    case 'per_session': {\n      const gap = (rule.sessionGapSec ?? 1800) * 1000;\n      let start = past.length;\n      for (let i = past.length - 1; i >= 0; i--) {\n        if (i === past.length - 1 ? nowMs - past[i]! < gap : past[i + 1]! - past[i]! < gap) start = i;\n        else break;\n      }\n      const inSession = past.length - start;\n      if (inSession < rule.max) return { ok: true };\n      return { ok: false, reason: 'session', nextEligibleAt: past[past.length - 1]! + gap }; // 次の訪問（間隔があく）まで\n    }\n  }\n}\n/** 規則の判定に必要な期間より古い履歴を捨てる。keepMax で件数の上限も掛ける（改ざんされた巨大な履歴への対策）。 */\nexport function pruneImpressions(rule: CapRule, impressions: readonly number[], nowMs: number, keepMax = 100): number[] {\n  const horizonSec = rule.mode === 'per_period' ? rule.periodSec : rule.mode === 'max_per_window' ? rule.windowSec : rule.mode === 'per_session' ? (rule.sessionGapSec ?? 1800) * Math.max(rule.max, 1) + 86_400 : rule.mode === 'once' ? Infinity : 0;\n  return impressions.filter((t) => Number.isFinite(t) && t <= nowMs && nowMs - t <= horizonSec * 1000).sort((a, b) => a - b).slice(-keepMax);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { canShow, pruneImpressions, validateRule, type CapRule } from './frequencyCap';\n\nconst rule: CapRule = { mode: 'max_per_window', max: 2, windowSec: 7 * 86_400 }; // 1 週間に 2 回まで\nconsole.log(validateRule(rule)); // []（保存前に検証）\n\nconst now = Date.now();\nlet history = [now - 86_400_000, now - 3_600_000]; // 昨日と 1 時間前に表示済み\nconst r = canShow(rule, history, now);\nconsole.log(r); // { ok: false, reason: 'window', nextEligibleAt: 昨日の表示から 7 日後 }\n\nif (canShow({ mode: 'per_period', periodSec: 86_400 }, history, now).ok) {\n  history = pruneImpressions(rule, [...history, now], now); // 表示したら履歴に追加し、古いものを捨てる\n}\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-08T02:02:18.346Z",
+  "updatedAt": "2026-11-08T02:02:18.346Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "過去の表示時刻から、いま表示してよいかと次に出せる時刻を返す。毎回・生涯 1 回・一定期間あける・期間内に N 回まで・訪問ごとに N 回まで。履歴の剪定つき。",
+    "useCases": [
+      "表示頻度の上限（ポップアップ・バナーを出し過ぎない）が必要な案件の実装で。",
+      "過去の表示時刻から、いま表示してよいかと次に出せる時刻を返す。毎回・生涯 1 回・一定期間あける・期間内に N 回まで・訪問ごとに N 回まで。履歴の剪定つき。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "frequencyCap",
+      "データ・API",
+      "表示回数制限",
+      "ポップアップ頻度",
+      "フリークエンシーキャップ",
+      "出し過ぎ防止",
+      "frequency-cap",
+      "popup",
+      "banner",
+      "marketing"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "frequencyCap.ts",
+        "name": "CapRule",
+        "declaration": "export type CapRule =\n  | { mode: 'always' }                                         // 毎回\n  | { mode: 'once' }                                           // 生涯で 1 回\n  | { mode: 'per_period'; periodSec: number }                  // 前回の表示から periodSec 秒あける\n  | { mode: 'max_per_window'; max: number; windowSec: number } // 直近 windowSec 秒の間に max 回まで\n  | { mode: 'per_session'; max: number; sessionGapSec?: number };"
+      },
+      {
+        "file": "frequencyCap.ts",
+        "name": "CapResult",
+        "declaration": "export type CapResult = { ok: true } | { ok: false; reason: 'once' | 'period' | 'window' | 'session'; nextEligibleAt: number | null };"
+      },
+      {
+        "file": "frequencyCap.ts",
+        "name": "validateRule",
+        "declaration": "export function validateRule(rule: CapRule): string[];"
+      },
+      {
+        "file": "frequencyCap.ts",
+        "name": "canShow",
+        "declaration": "export function canShow(rule: CapRule, impressions: readonly number[], nowMs: number): CapResult;"
+      },
+      {
+        "file": "frequencyCap.ts",
+        "name": "pruneImpressions",
+        "declaration": "export function pruneImpressions(rule: CapRule, impressions: readonly number[], nowMs: number, keepMax = 100): number[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル frequencyCap.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "履歴の保存先（Cookie・端末の保存領域・DB）は呼び出し側で決める。端末の履歴は利用者が消せるため、厳密に守る必要がある通知はサーバー側で数える。未来の時刻の履歴は無視する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/frequencyCap.ts",
+    "commit": null,
+    "sha256": "f76cf6a8e813509ad0e95838c55001cc1230f06e20a8d8ed3d79fe4686bfbaaf",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "frequencyCap.ts",
+      "path": "scripts/catalog/biz-library/frequencyCap.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
