@@ -383,10 +383,11 @@ describe('rag', () => {
     expect(await run('14日以内です')).toMatchObject({ grounded: false, cited: [] });
     expect(await run('14日以内です [9]')).toMatchObject({ grounded: false });
     expect(await run('[1] と [9]')).toMatchObject({ grounded: false });
-    expect(await run('資料からは分かりません。')).toMatchObject({ grounded: true });
+    expect(await run('資料からは分かりません。')).toMatchObject({ grounded: true, refused: true });
+    expect(await run('14日以内です [1]')).toMatchObject({ refused: false });
     let called = false;
     const none = await answerWithSources('q', { retrieve: async () => [], generate: async () => ((called = true), 'x') });
-    expect(none).toMatchObject({ answer: '資料からは分かりません。', grounded: false, sources: [] });
+    expect(none).toMatchObject({ answer: '資料からは分かりません。', grounded: false, refused: true, sources: [] });
     expect(called).toBe(false);
     const many = Array.from({ length: 10 }, (_, i) => ({ id: `${i}`, text: 't' }));
     expect((await run('[1]', many)).sources).toHaveLength(5);

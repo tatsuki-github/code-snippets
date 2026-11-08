@@ -1,0 +1,160 @@
+{
+  "schemaVersion": 2,
+  "id": "717a4256-c73e-42c9-878d-1840c5f3bb82",
+  "title": "multiTenant 用の SQLite アダプター（node:sqlite）",
+  "description": "multiTenant の Adapter を node:sqlite で実装する。キーと列名の対応を宣言するだけで、テナント条件つきの検索・登録・更新・削除ができる（null 条件は IS NULL）。\n前提・注意: 識別子（テーブル名・列名）は宣言した固定値のみ、値は常にプレースホルダー。複数の文を 1 つのトランザクションにする処理は await を挟めないため、transaction() の中で直接 SQL を書き、テナント条件を自分で付ける。\n動作環境: Node.js 22.13 以上（node:sqlite）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "multi-tenant",
+    "sqlite",
+    "repository",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "sqliteTenantAdapter.ts",
+      "language": "typescript",
+      "code": "import type { DatabaseSync, SQLInputValue } from 'node:sqlite';\nimport type { Adapter, Row } from './multiTenant';\n\n/**\n * multiTenant の Adapter を node:sqlite（Node.js 22.13 以上）で実装する。columns は「エンティティのキー → DB の列名」。\n * SQL に入る識別子（テーブル名・列名）は宣言したものだけで、値は常にプレースホルダー。null の条件は IS NULL に変換する。\n * 注意: node:sqlite は同期だが、この Adapter は multiTenant の契約に合わせて async。複数の文を 1 つのトランザクションにしたい処理\n * （文書とそのチャンクの同時登録など）は、await を挟めない transaction() の中で直接 SQL を書き、テナント条件を自分で付けること。\n */\nexport function sqliteTenantAdapter<T extends Row>(db: DatabaseSync, table: string, columns: Record<string, string>): Adapter<T> {\n  if (!/^[a-z_]+$/.test(table) || !Object.values(columns).every((c) => /^[a-z_]+$/.test(c))) throw new RangeError('invalid table or column name');\n  const col = (k: string) => {\n    if (!Object.hasOwn(columns, k)) throw new RangeError(`unknown field: ${k}`);\n    return columns[k]!;\n  };\n  const where = (w: Record<string, unknown>) => {\n    const parts: string[] = [], vals: SQLInputValue[] = [];\n    for (const [k, v] of Object.entries(w)) {\n      if (v === null) parts.push(`${col(k)} IS NULL`);\n      else (parts.push(`${col(k)} = ?`), vals.push(v as SQLInputValue));\n    }\n    return { sql: parts.length ? `WHERE ${parts.join(' AND ')}` : '', vals };\n  };\n  const select = Object.entries(columns).map(([k, c]) => `${c} AS ${k.replace(/[A-Z]/g, (m) => `_${m.toLowerCase()}`)}`);\n  const toEntity = (r: Record<string, unknown>) => Object.fromEntries(Object.keys(columns).map((k) => [k, r[k.replace(/[A-Z]/g, (m) => `_${m.toLowerCase()}`)] ?? null])) as unknown as T;\n  return {\n    async find(w) {\n      const q = where(w as Record<string, unknown>);\n      return (db.prepare(`SELECT ${select.join(', ')} FROM ${table} ${q.sql}`).all(...q.vals) as Record<string, unknown>[]).map(toEntity);\n    },\n    async insert(row) {\n      const keys = Object.keys(columns);\n      db.prepare(`INSERT INTO ${table} (${keys.map(col).join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`).run(...keys.map((k) => ((row as Record<string, unknown>)[k] ?? null) as SQLInputValue));\n    },\n    async update(w, patch) {\n      const sets = Object.entries(patch as Record<string, unknown>);\n      if (sets.length === 0) return 0;\n      const q = where(w as Record<string, unknown>);\n      return Number(db.prepare(`UPDATE ${table} SET ${sets.map(([k]) => `${col(k)} = ?`).join(', ')} ${q.sql}`).run(...sets.map(([, v]) => (v ?? null) as SQLInputValue), ...q.vals).changes);\n    },\n    async delete(w) {\n      const q = where(w as Record<string, unknown>);\n      return Number(db.prepare(`DELETE FROM ${table} ${q.sql}`).run(...q.vals).changes);\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "multiTenant.ts",
+      "language": "typescript",
+      "code": "/** マルチテナント（会社ごとのデータ分離）のリポジトリ層。すべての読み書きに tenantId を強制し、入力による tenantId の書き換えを拒否する。論理削除（復元・完全削除）対応。保存先は Adapter で差し替える。 */\nexport type Row = { id: string; tenantId: string; deletedAt?: string | null };\nexport interface Adapter<T extends Row> {\n  find(where: Partial<T>): Promise<T[]>;\n  insert(row: T): Promise<void>;\n  /** where に一致する行だけを更新して件数を返す。 */\n  update(where: Partial<T>, patch: Partial<T>): Promise<number>;\n  delete(where: Partial<T>): Promise<number>;\n}\nexport class TenantError extends Error {\n  constructor(public readonly code: 'no_tenant' | 'tenant_override' | 'not_found', message: string) {\n    super(message);\n    this.name = 'TenantError';\n  }\n}\n\nexport type ScopedRepo<T extends Row> = ReturnType<typeof scopedRepo<T>>;\n/**\n * tenantId に固定されたリポジトリ。他テナントの行は「存在しない」ものとして扱う（not_found）ので、ID 推測による越境アクセスを防ぐ。\n * softDelete: true なら remove は deletedAt を立てるだけで、通常の検索には出ない（withDeleted で参照、restore で復元、purge で完全削除）。\n */\nexport function scopedRepo<T extends Row>(adapter: Adapter<T>, tenantId: string, o: { softDelete?: boolean; newId?: () => string; now?: () => Date } = {}) {\n  if (!tenantId || typeof tenantId !== 'string') throw new TenantError('no_tenant', 'tenantId is required');\n  const soft = o.softDelete ?? false;\n  const now = o.now ?? (() => new Date());\n  const scope = (where: Partial<T> = {}) => ({ ...where, tenantId }) as Partial<T>;\n  /** 利用者入力から渡された値に tenantId／id／deletedAt が混ざっていたら拒否（マスアサインメント対策）。 */\n  const clean = (patch: Partial<T>): Partial<T> => {\n    for (const k of ['tenantId', 'id', 'deletedAt'] as const) if (k in patch) throw new TenantError('tenant_override', `${k} cannot be set by input`);\n    return patch;\n  };\n  const alive = (rows: T[]) => (soft ? rows.filter((r) => !r.deletedAt) : rows);\n\n  async function mustGet(id: string, withDeleted = false): Promise<T> {\n    const rows = await adapter.find(scope({ id } as Partial<T>));\n    const row = withDeleted ? rows[0] : alive(rows)[0];\n    if (!row) throw new TenantError('not_found', 'not found');\n    return row;\n  }\n  return {\n    tenantId,\n    get: (id: string) => mustGet(id),\n    list: async (where: Partial<T> = {}) => alive(await adapter.find(scope(clean(where as Partial<T>) as Partial<T>))),\n    /** 論理削除済みも含めて検索（ごみ箱画面など）。 */\n    withDeleted: (where: Partial<T> = {}) => adapter.find(scope(where)),\n    async create(data: Omit<T, 'id' | 'tenantId' | 'deletedAt'> & Partial<Pick<T, 'id'>>): Promise<T> {\n      const { id, ...rest } = data as Partial<T> & Record<string, unknown>;\n      clean(rest as Partial<T>);\n      const row = { ...rest, id: id ?? o.newId?.() ?? crypto.randomUUID(), tenantId, deletedAt: null } as unknown as T;\n      await adapter.insert(row);\n      return row;\n    },\n    async update(id: string, patch: Partial<T>): Promise<T> {\n      clean(patch);\n      await mustGet(id);\n      await adapter.update(scope({ id } as Partial<T>), patch);\n      return mustGet(id);\n    },\n    async remove(id: string): Promise<void> {\n      await mustGet(id);\n      if (soft) await adapter.update(scope({ id } as Partial<T>), { deletedAt: now().toISOString() } as Partial<T>);\n      else await adapter.delete(scope({ id } as Partial<T>));\n    },\n    async restore(id: string): Promise<T> {\n      if (!soft) throw new TenantError('not_found', 'softDelete is disabled');\n      await mustGet(id, true);\n      await adapter.update(scope({ id } as Partial<T>), { deletedAt: null } as Partial<T>);\n      return mustGet(id);\n    },\n    /** 論理削除済みの行を完全に削除する（生きている行は消さない）。 */\n    async purge(id: string): Promise<void> {\n      const row = await mustGet(id, true);\n      if (soft && !row.deletedAt) throw new TenantError('not_found', 'row is not soft-deleted');\n      await adapter.delete(scope({ id } as Partial<T>));\n    },\n  };\n}\n\n/** メモリ上の Adapter（テスト・開発用）。 */\nexport function memoryAdapter<T extends Row>(): Adapter<T> & { rows: T[] } {\n  const rows: T[] = [];\n  const match = (r: T, w: Partial<T>) => Object.entries(w).every(([k, v]) => (r as Record<string, unknown>)[k] === v);\n  return {\n    rows,\n    find: async (w) => rows.filter((r) => match(r, w)).map((r) => ({ ...r })),\n    insert: async (r) => void rows.push({ ...r }),\n    update: async (w, p) => rows.filter((r) => match(r, w)).map((r) => Object.assign(r, p)).length,\n    delete: async (w) => {\n      let n = 0;\n      for (let i = rows.length - 1; i >= 0; i--) if (match(rows[i]!, w)) (rows.splice(i, 1), n++);\n      return n;\n    },\n  };\n}\n\n/*\n * PostgreSQL の行レベルセキュリティ（アプリ側のバグがあっても越境させないための二重防御）:\n *   ALTER TABLE customers ENABLE ROW LEVEL SECURITY;\n *   ALTER TABLE customers FORCE ROW LEVEL SECURITY;\n *   CREATE POLICY tenant_isolation ON customers USING (tenant_id = current_setting('app.tenant_id')::uuid);\n *   -- 接続ごと（トランザクション内）に: SELECT set_config('app.tenant_id', $1, true);\n * 部分一意インデックスで論理削除と一意制約を両立: CREATE UNIQUE INDEX ON customers (tenant_id, email) WHERE deleted_at IS NULL;\n */\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { DatabaseSync } from 'node:sqlite';\nimport { scopedRepo, type Row } from './multiTenant';\nimport { sqliteTenantAdapter } from './sqliteTenantAdapter';\n\ntype Customer = Row & { name: string; email: string };\nconst db = new DatabaseSync(':memory:');\ndb.exec('CREATE TABLE customers (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL, deleted_at TEXT)');\n\n// エンティティのキー → 列名。id / tenantId / deletedAt は必須\nconst adapter = sqliteTenantAdapter<Customer>(db, 'customers', { id: 'id', tenantId: 'tenant_id', name: 'name', email: 'email', deletedAt: 'deleted_at' });\n\nconst acme = scopedRepo(adapter, 'tenant-acme', { softDelete: true });\nconst beta = scopedRepo(adapter, 'tenant-beta', { softDelete: true });\nconst c = await acme.create({ name: '山田商店', email: 'y@example.com' });\nconsole.log((await beta.list()).length, (await acme.list()).length); // 0 1\nawait acme.remove(c.id); // deleted_at を設定(論理削除)\nconsole.log((await acme.withDeleted()).length); // 1\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-08T01:14:07.742Z",
+  "updatedAt": "2026-11-08T01:14:07.742Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "multiTenant の Adapter を node:sqlite で実装する。キーと列名の対応を宣言するだけで、テナント条件つきの検索・登録・更新・削除ができる（null 条件は IS NULL）。",
+    "useCases": [
+      "multiTenant 用の SQLite アダプター（node:sqlite）が必要な案件の実装で。",
+      "multiTenant の Adapter を node:sqlite で実装する。キーと列名の対応を宣言するだけで、テナント条件つきの検索・登録・更新・削除ができる（null 条件は IS NULL）。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "sqliteTenantAdapter",
+      "データ・API",
+      "テナント分離 SQLite",
+      "マルチテナント DB",
+      "論理削除 SQLite",
+      "multi-tenant",
+      "sqlite",
+      "repository"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "sqlite",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "sqliteTenantAdapter.ts",
+        "name": "sqliteTenantAdapter",
+        "declaration": "export function sqliteTenantAdapter<T extends Row>(db: DatabaseSync, table: string, columns: Record<string, string>): Adapter<T>;"
+      },
+      {
+        "file": "multiTenant.ts",
+        "name": "Row",
+        "declaration": "export type Row = { id: string; tenantId: string; deletedAt?: string | null };"
+      },
+      {
+        "file": "multiTenant.ts",
+        "name": "Adapter",
+        "declaration": "export interface Adapter<T extends Row> {\n  find(where: Partial<T>): Promise<T[]>;\n  insert(row: T): Promise<void>;\n  /** where に一致する行だけを更新して件数を返す。 */\n  update(where: Partial<T>, patch: Partial<T>): Promise<number>;\n  delete(where: Partial<T>): Promise<number>;\n}"
+      },
+      {
+        "file": "multiTenant.ts",
+        "name": "TenantError",
+        "declaration": "export class TenantError"
+      },
+      {
+        "file": "multiTenant.ts",
+        "name": "ScopedRepo",
+        "declaration": "export type ScopedRepo<T extends Row> = ReturnType<typeof scopedRepo<T>>;"
+      },
+      {
+        "file": "multiTenant.ts",
+        "name": "scopedRepo",
+        "declaration": "export function scopedRepo<T extends Row>(adapter: Adapter<T>, tenantId: string, o: { softDelete?: boolean; newId?: () => string; now?: () => Date } = {});"
+      },
+      {
+        "file": "multiTenant.ts",
+        "name": "memoryAdapter",
+        "declaration": "export function memoryAdapter<T extends Row>(): Adapter<T> & { rows: T[] };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル sqliteTenantAdapter.ts、multiTenant.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "識別子（テーブル名・列名）は宣言した固定値のみ、値は常にプレースホルダー。複数の文を 1 つのトランザクションにする処理は await を挟めないため、transaction() の中で直接 SQL を書き、テナント条件を自分で付ける。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/sqliteTenantAdapter.ts",
+    "commit": null,
+    "sha256": "0a335764fef25cd62004787412200cac5fa8c93a93dd85b1cb304d46f41f8d9d",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "sqliteTenantAdapter.ts",
+      "path": "scripts/catalog/biz-library/sqliteTenantAdapter.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "multiTenant.ts",
+      "path": "scripts/catalog/biz-library/multiTenant.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

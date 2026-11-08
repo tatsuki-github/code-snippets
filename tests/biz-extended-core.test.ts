@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fromB64u, generateChallenge, toB64u, verifyAuthentication, verifyRegistration, WebAuthnError, type StoredCredential } from '../scripts/catalog/biz-library/webauthn';
 import { consumeMagicToken, createMagicToken, MagicLinkError, memoryMagicStore, safeRedirect } from '../scripts/catalog/biz-library/magicLink';
 import { memoryAdapter, scopedRepo, TenantError, type Row } from '../scripts/catalog/biz-library/multiTenant';
+import { DatabaseSync } from 'node:sqlite';
+import { sqliteTenantAdapter } from '../scripts/catalog/biz-library/sqliteTenantAdapter';
 import { checkImage, readImageInfo, readJpegExif, stripImageMetadata } from '../scripts/catalog/biz-library/imageMeta';
 import { createReconnectingSocket, type WsLike, type WsStatus } from '../scripts/catalog/biz-library/wsClient';
 
@@ -450,5 +452,47 @@ describe('wsClient', () => {
     expect(FakeWS.instances).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(100);
     expect(FakeWS.instances).toHaveLength(1);
+  });
+});
+
+describe('sqliteTenantAdapter', () => {
+  const mk2 = () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE customers (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL, deleted_at TEXT)');
+    return { db, adapter: sqliteTenantAdapter<Customer>(db, 'customers', { id: 'id', tenantId: 'tenant_id', name: 'name', email: 'email', deletedAt: 'deleted_at' }) };
+  };
+  it('scopedRepo と組み合わせてテナント分離・論理削除・復元・完全削除ができる', async () => {
+    const { db, adapter } = mk2();
+    const a = scopedRepo(adapter, 'A', { softDelete: true }), b = scopedRepo(adapter, 'B', { softDelete: true });
+    const c = await a.create({ name: '山田商店', email: 'y@example.com' });
+    expect(await b.list()).toEqual([]);
+    await expect(b.get(c.id)).rejects.toMatchObject({ code: 'not_found' });
+    expect((await a.update(c.id, { name: '山田商会' })).name).toBe('山田商会');
+    await a.remove(c.id);
+    expect(await a.list()).toEqual([]);
+    expect((await a.withDeleted())[0]!.deletedAt).toBeTruthy();
+    expect((await a.restore(c.id)).deletedAt).toBeNull();
+    await a.remove(c.id);
+    await a.purge(c.id);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM customers').get()).toEqual({ n: 0 });
+  });
+  it('SQL インジェクション: 値はプレースホルダー、識別子は宣言したものだけ', async () => {
+    const { db, adapter } = mk2();
+    const a = scopedRepo(adapter, 'A');
+    await a.create({ name: "x'); DROP TABLE customers;--", email: 'e' });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM customers').get()).toEqual({ n: 1 });
+    await expect(adapter.find({ 'name; DROP TABLE customers': 'x' } as never)).rejects.toThrow(RangeError);
+    expect(() => sqliteTenantAdapter(db, 'customers; DROP', { id: 'id' })).toThrow(RangeError);
+    expect(() => sqliteTenantAdapter(db, 'customers', { id: 'id; --' })).toThrow(RangeError);
+    expect(await adapter.update({ tenantId: 'A' }, {})).toBe(0);
+  });
+  it('null 条件は IS NULL、更新・削除の件数を返す', async () => {
+    const { adapter } = mk2();
+    await adapter.insert({ id: '1', tenantId: 'A', name: 'x', email: 'e', deletedAt: null } as Customer);
+    await adapter.insert({ id: '2', tenantId: 'A', name: 'y', email: 'e', deletedAt: '2026-01-01' } as Customer);
+    expect((await adapter.find({ tenantId: 'A', deletedAt: null })).map((r) => r.id)).toEqual(['1']);
+    expect(await adapter.update({ tenantId: 'A' }, { name: 'z' })).toBe(2);
+    expect(await adapter.delete({ tenantId: 'B' })).toBe(0);
+    expect(await adapter.delete({ tenantId: 'A' })).toBe(2);
   });
 });

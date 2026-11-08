@@ -1,0 +1,400 @@
+{
+  "schemaVersion": 2,
+  "id": "3fea3bdc-1471-4a04-91ff-7247db25e38a",
+  "title": "SQLite 用の UserStore（認証 API とロール付与・テナント所属を同一トランザクションで）",
+  "description": "authApi の UserStore を rbac_schema.sql に対して実装する。作成とロール付与を 1 トランザクションにし、onCreate で案件固有の追加処理（テナント所属など）も同じトランザクションに入れる。\n前提・注意: rbac_schema.sql（users / roles / user_roles）が前提。roles に無いロール名は例外にする（黙って無権限のユーザーを作らない）。複数ロールの優先順は rolePriority で指定する。\n動作環境: Node.js 20 以上。\n検証: 統合テスト（ダミー案件 knowledge-chat）と tests/scaffold-sqlite-users.test.ts で、ロール優先・重複メール・未知のロール・onCreate の取り消しを確認済み。\n出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。",
+  "technologies": [
+    "TypeScript",
+    "SQLite"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "バックエンド",
+    "sqlite",
+    "auth",
+    "user-store",
+    "rbac",
+    "authored",
+    "scaffold"
+  ],
+  "files": [
+    {
+      "name": "sqliteUserStore.ts",
+      "language": "typescript",
+      "code": "import type { DatabaseSync } from 'node:sqlite';\nimport type { User, UserStore } from './authApi';\nimport { transaction } from './sqliteDb';\n\n/**\n * authApi の UserStore を、rbac_schema.sql（users / roles / user_roles）に対して node:sqlite で実装する。\n * 論理削除済み・停止中のユーザーは見つからない扱い。ユーザー作成とロール付与は 1 つのトランザクション。\n * onCreate で「テナントへの所属」など案件固有の追加処理を同じトランザクションに入れられる（失敗すれば全体を取り消す）。\n */\ntype Row = { id: number; email: string; password_hash: string; role: string | null };\nconst SQL = `SELECT u.id, u.email, u.password_hash,\n  (SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = u.id ORDER BY ur.role_id LIMIT 1) AS role\n  FROM users u WHERE u.deleted_at IS NULL AND u.status = 'active'`;\n\nexport type SqliteUserStoreOptions<Extra> = {\n  /** ロールを持たないユーザーに与える扱い（DB には書かない）。 */\n  defaultRole: string;\n  /** 複数ロールを持つとき優先する順（先頭ほど強い）。未指定なら role_id の小さい順。 */\n  rolePriority?: readonly string[];\n  /** ユーザー作成と同じトランザクションで実行する。createWithRole の extra がそのまま渡る。 */\n  onCreate?: (db: DatabaseSync, userId: number, extra: Extra) => void;\n};\n\nexport function sqliteUserStore<Extra = undefined>(db: DatabaseSync, o: SqliteUserStoreOptions<Extra>): UserStore & { createWithRole(email: string, passwordHash: string, role: string, extra?: Extra): User | 'email_taken' } {\n  const rank = (r: string | null) => (r && o.rolePriority ? (o.rolePriority.indexOf(r) < 0 ? 999 : o.rolePriority.indexOf(r)) : 0);\n  const toUser = (db2: DatabaseSync, id: number): User | null => {\n    // 優先順を指定した場合は全ロールを取り出して最も強いものを選ぶ\n    const base = db2.prepare(`${SQL} AND u.id = ?`).get(id) as Row | undefined;\n    if (!base) return null;\n    let role = base.role;\n    if (o.rolePriority) {\n      const all = db2.prepare('SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?').all(id) as { name: string }[];\n      role = all.map((x) => x.name).sort((a, b) => rank(a) - rank(b))[0] ?? null;\n    }\n    return { id: String(base.id), email: base.email, passwordHash: base.password_hash, role: role ?? o.defaultRole };\n  };\n  const createWithRole = (email: string, passwordHash: string, role: string, extra?: Extra): User | 'email_taken' => {\n    try {\n      return transaction(db, () => {\n        const id = Number(db.prepare('INSERT INTO users (email, password_hash) VALUES (?, ?)').run(email, passwordHash).lastInsertRowid);\n        const granted = db.prepare('INSERT INTO user_roles (user_id, role_id) SELECT ?, id FROM roles WHERE name = ?').run(id, role);\n        if (granted.changes === 0) throw new RangeError(`unknown role: ${role}`); // roles に無いロール名は黙って無権限にしない\n        o.onCreate?.(db, id, extra as Extra);\n        return toUser(db, id)!;\n      });\n    } catch (e) {\n      if (/UNIQUE/.test((e as Error).message)) return 'email_taken';\n      throw e;\n    }\n  };\n  return {\n    async findByEmail(email) {\n      const r = db.prepare(`${SQL} AND u.email = ?`).get(email) as Row | undefined;\n      return r ? toUser(db, r.id) : null;\n    },\n    async findById(id) {\n      const n = Number(id);\n      return Number.isInteger(n) ? toUser(db, n) : null;\n    },\n    async create(u) {\n      return createWithRole(u.email, u.passwordHash, u.role);\n    },\n    createWithRole,\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "authApi.ts",
+      "language": "typescript",
+      "code": "import { HttpError, json, readJson, type App, type Ctx, type Middleware } from './httpApp';\nimport { signJwt, verifyJwt } from './jwt';\nimport { hashPassword, verifyPassword } from './passwordHash';\nimport { parseOrThrow, v } from './validateInput';\n\n/** メール+パスワードの認証 API（登録・ログイン・本人情報）と、認証/ロール確認ミドルウェア。アクセストークンは短命の JWT。 */\n/** ロール名は案件ごとに決める（例: 'owner' | 'staff'）。既定は 'member' | 'admin'。 */\nexport type Role = string;\nexport type User = { id: string; email: string; passwordHash: string; role: Role };\nexport interface UserStore {\n  findByEmail(email: string): Promise<User | null>;\n  findById(id: string): Promise<User | null>;\n  /** メールが既に使われていれば 'email_taken'（DB の一意制約で保証すること）。 */\n  create(u: { email: string; passwordHash: string; role: Role }): Promise<User | 'email_taken'>;\n}\nexport type SecondFactor = {\n  /** このユーザーに二要素認証を求めるか。 */\n  required(user: User): boolean | Promise<boolean>;\n  /** ワンタイムコードの検証（TOTP など）。 */\n  verify(user: User, code: string): boolean | Promise<boolean>;\n};\nexport type AuthOptions = {\n  users: UserStore; jwtSecret: string; accessTtlSec?: number; issuer?: string; maxFailures?: number; lockMs?: number; now?: () => number;\n  /** 自己登録時のロール（既定 'member'）。 */\n  defaultRole?: Role;\n  /** false にすると /register を登録しない（管理者が作成する業務システム向け。既定 true）。 */\n  allowRegistration?: boolean;\n  /** 指定すると、パスワード確認後にコード（otp）も要求する。コード未入力は 401 `otp_required`。 */\n  secondFactor?: SecondFactor;\n};\n\nconst publicUser = (u: User) => ({ id: u.id, email: u.email, role: u.role });\nconst normalizeEmail = (e: string) => e.normalize('NFKC').trim().toLowerCase();\n\nexport function createAuth(o: AuthOptions) {\n  const ttl = o.accessTtlSec ?? 900;\n  const now = o.now ?? Date.now;\n  const maxFailures = o.maxFailures ?? 5;\n  const lockMs = o.lockMs ?? 15 * 60_000;\n  const failures = new Map<string, { count: number; until: number }>();\n  let dummyHash: Promise<string> | null = null; // ユーザーが存在しない場合も同程度の時間をかけ、存在有無を推測されにくくする\n\n  const authenticate = (optional = false): Middleware => async (c, next) => {\n    const m = /^Bearer ([\\w.-]+)$/.exec(c.req.headers.get('authorization') ?? '');\n    let user: User | null = null;\n    if (m) {\n      try {\n        const claims = await verifyJwt(m[1]!, o.jwtSecret, { issuer: o.issuer, requireExp: true, now: now() });\n        user = claims.sub ? await o.users.findById(claims.sub) : null; // 削除・権限変更を即時に反映するため毎回取得する\n      } catch {\n        user = null;\n      }\n    }\n    if (!user && !optional) return json({ error: { code: 'unauthorized', message: '認証が必要です' } }, { status: 401, headers: { 'www-authenticate': 'Bearer' } });\n    if (user) c.state.user = publicUser(user);\n    return next();\n  };\n  const requireRole = (...roles: Role[]): Middleware => async (c, next) => {\n    const user = c.state.user as { role: Role } | undefined;\n    if (!user) return json({ error: { code: 'unauthorized', message: '認証が必要です' } }, { status: 401 });\n    if (!roles.includes(user.role)) return json({ error: { code: 'forbidden', message: '権限がありません' } }, { status: 403 });\n    return next();\n  };\n\n  const credentials = v.object({ email: v.string({ email: true, max: 254 }), password: v.string({ min: 10, max: 128, trim: false }) });\n  const loginBody = v.object({ email: v.string({ max: 254 }), password: v.string({ max: 128, trim: false }), otp: v.string({ max: 12 }).optional() });\n\n  function register(app: App, base = '/auth') {\n    if (o.allowRegistration ?? true) {\n      app.post(`${base}/register`, async (c) => {\n        const body = parseOrThrow(credentials, await readJson(c.req));\n        const created = await o.users.create({ email: normalizeEmail(body.email), passwordHash: await hashPassword(body.password), role: o.defaultRole ?? 'member' });\n        if (created === 'email_taken') throw new HttpError(409, 'このメールアドレスは登録できません', 'email_taken');\n        return json({ user: publicUser(created) }, { status: 201 });\n      });\n    }\n\n    app.post(`${base}/login`, async (c) => {\n      const body = parseOrThrow(loginBody, await readJson(c.req));\n      const email = normalizeEmail(body.email);\n      const f = failures.get(email);\n      if (f && f.until > now() && f.count >= maxFailures) throw new HttpError(429, 'ログインの試行回数が上限に達しました。しばらくしてからお試しください', 'locked');\n      const user = await o.users.findByEmail(email);\n      dummyHash ??= hashPassword('dummy-password-for-timing');\n      const ok = await verifyPassword(body.password, user ? user.passwordHash : await dummyHash);\n      if (!user || !ok) {\n        const cur = f && f.until > now() ? f : { count: 0, until: now() + lockMs };\n        failures.set(email, { count: cur.count + 1, until: cur.until });\n        if (failures.size > 10_000) failures.delete(failures.keys().next().value as string);\n        throw new HttpError(401, 'メールアドレスまたはパスワードが正しくありません', 'invalid_credentials');\n      }\n      if (o.secondFactor && (await o.secondFactor.required(user))) {\n        if (!body.otp) throw new HttpError(401, '確認コードを入力してください', 'otp_required');\n        if (!(await o.secondFactor.verify(user, body.otp))) {\n          const cur = f && f.until > now() ? f : { count: 0, until: now() + lockMs };\n          failures.set(email, { count: cur.count + 1, until: cur.until });\n          throw new HttpError(401, 'メールアドレス、パスワードまたは確認コードが正しくありません', 'invalid_credentials');\n        }\n      }\n      failures.delete(email);\n      const accessToken = await signJwt({ sub: user.id, role: user.role, iss: o.issuer }, o.jwtSecret, { expiresInSec: ttl, now: now() });\n      return json({ accessToken, tokenType: 'Bearer', expiresIn: ttl, user: publicUser(user) });\n    });\n\n    app.get(`${base}/me`, (c: Ctx) => json({ user: c.state.user }));\n  }\n  return { register, authenticate, requireRole };\n}\n\n/** テスト・プロトタイプ用のメモリ実装。 */\nexport function createMemoryUserStore(): UserStore {\n  const byId = new Map<string, User>();\n  return {\n    async findByEmail(email) {\n      return [...byId.values()].find((u) => u.email === email) ?? null;\n    },\n    async findById(id) {\n      return byId.get(id) ?? null;\n    },\n    async create(u) {\n      if ([...byId.values()].some((x) => x.email === u.email)) return 'email_taken';\n      const user = { ...u, id: crypto.randomUUID() };\n      byId.set(user.id, user);\n      return user;\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "httpApp.ts",
+      "language": "typescript",
+      "code": "/** Web 標準の Request/Response だけで動く最小の HTTP フレームワーク（ルーティング・ミドルウェア・エラー処理）。Cloudflare Workers / Deno / Bun / Node 20+（nodeServer.ts 経由）で共通。 */\nexport class HttpError extends Error {\n  constructor(public readonly status: number, message: string, public readonly code = 'error', public readonly details?: unknown) {\n    super(message);\n    this.name = 'HttpError';\n  }\n}\n\nexport type Ctx = { req: Request; url: URL; params: Record<string, string>; state: Record<string, unknown> };\nexport type Handler = (c: Ctx) => Response | Promise<Response>;\nexport type Middleware = (c: Ctx, next: () => Promise<Response>) => Promise<Response>;\ntype Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';\n\nexport const json = (data: unknown, init: ResponseInit & { status?: number } = {}): Response => {\n  const headers = new Headers(init.headers);\n  if (!headers.has('content-type')) headers.set('content-type', 'application/json; charset=utf-8');\n  return new Response(data === undefined ? null : JSON.stringify(data), { ...init, headers });\n};\n/** 既存レスポンスにヘッダーを足した新しいレスポンスを返す（fetch 由来の Response はヘッダーが不変のため）。 */\nexport const withHeaders = (res: Response, extra: Record<string, string>): Response => {\n  const headers = new Headers(res.headers);\n  for (const [k, v] of Object.entries(extra)) headers.set(k, v);\n  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });\n};\n\n/** JSON ボディを読む。Content-Type・サイズ上限・構文エラーを 415/413/400 で返す。 */\nexport async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown> {\n  if (!/^application\\/(?:[\\w.+-]+\\+)?json\\b/i.test(req.headers.get('content-type') ?? '')) throw new HttpError(415, 'Content-Type は application/json にしてください', 'unsupported_media_type');\n  const declared = Number(req.headers.get('content-length') ?? 0);\n  if (declared > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');\n  const text = await req.text();\n  if (new TextEncoder().encode(text).byteLength > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');\n  try {\n    return JSON.parse(text);\n  } catch {\n    throw new HttpError(400, 'JSON の形式が正しくありません', 'invalid_json');\n  }\n}\n\n/**\n * 本文が任意の POST 用。本文が無い（空）ときは undefined を返す。本文があるときは readJson と同じ検査をする。\n * 「実行」「凍結」「提出」のように本文なしで呼ぶ操作で、Content-Type 不足の 415 になるのを避ける。\n * curl -X POST や fetch(url, { method: 'POST' }) は Content-Length も Content-Type も付けないので、ヘッダーの有無ではなく実際の本文で判定する。\n */\nexport async function readJsonOptional(req: Request, maxBytes = 1_000_000): Promise<unknown | undefined> {\n  if (req.body === null) return undefined;\n  const declared = Number(req.headers.get('content-length') ?? 0);\n  if (declared > maxBytes) throw new HttpError(413, 'リクエストが大きすぎます', 'payload_too_large');\n  const text = await req.clone().text();\n  if (text.trim() === '') return undefined;\n  return readJson(req, maxBytes);\n}\n\ntype Route = { method: Method; segments: string[]; handler: Handler };\nconst split = (path: string) => path.split('/').filter(Boolean);\n\nexport function createApp(options: { onError?: (err: unknown, c: Ctx) => void } = {}) {\n  const routes: Route[] = [];\n  const middlewares: Middleware[] = [];\n\n  function match(method: string, pathname: string): { handler?: Handler; params: Record<string, string>; pathMatched: Method[] } {\n    const parts = split(pathname);\n    const allowed = new Set<Method>();\n    for (const r of routes) {\n      if (r.segments.length !== parts.length) continue;\n      const params: Record<string, string> = Object.create(null);\n      let ok = true;\n      for (let i = 0; i < parts.length && ok; i++) {\n        const seg = r.segments[i]!;\n        if (seg.startsWith(':')) {\n          try {\n            params[seg.slice(1)] = decodeURIComponent(parts[i]!);\n          } catch {\n            ok = false;\n          }\n        } else ok = seg === parts[i];\n      }\n      if (!ok) continue;\n      allowed.add(r.method);\n      if (r.method === method || (method === 'HEAD' && r.method === 'GET')) return { handler: r.handler, params, pathMatched: [...allowed] };\n    }\n    return { params: {}, pathMatched: [...allowed] };\n  }\n\n  const toResponse = (err: unknown, c: Ctx): Response => {\n    // HttpError は投げた側が利用者向けに書いたメッセージなのでそのまま返す。5xx（外部サービス障害の 502/503 など）はログにも残す\n    if (err instanceof HttpError) {\n      if (err.status >= 500) options.onError?.(err, c);\n      return json({ error: { code: err.code, message: err.message, details: err.status < 500 ? err.details : undefined, requestId: c.state.requestId } }, { status: err.status });\n    }\n    options.onError?.(err, c);\n    return json({ error: { code: 'internal', message: 'サーバーエラーが発生しました', requestId: c.state.requestId } }, { status: 500 });\n  };\n\n  const app = {\n    use(mw: Middleware) {\n      middlewares.push(mw);\n      return app;\n    },\n    route(method: Method, path: string, handler: Handler) {\n      routes.push({ method, segments: split(path), handler });\n      return app;\n    },\n    get: (p: string, h: Handler) => app.route('GET', p, h),\n    post: (p: string, h: Handler) => app.route('POST', p, h),\n    put: (p: string, h: Handler) => app.route('PUT', p, h),\n    patch: (p: string, h: Handler) => app.route('PATCH', p, h),\n    delete: (p: string, h: Handler) => app.route('DELETE', p, h),\n    /** Workers の `export default { fetch }` にそのまま渡せる。 */\n    async fetch(req: Request): Promise<Response> {\n      const url = new URL(req.url);\n      const c: Ctx = { req, url, params: {}, state: {} };\n      const dispatch = async (): Promise<Response> => {\n        const m = match(req.method, url.pathname);\n        if (!m.handler) {\n          if (m.pathMatched.length) return json({ error: { code: 'method_not_allowed', message: 'このメソッドは使えません' } }, { status: 405, headers: { allow: m.pathMatched.join(', ') } });\n          return json({ error: { code: 'not_found', message: 'リソースが見つかりません' } }, { status: 404 });\n        }\n        c.params = m.params;\n        return m.handler(c);\n      };\n      // 下流で投げられた例外は、その場でエラー応答に変換して上流のミドルウェアへ返す（アクセスログ・リクエスト ID が失敗時にも働く）\n      const run = (i: number): Promise<Response> => (i < middlewares.length ? middlewares[i]!(c, () => run(i + 1).catch((e) => toResponse(e, c))) : dispatch());\n      try {\n        return await run(0);\n      } catch (err) {\n        return toResponse(err, c);\n      }\n    },\n  };\n  return app;\n}\nexport type App = ReturnType<typeof createApp>;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "validateInput.ts",
+      "language": "typescript",
+      "code": "import { HttpError } from './httpApp';\n\n/** 外部入力（JSON ボディ・クエリ）の検証と型付け。未定義のキーは捨てる（過剰なプロパティの混入 = マスアサインメント対策）。 */\nexport type Issue = { path: string; message: string };\nexport interface Schema<T> {\n  _parse(input: unknown, path: string, issues: Issue[]): T | undefined;\n  optional(): Schema<T | undefined>;\n  default(value: T): Schema<T>;\n}\nexport type Infer<S> = S extends Schema<infer T> ? T : never;\n\nfunction make<T>(parse: (input: unknown, path: string, issues: Issue[]) => T | undefined): Schema<T> {\n  const s: Schema<T> = {\n    _parse: parse,\n    optional: () => make<T | undefined>((i, p, is) => (i === undefined || i === null || i === '' ? undefined : parse(i, p, is))),\n    default: (d) => make<T>((i, p, is) => (i === undefined || i === null || i === '' ? d : parse(i, p, is))),\n  };\n  return s;\n}\nconst fail = (issues: Issue[], path: string, message: string): undefined => (issues.push({ path: path || '(root)', message }), undefined);\n\nexport const v = {\n  string: (o: { min?: number; max?: number; pattern?: RegExp; trim?: boolean; email?: boolean } = {}) =>\n    make<string>((i, p, is) => {\n      if (typeof i !== 'string') return fail(is, p, '文字列で指定してください');\n      const s = o.trim === false ? i : i.trim();\n      if ([...s].length < (o.min ?? 1)) return fail(is, p, o.min && o.min > 1 ? `${o.min}文字以上で入力してください` : '必須です');\n      if (o.max !== undefined && [...s].length > o.max) return fail(is, p, `${o.max}文字以内で入力してください`);\n      if (o.pattern && !o.pattern.test(s)) return fail(is, p, '形式が正しくありません');\n      if (o.email && !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$/.test(s)) return fail(is, p, 'メールアドレスの形式が正しくありません');\n      return s;\n    }),\n  number: (o: { int?: boolean; min?: number; max?: number; coerce?: boolean } = {}) =>\n    make<number>((i, p, is) => {\n      const n = o.coerce && typeof i === 'string' && i.trim() !== '' ? Number(i) : i;\n      if (typeof n !== 'number' || !Number.isFinite(n)) return fail(is, p, '数値で指定してください');\n      if (o.int && !Number.isInteger(n)) return fail(is, p, '整数で指定してください');\n      if (o.min !== undefined && n < o.min) return fail(is, p, `${o.min}以上で指定してください`);\n      if (o.max !== undefined && n > o.max) return fail(is, p, `${o.max}以下で指定してください`);\n      return n;\n    }),\n  boolean: (o: { coerce?: boolean } = {}) =>\n    make<boolean>((i, p, is) => {\n      if (typeof i === 'boolean') return i;\n      if (o.coerce && (i === 'true' || i === '1')) return true;\n      if (o.coerce && (i === 'false' || i === '0')) return false;\n      return fail(is, p, 'true または false で指定してください');\n    }),\n  enum: <const T extends readonly string[]>(values: T) =>\n    make<T[number]>((i, p, is) => (typeof i === 'string' && values.includes(i) ? (i as T[number]) : fail(is, p, `${values.join(' / ')} のいずれかを指定してください`))),\n  /** 中身を問わない値（取込データなど、形が可変なもの）。深さと件数の上限だけ検査する。中身は呼び出し側で検証すること（ここを通った値を信用しない）。 */\n  unknown: (o: { maxDepth?: number; maxNodes?: number } = {}) =>\n    make<unknown>((i, p, is) => {\n      let nodes = 0;\n      const walk = (x: unknown, d: number): boolean => {\n        if (++nodes > (o.maxNodes ?? 200_000)) return false;\n        if (d > (o.maxDepth ?? 20)) return false;\n        if (Array.isArray(x)) return x.every((e) => walk(e, d + 1));\n        if (typeof x === 'object' && x !== null) return Object.values(x).every((e) => walk(e, d + 1));\n        return true;\n      };\n      return walk(i, 0) ? i : fail(is, p, '入れ子が深すぎる、または要素が多すぎます');\n    }),\n  /** キーが自由な辞書（値はすべて同じスキーマ）。キー数の上限つき。__proto__ などの危険なキーは拒否する。 */\n  record: <T>(value: Schema<T>, o: { max?: number } = {}) =>\n    make<Record<string, T>>((i, p, is) => {\n      if (typeof i !== 'object' || i === null || Array.isArray(i)) return fail(is, p, 'オブジェクトで指定してください');\n      const keys = Object.keys(i);\n      if (keys.length > (o.max ?? 1000)) return fail(is, p, `${o.max ?? 1000}件以内にしてください`);\n      if (keys.some((k) => k === '__proto__' || k === 'constructor' || k === 'prototype')) return fail(is, p, '使えないキーが含まれています');\n      const before = is.length;\n      const out = Object.create(null) as Record<string, T>;\n      for (const k of keys) out[k] = value._parse((i as Record<string, unknown>)[k], p ? `${p}.${k}` : k, is) as T;\n      return is.length > before ? undefined : out;\n    }),\n  array: <T>(item: Schema<T>, o: { min?: number; max?: number } = {}) =>\n    make<T[]>((i, p, is) => {\n      if (!Array.isArray(i)) return fail(is, p, '配列で指定してください');\n      if (i.length < (o.min ?? 0)) return fail(is, p, `${o.min}件以上必要です`);\n      if (i.length > (o.max ?? 1000)) return fail(is, p, `${o.max ?? 1000}件以内にしてください`);\n      const before = is.length;\n      const out = i.map((x, idx) => item._parse(x, `${p}[${idx}]`, is) as T);\n      return is.length > before ? undefined : out;\n    }),\n  object: <S extends Record<string, Schema<unknown>>>(shape: S) =>\n    make<{ [K in keyof S]: Infer<S[K]> }>((i, p, is) => {\n      if (typeof i !== 'object' || i === null || Array.isArray(i)) return fail(is, p, 'オブジェクトで指定してください');\n      const out: Record<string, unknown> = {};\n      const before = is.length;\n      for (const [k, s] of Object.entries(shape)) {\n        const val = s._parse(Object.hasOwn(i, k) ? (i as Record<string, unknown>)[k] : undefined, p ? `${p}.${k}` : k, is);\n        if (val !== undefined) out[k] = val;\n      }\n      return is.length > before ? undefined : (out as { [K in keyof S]: Infer<S[K]> });\n    }),\n};\n\nexport type ParseResult<T> = { ok: true; value: T } | { ok: false; issues: Issue[] };\nexport function parse<T>(schema: Schema<T>, input: unknown): ParseResult<T> {\n  const issues: Issue[] = [];\n  const value = schema._parse(input, '', issues);\n  return issues.length === 0 ? { ok: true, value: value as T } : { ok: false, issues };\n}\n/** 検証に失敗したら 422（項目別のエラー付き）を投げる。 */\nexport function parseOrThrow<T>(schema: Schema<T>, input: unknown): T {\n  const r = parse(schema, input);\n  if (!r.ok) throw new HttpError(422, '入力内容を確認してください', 'validation_error', r.issues);\n  return r.value;\n}\n/** URLSearchParams を { key: 最初の値 } に変換する（クエリ検証用）。 */\nexport const queryObject = (u: URL): Record<string, string> => Object.fromEntries([...u.searchParams].filter(([k], i, a) => a.findIndex(([x]) => x === k) === i));\n",
+      "role": "implementation"
+    },
+    {
+      "name": "jwt.ts",
+      "language": "typescript",
+      "code": "/** HS256 の JWT 署名・検証（Web Crypto のみ。Node 20+/Workers/Deno/ブラウザで動作）。alg は HS256 に固定し、\"none\" や他アルゴリズムは拒否する。 */\nexport type JwtPayload = {\n  iss?: string;\n  sub?: string;\n  aud?: string | string[];\n  exp?: number;\n  nbf?: number;\n  iat?: number;\n  [claim: string]: unknown;\n};\n\nexport type JwtErrorCode = 'malformed' | 'bad_algorithm' | 'bad_signature' | 'expired' | 'not_yet_valid' | 'bad_issuer' | 'bad_audience' | 'weak_secret';\nexport class JwtError extends Error {\n  constructor(public readonly code: JwtErrorCode, message: string) {\n    super(message);\n    this.name = 'JwtError';\n  }\n}\n\nconst enc = new TextEncoder();\nconst dec = new TextDecoder();\nconst MIN_SECRET_BYTES = 32;\n\nfunction toB64u(bytes: Uint8Array): string {\n  let bin = '';\n  for (const b of bytes) bin += String.fromCharCode(b);\n  return btoa(bin).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');\n}\nfunction fromB64u(s: string): Uint8Array {\n  if (!/^[A-Za-z0-9_-]*$/.test(s) || s.length % 4 === 1) throw new JwtError('malformed', 'invalid base64url');\n  const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4));\n  return Uint8Array.from(bin, (c) => c.charCodeAt(0));\n}\nasync function hmacKey(secret: string, usage: 'sign' | 'verify'): Promise<CryptoKey> {\n  const raw = enc.encode(secret);\n  if (raw.byteLength < MIN_SECRET_BYTES) throw new JwtError('weak_secret', `secret must be at least ${MIN_SECRET_BYTES} bytes`);\n  return crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, [usage]);\n}\n\nexport type SignOptions = { expiresInSec?: number; notBeforeSec?: number; now?: number };\nexport async function signJwt(payload: JwtPayload, secret: string, options: SignOptions = {}): Promise<string> {\n  const nowSec = Math.floor((options.now ?? Date.now()) / 1000);\n  const body: JwtPayload = { iat: nowSec, ...payload };\n  if (options.expiresInSec !== undefined) body.exp = nowSec + options.expiresInSec;\n  if (options.notBeforeSec !== undefined) body.nbf = nowSec + options.notBeforeSec;\n  const head = toB64u(enc.encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));\n  const data = `${head}.${toB64u(enc.encode(JSON.stringify(body)))}`;\n  const sig = await crypto.subtle.sign('HMAC', await hmacKey(secret, 'sign'), enc.encode(data));\n  return `${data}.${toB64u(new Uint8Array(sig))}`;\n}\n\n/** requireExp は既定 true: exp のないトークンは期限切れとして拒否する（無期限トークンを受け付けない）。外部から渡される exp なしトークンを意図して受け付ける場合だけ false にする。 */\nexport type VerifyOptions = { issuer?: string; audience?: string; clockToleranceSec?: number; now?: number; requireExp?: boolean };\nexport async function verifyJwt<T extends JwtPayload = JwtPayload>(token: string, secret: string, options: VerifyOptions = {}): Promise<T> {\n  const parts = typeof token === 'string' ? token.split('.') : [];\n  if (parts.length !== 3 || parts.some((p) => !p)) throw new JwtError('malformed', 'token must have three parts');\n  const [h, p, s] = parts as [string, string, string];\n  let header: { alg?: unknown };\n  let payload: T;\n  try {\n    header = JSON.parse(dec.decode(fromB64u(h)));\n    payload = JSON.parse(dec.decode(fromB64u(p)));\n  } catch (e) {\n    if (e instanceof JwtError) throw e;\n    throw new JwtError('malformed', 'invalid JSON');\n  }\n  if (!header || header.alg !== 'HS256') throw new JwtError('bad_algorithm', 'only HS256 is accepted');\n  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new JwtError('malformed', 'payload must be an object');\n  // subtle.verify は定数時間比較。署名を先に検証してから claim を信用する。\n  const ok = await crypto.subtle.verify('HMAC', await hmacKey(secret, 'verify'), fromB64u(s) as BufferSource, enc.encode(`${h}.${p}`));\n  if (!ok) throw new JwtError('bad_signature', 'signature mismatch');\n  const now = Math.floor((options.now ?? Date.now()) / 1000);\n  const tol = options.clockToleranceSec ?? 0;\n  if (payload.exp === undefined && (options.requireExp ?? true)) throw new JwtError('expired', 'exp claim is required');\n  if (payload.exp !== undefined && (typeof payload.exp !== 'number' || now >= payload.exp + tol)) throw new JwtError('expired', 'token expired');\n  if (payload.nbf !== undefined && (typeof payload.nbf !== 'number' || now < payload.nbf - tol)) throw new JwtError('not_yet_valid', 'token not yet valid');\n  if (options.issuer !== undefined && payload.iss !== options.issuer) throw new JwtError('bad_issuer', 'unexpected issuer');\n  if (options.audience !== undefined) {\n    const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];\n    if (!aud.includes(options.audience)) throw new JwtError('bad_audience', 'unexpected audience');\n  }\n  return payload;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "passwordHash.ts",
+      "language": "typescript",
+      "code": "import { randomBytes, scrypt, timingSafeEqual, type ScryptOptions } from 'node:crypto';\n\n/** scrypt によるパスワードハッシュ（Node 標準のみ）。保存形式: scrypt$N$r$p$salt(b64)$hash(b64)。 */\nconst DEFAULTS = { N: 2 ** 15, r: 8, p: 1, keyLen: 32, saltLen: 16 };\nconst MAX_PASSWORD_CHARS = 1024; // 巨大入力による CPU/メモリ消費の防止\nconst MAX_N = 2 ** 20;\n\nfunction derive(password: string, salt: Buffer, keyLen: number, o: ScryptOptions): Promise<Buffer> {\n  return new Promise((resolve, reject) =>\n    scrypt(password.normalize('NFKC'), salt, keyLen, { ...o, maxmem: 256 * (o.N as number) * (o.r as number) }, (err, key) => (err ? reject(err) : resolve(key))),\n  );\n}\n\nexport async function hashPassword(password: string, params: Partial<typeof DEFAULTS> = {}): Promise<string> {\n  if (typeof password !== 'string' || password.length === 0 || password.length > MAX_PASSWORD_CHARS) throw new RangeError('invalid password length');\n  const { N, r, p, keyLen, saltLen } = { ...DEFAULTS, ...params };\n  const salt = randomBytes(saltLen);\n  const key = await derive(password, salt, keyLen, { N, r, p });\n  return ['scrypt', N, r, p, salt.toString('base64'), key.toString('base64')].join('$');\n}\n\ntype Parsed = { N: number; r: number; p: number; salt: Buffer; key: Buffer };\nfunction parse(stored: string): Parsed | null {\n  const m = /^scrypt\\$(\\d+)\\$(\\d+)\\$(\\d+)\\$([A-Za-z0-9+/]+=*)\\$([A-Za-z0-9+/]+=*)$/.exec(stored);\n  if (!m) return null;\n  const N = Number(m[1]), r = Number(m[2]), p = Number(m[3]);\n  const salt = Buffer.from(m[4]!, 'base64'), key = Buffer.from(m[5]!, 'base64');\n  const powerOfTwo = N >= 2 && (N & (N - 1)) === 0;\n  if (!powerOfTwo || N > MAX_N || r < 1 || r > 32 || p < 1 || p > 16 || salt.length < 8 || key.length < 16) return null;\n  return { N, r, p, salt, key };\n}\n\n/** 保存値が壊れている・形式不明の場合も例外にせず false を返す。 */\nexport async function verifyPassword(password: string, stored: string): Promise<boolean> {\n  if (typeof password !== 'string' || password.length === 0 || password.length > MAX_PASSWORD_CHARS) return false;\n  const parsed = parse(stored);\n  if (!parsed) return false;\n  const key = await derive(password, parsed.salt, parsed.key.length, { N: parsed.N, r: parsed.r, p: parsed.p });\n  return key.length === parsed.key.length && timingSafeEqual(key, parsed.key);\n}\n\n/** ログイン成功時に呼び、true なら新しいパラメーターで再ハッシュして保存する。 */\nexport function needsRehash(stored: string, target: Partial<typeof DEFAULTS> = {}): boolean {\n  const parsed = parse(stored);\n  const t = { ...DEFAULTS, ...target };\n  return !parsed || parsed.N < t.N || parsed.r < t.r || parsed.p < t.p;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "sqliteDb.ts",
+      "language": "typescript",
+      "code": "import { DatabaseSync } from 'node:sqlite';\n\n/** node:sqlite（Node.js 22.13 以上）の接続設定・トランザクション・監査用の操作者設定・Webhook の 1 回だけ処理。すべて同期処理で、await を挟まない関数だけを渡すこと。 */\n\n/** 接続を開き、WAL・外部キー・ロック待ちを設定する。 */\nexport function openSqlite(path: string): DatabaseSync {\n  const db = new DatabaseSync(path);\n  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');\n  return db;\n}\n\n/** BEGIN IMMEDIATE で書き込みロックを先に取る（読んでから書く処理の競合を防ぐ）。例外ならロールバック。fn は同期関数のみ。 */\nexport function transaction<T>(db: DatabaseSync, fn: () => T): T {\n  db.exec('BEGIN IMMEDIATE');\n  try {\n    const r = fn();\n    db.exec('COMMIT');\n    return r;\n  } catch (e) {\n    db.exec('ROLLBACK');\n    throw e;\n  }\n}\n\n/**\n * audit_log.sql のトリガーが記録する操作者（app_context.actor）を設定して fn を実行する。\n * node:sqlite は同期なので、fn の実行中に他のリクエストの書き込みが混ざらない。fn 内で await してはいけない。\n */\nexport function withActor<T>(db: DatabaseSync, actor: string, fn: () => T): T {\n  db.prepare('UPDATE app_context SET actor = ? WHERE id = 1').run(actor);\n  try {\n    return fn();\n  } finally {\n    db.prepare('UPDATE app_context SET actor = NULL WHERE id = 1').run();\n  }\n}\n\n/**\n * Webhook など「同じイベントが再送・重複して届く」処理を 1 回だけ実行する。\n * events テーブル（source, event_id が主キー）への記録と fn を同じトランザクションで行うため、fn が失敗すれば記録も戻り、再送で再処理できる。\n * 戻り値: 初回なら { first: true, value }、処理済みなら { first: false }。\n */\nexport function processOnce<T>(db: DatabaseSync, source: string, eventId: string, fn: () => T, table = 'webhook_events'): { first: true; value: T } | { first: false } {\n  if (!/^[a-z_]+$/.test(table)) throw new RangeError('invalid table name');\n  return transaction(db, () => {\n    const r = db.prepare(`INSERT OR IGNORE INTO ${table} (source, event_id) VALUES (?, ?)`).run(source, eventId);\n    return r.changes === 0 ? { first: false as const } : { first: true as const, value: fn() };\n  });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createApp } from './httpApp';\nimport { createAuth } from './authApi';\nimport { hashPassword } from './passwordHash';\nimport { openSqlite } from './sqliteDb';\nimport { sqliteUserStore } from './sqliteUserStore';\nimport { readFileSync } from 'node:fs';\n\nconst db = openSqlite(':memory:');\ndb.exec(readFileSync('db/rbac_schema.sql', 'utf8')); // rbac_schema.sql（ユーザー・ロール）を先に適用\ndb.exec(\"INSERT INTO roles (name) VALUES ('admin'), ('member')\");\n\n// 例 1: 基本。自己登録を許す認証 API にそのまま渡せる\nconst users = sqliteUserStore(db, { defaultRole: 'member', rolePriority: ['admin', 'member'] });\nconst app = createApp();\ncreateAuth({ users, jwtSecret: process.env.JWT_SECRET!, issuer: 'my-app' }).register(app, '/api/auth');\n\n// 例 2: 管理者の初期作成。ロール名が roles に無ければ例外（黙って無権限のユーザーを作らない）\nusers.createWithRole('admin@example.com', await hashPassword('long-enough-password'), 'admin');\n\n// 例 3: 作成と同じトランザクションでテナントに所属させる\ndb.exec('CREATE TABLE memberships (user_id INTEGER PRIMARY KEY REFERENCES users (id), tenant_id TEXT NOT NULL)');\nconst tenantUsers = sqliteUserStore<string>(db, { defaultRole: 'member', onCreate: (d, userId, tenantId) => void d.prepare('INSERT INTO memberships VALUES (?, ?)').run(userId, tenantId) });\ntenantUsers.createWithRole('taro@example.com', await hashPassword('long-enough-password'), 'member', 'tenant-acme');\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-08T01:14:08.513Z",
+  "updatedAt": "2026-11-08T01:15:53.653Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "authApi の UserStore を rbac_schema.sql に対して実装する。作成とロール付与を 1 トランザクションにし、onCreate で案件固有の追加処理（テナント所属など）も同じトランザクションに入れる。",
+    "useCases": [
+      "SQLite 用の UserStore（認証 API とロール付与・テナント所属を同一トランザクションで）が必要な案件の立ち上げで。",
+      "authApi の UserStore を rbac_schema.sql に対して実装する。作成とロール付与を 1 トランザクションにし、onCreate で案件固有の追加処理（テナント所属など）も同じトランザクションに入れる。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え"
+    ],
+    "aliases": [
+      "sqliteUserStore.ts",
+      "バックエンド",
+      "ユーザー保存",
+      "UserStore",
+      "ログインユーザーDB",
+      "ロール付与",
+      "sqlite",
+      "auth",
+      "user-store",
+      "rbac"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "sqlite",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "crypto",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "対象プロジェクトに合わせて配置する。",
+      "TypeScript（strict）。"
+    ],
+    "exports": [
+      {
+        "file": "sqliteUserStore.ts",
+        "name": "SqliteUserStoreOptions",
+        "declaration": "export type SqliteUserStoreOptions<Extra> = {\n  /** ロールを持たないユーザーに与える扱い（DB には書かない）。 */\n  defaultRole: string;\n  /** 複数ロールを持つとき優先する順（先頭ほど強い）。未指定なら role_id の小さい順。 */\n  rolePriority?: readonly string[];\n  /** ユーザー作成と同じトランザクションで実行する。createWithRole の extra がそのまま渡る。 */\n  onCreate?: (db: DatabaseSync, userId: number, extra: Extra) => void;\n};"
+      },
+      {
+        "file": "sqliteUserStore.ts",
+        "name": "sqliteUserStore",
+        "declaration": "export function sqliteUserStore<Extra = undefined>(db: DatabaseSync, o: SqliteUserStoreOptions<Extra>): UserStore & { createWithRole(email: string, passwordHash: string, role: string, extra?: Extra): User | 'email_taken' };"
+      },
+      {
+        "file": "authApi.ts",
+        "name": "Role",
+        "declaration": "export type Role = string;"
+      },
+      {
+        "file": "authApi.ts",
+        "name": "User",
+        "declaration": "export type User = { id: string; email: string; passwordHash: string; role: Role };"
+      },
+      {
+        "file": "authApi.ts",
+        "name": "UserStore",
+        "declaration": "export interface UserStore {\n  findByEmail(email: string): Promise<User | null>;\n  findById(id: string): Promise<User | null>;\n  /** メールが既に使われていれば 'email_taken'（DB の一意制約で保証すること）。 */\n  create(u: { email: string; passwordHash: string; role: Role }): Promise<User | 'email_taken'>;\n}"
+      },
+      {
+        "file": "authApi.ts",
+        "name": "SecondFactor",
+        "declaration": "export type SecondFactor = {\n  /** このユーザーに二要素認証を求めるか。 */\n  required(user: User): boolean | Promise<boolean>;\n  /** ワンタイムコードの検証（TOTP など）。 */\n  verify(user: User, code: string): boolean | Promise<boolean>;\n};"
+      },
+      {
+        "file": "authApi.ts",
+        "name": "AuthOptions",
+        "declaration": "export type AuthOptions = {\n  users: UserStore; jwtSecret: string; accessTtlSec?: number; issuer?: string; maxFailures?: number; lockMs?: number; now?: () => number;\n  /** 自己登録時のロール（既定 'member'）。 */\n  defaultRole?: Role;\n  /** false にすると /register を登録しない（管理者が作成する業務システム向け。既定 true）。 */\n  allowRegistration?: boolean;\n  /** 指定すると、パスワード確認後にコード（otp）も要求する。コード未入力は 401 `otp_required`。 */\n  secondFactor?: SecondFactor;\n};"
+      },
+      {
+        "file": "authApi.ts",
+        "name": "createAuth",
+        "declaration": "export function createAuth(o: AuthOptions);"
+      },
+      {
+        "file": "authApi.ts",
+        "name": "createMemoryUserStore",
+        "declaration": "export function createMemoryUserStore(): UserStore;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "HttpError",
+        "declaration": "export class HttpError"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Ctx",
+        "declaration": "export type Ctx = { req: Request; url: URL; params: Record<string, string>; state: Record<string, unknown> };"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Handler",
+        "declaration": "export type Handler = (c: Ctx) => Response | Promise<Response>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "Middleware",
+        "declaration": "export type Middleware = (c: Ctx, next: () => Promise<Response>) => Promise<Response>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "json",
+        "declaration": "export const json"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "withHeaders",
+        "declaration": "export const withHeaders"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "readJson",
+        "declaration": "export async function readJson(req: Request, maxBytes = 1_000_000): Promise<unknown>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "readJsonOptional",
+        "declaration": "export async function readJsonOptional(req: Request, maxBytes = 1_000_000): Promise<unknown | undefined>;"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "createApp",
+        "declaration": "export function createApp(options: { onError?: (err: unknown, c: Ctx) => void } = {});"
+      },
+      {
+        "file": "httpApp.ts",
+        "name": "App",
+        "declaration": "export type App = ReturnType<typeof createApp>;"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "Issue",
+        "declaration": "export type Issue = { path: string; message: string };"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "Schema",
+        "declaration": "export interface Schema<T> {\n  _parse(input: unknown, path: string, issues: Issue[]): T | undefined;\n  optional(): Schema<T | undefined>;\n  default(value: T): Schema<T>;\n}"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "Infer",
+        "declaration": "export type Infer<S> = S extends Schema<infer T> ? T : never;"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "v",
+        "declaration": "export const v"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "ParseResult",
+        "declaration": "export type ParseResult<T> = { ok: true; value: T } | { ok: false; issues: Issue[] };"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "parse",
+        "declaration": "export function parse<T>(schema: Schema<T>, input: unknown): ParseResult<T>;"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "parseOrThrow",
+        "declaration": "export function parseOrThrow<T>(schema: Schema<T>, input: unknown): T;"
+      },
+      {
+        "file": "validateInput.ts",
+        "name": "queryObject",
+        "declaration": "export const queryObject"
+      },
+      {
+        "file": "jwt.ts",
+        "name": "JwtPayload",
+        "declaration": "export type JwtPayload = {\n  iss?: string;\n  sub?: string;\n  aud?: string | string[];\n  exp?: number;\n  nbf?: number;\n  iat?: number;\n  [claim: string]: unknown;\n};"
+      },
+      {
+        "file": "jwt.ts",
+        "name": "JwtErrorCode",
+        "declaration": "export type JwtErrorCode = 'malformed' | 'bad_algorithm' | 'bad_signature' | 'expired' | 'not_yet_valid' | 'bad_issuer' | 'bad_audience' | 'weak_secret';"
+      },
+      {
+        "file": "jwt.ts",
+        "name": "JwtError",
+        "declaration": "export class JwtError"
+      },
+      {
+        "file": "jwt.ts",
+        "name": "SignOptions",
+        "declaration": "export type SignOptions = { expiresInSec?: number; notBeforeSec?: number; now?: number };"
+      },
+      {
+        "file": "jwt.ts",
+        "name": "signJwt",
+        "declaration": "export async function signJwt(payload: JwtPayload, secret: string, options: SignOptions = {}): Promise<string>;"
+      },
+      {
+        "file": "jwt.ts",
+        "name": "VerifyOptions",
+        "declaration": "export type VerifyOptions = { issuer?: string; audience?: string; clockToleranceSec?: number; now?: number; requireExp?: boolean };"
+      },
+      {
+        "file": "jwt.ts",
+        "name": "verifyJwt",
+        "declaration": "export async function verifyJwt<T extends JwtPayload = JwtPayload>(token: string, secret: string, options: VerifyOptions = {}): Promise<T>;"
+      },
+      {
+        "file": "passwordHash.ts",
+        "name": "hashPassword",
+        "declaration": "export async function hashPassword(password: string, params: Partial<typeof DEFAULTS> = {}): Promise<string>;"
+      },
+      {
+        "file": "passwordHash.ts",
+        "name": "verifyPassword",
+        "declaration": "export async function verifyPassword(password: string, stored: string): Promise<boolean>;"
+      },
+      {
+        "file": "passwordHash.ts",
+        "name": "needsRehash",
+        "declaration": "export function needsRehash(stored: string, target: Partial<typeof DEFAULTS> = {}): boolean;"
+      },
+      {
+        "file": "sqliteDb.ts",
+        "name": "openSqlite",
+        "declaration": "export function openSqlite(path: string): DatabaseSync;"
+      },
+      {
+        "file": "sqliteDb.ts",
+        "name": "transaction",
+        "declaration": "export function transaction<T>(db: DatabaseSync, fn: () => T): T;"
+      },
+      {
+        "file": "sqliteDb.ts",
+        "name": "withActor",
+        "declaration": "export function withActor<T>(db: DatabaseSync, actor: string, fn: () => T): T;"
+      },
+      {
+        "file": "sqliteDb.ts",
+        "name": "processOnce",
+        "declaration": "export function processOnce<T>(db: DatabaseSync, source: string, eventId: string, fn: () => T, table = 'webhook_events'): { first: true; value: T } | { first: false };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの規約・既存の構成を確認する。",
+      "実装ファイル sqliteUserStore.ts、authApi.ts、httpApp.ts、validateInput.ts、jwt.ts、passwordHash.ts、sqliteDb.ts を配置する。",
+      "example.ts を参考に組み込む。",
+      "前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。"
+    ],
+    "adaptations": [
+      "名前・パス・ポート・バージョンを対象プロジェクトに合わせる。",
+      "ログ・環境変数・認証の方式を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。"
+    ],
+    "limitations": [
+      "rbac_schema.sql（users / roles / user_roles）が前提。roles に無いロール名は例外にする（黙って無権限のユーザーを作らない）。複数ロールの優先順は rolePriority で指定する。",
+      "統合テスト（ダミー案件 knowledge-chat）と tests/scaffold-sqlite-users.test.ts で、ロール優先・重複メール・未知のロール・onCreate の取り消しを確認済み。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド・型検査・テストを実行する。",
+      "example.ts の内容を実際に試す。",
+      "本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/scaffold-library/sqliteUserStore.ts",
+    "commit": null,
+    "sha256": "6bd7b64697c34794f1386cd72c2eecbe01cd12c5a4b9aaffd1a39e88aa4e522b",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "sqliteUserStore.ts",
+      "path": "scripts/catalog/scaffold-library/sqliteUserStore.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "authApi.ts",
+      "path": "scripts/catalog/scaffold-library/authApi.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "httpApp.ts",
+      "path": "scripts/catalog/scaffold-library/httpApp.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "validateInput.ts",
+      "path": "scripts/catalog/scaffold-library/validateInput.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "jwt.ts",
+      "path": "scripts/catalog/scaffold-library/jwt.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "passwordHash.ts",
+      "path": "scripts/catalog/scaffold-library/passwordHash.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "sqliteDb.ts",
+      "path": "scripts/catalog/scaffold-library/sqliteDb.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

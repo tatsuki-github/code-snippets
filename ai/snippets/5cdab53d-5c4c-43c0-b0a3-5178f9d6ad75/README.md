@@ -1,8 +1,8 @@
 # LLM 費用計算と予算管理
 
 ID: 5cdab53d-5c4c-43c0-b0a3-5178f9d6ad75
-Revision: 1
-Fingerprint: 4d6365061b3047413cd1c7fe07a0513ea6e41e2dd77c35c9b25193346dfba5c8
+Revision: 2
+Fingerprint: e60e1b0242de71e5313f8e4925b4af7960ab1c4874750ece68f48c066be1c019
 
 ## 用途
 トークン使用量から費用を計算し、キー別・全体の予算超過を検知する。
@@ -39,7 +39,7 @@ Runtime: universal; SSR: compatible
 - 入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。
 
 ## 制約
-- 単価は変更されるため必ず最新の料金表を自分で設定する（固定値は持たない）。メモリ集計のため複数台構成では DB 等へ永続化する。
+- 単価は変更されるため必ず最新の料金表を自分で設定する（固定値は持たない）。メモリ集計のため複数台構成では DB 等へ永続化する。 CostTracker はメモリ上の累計で、再起動や複数プロセスでは共有されない。ユーザー別・テナント別の上限を確実に守るなら、使用量を DB に記録して合計で判定する（computeCost だけを使う）。
 - 外部サービスとの実接続・負荷条件は利用先で確認する。
 
 ## 導入先での確認
@@ -48,8 +48,8 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {

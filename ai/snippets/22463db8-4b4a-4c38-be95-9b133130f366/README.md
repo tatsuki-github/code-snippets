@@ -1,8 +1,8 @@
 # RAG 回答生成と引用検証
 
 ID: 22463db8-4b4a-4c38-be95-9b133130f366
-Revision: 2
-Fingerprint: a9039276d8851eaec67f34fbe6b71d03dbd38e9b35495e2ca540528462bcee7c
+Revision: 3
+Fingerprint: 492dab578698f7b14fa1f24734d79760108787668eb964498a5cd59e2229ed38
 
 ## 用途
 資料つきプロンプトの構築と、回答中の引用番号の検証（grounded 判定）。検索・生成は注入式。
@@ -50,15 +50,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/rag.ts",
     "commit": null,
-    "sha256": "c273650b605c464b9d64a6b3fe134c205a249b439f6188d4465e32254bc3a994",
+    "sha256": "a430c5f1ee8c56d97a84dfad09e848b582b52391537f6b7d72ce5c0af1b21cd6",
     "modified": false
   },
   "provenance": [
