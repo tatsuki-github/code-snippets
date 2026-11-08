@@ -117,7 +117,7 @@ MCP サーバー経由でスニペットを取得し、「会員登録・ログ�
 
 未確認: PostgreSQL・GitHub Actions・実クラウドへのデプロイ。リフレッシュトークン／HttpOnly Cookie 認証は未実装（`authApi` の制限として記載済み）。
 
-### 4c. 追加の案件（13〜17 本目: msg-delivery・invoice-inbox・lab-pipeline・tax-rules・price-quote）で見つかった問題
+### 4c. 追加の案件（13〜18 本目: msg-delivery・invoice-inbox・lab-pipeline・tax-rules・price-quote・support-desk）で見つかった問題
 
 | 見つかった問題 | 対応 |
 |---|---|
@@ -132,6 +132,7 @@ MCP サーバー経由でスニペットを取得し、「会員登録・ログ�
 | 「この日から変わる設定値」（税率・料率）の部品が無く、`jpTax` の税率が 10 / 8 / 0 に固定されて改正後の税率を渡せない。`money` に社会保険料の五捨六入と銀行丸めが無い | 新規 `effectiveDated`（版の検索・遡及の制限・改正をまたぐ期間の区間分割）、`jpTax` は 0〜100 の整数を受け付け、`money.divideRound` に `halfDown` / `halfEven` |
 | 取り込みデータの前回との差分と異常（桁違い・急変・重複・欠損・ファイルの欠け）を検知する部品が無い。金額セル（`￥24,800`・`△500`）の解釈も無い | 新規 `feedDiff`、`tableImport.yenCell` |
 | `createRowIssues().errors` が関数なのに `errors.length` と書いても型エラーにならず、行エラーがあっても処理が止まらない（案件で発生） | 注意書きに明記し、案件側を修正してテストで固定 |
+| 営業時間だけ進む期限・停止区間を除いた経過時間の部品が無い（18 本目 `support-desk`。この案件でスニペットの不具合は見つからなかった） | 新規 `slaClock` |
 
 案件側で作り込んだ誤りも、テストで固定した: 完了報告で並列ステップの貸し出し情報を消す、応答に内部の集約（承認者 ID）を含める、確認後に増えた計算を確認せず承認できる、など。
 
