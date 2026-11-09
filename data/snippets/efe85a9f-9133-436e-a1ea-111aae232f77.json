@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 2,
+  "id": "efe85a9f-9133-436e-a1ea-111aae232f77",
+  "title": "広告・採用媒体の予算配分（収穫逓減の曲線の当てはめ・総予算の最適配分・上限下限・限界 CPA・現状との比較）",
+  "description": "媒体ごとの過去の出稿額と成果（応募・コンバージョン）から 成果 = c × 出稿額^β の曲線を対数の最小二乗で当てはめ（点が少ない・幅が狭いときは β を既定値に固定する fallback で知らせる）、決まった総予算を媒体ごとの下限・上限のもとで成果が最大になるように割り振り（凹の曲線なので貪欲法で最適）、配分ごとの限界 CPA と、現状の配分に対する予測の増減（%）を返す純粋関数。\n前提・注意: 曲線は過去の傾向からの目安で、期間・季節・競合・求人の内容で変わる。点が少ない媒体は fallback なので、配分の変更幅を現状の ±数十% に絞るなどの安全策を呼び出し側で入れる（この部品は上限・下限を渡せる）。成果は応募数などの件数で、採用決定までの遅れ・質の違いは考慮しない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "広告",
+    "採用",
+    "予算配分",
+    "CPA",
+    "マーケティング",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "channelMix.ts",
+      "language": "typescript",
+      "code": "/**\n * 広告・採用媒体の予算配分（媒体ごとに、使うほど効率が落ちる収穫逓減を考えて、決まった総予算を成果が最大になるように割り振る）。\n * - fitCurve: 媒体の履歴（出稿額と成果の組）から 成果 = c × 出稿額^β の曲線を当てはめる（対数の最小二乗）。β は 0〜1 の範囲に収める（収穫逓減）。\n *     点が 3 つ未満・出稿額の幅が狭いときは、β を既定値（0.7）に固定して c だけ求め、fallback = true で知らせる\n * - predict / marginalCpa: 出稿額に対する成果の予測と、あと 1 件増やすのに必要な追加の出稿額（限界の CPA）\n * - allocate: 下限を先に割り当て、残りを step ずつ「いちばん成果が増える媒体」へ（上限を超えない）。凹の曲線なので貪欲法で最適\n * - compareAllocation: 現状の配分との差と、予測される成果の増減\n * 金額は円、成果は件数（応募・コンバージョン）。曲線は過去の傾向からの目安で、期間・季節・競合で変わる。\n */\nexport type Curve = { c: number; beta: number; n: number; fallback: boolean; /** 当てはまりの良さ（0〜1。fallback のときは null）。 */ r2: number | null };\nexport type Point = { spend: number; conv: number };\nexport function fitCurve(points: readonly Point[], o: { defaultBeta?: number; minBeta?: number; maxBeta?: number } = {}): Curve {\n  const dBeta = o.defaultBeta ?? 0.7, lo = o.minBeta ?? 0.2, hi = o.maxBeta ?? 1;\n  if (!(lo > 0 && hi <= 1 && lo < hi) || !(dBeta >= lo && dBeta <= hi)) throw new RangeError('invalid beta bounds');\n  for (const p of points) if (!Number.isFinite(p.spend) || !Number.isFinite(p.conv) || p.spend < 0 || p.conv < 0) throw new RangeError('spend and conv must be non-negative numbers');\n  const pts = points.filter((p) => p.spend > 0 && p.conv > 0);\n  const spreads = pts.length ? Math.max(...pts.map((p) => p.spend)) / Math.min(...pts.map((p) => p.spend)) : 1;\n  const fixed = (beta: number): Curve => {\n    const den = pts.reduce((s, p) => s + p.spend ** beta, 0);\n    return { c: den > 0 ? pts.reduce((s, p) => s + p.conv, 0) / den : 0, beta, n: pts.length, fallback: true, r2: null };\n  };\n  if (pts.length < 3 || spreads < 1.2) return fixed(dBeta);\n  const x = pts.map((p) => Math.log(p.spend)), y = pts.map((p) => Math.log(p.conv));\n  const mx = x.reduce((a, b) => a + b, 0) / x.length, my = y.reduce((a, b) => a + b, 0) / y.length;\n  const sxx = x.reduce((s, v) => s + (v - mx) ** 2, 0), sxy = x.reduce((s, v, i) => s + (v - mx) * (y[i]! - my), 0);\n  const beta = Math.min(hi, Math.max(lo, sxy / sxx));\n  const lc = my - beta * mx;\n  const ssTot = y.reduce((s, v) => s + (v - my) ** 2, 0), ssRes = y.reduce((s, v, i) => s + (v - (lc + beta * x[i]!)) ** 2, 0);\n  return { c: Math.exp(lc), beta, n: pts.length, fallback: false, r2: ssTot === 0 ? 1 : Math.round((1 - ssRes / ssTot) * 10000) / 10000 };\n}\nexport const predict = (k: Pick<Curve, 'c' | 'beta'>, spend: number): number => { if (!(spend >= 0)) throw new RangeError('spend must be non-negative'); return k.c * spend ** k.beta; };\n/** その出稿額の付近で、あと 1 件増やすのに必要な追加の出稿額（円）。出稿額が 0 のときは null。 */\nexport function marginalCpa(k: Pick<Curve, 'c' | 'beta'>, spend: number): number | null {\n  if (!(spend > 0) || !(k.c > 0)) return null;\n  return Math.round(1 / (k.c * k.beta * spend ** (k.beta - 1)));\n}\n\nexport type Channel = { id: string; curve: Pick<Curve, 'c' | 'beta'>; min?: number; max?: number };\nexport function allocate(channels: readonly Channel[], total: number, o: { step?: number } = {}): { allocation: Record<string, number>; expectedConv: number; marginalCpa: Record<string, number | null> } {\n  const step = o.step ?? 10_000;\n  if (!(total >= 0) || !Number.isFinite(total)) throw new RangeError('total must be non-negative');\n  if (!(step > 0)) throw new RangeError('step must be positive');\n  if (new Set(channels.map((c) => c.id)).size !== channels.length) throw new RangeError('duplicate channel id');\n  const alloc: Record<string, number> = Object.create(null);\n  let left = total;\n  for (const c of channels) {\n    const mn = c.min ?? 0, mx = c.max ?? Infinity;\n    if (mn < 0 || mx < mn) throw new RangeError(`invalid min/max: ${c.id}`);\n    alloc[c.id] = mn; left -= mn;\n  }\n  if (left < -1e-9) throw new RangeError('minimums exceed the total budget');\n  while (left > 1e-9) {\n    const chunk = Math.min(step, left);\n    let best: Channel | null = null, bestGain = -1;\n    for (const c of channels) {\n      if (alloc[c.id]! + chunk > (c.max ?? Infinity) + 1e-9) continue;\n      const gain = predict(c.curve, alloc[c.id]! + chunk) - predict(c.curve, alloc[c.id]!);\n      if (gain > bestGain + 1e-12) { best = c; bestGain = gain; }\n    }\n    if (!best) break; // 上限に達して配れない\n    alloc[best.id] = alloc[best.id]! + chunk; left -= chunk;\n  }\n  const expected = channels.reduce((s, c) => s + predict(c.curve, alloc[c.id]!), 0);\n  return { allocation: alloc, expectedConv: Math.round(expected * 100) / 100, marginalCpa: Object.fromEntries(channels.map((c) => [c.id, marginalCpa(c.curve, alloc[c.id]!)])) };\n}\nexport function compareAllocation(channels: readonly Channel[], current: Readonly<Record<string, number>>, proposed: Readonly<Record<string, number>>): { changes: { id: string; from: number; to: number; diff: number }[]; currentConv: number; proposedConv: number; upliftPct: number | null } {\n  const conv = (a: Readonly<Record<string, number>>) => channels.reduce((s, c) => s + predict(c.curve, a[c.id] ?? 0), 0);\n  const cc = conv(current), pc = conv(proposed);\n  return { changes: channels.map((c) => ({ id: c.id, from: current[c.id] ?? 0, to: proposed[c.id] ?? 0, diff: (proposed[c.id] ?? 0) - (current[c.id] ?? 0) })).filter((x) => x.diff !== 0), currentConv: Math.round(cc * 100) / 100, proposedConv: Math.round(pc * 100) / 100, upliftPct: cc > 0 ? Math.round(((pc - cc) / cc) * 1000) / 10 : null };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { allocate, compareAllocation, fitCurve, marginalCpa } from './channelMix';\n\n// 過去の週次の実績(出稿額と応募数)から、媒体ごとの曲線を当てはめる\nconst indeed = fitCurve([{ spend: 100_000, conv: 16 }, { spend: 200_000, conv: 22 }, { spend: 300_000, conv: 27 }, { spend: 400_000, conv: 32 }]);\nconst wantedly = fitCurve([{ spend: 100_000, conv: 9 }, { spend: 200_000, conv: 13 }, { spend: 300_000, conv: 15 }]);\nconsole.log(indeed, wantedly.beta);\nconst channels = [{ id: 'indeed', curve: indeed, min: 100_000 }, { id: 'wantedly', curve: wantedly, min: 100_000, max: 500_000 }];\nconst { allocation, expectedConv } = allocate(channels, 800_000, { step: 10_000 });\nconsole.log(allocation, expectedConv); // 総予算 80 万円を、成果が最大になるように\nconsole.log(marginalCpa(indeed, allocation.indeed!), compareAllocation(channels, { indeed: 400_000, wantedly: 400_000 }, allocation));\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T12:36:58.353Z",
+  "updatedAt": "2026-11-09T12:36:58.353Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "媒体ごとの過去の出稿額と成果（応募・コンバージョン）から 成果 = c × 出稿額^β の曲線を対数の最小二乗で当てはめ（点が少ない・幅が狭いときは β を既定値に固定する fallback で知らせる）、決まった総予算を媒体ごとの下限・上限のもとで成果が最大になるように割り振り（凹の曲線なので貪欲法で最適）、配分ごとの限界 CPA と、現状の配分に対する予測の増減（%）を返す純粋関数。",
+    "useCases": [
+      "広告・採用媒体の予算配分（収穫逓減の曲線の当てはめ・総予算の最適配分・上限下限・限界 CPA・現状との比較）が必要な案件の実装で。",
+      "媒体ごとの過去の出稿額と成果（応募・コンバージョン）から 成果 = c × 出稿額^β の曲線を対数の最小二乗で当てはめ（点が少ない・幅が狭いときは β を既定値に固定する fallback で知らせる）、決まった総予算を媒体ごとの下限・上限のもとで成果が最大になるように割り振り（凹の曲線なので貪欲法で最適）、配分ごとの限界 CPA と、現状の配分に対する予測の増減（%）を返す純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "channelMix",
+      "データ・API",
+      "予算最適化",
+      "媒体配分",
+      "採用媒体",
+      "CPA",
+      "限界CPA",
+      "収穫逓減",
+      "メディアミックス",
+      "広告費配分",
+      "Indeed",
+      "採用広告",
+      "広告",
+      "採用",
+      "予算配分",
+      "CPA",
+      "マーケティング"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "channelMix.ts",
+        "name": "Curve",
+        "declaration": "export type Curve = { c: number; beta: number; n: number; fallback: boolean; /** 当てはまりの良さ（0〜1。fallback のときは null）。 */ r2: number | null };"
+      },
+      {
+        "file": "channelMix.ts",
+        "name": "Point",
+        "declaration": "export type Point = { spend: number; conv: number };"
+      },
+      {
+        "file": "channelMix.ts",
+        "name": "fitCurve",
+        "declaration": "export function fitCurve(points: readonly Point[], o: { defaultBeta?: number; minBeta?: number; maxBeta?: number } = {}): Curve;"
+      },
+      {
+        "file": "channelMix.ts",
+        "name": "predict",
+        "declaration": "export const predict"
+      },
+      {
+        "file": "channelMix.ts",
+        "name": "marginalCpa",
+        "declaration": "export function marginalCpa(k: Pick<Curve, 'c' | 'beta'>, spend: number): number | null;"
+      },
+      {
+        "file": "channelMix.ts",
+        "name": "Channel",
+        "declaration": "export type Channel = { id: string; curve: Pick<Curve, 'c' | 'beta'>; min?: number; max?: number };"
+      },
+      {
+        "file": "channelMix.ts",
+        "name": "allocate",
+        "declaration": "export function allocate(channels: readonly Channel[], total: number, o: { step?: number } = {}): { allocation: Record<string, number>; expectedConv: number; marginalCpa: Record<string, number | null> };"
+      },
+      {
+        "file": "channelMix.ts",
+        "name": "compareAllocation",
+        "declaration": "export function compareAllocation(channels: readonly Channel[], current: Readonly<Record<string, number>>, proposed: Readonly<Record<string, number>>): { changes: { id: string; from: number; to: number; diff: number }[]; currentConv: number; proposedConv: number; upliftPct: number | null };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル channelMix.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "曲線は過去の傾向からの目安で、期間・季節・競合・求人の内容で変わる。点が少ない媒体は fallback なので、配分の変更幅を現状の ±数十% に絞るなどの安全策を呼び出し側で入れる（この部品は上限・下限を渡せる）。成果は応募数などの件数で、採用決定までの遅れ・質の違いは考慮しない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/channelMix.ts",
+    "commit": null,
+    "sha256": "97097de6015aee969479d1811bbde6cd565b7e7f9f2bc5cdab461ab7fa0c9f7d",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "channelMix.ts",
+      "path": "scripts/catalog/biz-library/channelMix.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 2,
+  "id": "dc3653f9-aca9-43a8-8920-1a843093cd69",
+  "title": "設備総合効率（OEE）と停止ロスの分析（時間稼働率×性能稼働率×良品率・停止の区間の統合・ロス時間・パレート）",
+  "description": "稼働計画から計画停止（昼休み・朝礼）を引いた負荷時間、重なる停止の区間を 1 つにまとめた停止時間（稼働計画の外は切り取る）、理想サイクルタイム・総生産数・良品数から、時間稼働率・性能稼働率・良品率・OEE と、停止・性能・不良のロス時間（分）の内訳を返す。性能稼働率が 1 を超えるデータの誤りは cap せず知らせる。停止の理由別のパレート（多い順・累積割合）も返す純粋関数。\n前提・注意: 停止の分類（故障・段取り替え・チョコ停・材料待ち）と、どこまでを計画停止とするかは工場ごとの定義に合わせる。複数設備・複数品種の合算（ライン OEE）は、率を平均せず時間と個数の合計から求める（呼び出し側）。リアルタイムの設備データの取り込み（PLC・MQTT）は含めない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "OEE",
+    "製造",
+    "設備稼働",
+    "停止ロス",
+    "パレート",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "oee.ts",
+      "language": "typescript",
+      "code": "/**\n * 設備総合効率（OEE）と停止ロスの分析（製造ライン・工作機械）。OEE = 時間稼働率 × 性能稼働率 × 良品率。\n * - mergeIntervals: 重なる・接する停止の区間を 1 つにまとめる（二重に数えない）。clipTo で稼働計画の時間内に切り取る\n * - plannedMinutes: 稼働計画（始業〜終業）から計画停止（昼休み・朝礼）を引いた負荷時間（分）\n * - calcOee: 負荷時間・停止時間（分）・理想サイクルタイム（秒/個）・総生産数・良品数から、3 つの率と OEE、ロス時間（分）の内訳を返す\n *     時間稼働率 = (負荷時間 − 停止) ÷ 負荷時間、性能稼働率 = 理想サイクル × 総生産数 ÷ 稼働時間、良品率 = 良品数 ÷ 総生産数\n *     性能稼働率が 1 を超える（理想サイクルが遅すぎる・数え間違い）ときは cap せず performanceOver で知らせる\n * - paretoLosses: 停止の理由別に合計時間の多い順と累積割合（パレート図）\n * 時刻は ISO 文字列またはミリ秒。率は 0〜1（小数）。分は小数も可。\n */\nconst toMs = (t: string | number): number => { const n = typeof t === 'number' ? t : Date.parse(t); if (!Number.isFinite(n)) throw new RangeError(`invalid time: ${String(t)}`); return n; };\nexport type Interval = { start: number; end: number };\n\nexport function mergeIntervals(list: readonly { start: string | number; end: string | number }[], clipTo?: { start: string | number; end: string | number }): Interval[] {\n  const lo = clipTo ? toMs(clipTo.start) : -Infinity; const hi = clipTo ? toMs(clipTo.end) : Infinity;\n  for (const x of list) if (toMs(x.end) < toMs(x.start)) throw new RangeError('end is before start');\n  const xs = list.map((x) => ({ start: Math.max(toMs(x.start), lo), end: Math.min(toMs(x.end), hi) })).filter((x) => x.end > x.start);\n  xs.sort((a, b) => a.start - b.start);\n  const out: Interval[] = [];\n  for (const x of xs) { const last = out[out.length - 1]; if (last && x.start <= last.end) last.end = Math.max(last.end, x.end); else out.push({ ...x }); }\n  return out;\n}\nexport const minutesOf = (iv: readonly Interval[]): number => iv.reduce((s, x) => s + (x.end - x.start) / 60_000, 0);\n\n/** 稼働計画の時間（分）から計画停止を引く（計画停止は稼働計画の外にはみ出した分を数えない）。 */\nexport function plannedMinutes(shift: { start: string | number; end: string | number }, plannedBreaks: readonly { start: string | number; end: string | number }[] = []): number {\n  const s = toMs(shift.start), e = toMs(shift.end);\n  if (e <= s) throw new RangeError('shift end must be after start');\n  return (e - s) / 60_000 - minutesOf(mergeIntervals(plannedBreaks, shift));\n}\n\nexport type OeeInput = { plannedMin: number; downtimeMin: number; idealCycleSec: number; totalCount: number; goodCount: number };\nexport type OeeResult = {\n  availability: number; performance: number; quality: number; oee: number; runMin: number;\n  /** ロス時間（分）: 停止ロス・性能ロス（理想より遅い分）・不良ロス（不良品に使った分）。 */ loss: { availabilityMin: number; performanceMin: number; qualityMin: number };\n  performanceOver: boolean;\n};\nconst r4 = (x: number) => Math.round(x * 10000) / 10000;\nexport function calcOee(i: OeeInput): OeeResult {\n  for (const [k, v] of Object.entries(i)) if (!Number.isFinite(v) || v < 0) throw new RangeError(`${k} must be a non-negative number`);\n  if (i.plannedMin <= 0) throw new RangeError('plannedMin must be positive');\n  if (i.downtimeMin > i.plannedMin) throw new RangeError('downtime exceeds planned time');\n  if (i.goodCount > i.totalCount) throw new RangeError('goodCount exceeds totalCount');\n  if (i.idealCycleSec <= 0) throw new RangeError('idealCycleSec must be positive');\n  const runMin = i.plannedMin - i.downtimeMin;\n  const availability = runMin / i.plannedMin;\n  const idealMin = (i.idealCycleSec * i.totalCount) / 60; // 理想のペースで作れたはずの時間\n  const performance = runMin === 0 ? 0 : idealMin / runMin;\n  const quality = i.totalCount === 0 ? 0 : i.goodCount / i.totalCount;\n  const goodMin = (i.idealCycleSec * i.goodCount) / 60;\n  return {\n    availability: r4(availability), performance: r4(performance), quality: r4(quality), oee: r4(availability * performance * quality), runMin,\n    loss: { availabilityMin: i.downtimeMin, performanceMin: Math.round((runMin - idealMin) * 100) / 100, qualityMin: Math.round((idealMin - goodMin) * 100) / 100 },\n    performanceOver: performance > 1,\n  };\n}\n\n/** 停止の理由別の合計（分）を多い順に、累積割合つきで。 */\nexport function paretoLosses(events: readonly { reason: string; minutes: number }[]): { reason: string; minutes: number; share: number; cumulative: number }[] {\n  const m = new Map<string, number>();\n  for (const e of events) { if (!Number.isFinite(e.minutes) || e.minutes < 0) throw new RangeError('minutes must be non-negative'); m.set(e.reason, (m.get(e.reason) ?? 0) + e.minutes); }\n  const total = [...m.values()].reduce((a, b) => a + b, 0);\n  let acc = 0;\n  return [...m].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([reason, minutes]) => { acc += minutes; return { reason, minutes: Math.round(minutes * 100) / 100, share: total ? r4(minutes / total) : 0, cumulative: total ? r4(acc / total) : 0 }; });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { calcOee, mergeIntervals, minutesOf, paretoLosses, plannedMinutes } from './oee';\n\nconst shift = { start: '2026-11-09T08:00:00+09:00', end: '2026-11-09T17:00:00+09:00' };\nconst planned = plannedMinutes(shift, [{ start: '2026-11-09T12:00:00+09:00', end: '2026-11-09T13:00:00+09:00' }]); // 昼休みを引いて 480 分\nconst down = mergeIntervals([{ start: '2026-11-09T09:00:00+09:00', end: '2026-11-09T09:30:00+09:00' }, { start: '2026-11-09T09:20:00+09:00', end: '2026-11-09T10:00:00+09:00' }], shift); // 重なる停止は 1 つに\nconsole.log(planned, minutesOf(down)); // 480 60\nconsole.log(calcOee({ plannedMin: planned, downtimeMin: minutesOf(down), idealCycleSec: 30, totalCount: 700, goodCount: 665 })); // 稼働率 0.875 性能 0.8333 良品率 0.95 → OEE 0.6927\nconsole.log(paretoLosses([{ reason: '段取り替え', minutes: 40 }, { reason: '故障', minutes: 60 }, { reason: '段取り替え', minutes: 20 }]));\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T12:20:26.971Z",
+  "updatedAt": "2026-11-09T12:20:26.971Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "稼働計画から計画停止（昼休み・朝礼）を引いた負荷時間、重なる停止の区間を 1 つにまとめた停止時間（稼働計画の外は切り取る）、理想サイクルタイム・総生産数・良品数から、時間稼働率・性能稼働率・良品率・OEE と、停止・性能・不良のロス時間（分）の内訳を返す。性能稼働率が 1 を超えるデータの誤りは cap せず知らせる。停止の理由別のパレート（多い順・累積割合）も返す純粋関数。",
+    "useCases": [
+      "設備総合効率（OEE）と停止ロスの分析（時間稼働率×性能稼働率×良品率・停止の区間の統合・ロス時間・パレート）が必要な案件の実装で。",
+      "稼働計画から計画停止（昼休み・朝礼）を引いた負荷時間、重なる停止の区間を 1 つにまとめた停止時間（稼働計画の外は切り取る）、理想サイクルタイム・総生産数・良品数から、時間稼働率・性能稼働率・良品率・OEE と、停止・性能・不良のロス時間（分）の内訳を返す。性能稼働率が 1 を超えるデータの誤りは cap せず知らせる。停止の理由別のパレート（多い順・累積割合）も返す純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "oee",
+      "データ・API",
+      "設備総合効率",
+      "稼働率",
+      "時間稼働率",
+      "性能稼働率",
+      "良品率",
+      "段取り替え",
+      "チョコ停",
+      "パレート図",
+      "工場DX",
+      "ライン稼働",
+      "OEE",
+      "製造",
+      "設備稼働",
+      "停止ロス",
+      "パレート"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "oee.ts",
+        "name": "Interval",
+        "declaration": "export type Interval = { start: number; end: number };"
+      },
+      {
+        "file": "oee.ts",
+        "name": "mergeIntervals",
+        "declaration": "export function mergeIntervals(list: readonly { start: string | number; end: string | number }[], clipTo?: { start: string | number; end: string | number }): Interval[];"
+      },
+      {
+        "file": "oee.ts",
+        "name": "minutesOf",
+        "declaration": "export const minutesOf"
+      },
+      {
+        "file": "oee.ts",
+        "name": "plannedMinutes",
+        "declaration": "export function plannedMinutes(shift: { start: string | number; end: string | number }, plannedBreaks: readonly { start: string | number; end: string | number }[] = []): number;"
+      },
+      {
+        "file": "oee.ts",
+        "name": "OeeInput",
+        "declaration": "export type OeeInput = { plannedMin: number; downtimeMin: number; idealCycleSec: number; totalCount: number; goodCount: number };"
+      },
+      {
+        "file": "oee.ts",
+        "name": "OeeResult",
+        "declaration": "export type OeeResult = {\n  availability: number; performance: number; quality: number; oee: number; runMin: number;\n  /** ロス時間（分）: 停止ロス・性能ロス（理想より遅い分）・不良ロス（不良品に使った分）。 */ loss: { availabilityMin: number; performanceMin: number; qualityMin: number };\n  performanceOver: boolean;\n};"
+      },
+      {
+        "file": "oee.ts",
+        "name": "calcOee",
+        "declaration": "export function calcOee(i: OeeInput): OeeResult;"
+      },
+      {
+        "file": "oee.ts",
+        "name": "paretoLosses",
+        "declaration": "export function paretoLosses(events: readonly { reason: string; minutes: number }[]): { reason: string; minutes: number; share: number; cumulative: number }[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル oee.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "停止の分類（故障・段取り替え・チョコ停・材料待ち）と、どこまでを計画停止とするかは工場ごとの定義に合わせる。複数設備・複数品種の合算（ライン OEE）は、率を平均せず時間と個数の合計から求める（呼び出し側）。リアルタイムの設備データの取り込み（PLC・MQTT）は含めない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/oee.ts",
+    "commit": null,
+    "sha256": "af94c7464cec96161648bc30b72ec25cb8f8af1f02e766bb49ca40bd06baf466",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "oee.ts",
+      "path": "scripts/catalog/biz-library/oee.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

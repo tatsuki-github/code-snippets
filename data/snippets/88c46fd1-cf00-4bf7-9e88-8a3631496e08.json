@@ -1,0 +1,172 @@
+{
+  "schemaVersion": 2,
+  "id": "88c46fd1-cf00-4bf7-9e88-8a3631496e08",
+  "title": "「待てば無料」の時間回復チケットと話ごとの閲覧権（回復・消費・次の回復時刻・先行無料・公開後の無料開放・レンタル期限）",
+  "description": "一定時間ごとに 1 枚回復して上限で止まるチケット（回復の途中経過・端数は使っても失われない）の回復・消費・次の回復時刻・足りないときの待ち時間と、電子コミックの話ごとの閲覧権（購入済み > チケット/レンタルの有効期間 > 先行無料の最初の N 話 > 公開から一定日数後の無料開放）の判定、読めないときの値段と無料になる時刻を返す純粋関数。\n前提・注意: 時刻はミリ秒（UTC）。コインの残高・購入の記録・決済は含まない（pointLedger などと組み合わせる）。チケットを消費して閲覧権を作る処理は、残高と同様に呼び出し側でトランザクションにして二重消費を防ぐ。サーバーの時刻だけを信用する（端末の時刻は使わない）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "金額・決済",
+    "待てば無料",
+    "チケット",
+    "電子コミック",
+    "課金",
+    "回復",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "waitFree.ts",
+      "language": "typescript",
+      "code": "/**\n * 「待てば無料」（電子コミック・ゲームの時間回復チケット）と、話ごとの閲覧権。\n * - refill / consume / nextTicketAt: チケットは一定時間（intervalMin）ごとに 1 枚回復し、上限（max）で止まる。回復の途中経過は使っても失われない\n *     （満タンから 1 枚使った時刻から数え始め、複数枚たまった分は経過した枚数だけ増える。上限に達したら次の消費まで数えない）\n * - episodeAccess: その話を今読めるか。優先順位は 購入済み > チケット・レンタルの有効期間内 > 先行無料（最初の N 話）> 公開から一定日数後の無料開放 > 読めない\n *     読めないときは、有料の話の値段と、いちばん早く無料になる時刻（無料開放）を返す\n * 時刻はミリ秒（UTC）。分・日は整数。状態は素のデータなので DB の行や JSON にそのまま保存できる。\n */\nconst MIN = 60_000, DAY = 86_400_000;\nexport type TicketRule = { max: number; intervalMin: number };\nexport type TicketState = { tickets: number; /** 回復の数え始め（tickets が max 未満のときだけ意味がある）。 */ since: number };\nfunction check(rule: TicketRule) {\n  if (!Number.isInteger(rule.max) || rule.max < 1 || rule.max > 1000) throw new RangeError('max must be 1..1000');\n  if (!Number.isInteger(rule.intervalMin) || rule.intervalMin < 1 || rule.intervalMin > 525_600) throw new RangeError('intervalMin must be 1..525600');\n}\nconst chk = (s: TicketState, rule: TicketRule) => { if (!Number.isInteger(s.tickets) || s.tickets < 0 || s.tickets > rule.max || !Number.isFinite(s.since)) throw new RangeError('invalid ticket state'); };\nexport const fullState = (rule: TicketRule, now: number): TicketState => { check(rule); return { tickets: rule.max, since: now }; };\n\n/** 経過した時間の分だけチケットを回復する。数え始めは使った分だけ進める（端数は次へ持ち越す）。時刻が戻っていたら何も変えない。 */\nexport function refill(s: TicketState, now: number, rule: TicketRule): TicketState {\n  check(rule); chk(s, rule);\n  if (s.tickets >= rule.max) return { tickets: rule.max, since: now };\n  if (now <= s.since) return { ...s };\n  const gained = Math.floor((now - s.since) / (rule.intervalMin * MIN));\n  const tickets = Math.min(rule.max, s.tickets + gained);\n  return tickets >= rule.max ? { tickets, since: now } : { tickets, since: s.since + gained * rule.intervalMin * MIN };\n}\nexport function consume(s: TicketState, now: number, rule: TicketRule, n = 1): { ok: true; state: TicketState } | { ok: false; state: TicketState; waitMs: number } {\n  if (!Number.isInteger(n) || n < 1 || n > rule.max) throw new RangeError('n must be 1..max');\n  const cur = refill(s, now, rule);\n  if (cur.tickets >= n) return { ok: true, state: { tickets: cur.tickets - n, since: cur.tickets === rule.max ? now : cur.since } };\n  const need = n - cur.tickets; // あと何枚たまれば足りるか\n  return { ok: false, state: cur, waitMs: Math.max(0, cur.since + need * rule.intervalMin * MIN - now) };\n}\n/** 次に 1 枚回復する時刻（満タンなら null）。 */\nexport function nextTicketAt(s: TicketState, now: number, rule: TicketRule): number | null {\n  const cur = refill(s, now, rule);\n  return cur.tickets >= rule.max ? null : cur.since + rule.intervalMin * MIN;\n}\n\nexport type Episode = { /** 話数（1 始まり）。 */ no: number; releasedAt: number; /** 有料の話の値段（コイン）。0 は最初から無料。 */ priceCoins: number };\nexport type Unlock = { kind: 'purchase' } | { kind: 'ticket' | 'rental'; until: number };\nexport type AccessRule = { /** 最初の N 話は無料（先行無料）。 */ freeFirst?: number; /** 公開から何日後に誰でも無料にするか。 */ freeAfterDays?: number };\nexport type Access = { allowed: boolean; via: 'free' | 'purchase' | 'ticket' | 'rental' | 'free_first' | 'free_after' | null; /** 読めないとき: 値段と、無料になる時刻（無料開放が設定されているとき）。 */ priceCoins?: number; freeAt?: number; /** 有効期間内の閲覧権の期限。 */ until?: number };\nexport function episodeAccess(ep: Episode, unlocks: readonly Unlock[], now: number, rule: AccessRule = {}): Access {\n  if (!Number.isInteger(ep.no) || ep.no < 1 || !Number.isInteger(ep.priceCoins) || ep.priceCoins < 0) throw new RangeError('invalid episode');\n  if (rule.freeAfterDays !== undefined && (!Number.isInteger(rule.freeAfterDays) || rule.freeAfterDays < 0)) throw new RangeError('freeAfterDays must be a non-negative integer');\n  if (ep.priceCoins === 0) return { allowed: true, via: 'free' };\n  if (unlocks.some((u) => u.kind === 'purchase')) return { allowed: true, via: 'purchase' };\n  const timed = unlocks.filter((u): u is Extract<Unlock, { until: number }> => u.kind !== 'purchase' && u.until > now).sort((a, b) => b.until - a.until)[0];\n  if (timed) return { allowed: true, via: timed.kind, until: timed.until };\n  if (rule.freeFirst !== undefined && ep.no <= rule.freeFirst) return { allowed: true, via: 'free_first' };\n  const freeAt = rule.freeAfterDays === undefined ? undefined : ep.releasedAt + rule.freeAfterDays * DAY;\n  if (freeAt !== undefined && now >= freeAt) return { allowed: true, via: 'free_after' };\n  return { allowed: false, via: null, priceCoins: ep.priceCoins, ...(freeAt !== undefined ? { freeAt } : {}) };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { consume, episodeAccess, fullState, nextTicketAt, refill } from './waitFree';\n\nconst rule = { max: 2, intervalMin: 60 }; // 1 時間ごとに 1 枚回復、最大 2 枚\nconst t0 = Date.parse('2026-11-09T10:00:00+09:00');\nlet s = fullState(rule, t0);\ns = (consume(s, t0, rule) as { ok: true; state: typeof s }).state; // 1 枚使う → 残り 1、回復は t0 から数え始める\nconsole.log(s, new Date(nextTicketAt(s, t0, rule)!).toISOString()); // 次の回復は 1 時間後\nconsole.log(refill(s, t0 + 150 * 60_000, rule)); // 2.5 時間後 → 満タン(2 枚)\nconst empty = consume(consume(fullState(rule, t0), t0, rule).state, t0, rule).state; // 2 枚とも使う\nconsole.log(consume(empty, t0 + 20 * 60_000, rule)); // { ok: false, waitMs: 40 分 }\nconst ep = { no: 5, releasedAt: t0, priceCoins: 50 };\nconsole.log(episodeAccess(ep, [], t0, { freeFirst: 3, freeAfterDays: 30 })); // 読めない: 50 コイン、30 日後に無料\nconsole.log(episodeAccess(ep, [{ kind: 'ticket', until: t0 + 48 * 3600_000 }], t0)); // チケットで 48 時間読める\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T12:22:57.770Z",
+  "updatedAt": "2026-11-09T12:22:57.770Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "一定時間ごとに 1 枚回復して上限で止まるチケット（回復の途中経過・端数は使っても失われない）の回復・消費・次の回復時刻・足りないときの待ち時間と、電子コミックの話ごとの閲覧権（購入済み > チケット/レンタルの有効期間 > 先行無料の最初の N 話 > 公開から一定日数後の無料開放）の判定、読めないときの値段と無料になる時刻を返す純粋関数。",
+    "useCases": [
+      "「待てば無料」の時間回復チケットと話ごとの閲覧権（回復・消費・次の回復時刻・先行無料・公開後の無料開放・レンタル期限）が必要な案件の実装で。",
+      "一定時間ごとに 1 枚回復して上限で止まるチケット（回復の途中経過・端数は使っても失われない）の回復・消費・次の回復時刻・足りないときの待ち時間と、電子コミックの話ごとの閲覧権（購入済み > チケット/レンタルの有効期間 > 先行無料の最初の N 話 > 公開から一定日数後の無料開放）の判定、読めないときの値段と無料になる時刻を返す純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "waitFree",
+      "金額・決済",
+      "待てば無料",
+      "時間回復",
+      "チケット回復",
+      "スタミナ",
+      "エネルギー回復",
+      "先行無料",
+      "無料開放",
+      "コイン",
+      "レンタル",
+      "ウェブトゥーン",
+      "待てば無料",
+      "チケット",
+      "電子コミック",
+      "課金",
+      "回復"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "waitFree.ts",
+        "name": "TicketRule",
+        "declaration": "export type TicketRule = { max: number; intervalMin: number };"
+      },
+      {
+        "file": "waitFree.ts",
+        "name": "TicketState",
+        "declaration": "export type TicketState = { tickets: number; /** 回復の数え始め（tickets が max 未満のときだけ意味がある）。 */ since: number };"
+      },
+      {
+        "file": "waitFree.ts",
+        "name": "fullState",
+        "declaration": "export const fullState"
+      },
+      {
+        "file": "waitFree.ts",
+        "name": "refill",
+        "declaration": "export function refill(s: TicketState, now: number, rule: TicketRule): TicketState;"
+      },
+      {
+        "file": "waitFree.ts",
+        "name": "consume",
+        "declaration": "export function consume(s: TicketState, now: number, rule: TicketRule, n = 1): { ok: true; state: TicketState } | { ok: false; state: TicketState; waitMs: number };"
+      },
+      {
+        "file": "waitFree.ts",
+        "name": "nextTicketAt",
+        "declaration": "export function nextTicketAt(s: TicketState, now: number, rule: TicketRule): number | null;"
+      },
+      {
+        "file": "waitFree.ts",
+        "name": "Episode",
+        "declaration": "export type Episode = { /** 話数（1 始まり）。 */ no: number; releasedAt: number; /** 有料の話の値段（コイン）。0 は最初から無料。 */ priceCoins: number };"
+      },
+      {
+        "file": "waitFree.ts",
+        "name": "Unlock",
+        "declaration": "export type Unlock = { kind: 'purchase' } | { kind: 'ticket' | 'rental'; until: number };"
+      },
+      {
+        "file": "waitFree.ts",
+        "name": "AccessRule",
+        "declaration": "export type AccessRule = { /** 最初の N 話は無料（先行無料）。 */ freeFirst?: number; /** 公開から何日後に誰でも無料にするか。 */ freeAfterDays?: number };"
+      },
+      {
+        "file": "waitFree.ts",
+        "name": "Access",
+        "declaration": "export type Access = { allowed: boolean; via: 'free' | 'purchase' | 'ticket' | 'rental' | 'free_first' | 'free_after' | null; /** 読めないとき: 値段と、無料になる時刻（無料開放が設定されているとき）。 */ priceCoins?: number; freeAt?: number; /** 有効期間内の閲覧権の期限。 */ until?: number };"
+      },
+      {
+        "file": "waitFree.ts",
+        "name": "episodeAccess",
+        "declaration": "export function episodeAccess(ep: Episode, unlocks: readonly Unlock[], now: number, rule: AccessRule = {}): Access;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル waitFree.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "時刻はミリ秒（UTC）。コインの残高・購入の記録・決済は含まない（pointLedger などと組み合わせる）。チケットを消費して閲覧権を作る処理は、残高と同様に呼び出し側でトランザクションにして二重消費を防ぐ。サーバーの時刻だけを信用する（端末の時刻は使わない）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/waitFree.ts",
+    "commit": null,
+    "sha256": "e67102ae9730bf98168fe81ed1613a054f97e670bdc677619926287b9976344d",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "waitFree.ts",
+      "path": "scripts/catalog/biz-library/waitFree.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

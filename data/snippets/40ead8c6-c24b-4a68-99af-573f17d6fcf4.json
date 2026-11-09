@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 2,
+  "id": "40ead8c6-c24b-4a68-99af-573f17d6fcf4",
+  "title": "マッチングの相性スコアと候補の並べ替え（希望条件の適合度・必須条件・双方向の調和平均・活動の新しさ・多様性。婚活・採用・メンター）",
+  "description": "自分の希望（一致・候補のいずれか・複数選択の重なり・範囲＋許容幅・目標値への近さ、重みと必須つき）に対して相手の属性がどれだけ合うかを 0〜1 で返し（合った条件・合わなかった条件つき。必須を満たさなければ候補から外す）、お互いの片方向のスコアの調和平均で双方向の相性を出し、最近活動している人を少し上げ、除外する ID・上位 N 件・同じ値（地域など）が上位に偏らない多様性の上限をかけて候補を並べる純粋関数。\n前提・注意: 機械学習ではなく、条件から説明できるスコア。属性の取得・ブロックや既に評価した相手の除外の判断・安全対策（通報・本人確認）は呼び出し側。属性が公開してよい項目かどうか（応答に含めるもの）は呼び出し側で絞る。重みや活動の係数は目安で、運用の結果を見て調整する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "マッチング",
+    "レコメンド",
+    "相性",
+    "婚活",
+    "候補順位",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "matchScore.ts",
+      "language": "typescript",
+      "code": "/**\n * マッチングサービス（婚活・採用・メンター・取引先探し）の相性スコアと候補の並べ替え。機械学習ではなく、条件から説明できるスコア。\n * - scoreOneWay: 自分の希望（Pref の一覧）に対して相手の属性がどれだけ合うか（0〜1）。必須の条件を 1 つでも満たさなければ hardFail（候補から外す）。\n *     条件の種類: eq（一致）・in（候補のいずれか）・overlap（複数選択。希望した項目のうち相手が持っている割合）・range（範囲。範囲外は tolerance まで直線で下がる）・near（目標値に近いほど高い）\n *     重み付き平均（必須の条件は点数に入れない）。どの条件に合って、どれに合わなかったかも返す\n * - mutualScore: 双方向の相性。お互いの片方向のスコアの調和平均（片方が低いと全体が低くなる）。どちらかが hardFail なら 0 で外す\n * - activityFactor: 最近活動している人を少し上げる（最後の活動からの経過で半減。点数に 0.7〜1.0 の係数）\n * - rank: 候補を相性の高い順に並べる。除外する ID（ブロック・既に評価した相手）、同じ値（地域など）が上位に偏らないための多様性の上限、上位 N 件\n */\nexport type Value = string | number | boolean | readonly string[];\nexport type Attrs = Record<string, Value | undefined>;\nexport type Pref =\n  | { field: string; op: 'eq'; value: string | number | boolean; weight?: number; required?: boolean }\n  | { field: string; op: 'in'; value: readonly (string | number)[]; weight?: number; required?: boolean }\n  | { field: string; op: 'overlap'; value: readonly string[]; weight?: number; required?: boolean }\n  | { field: string; op: 'range'; min?: number; max?: number; tolerance?: number; weight?: number; required?: boolean }\n  | { field: string; op: 'near'; value: number; tolerance: number; weight?: number; required?: boolean };\nexport type OneWay = { score: number; hardFail: boolean; matched: string[]; missed: string[] };\n\nconst norm = (v: unknown) => (typeof v === 'string' ? v.normalize('NFKC').trim().toLowerCase() : v);\nfunction itemScore(p: Pref, v: Value | undefined): number {\n  if (v === undefined) return 0;\n  switch (p.op) {\n    case 'eq': return norm(v) === norm(p.value) ? 1 : 0;\n    case 'in': return (p.value as readonly unknown[]).map(norm).includes(norm(v as string | number)) ? 1 : 0;\n    case 'overlap': { const have = new Set((Array.isArray(v) ? v : [v]).map((x) => norm(x as string))); const want = p.value.map((x) => norm(x)); return want.length === 0 ? 1 : want.filter((w) => have.has(w)).length / want.length; }\n    case 'range': {\n      if (typeof v !== 'number') return 0;\n      const below = p.min !== undefined && v < p.min ? p.min - v : 0, above = p.max !== undefined && v > p.max ? v - p.max : 0, out = below + above;\n      const tol = p.tolerance ?? 0; return out === 0 ? 1 : tol > 0 ? Math.max(0, 1 - out / tol) : 0;\n    }\n    case 'near': return typeof v === 'number' ? Math.max(0, 1 - Math.abs(v - p.value) / p.tolerance) : 0;\n  }\n}\nfunction checkPref(p: Pref) {\n  if (p.weight !== undefined && !(p.weight >= 0 && Number.isFinite(p.weight))) throw new RangeError(`weight must be non-negative: ${p.field}`);\n  if (p.op === 'near' && !(p.tolerance > 0)) throw new RangeError('near requires a positive tolerance');\n  if (p.op === 'range' && p.min !== undefined && p.max !== undefined && p.min > p.max) throw new RangeError(`range min exceeds max: ${p.field}`);\n  if (p.op === 'range' && p.tolerance !== undefined && !(p.tolerance >= 0)) throw new RangeError('tolerance must be non-negative');\n}\nexport function scoreOneWay(prefs: readonly Pref[], attrs: Attrs): OneWay {\n  const matched: string[] = [], missed: string[] = []; let hard = false, num = 0, den = 0;\n  for (const p of prefs) {\n    checkPref(p);\n    const s = itemScore(p, attrs[p.field]);\n    if (p.required) { if (s < 1) { hard = true; missed.push(p.field); } else matched.push(p.field); continue; }\n    const w = p.weight ?? 1; num += w * s; den += w;\n    (s >= 0.999 ? matched : missed).push(p.field);\n  }\n  return { score: den === 0 ? 1 : Math.round((num / den) * 10000) / 10000, hardFail: hard, matched, missed };\n}\nexport function mutualScore(a: OneWay, b: OneWay): number {\n  if (a.hardFail || b.hardFail) return 0;\n  const s = a.score + b.score; return s === 0 ? 0 : Math.round(((2 * a.score * b.score) / s) * 10000) / 10000;\n}\nexport function activityFactor(lastActiveAt: number | undefined, now: number, halfLifeDays = 14): number {\n  if (lastActiveAt === undefined || !Number.isFinite(lastActiveAt)) return 0.7;\n  if (!(halfLifeDays > 0)) throw new RangeError('halfLifeDays must be positive');\n  const age = Math.max(0, now - lastActiveAt) / 86_400_000;\n  return Math.round((0.7 + 0.3 * 0.5 ** (age / halfLifeDays)) * 10000) / 10000;\n}\n\nexport type Candidate = { id: string; attrs: Attrs; prefs?: readonly Pref[]; lastActiveAt?: number };\nexport type Ranked = { id: string; score: number; mine: OneWay; theirs: OneWay; activity: number; demoted?: boolean };\nexport function rank(subject: { prefs: readonly Pref[]; attrs: Attrs }, candidates: readonly Candidate[], o: { now?: number; exclude?: ReadonlySet<string>; limit?: number; diversity?: { field: string; maxPerValue: number }; halfLifeDays?: number } = {}): Ranked[] {\n  const now = o.now ?? Date.now(); const ids = new Set<string>();\n  const scored: Ranked[] = [];\n  for (const c of candidates) {\n    if (ids.has(c.id)) throw new RangeError(`duplicate candidate id: ${c.id}`); ids.add(c.id);\n    if (o.exclude?.has(c.id)) continue;\n    const mine = scoreOneWay(subject.prefs, c.attrs), theirs = scoreOneWay(c.prefs ?? [], subject.attrs);\n    const m = mutualScore(mine, theirs); if (m === 0 && (mine.hardFail || theirs.hardFail)) continue;\n    const activity = activityFactor(c.lastActiveAt, now, o.halfLifeDays);\n    scored.push({ id: c.id, score: Math.round(m * activity * 10000) / 10000, mine, theirs, activity });\n  }\n  scored.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));\n  let out = scored;\n  if (o.diversity) {\n    const { field, maxPerValue } = o.diversity; if (!(maxPerValue >= 1)) throw new RangeError('maxPerValue must be >= 1');\n    const seen = new Map<string, number>(); const keep: Ranked[] = [], later: Ranked[] = [];\n    const attrOf = new Map(candidates.map((c) => [c.id, c.attrs[field]]));\n    for (const r of scored) { const k = String(norm(attrOf.get(r.id) as string) ?? ''); const n = seen.get(k) ?? 0; if (n < maxPerValue) { keep.push(r); seen.set(k, n + 1); } else later.push({ ...r, demoted: true }); }\n    out = [...keep, ...later];\n  }\n  return o.limit === undefined ? out : out.slice(0, o.limit);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { mutualScore, rank, scoreOneWay, type Pref } from './matchScore';\n\nconst prefs: Pref[] = [\n  { field: 'age', op: 'range', min: 27, max: 35, tolerance: 3, weight: 5 },\n  { field: 'area', op: 'in', value: ['東京', '神奈川'], weight: 3 },\n  { field: 'interests', op: 'overlap', value: ['music', 'travel'], weight: 2 },\n  { field: 'smoker', op: 'eq', value: false, required: true }, // 必須: 満たさなければ候補から外す\n];\nconsole.log(scoreOneWay(prefs, { age: 36, area: '東京', interests: ['music'], smoker: false })); // 年齢は 1 つ範囲外 → 0.67、地域 1、趣味 0.5 → 0.7333\nconsole.log(mutualScore(scoreOneWay(prefs, { age: 31, area: '東京', interests: ['music', 'travel'], smoker: false }), { score: 0.5, hardFail: false, matched: [], missed: [] })); // 調和平均 0.6667\nconst me = { prefs, attrs: { age: 29, area: '東京' } };\nconsole.log(rank(me, [{ id: 'a', attrs: { age: 31, area: '東京', interests: ['music', 'travel'], smoker: false } }, { id: 'b', attrs: { age: 29, area: '大阪', smoker: true } }], { now: Date.now() }).map((r) => r.id)); // b は喫煙者で外れる\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T12:44:14.331Z",
+  "updatedAt": "2026-11-09T12:44:14.331Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "自分の希望（一致・候補のいずれか・複数選択の重なり・範囲＋許容幅・目標値への近さ、重みと必須つき）に対して相手の属性がどれだけ合うかを 0〜1 で返し（合った条件・合わなかった条件つき。必須を満たさなければ候補から外す）、お互いの片方向のスコアの調和平均で双方向の相性を出し、最近活動している人を少し上げ、除外する ID・上位 N 件・同じ値（地域など）が上位に偏らない多様性の上限をかけて候補を並べる純粋関数。",
+    "useCases": [
+      "マッチングの相性スコアと候補の並べ替え（希望条件の適合度・必須条件・双方向の調和平均・活動の新しさ・多様性。婚活・採用・メンター）が必要な案件の実装で。",
+      "自分の希望（一致・候補のいずれか・複数選択の重なり・範囲＋許容幅・目標値への近さ、重みと必須つき）に対して相手の属性がどれだけ合うかを 0〜1 で返し（合った条件・合わなかった条件つき。必須を満たさなければ候補から外す）、お互いの片方向のスコアの調和平均で双方向の相性を出し、最近活動している人を少し上げ、除外する ID・上位 N 件・同じ値（地域など）が上位に偏らない多様性の上限をかけて候補を並べる純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "matchScore",
+      "データ・API",
+      "マッチングアプリ",
+      "相性スコア",
+      "レコメンド",
+      "双方向",
+      "希望条件",
+      "必須条件",
+      "多様性",
+      "推薦",
+      "婚活",
+      "メンターマッチング",
+      "マッチング",
+      "レコメンド",
+      "相性",
+      "婚活",
+      "候補順位"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "matchScore.ts",
+        "name": "Value",
+        "declaration": "export type Value = string | number | boolean | readonly string[];"
+      },
+      {
+        "file": "matchScore.ts",
+        "name": "Attrs",
+        "declaration": "export type Attrs = Record<string, Value | undefined>;"
+      },
+      {
+        "file": "matchScore.ts",
+        "name": "Pref",
+        "declaration": "export type Pref =\n  | { field: string; op: 'eq'; value: string | number | boolean; weight?: number; required?: boolean }\n  | { field: string; op: 'in'; value: readonly (string | number)[]; weight?: number; required?: boolean }\n  | { field: string; op: 'overlap'; value: readonly string[]; weight?: number; required?: boolean }\n  | { field: string; op: 'range'; min?: number; max?: number; tolerance?: number; weight?: number; required?: boolean }\n  | { field: string; op: 'near'; value: number; tolerance: number; weight?: number; required?: boolean };"
+      },
+      {
+        "file": "matchScore.ts",
+        "name": "OneWay",
+        "declaration": "export type OneWay = { score: number; hardFail: boolean; matched: string[]; missed: string[] };"
+      },
+      {
+        "file": "matchScore.ts",
+        "name": "scoreOneWay",
+        "declaration": "export function scoreOneWay(prefs: readonly Pref[], attrs: Attrs): OneWay;"
+      },
+      {
+        "file": "matchScore.ts",
+        "name": "mutualScore",
+        "declaration": "export function mutualScore(a: OneWay, b: OneWay): number;"
+      },
+      {
+        "file": "matchScore.ts",
+        "name": "activityFactor",
+        "declaration": "export function activityFactor(lastActiveAt: number | undefined, now: number, halfLifeDays = 14): number;"
+      },
+      {
+        "file": "matchScore.ts",
+        "name": "Candidate",
+        "declaration": "export type Candidate = { id: string; attrs: Attrs; prefs?: readonly Pref[]; lastActiveAt?: number };"
+      },
+      {
+        "file": "matchScore.ts",
+        "name": "Ranked",
+        "declaration": "export type Ranked = { id: string; score: number; mine: OneWay; theirs: OneWay; activity: number; demoted?: boolean };"
+      },
+      {
+        "file": "matchScore.ts",
+        "name": "rank",
+        "declaration": "export function rank(subject: { prefs: readonly Pref[]; attrs: Attrs }, candidates: readonly Candidate[], o: { now?: number; exclude?: ReadonlySet<string>; limit?: number; diversity?: { field: string; maxPerValue: number }; halfLifeDays?: number } = {}): Ranked[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル matchScore.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "機械学習ではなく、条件から説明できるスコア。属性の取得・ブロックや既に評価した相手の除外の判断・安全対策（通報・本人確認）は呼び出し側。属性が公開してよい項目かどうか（応答に含めるもの）は呼び出し側で絞る。重みや活動の係数は目安で、運用の結果を見て調整する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/matchScore.ts",
+    "commit": null,
+    "sha256": "434ea78d66726794789592fe4cc2cb62d74fefbe986d4034b2209efd0f887623",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "matchScore.ts",
+      "path": "scripts/catalog/biz-library/matchScore.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

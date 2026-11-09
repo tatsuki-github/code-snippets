@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全661件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全671件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -181,6 +181,21 @@ cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得�
 ```
 
 その後 `db/app_schema.sql`（表名に注意: `sessions` などは予約済み）・`src/service.ts`・`src/app.ts` のルート・`test/` を書きます。新しい部品は `scripts/catalog/biz-library/` に追加し（`register-biz-library.ts` の `SPECS` に 1 行足す）、`npm run catalog:sync`（登録 → `check:snippets` → 生成 → MCP のビルド。どれかが失敗したら止まる）で反映します。
+
+60〜69本目のダミー案件は、GEECHS（7 本）と Offers（2 本）の案件例をもとに、これまでに作っていない分野（製造・海洋・環境・音楽・広告・文書管理など）を API とテストまで作ったものです（実在の発注元とは無関係で、応募・連絡はしていません）。各案件で見つかった不足を、新規の部品 10 件と既存部品の修正に反映しました。
+
+| 案件 | 内容 | 新規の部品 | 実用検証での修正 |
+|---|---|---|---|
+| `examples/factory-oee` | 設備総合効率（稼働・性能・良品）とロスのパレート | `oee` | — |
+| `examples/webtoon-coins` | 電子コミックのコインと、待てば無料のチケット | `waitFree` | — |
+| `examples/vessel-tracking` | 船の位置の軌跡の清掃・停泊・入出港・到着予想 | `trackEvents` | 入力検査（経度の範囲）をテストで固定 |
+| `examples/dj-mixer` | キーとテンポでつなぎやすい曲の提案 | `harmonicMix` | 相性の無い候補を除外 |
+| `examples/carbon-ledger` | 温室効果ガスの算定と削減目標の進み具合 | `emissions` | — |
+| `examples/ad-channel-mix` | 媒体ごとの効果曲線と予算の配分 | `channelMix` | — |
+| `examples/mall-coupons` | クーポンの条件判定と最良の組み合わせ | `couponRules` | 利用回数の関数、日をまたぐ時間帯の意味を修正 |
+| `examples/matching-reco` | 相互の相性スコアと多様性を考えた推薦 | `matchScore` | — |
+| `examples/task-hub` | 複数ツールのタスクの正規化と重複の検出 | `taskMerge` | 句読点の正規表現に `u` フラグを追加 |
+| `examples/doc-archive` | フォルダ階層のアクセス権の継承・版・書類番号・ごみ箱 | `aclInherit` | — |
 
 ## 品質について
 

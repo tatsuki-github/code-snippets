@@ -1,0 +1,162 @@
+{
+  "schemaVersion": 2,
+  "id": "d6d3dd07-8e54-49ec-95a6-92f6d036aaa9",
+  "title": "クーポンの利用条件・割引額・併用の判定（有効期間・曜日と時間帯・店舗・会員区分・初回のみ・回数上限・最適な組み合わせ。商業施設・小売）",
+  "description": "クーポンの使える条件（有効期間・日本時間の曜日と時間帯・対象の店舗・会員区分・初回購入のみ・買い上げ金額の下限・対象カテゴリ・1 人あたりと 1 日あたりの回数・全体の枚数）を全部調べて使えない理由をすべて返し、割引額（割合は端数切り捨てと上限額、定額は対象の小計まで）を計算し、使えるクーポンから併用ルール（同じ排他グループは 1 枚・単独専用）のもとで割引の合計が最大になる組み合わせを選ぶ純粋関数。\n前提・注意: 金額は円（税込）の整数。割引の合計はカートの小計を超えないが、複数のクーポンの割引は元の対象の小計に対してそれぞれ計算する（割引後の金額にさらに割合をかけない）。回数・枚数の利用状況（usage）はクーポンごとに違うので、複数のクーポンを扱うときは関数（クーポン ID から取る）で渡す。利用回数・枚数の集計と、同時利用の二重消費を防ぐ排他制御は呼び出し側（DB のトランザクション）で行う。候補が多いときは割引の大きい 12 枚から選ぶ。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "金額・決済",
+    "クーポン",
+    "割引",
+    "商業施設",
+    "小売",
+    "アプリ",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "couponRules.ts",
+      "language": "typescript",
+      "code": "/**\n * クーポンの利用条件・割引額・併用の判定（商業施設・小売・飲食のアプリ）。\n * - evaluateCoupon: 条件をすべて調べ、使えない理由を全部返す（最初の 1 つで止めない）。使えるなら割引額も返す\n *     条件: 有効期間（開始以上・終了未満）・曜日と時間帯（日本時間。日をまたぐ時間帯は始まりの日の枠）・対象の店舗・対象会員（セグメント）・初回購入のみ・買い上げ金額の下限（カート全体）・\n *     対象カテゴリの商品があること・1 人あたりの回数と 1 日の回数・全体の枚数の上限\n * - 割引額: 割合（対象商品の小計 × 割合、端数切り捨て、上限額あり）または定額（対象商品の小計を超えない）。金額は円（税込）の整数\n * - bestCombination: 使えるクーポンの中から、併用のルール（同じ排他グループは 1 枚だけ・単独専用のクーポンは他と併用しない）のもとで割引の合計が最大になる組み合わせを選ぶ。\n *     合計はカートの小計を超えない。候補が多いときは割引の大きい 12 枚から選ぶ（総当たり）\n */\nexport type Item = { sku: string; category: string; /** 単価（円・税込）。 */ price: number; qty: number };\nexport type TimeWindow = { /** 0=日〜6=土（日本時間）。 */ days: number[]; from: string; to: string };\nexport type Coupon = {\n  id: string; kind: 'percent' | 'fixed'; value: number; maxDiscount?: number; minSpend?: number;\n  validFrom?: number; /** この時刻より前（未満）まで有効。 */ validUntil?: number; windows?: TimeWindow[]; stores?: string[]; categories?: string[]; segments?: string[];\n  firstPurchaseOnly?: boolean; perUserLimit?: number; perUserPerDayLimit?: number; totalQuota?: number; exclusiveGroup?: string; exclusive?: boolean;\n};\nexport type Usage = { userTotal: number; userToday: number; totalUsed: number };\n/** usage はクーポンごとに違う(回数・枚数はクーポン単位)ので、1 つの値か、クーポン ID から取る関数で渡す。複数のクーポンを扱う bestCombination では関数を渡す。 */\nexport type Context = { now: number; store: string; items: Item[]; user: { segments: string[]; purchases: number }; usage: Usage | ((couponId: string) => Usage) };\nexport type Reason = 'not_started' | 'expired' | 'outside_hours' | 'wrong_store' | 'segment_mismatch' | 'not_first_purchase' | 'below_min_spend' | 'no_eligible_items' | 'user_limit' | 'user_daily_limit' | 'quota_exhausted';\nexport type Evaluation = { eligible: boolean; reasons: Reason[]; discount: number };\n\nconst hm = (s: string): number => { const m = /^([01]\\d|2[0-3]):([0-5]\\d)$/.exec(s); if (!m) throw new RangeError(`invalid time: ${s}`); return Number(m[1]) * 60 + Number(m[2]); };\nconst jst = (ms: number) => new Date(ms + 9 * 3600_000);\nfunction checkCoupon(c: Coupon) {\n  if (!Number.isFinite(c.value) || c.value <= 0) throw new RangeError(`${c.id}: value must be positive`);\n  if (c.kind === 'percent' && c.value > 100) throw new RangeError(`${c.id}: percent must be <= 100`);\n  if (c.kind === 'fixed' && !Number.isInteger(c.value)) throw new RangeError(`${c.id}: fixed value must be an integer`);\n  for (const w of c.windows ?? []) { hm(w.from); hm(w.to); if (w.days.some((d) => !Number.isInteger(d) || d < 0 || d > 6)) throw new RangeError(`${c.id}: invalid days`); }\n}\nfunction checkItems(items: readonly Item[]) { for (const i of items) if (!Number.isInteger(i.price) || i.price < 0 || !Number.isInteger(i.qty) || i.qty < 1) throw new RangeError(`invalid item: ${i.sku}`); }\nconst sub = (items: readonly Item[]) => items.reduce((s, i) => s + i.price * i.qty, 0);\n\nexport function evaluateCoupon(c: Coupon, ctx: Context): Evaluation {\n  checkCoupon(c); checkItems(ctx.items);\n  const r: Reason[] = [];\n  if (c.validFrom !== undefined && ctx.now < c.validFrom) r.push('not_started');\n  if (c.validUntil !== undefined && ctx.now >= c.validUntil) r.push('expired');\n  if (c.windows?.length) {\n    const t = jst(ctx.now); const day = t.getUTCDay(); const min = t.getUTCHours() * 60 + t.getUTCMinutes();\n    // 日をまたぐ時間帯(22:00〜02:00)は、始まりの日の枠として扱う: 金曜の枠なら 金曜 22:00〜土曜 02:00\n    const ok = c.windows.some((w) => { const f = hm(w.from), e = hm(w.to); return f <= e ? w.days.includes(day) && min >= f && min < e : (w.days.includes(day) && min >= f) || (w.days.includes((day + 6) % 7) && min < e); });\n    if (!ok) r.push('outside_hours');\n  }\n  if (c.stores?.length && !c.stores.includes(ctx.store)) r.push('wrong_store');\n  if (c.segments?.length && !c.segments.some((s) => ctx.user.segments.includes(s))) r.push('segment_mismatch');\n  if (c.firstPurchaseOnly && ctx.user.purchases > 0) r.push('not_first_purchase');\n  const total = sub(ctx.items);\n  if (c.minSpend !== undefined && total < c.minSpend) r.push('below_min_spend');\n  const eligibleItems = c.categories?.length ? ctx.items.filter((i) => c.categories!.includes(i.category)) : ctx.items;\n  const base = sub(eligibleItems);\n  if (eligibleItems.length === 0 || base === 0) r.push('no_eligible_items');\n  const usage = typeof ctx.usage === 'function' ? ctx.usage(c.id) : ctx.usage;\n  if (c.perUserLimit !== undefined && usage.userTotal >= c.perUserLimit) r.push('user_limit');\n  if (c.perUserPerDayLimit !== undefined && usage.userToday >= c.perUserPerDayLimit) r.push('user_daily_limit');\n  if (c.totalQuota !== undefined && usage.totalUsed >= c.totalQuota) r.push('quota_exhausted');\n  if (r.length) return { eligible: false, reasons: r, discount: 0 };\n  const raw = c.kind === 'percent' ? Math.floor((base * c.value) / 100) : Math.min(c.value, base);\n  return { eligible: true, reasons: [], discount: Math.min(raw, c.maxDiscount ?? Infinity, base) };\n}\n\nexport function bestCombination(coupons: readonly Coupon[], ctx: Context): { picked: string[]; discount: number; evaluations: Record<string, Evaluation> } {\n  const ids = new Set<string>(); for (const c of coupons) { if (ids.has(c.id)) throw new RangeError(`duplicate coupon id: ${c.id}`); ids.add(c.id); }\n  const evaluations: Record<string, Evaluation> = Object.create(null);\n  for (const c of coupons) evaluations[c.id] = evaluateCoupon(c, ctx);\n  const cands = coupons.filter((c) => evaluations[c.id]!.eligible).sort((a, b) => evaluations[b.id]!.discount - evaluations[a.id]!.discount || (a.id < b.id ? -1 : 1)).slice(0, 12);\n  const cap = sub(ctx.items); let best: { picked: Coupon[]; discount: number } = { picked: [], discount: 0 };\n  for (let mask = 1; mask < 1 << cands.length; mask++) {\n    const pick = cands.filter((_, i) => mask & (1 << i));\n    if (pick.length > 1 && pick.some((c) => c.exclusive)) continue;\n    const groups = pick.map((c) => c.exclusiveGroup).filter((g): g is string => !!g);\n    if (new Set(groups).size !== groups.length) continue;\n    const d = Math.min(cap, pick.reduce((s, c) => s + evaluations[c.id]!.discount, 0));\n    if (d > best.discount || (d === best.discount && d > 0 && pick.length < best.picked.length)) best = { picked: pick, discount: d };\n  }\n  return { picked: best.picked.map((c) => c.id), discount: best.discount, evaluations };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { bestCombination, evaluateCoupon, type Context, type Coupon } from './couponRules';\n\nconst t = Date.parse('2026-11-09T12:00:00+09:00'); // 月曜の昼\nconst ctx: Context = { now: t, store: '1F-カフェ', items: [{ sku: 'a', category: 'drink', price: 600, qty: 2 }, { sku: 'b', category: 'food', price: 1000, qty: 1 }], user: { segments: ['gold'], purchases: 3 }, usage: { userTotal: 0, userToday: 0, totalUsed: 10 } };\nconst lunch: Coupon = { id: 'lunch10', kind: 'percent', value: 10, maxDiscount: 150, windows: [{ days: [1, 2, 3, 4, 5], from: '11:00', to: '14:00' }], exclusiveGroup: 'pct' };\nconst gold: Coupon = { id: 'gold300', kind: 'fixed', value: 300, minSpend: 2000, segments: ['gold'] };\nconst first: Coupon = { id: 'first', kind: 'percent', value: 20, firstPurchaseOnly: true };\nconsole.log(evaluateCoupon(lunch, ctx)); // 2,200 円 × 10% = 220 → 上限 150 円\nconsole.log(evaluateCoupon(first, ctx).reasons); // ['not_first_purchase']\nconsole.log(bestCombination([lunch, gold, first], ctx).picked); // lunch10 と gold300 は併用できる: 150 + 300\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T12:39:49.072Z",
+  "updatedAt": "2026-11-09T12:42:08.465Z",
+  "revision": 3,
+  "reuse": {
+    "status": "ready",
+    "purpose": "クーポンの使える条件（有効期間・日本時間の曜日と時間帯・対象の店舗・会員区分・初回購入のみ・買い上げ金額の下限・対象カテゴリ・1 人あたりと 1 日あたりの回数・全体の枚数）を全部調べて使えない理由をすべて返し、割引額（割合は端数切り捨てと上限額、定額は対象の小計まで）を計算し、使えるクーポンから併用ルール（同じ排他グループは 1 枚・単独専用）のもとで割引の合計が最大になる組み合わせを選ぶ純粋関数。",
+    "useCases": [
+      "クーポンの利用条件・割引額・併用の判定（有効期間・曜日と時間帯・店舗・会員区分・初回のみ・回数上限・最適な組み合わせ。商業施設・小売）が必要な案件の実装で。",
+      "クーポンの使える条件（有効期間・日本時間の曜日と時間帯・対象の店舗・会員区分・初回購入のみ・買い上げ金額の下限・対象カテゴリ・1 人あたりと 1 日あたりの回数・全体の枚数）を全部調べて使えない理由をすべて返し、割引額（割合は端数切り捨てと上限額、定額は対象の小計まで）を計算し、使えるクーポンから併用ルール（同じ排他グループは 1 枚・単独専用）のもとで割引の合計が最大になる組み合わせを選ぶ純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "couponRules",
+      "金額・決済",
+      "クーポン配布",
+      "利用条件",
+      "併用不可",
+      "排他",
+      "ランチタイム",
+      "初回限定",
+      "会員限定",
+      "利用回数",
+      "割引計算",
+      "ショッピングモール",
+      "クーポン",
+      "割引",
+      "商業施設",
+      "小売",
+      "アプリ"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "couponRules.ts",
+        "name": "Item",
+        "declaration": "export type Item = { sku: string; category: string; /** 単価（円・税込）。 */ price: number; qty: number };"
+      },
+      {
+        "file": "couponRules.ts",
+        "name": "TimeWindow",
+        "declaration": "export type TimeWindow = { /** 0=日〜6=土（日本時間）。 */ days: number[]; from: string; to: string };"
+      },
+      {
+        "file": "couponRules.ts",
+        "name": "Coupon",
+        "declaration": "export type Coupon = {\n  id: string; kind: 'percent' | 'fixed'; value: number; maxDiscount?: number; minSpend?: number;\n  validFrom?: number; /** この時刻より前（未満）まで有効。 */ validUntil?: number; windows?: TimeWindow[]; stores?: string[]; categories?: string[]; segments?: string[];\n  firstPurchaseOnly?: boolean; perUserLimit?: number; perUserPerDayLimit?: number; totalQuota?: number; exclusiveGroup?: string; exclusive?: boolean;\n};"
+      },
+      {
+        "file": "couponRules.ts",
+        "name": "Usage",
+        "declaration": "export type Usage = { userTotal: number; userToday: number; totalUsed: number };"
+      },
+      {
+        "file": "couponRules.ts",
+        "name": "Context",
+        "declaration": "export type Context = { now: number; store: string; items: Item[]; user: { segments: string[]; purchases: number }; usage: Usage | ((couponId: string) => Usage) };"
+      },
+      {
+        "file": "couponRules.ts",
+        "name": "Reason",
+        "declaration": "export type Reason = 'not_started' | 'expired' | 'outside_hours' | 'wrong_store' | 'segment_mismatch' | 'not_first_purchase' | 'below_min_spend' | 'no_eligible_items' | 'user_limit' | 'user_daily_limit' | 'quota_exhausted';"
+      },
+      {
+        "file": "couponRules.ts",
+        "name": "Evaluation",
+        "declaration": "export type Evaluation = { eligible: boolean; reasons: Reason[]; discount: number };"
+      },
+      {
+        "file": "couponRules.ts",
+        "name": "evaluateCoupon",
+        "declaration": "export function evaluateCoupon(c: Coupon, ctx: Context): Evaluation;"
+      },
+      {
+        "file": "couponRules.ts",
+        "name": "bestCombination",
+        "declaration": "export function bestCombination(coupons: readonly Coupon[], ctx: Context): { picked: string[]; discount: number; evaluations: Record<string, Evaluation> };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル couponRules.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "金額は円（税込）の整数。割引の合計はカートの小計を超えないが、複数のクーポンの割引は元の対象の小計に対してそれぞれ計算する（割引後の金額にさらに割合をかけない）。回数・枚数の利用状況（usage）はクーポンごとに違うので、複数のクーポンを扱うときは関数（クーポン ID から取る）で渡す。利用回数・枚数の集計と、同時利用の二重消費を防ぐ排他制御は呼び出し側（DB のトランザクション）で行う。候補が多いときは割引の大きい 12 枚から選ぶ。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/couponRules.ts",
+    "commit": null,
+    "sha256": "02f826b238ae65666bc20641b7afa510cb8c90f05de834194bbd60029377152a",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "couponRules.ts",
+      "path": "scripts/catalog/biz-library/couponRules.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
