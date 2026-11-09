@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全619件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全629件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -103,6 +103,21 @@ npm run catalog:check    # 正本との一致を確認
 `examples/hoikuen` は、テクフリの「教育系アプリ（保育園向け）」をもとにした22本目のダミー案件（クラス年齢による入園と進級・おたよりの公開範囲と既読・写真の位置情報除去と公開範囲・写真販売）です。実用検証で `schoolYear`（年度・クラス年齢・学年）を新規に追加し、`imageMeta`（既定で向きを残す）を改善しました。
 
 `examples/wms-allocation` は、Midworks の「物流業界向けシステムの Claude Code 活用による開発手順構築」をもとにした23本目のダミー案件（賞味期限の早い順の引当・納品期限 1/3 ルール・出荷先ごとの日付逆転防止・ピッキングリスト）と、Claude Code と MCP を使った開発手順（`docs/開発手順.md`）です。実用検証で `stockAllocation`（在庫引当）を新規に追加しました。
+
+24〜33本目のダミー案件は、The Forward・ZOOA・TechReach の案件一覧の題名をもとに、各案件で決まりが多い部分を API とテストまで作ったものです（実在の発注元とは無関係で、応募・連絡はしていません）。実用検証で新規に追加・修正した部品を併記します。
+
+| 案件 | 元の題名（サイト） | 内容 | 追加・修正した部品 |
+|---|---|---|---|
+| `examples/condo-fees` | マンション組合管理システムPJにおける品質管理支援（ZOOA） | 管理費・修繕積立金の月次請求、引落日、滞納の遅延損害金、入金の充当、督促 | `arrears`（`accruedFee` を追加し `dueOnly` を廃止） |
+| `examples/receivables` | 債権管理システムリニューアル（TechReach） | 売掛金の年齢別の滞留、消滅時効（承認による更新・催告・訴訟）、貸倒 | `receivables`（無視した記録の理由を `notes` に残す） |
+| `examples/assembly` | 組合向け管理システム開発（The Forward） | 総会の招集、議決権行使書、定足数と普通・特別決議の判定 | `quorumVote` |
+| `examples/media-delivery` | 動画・電子書籍配信サイトのバックエンド開発（The Forward） | 購入・レンタル・見放題の視聴権利、同時視聴の制限 | `mediaAccess`（未再生のレンタルを後回し、初回再生の期限を修正） |
+| `examples/assessment` | 教育・アセスメント領域の新規Webシステム開発（The Forward） | 招待トークンでの受検、制限時間、尺度ごとの偏差値 | `scoreNorm`（`tieBreak` を追加） |
+| `examples/supply-order` | 需要家サプライチェーンシステム新規開発（TechReach） | 発注点の提案、発注の確定と入荷予定日、入荷の取り込み | `reorderPlan` |
+| `examples/vuln-tracker` | 脆弱性管理SaaSのWebアプリ開発支援（TechReach）・脆弱性管理/サービスの提案/事業化推進支援（ZOOA） | スキャン結果の取り込み、深刻度に応じた対応期限、リスクの受容 | `cvss` |
+| `examples/pay-recon` | 大手エンタメサービス決済基盤のモダナイゼーション（The Forward） | 台帳と精算ファイルの突合、二重請求の検知、振込の消込 | `reconcile`（重複・グループの報告を整理） |
+| `examples/crew-roster` | 航空系運航・乗員管理システム保守開発支援（TechReach） | 乗員の勤務割の規則チェック（勤務間インターバル・連続勤務・乗務時間）、例外の記録 | `dutyRoster` |
+| `examples/shuro-wage` | 福祉事業会社向け 就労支援事業システム 開発支援（ZOOA） | 就労継続支援 B 型の工賃（利用日数の上限・按分・最低工賃・平均工賃月額） | `wageShare` |
 
 ## 品質について
 
