@@ -1,0 +1,169 @@
+{
+  "schemaVersion": 2,
+  "id": "2489402e-11ac-429a-9e3f-f722268e8d42",
+  "title": "動画・電子書籍の視聴権利（購入・レンタル・見放題）と同時視聴の制限",
+  "description": "購入（永続）・レンタル（購入から n 日、再生開始から m 時間）・見放題プラン（期間＋支払い失敗の猶予）・贈答/無料の権利から、いま見られるかを判定し、レンタルの初回再生を記録すべき権利を返す。1 アカウントの同時視聴数を、端末ごとの枠と心拍の期限で制限する純粋関数。\n前提・注意: 時刻は ISO 8601（タイムゾーン付き）。レンタルの firstPlayAt は canPlay が返す startsRental の権利に、最初の再生の時点で保存すること（保存し忘れると 2 回目以降も 48 時間が始まらない）。同時視聴の枠は心拍（heartbeat）を ttl 内に送り続けることが前提で、サーバー側のセッション保存と排他（同一アカウントの同時リクエスト）は呼び出し側で行う。DRM・署名付き URL・地域制限・年齢制限は扱わない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "視聴権利",
+    "配信",
+    "サブスク",
+    "レンタル",
+    "同時視聴",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "mediaAccess.ts",
+      "language": "typescript",
+      "code": "/**\n * 動画・電子書籍の視聴権利と同時視聴の制限（配信サイトのバックエンド）。\n * - access: 購入（永続）・レンタル（購入から n 日の視聴期間、再生を始めてから m 時間）・見放題プラン（期間＋支払い失敗の猶予）・贈答/無料から、いまの時刻に見られるかを判定。複数あれば 永続 > 再生の時計を動かさない権利（未再生のレンタルは後回し）> 期限が遅いもの を採用\n * - 公開期間（公開前・公開終了）、返金などで失効した権利（revokedAt）は使えない\n * - レンタルは最初の再生で firstPlayAt を記録する必要がある。canPlay が startsRental で記録すべき権利の ID を返す\n * - acquireSlot: 1 アカウントの同時視聴数の上限。端末ごとに 1 枠、心拍（heartbeat）が止まった枠は期限切れで空く。純粋関数（セッションの一覧を受け取り、新しい一覧を返す）\n * 時刻は ISO 8601（タイムゾーン付き）の文字列、枠の時刻はミリ秒。\n */\nexport type Content = { id: string; /** この作品を含む見放題プラン */ plans?: readonly string[]; publishedAt?: string | null; unpublishedAt?: string | null };\ntype Base = { id: string; /** 返金・チャージバックなどで失効した時刻 */ revokedAt?: string | null };\nexport type Grant =\n  | (Base & { kind: 'purchase'; contentId: string; at: string })\n  | (Base & { kind: 'rental'; contentId: string; at: string; windowDays: number; playHours: number; firstPlayAt?: string | null })\n  | (Base & { kind: 'subscription'; plan: string; from: string; until: string; /** 更新の失敗後も見られる日数 */ graceDays?: number })\n  | (Base & { kind: 'gift' | 'free'; contentId: string; from: string; until?: string | null });\nexport type Via = { grantId: string; kind: Grant['kind']; /** この権利で見られる最後の時刻（永続は null） */ until: string | null };\nexport type Denied = 'no_grant' | 'expired' | 'revoked' | 'not_published' | 'unpublished';\nexport type Access = { allowed: true; via: Via } | { allowed: false; reason: Denied };\n\nconst HOUR = 3_600_000;\nconst t = (s: string, what = 'time'): number => {\n  const ms = /(?:Z|[+-]\\d{2}:?\\d{2})$/.test(s) ? Date.parse(s) : NaN;\n  if (Number.isNaN(ms)) throw new RangeError(`invalid ${what} (ISO 8601 with time zone): ${s}`);\n  return ms;\n};\nconst iso = (ms: number) => new Date(ms).toISOString();\n/** 暦の日数ではなく 24 時間 × n（レンタルの視聴期間はサマータイムのない日本では同じ） */\nconst days = (n: number) => n * 24 * HOUR;\n\ntype Window = { start: number; end: number | null };\n/** 権利ごとの有効な時間帯。作品に関係しない権利は null。 */\nfunction windowOf(g: Grant, c: Content): Window | null {\n  switch (g.kind) {\n    case 'purchase': return g.contentId === c.id ? { start: t(g.at), end: null } : null;\n    case 'gift': case 'free': return g.contentId === c.id ? { start: t(g.from), end: g.until ? t(g.until) : null } : null;\n    case 'rental': {\n      if (g.contentId !== c.id) return null;\n      if (!(g.windowDays > 0) || !(g.playHours > 0)) throw new RangeError('windowDays and playHours must be positive');\n      const start = t(g.at);\n      const windowEnd = start + days(g.windowDays);\n      return { start, end: g.firstPlayAt ? Math.min(windowEnd, t(g.firstPlayAt) + g.playHours * HOUR) : windowEnd };\n    }\n    case 'subscription': return c.plans?.includes(g.plan) ? { start: t(g.from), end: t(g.until) + days(g.graceDays ?? 0) } : null;\n  }\n}\n\nconst RANK: Record<Grant['kind'], number> = { purchase: 0, subscription: 1, gift: 2, free: 3, rental: 4 };\n/** 小さいほど優先。永続 → （再生の時計を動かさない権利）→ 期限が遅い → 種類。未再生のレンタルは、ほかで見られるなら使わない（視聴時間を無駄に消費させない）。 */\nconst cmp = (a: number[], b: number[]) => { for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i]! - b[i]!; return 0; };\nconst key = (g: Grant, w: Window): [number, number, number, number] => [w.end === null ? 0 : 1, g.kind === 'rental' && !g.firstPlayAt ? 1 : 0, w.end === null ? 0 : -w.end, RANK[g.kind]];\n\n\nexport function access(grants: readonly Grant[], content: Content, atIso: string): Access {\n  const at = t(atIso, 'at');\n  if (content.publishedAt && at < t(content.publishedAt)) return { allowed: false, reason: 'not_published' };\n  if (content.unpublishedAt && at >= t(content.unpublishedAt)) return { allowed: false, reason: 'unpublished' };\n  let best: { g: Grant; w: Window } | null = null;\n  let sawRevoked = false;\n  let sawAny = false;\n  for (const g of grants) {\n    const w = windowOf(g, content);\n    if (!w) continue;\n    sawAny = true;\n    if (g.revokedAt && at >= t(g.revokedAt)) { sawRevoked = true; continue; }\n    if (at < w.start || (w.end !== null && at >= w.end)) continue;\n    const better = !best || cmp(key(g, w), key(best.g, best.w)) < 0;\n    if (better) best = { g, w };\n  }\n  if (best) return { allowed: true, via: { grantId: best.g.id, kind: best.g.kind, until: best.w.end === null ? null : iso(best.w.end) } };\n  return { allowed: false, reason: sawRevoked ? 'revoked' : sawAny ? 'expired' : 'no_grant' };\n}\n\n/** 再生の開始。レンタルで最初の再生なら startsRental に、firstPlayAt を記録すべき権利の ID を返す（via.until は再生を始めた場合の期限）。 */\nexport function canPlay(grants: readonly Grant[], content: Content, atIso: string): Access & { startsRental?: string } {\n  const r = access(grants, content, atIso);\n  if (!r.allowed || r.via.kind !== 'rental') return r;\n  const g = grants.find((x) => x.id === r.via.grantId);\n  if (!g || g.kind !== 'rental' || g.firstPlayAt) return r;\n  // 今この再生が始まる前提で期限を返す（再生前の「購入から n 日」ではなく、再生から m 時間と視聴期間の短いほう）\n  const started = access([{ ...g, firstPlayAt: atIso }], content, atIso);\n  return { ...(started.allowed ? started : r), startsRental: g.id };\n}\n\nexport type Session = { id: string; deviceId: string; lastBeatAt: number };\nexport type SlotResult = { ok: true; sessions: Session[]; evicted: Session[] } | { ok: false; reason: 'limit'; active: Session[] };\n/**\n * 同時視聴の枠を取る。ttlMs 以上心拍が無い枠は空ける。同じセッション ID は心拍の更新、同じ端末の別セッションは置き換え（再起動直後に自分で枠を塞がない）。\n * 上限に達していたら断る。evictOldest なら最も古い枠を外して取る。\n */\nexport function acquireSlot(sessions: readonly Session[], req: { sessionId: string; deviceId: string }, nowMs: number, o: { limit: number; ttlMs: number; evictOldest?: boolean }): SlotResult {\n  if (!Number.isInteger(o.limit) || o.limit < 1) throw new RangeError('limit must be a positive integer');\n  if (!(o.ttlMs > 0)) throw new RangeError('ttlMs must be positive');\n  const live = sessions.filter((s) => nowMs - s.lastBeatAt < o.ttlMs);\n  const evicted: Session[] = live.filter((s) => s.deviceId === req.deviceId && s.id !== req.sessionId);\n  let rest = live.filter((s) => !(s.deviceId === req.deviceId && s.id !== req.sessionId));\n  const self = rest.find((s) => s.id === req.sessionId);\n  rest = rest.filter((s) => s.id !== req.sessionId);\n  if (!self && rest.length >= o.limit) {\n    if (!o.evictOldest) return { ok: false, reason: 'limit', active: [...rest].sort((a, b) => a.lastBeatAt - b.lastBeatAt || (a.id < b.id ? -1 : 1)) };\n    const sorted = [...rest].sort((a, b) => a.lastBeatAt - b.lastBeatAt || (a.id < b.id ? -1 : 1));\n    const drop = sorted.slice(0, rest.length - o.limit + 1);\n    rest = rest.filter((s) => !drop.includes(s));\n    evicted.push(...drop);\n  }\n  return { ok: true, sessions: [...rest, { id: req.sessionId, deviceId: req.deviceId, lastBeatAt: nowMs }], evicted };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { acquireSlot, canPlay, type Grant } from './mediaAccess';\n\nconst movie = { id: 'm1', plans: ['premium'] };\nconst grants: Grant[] = [\n  { id: 'g1', kind: 'rental', contentId: 'm1', at: '2026-11-01T10:00:00+09:00', windowDays: 14, playHours: 48 },\n  { id: 'g2', kind: 'subscription', plan: 'premium', from: '2026-10-15T00:00:00+09:00', until: '2026-11-15T00:00:00+09:00', graceDays: 3 },\n];\n// 見放題が有効なので、レンタルの再生開始を記録せずに見られる\nconsole.log(canPlay(grants, movie, '2026-11-09T21:00:00+09:00'));\n// 見放題の期間を過ぎるとレンタルの視聴期間(購入から 14 日)に切り替わり、初回再生を記録する\nconsole.log(canPlay(grants, movie, '2026-11-14T21:00:00+09:00'));\n\n// 同時視聴は 2 枠。3 つ目は断る\nlet s = acquireSlot([], { sessionId: 'a', deviceId: 'tv' }, 1000, { limit: 2, ttlMs: 60_000 });\nif (s.ok) s = acquireSlot(s.sessions, { sessionId: 'b', deviceId: 'phone' }, 2000, { limit: 2, ttlMs: 60_000 });\nif (s.ok) console.log(acquireSlot(s.sessions, { sessionId: 'c', deviceId: 'pc' }, 3000, { limit: 2, ttlMs: 60_000 }).ok); // false\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T01:55:22.784Z",
+  "updatedAt": "2026-11-09T01:56:54.364Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "購入（永続）・レンタル（購入から n 日、再生開始から m 時間）・見放題プラン（期間＋支払い失敗の猶予）・贈答/無料の権利から、いま見られるかを判定し、レンタルの初回再生を記録すべき権利を返す。1 アカウントの同時視聴数を、端末ごとの枠と心拍の期限で制限する純粋関数。",
+    "useCases": [
+      "動画・電子書籍の視聴権利（購入・レンタル・見放題）と同時視聴の制限が必要な案件の実装で。",
+      "購入（永続）・レンタル（購入から n 日、再生開始から m 時間）・見放題プラン（期間＋支払い失敗の猶予）・贈答/無料の権利から、いま見られるかを判定し、レンタルの初回再生を記録すべき権利を返す。1 アカウントの同時視聴数を、端末ごとの枠と心拍の期限で制限する純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "mediaAccess",
+      "データ・API",
+      "視聴権利",
+      "配信サイト",
+      "動画配信",
+      "電子書籍",
+      "サブスクリプション",
+      "見放題",
+      "レンタル",
+      "購入",
+      "同時視聴",
+      "同時接続",
+      "視聴期限",
+      "返金",
+      "視聴権利",
+      "配信",
+      "サブスク",
+      "レンタル",
+      "同時視聴"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "mediaAccess.ts",
+        "name": "Content",
+        "declaration": "export type Content = { id: string; /** この作品を含む見放題プラン */ plans?: readonly string[]; publishedAt?: string | null; unpublishedAt?: string | null };"
+      },
+      {
+        "file": "mediaAccess.ts",
+        "name": "Grant",
+        "declaration": "export type Grant =\n  | (Base & { kind: 'purchase'; contentId: string; at: string })\n  | (Base & { kind: 'rental'; contentId: string; at: string; windowDays: number; playHours: number; firstPlayAt?: string | null })\n  | (Base & { kind: 'subscription'; plan: string; from: string; until: string; /** 更新の失敗後も見られる日数 */ graceDays?: number })\n  | (Base & { kind: 'gift' | 'free'; contentId: string; from: string; until?: string | null });"
+      },
+      {
+        "file": "mediaAccess.ts",
+        "name": "Via",
+        "declaration": "export type Via = { grantId: string; kind: Grant['kind']; /** この権利で見られる最後の時刻（永続は null） */ until: string | null };"
+      },
+      {
+        "file": "mediaAccess.ts",
+        "name": "Denied",
+        "declaration": "export type Denied = 'no_grant' | 'expired' | 'revoked' | 'not_published' | 'unpublished';"
+      },
+      {
+        "file": "mediaAccess.ts",
+        "name": "Access",
+        "declaration": "export type Access = { allowed: true; via: Via } | { allowed: false; reason: Denied };"
+      },
+      {
+        "file": "mediaAccess.ts",
+        "name": "access",
+        "declaration": "export function access(grants: readonly Grant[], content: Content, atIso: string): Access;"
+      },
+      {
+        "file": "mediaAccess.ts",
+        "name": "canPlay",
+        "declaration": "export function canPlay(grants: readonly Grant[], content: Content, atIso: string): Access & { startsRental?: string };"
+      },
+      {
+        "file": "mediaAccess.ts",
+        "name": "Session",
+        "declaration": "export type Session = { id: string; deviceId: string; lastBeatAt: number };"
+      },
+      {
+        "file": "mediaAccess.ts",
+        "name": "SlotResult",
+        "declaration": "export type SlotResult = { ok: true; sessions: Session[]; evicted: Session[] } | { ok: false; reason: 'limit'; active: Session[] };"
+      },
+      {
+        "file": "mediaAccess.ts",
+        "name": "acquireSlot",
+        "declaration": "export function acquireSlot(sessions: readonly Session[], req: { sessionId: string; deviceId: string }, nowMs: number, o: { limit: number; ttlMs: number; evictOldest?: boolean }): SlotResult;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル mediaAccess.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "時刻は ISO 8601（タイムゾーン付き）。レンタルの firstPlayAt は canPlay が返す startsRental の権利に、最初の再生の時点で保存すること（保存し忘れると 2 回目以降も 48 時間が始まらない）。同時視聴の枠は心拍（heartbeat）を ttl 内に送り続けることが前提で、サーバー側のセッション保存と排他（同一アカウントの同時リクエスト）は呼び出し側で行う。DRM・署名付き URL・地域制限・年齢制限は扱わない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/mediaAccess.ts",
+    "commit": null,
+    "sha256": "dae727b178e48994ea1c7bf4cf55ff33e24574b8a680e741608b8be74f040346",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "mediaAccess.ts",
+      "path": "scripts/catalog/biz-library/mediaAccess.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
