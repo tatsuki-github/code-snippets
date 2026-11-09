@@ -1,0 +1,137 @@
+{
+  "schemaVersion": 2,
+  "id": "03abc358-e843-4e52-b535-21c18aeac59f",
+  "title": "工賃・分配金の按分（作業時間に比例・最低額の保証・支払い単位・平均工賃月額）",
+  "description": "分配する総額を作業時間に比例して、合計がちょうど一致するように分け（最大剰余法）、最低額（就労継続支援 B 型の最低工賃月額など）に満たない人を最低額に引き上げて他から比例で減らし、プールが足りなければ不足額を返す純粋関数。支払い単位の端数の繰り越しと、平均工賃月額の計算つき。\n前提・注意: 最低額・支払い単位・平均工賃月額の定義は制度・通知・規約で決まる（年度で変わる）ため、数値と式は利用先で確認する。作業時間が 0 の人には配らず最低額も対象外。プールが足りないときの補填（事業所の持ち出しなど）は呼び出し側で決める。金額・時間は整数のみ（大きな金額でも合計が一致するよう整数で計算する）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "工賃",
+    "按分",
+    "分配",
+    "就労支援",
+    "福祉",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "wageShare.ts",
+      "language": "typescript",
+      "code": "/**\n * 工賃・分配金の按分（就労継続支援 B 型の工賃、協同組合の出資配当、歩合の分配）。\n * - distributeWages: 分配する総額（プール）を作業時間に比例して分け、合計がちょうどプールに一致する（最大剰余法、同順位は id 順）。\n *   最低額（floor。B 型の最低工賃月額 3,000 円など）に満たない人は最低額まで引き上げ、その分を他の人から比例で減らす（引き上げで新たに最低額を割る人が出れば繰り返す）。\n *   プールが全員の最低額に足りなければ、全員を最低額とし、足りない額を shortfall に返す（事業所の持ち出しなど、呼び出し側が決める）\n * - unit: 支払う単位（円なら 1、10 円単位なら 10）。プールが単位の倍数でなければ、端数は carryover に返して来月へ繰り越す\n * - averageMonthlyWage: 平均工賃月額 = 年間の工賃総額 ÷ 年間の延べ利用者数（月ごとの利用者数の合計）\n * 金額は円などの整数、作業時間は分の整数。作業時間 0 の人には配らない（最低額も対象外）。\n */\nexport type Worker = { id: string; minutes: number };\nexport type WageResult = {\n  shares: { id: string; amount: number }[];\n  /** 最低額を満たすために足りなかった額（0 なら足りている） */\n  shortfall: number;\n  /** 単位に満たず分配しなかった端数 */\n  carryover: number;\n  /** 最低額に引き上げた人 */\n  floored: string[];\n};\n\nfunction largestRemainder(total: number, weights: readonly { id: string; w: number }[], unit: number): Map<string, number> {\n  const units = total / unit;\n  const sum = weights.reduce((s, x) => s + x.w, 0);\n  const out = new Map<string, number>();\n  if (weights.length === 0) return out;\n  const parts = weights.map((x) => {\n    // 整数の割り算で厳密に（浮動小数の誤差を避ける）。units × w は 2^53 に収まる範囲を想定\n    const exact = units * x.w;\n    return { id: x.id, base: Math.floor(exact / sum), rem: exact % sum };\n  });\n  let left = units - parts.reduce((s, p) => s + p.base, 0);\n  const order = [...parts].sort((a, b) => b.rem - a.rem || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));\n  const extra = new Set<string>();\n  for (let i = 0; left > 0; i = (i + 1) % order.length, left--) extra.add(order[i]!.id);\n  for (const p of parts) out.set(p.id, (p.base + (extra.has(p.id) ? 1 : 0)) * unit);\n  return out;\n}\n\nexport function distributeWages(pool: number, workers: readonly Worker[], o: { floor?: number; unit?: number } = {}): WageResult {\n  const unit = o.unit ?? 1;\n  const floor = o.floor ?? 0;\n  if (!Number.isSafeInteger(pool) || pool < 0) throw new RangeError('pool must be a non-negative integer');\n  if (!Number.isSafeInteger(unit) || unit < 1) throw new RangeError('unit must be a positive integer');\n  if (!Number.isSafeInteger(floor) || floor < 0 || floor % unit !== 0) throw new RangeError('floor must be a non-negative multiple of unit');\n  const ids = new Set<string>();\n  for (const w of workers) {\n    if (!Number.isSafeInteger(w.minutes) || w.minutes < 0) throw new RangeError(`minutes must be a non-negative integer: ${w.id}`);\n    if (ids.has(w.id)) throw new RangeError(`duplicate worker id: ${w.id}`);\n    ids.add(w.id);\n  }\n  const carryover = pool % unit;\n  const distributable = pool - carryover;\n  const active = workers.filter((w) => w.minutes > 0).map((w) => ({ id: w.id, w: w.minutes }));\n  const result = new Map<string, number>(workers.map((w) => [w.id, 0]));\n  const floored = new Set<string>();\n  if (active.length === 0) return { shares: sortShares(result), shortfall: 0, carryover: pool, floored: [] };\n\n  if (floor * active.length > distributable) {\n    for (const a of active) result.set(a.id, floor);\n    return { shares: sortShares(result), shortfall: floor * active.length - distributable, carryover, floored: active.map((a) => a.id).sort() };\n  }\n  const fixed = new Set<string>();\n  let rest = distributable;\n  for (;;) {\n    const free = active.filter((a) => !fixed.has(a.id));\n    const split = largestRemainder(rest, free, unit);\n    const low = free.filter((a) => split.get(a.id)! < floor);\n    if (low.length === 0) { for (const [id, v] of split) result.set(id, v); break; }\n    for (const a of low) { fixed.add(a.id); floored.add(a.id); result.set(a.id, floor); rest -= floor; }\n    if (free.length === low.length) break; // 全員が最低額（rest は 0 になっている）\n  }\n  return { shares: sortShares(result), shortfall: 0, carryover, floored: [...floored].sort() };\n}\nconst sortShares = (m: Map<string, number>) => [...m].map(([id, amount]) => ({ id, amount })).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));\n\n/** 平均工賃月額（円、小数点以下切り捨て）。monthlyUsers は月ごとの利用者数（その月に 1 日でも利用した人数）。 */\nexport function averageMonthlyWage(totalWages: number, monthlyUsers: readonly number[]): number {\n  if (!Number.isSafeInteger(totalWages) || totalWages < 0) throw new RangeError('totalWages must be a non-negative integer');\n  for (const n of monthlyUsers) if (!Number.isSafeInteger(n) || n < 0) throw new RangeError('monthlyUsers must be non-negative integers');\n  const person = monthlyUsers.reduce((s, n) => s + n, 0);\n  return person === 0 ? 0 : Math.floor(totalWages / person);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { averageMonthlyWage, distributeWages } from './wageShare';\n\n// 11 月の工賃のプール 52,000 円を作業時間(分)で分ける。最低額は 3,000 円\nconst r = distributeWages(52000, [{ id: 'A', minutes: 9600 }, { id: 'B', minutes: 4800 }, { id: 'C', minutes: 300 }], { floor: 3000 });\nconsole.log(r.shares, r.floored); // C は 3,000 円に引き上げ、A と B は残りを 2:1 で\nconsole.log(averageMonthlyWage(1_200_000, [20, 20, 21, 21, 22, 22, 22, 22, 23, 23, 23, 23])); // 年間の平均工賃月額\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T02:13:29.349Z",
+  "updatedAt": "2026-11-09T02:13:29.349Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "分配する総額を作業時間に比例して、合計がちょうど一致するように分け（最大剰余法）、最低額（就労継続支援 B 型の最低工賃月額など）に満たない人を最低額に引き上げて他から比例で減らし、プールが足りなければ不足額を返す純粋関数。支払い単位の端数の繰り越しと、平均工賃月額の計算つき。",
+    "useCases": [
+      "工賃・分配金の按分（作業時間に比例・最低額の保証・支払い単位・平均工賃月額）が必要な案件の実装で。",
+      "分配する総額を作業時間に比例して、合計がちょうど一致するように分け（最大剰余法）、最低額（就労継続支援 B 型の最低工賃月額など）に満たない人を最低額に引き上げて他から比例で減らし、プールが足りなければ不足額を返す純粋関数。支払い単位の端数の繰り越しと、平均工賃月額の計算つき。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "wageShare",
+      "データ・API",
+      "工賃",
+      "工賃計算",
+      "就労継続支援",
+      "B型",
+      "按分",
+      "分配金",
+      "最低工賃",
+      "歩合",
+      "出資配当",
+      "平均工賃月額",
+      "工賃",
+      "按分",
+      "分配",
+      "就労支援",
+      "福祉"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "wageShare.ts",
+        "name": "Worker",
+        "declaration": "export type Worker = { id: string; minutes: number };"
+      },
+      {
+        "file": "wageShare.ts",
+        "name": "WageResult",
+        "declaration": "export type WageResult = {\n  shares: { id: string; amount: number }[];\n  /** 最低額を満たすために足りなかった額（0 なら足りている） */\n  shortfall: number;\n  /** 単位に満たず分配しなかった端数 */\n  carryover: number;\n  /** 最低額に引き上げた人 */\n  floored: string[];\n};"
+      },
+      {
+        "file": "wageShare.ts",
+        "name": "distributeWages",
+        "declaration": "export function distributeWages(pool: number, workers: readonly Worker[], o: { floor?: number; unit?: number } = {}): WageResult;"
+      },
+      {
+        "file": "wageShare.ts",
+        "name": "averageMonthlyWage",
+        "declaration": "export function averageMonthlyWage(totalWages: number, monthlyUsers: readonly number[]): number;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル wageShare.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "最低額・支払い単位・平均工賃月額の定義は制度・通知・規約で決まる（年度で変わる）ため、数値と式は利用先で確認する。作業時間が 0 の人には配らず最低額も対象外。プールが足りないときの補填（事業所の持ち出しなど）は呼び出し側で決める。金額・時間は整数のみ（大きな金額でも合計が一致するよう整数で計算する）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/wageShare.ts",
+    "commit": null,
+    "sha256": "4e4900d23162e8cdf75d1f62c3c1238c8e8496a17b04b603cc0d8295a70c6010",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "wageShare.ts",
+      "path": "scripts/catalog/biz-library/wageShare.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
