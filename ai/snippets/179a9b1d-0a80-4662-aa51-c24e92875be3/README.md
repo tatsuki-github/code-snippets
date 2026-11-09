@@ -1,8 +1,8 @@
 # 月額料金の日割りと解約予告（月極駐車場・賃貸・サブスクの月の途中の開始・解約）
 
 ID: 179a9b1d-0a80-4662-aa51-c24e92875be3
-Revision: 1
-Fingerprint: eebb3e911ef8c9ca84e86f205bd41e5e71a8940ecf23eabbc5027f772fdf9bbd
+Revision: 2
+Fingerprint: f718ba51903363d43b3e2a1e488d8e8f57792ff5216c772867ffeeaa4e599b38
 
 ## 用途
 期間を月ごとに分け、端の月だけ月額を暦日数（または 30 日）で日割りし、丸ごとの月は月額にする。解約の申し出日と予告期間（n か月・n 日、月末解約）から最短の解約日を求め、希望日を検査する純粋関数。
@@ -58,7 +58,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/proration.ts",
     "commit": null,
-    "sha256": "73f059488cfba0c746490856f3a5c04750b18a91ab69ceb314830e561df58f56",
+    "sha256": "efa5d046dcd2fd920e4bf70b585eaa62a1739bdc0c2b64608386cca99c154ba2",
     "modified": false
   },
   "provenance": [

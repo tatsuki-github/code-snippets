@@ -1,8 +1,8 @@
 # 日本の祝日判定・営業日計算
 
 ID: efdfb215-8108-46f5-88a6-dfcca0067acd
-Revision: 3
-Fingerprint: 39df813b5789015a4e4ea35fbb268307e4aa55beb564ad4291deba74a6af9014
+Revision: 4
+Fingerprint: 445dcf810010acc12a91faba2a173f4e74a3b8cf95f47f140058c408764e2ff6
 
 ## 用途
 2003〜2099 年の祝日（振替休日・国民の休日・特例）判定と営業日加減算、月末営業日補正。月末にそろえる月の加算（有効期限・契約期間）と、時刻から日本時間の日付への変換つき。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/jpHolidays.ts",
     "commit": null,
-    "sha256": "d012fee3fd6c3af459bc670a2a9d35bbb25fa00ac8fe175c1299b9a408488b21",
+    "sha256": "a125f636f80bd6a81a264c2075305ea7401fd6577dd11d74a62e6ccd6e9181ae",
     "modified": false
   },
   "provenance": [

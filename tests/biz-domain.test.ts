@@ -351,3 +351,13 @@ describe('normalizePayerName（銀行の振込人名義）', () => {
     expect(foldSmallKana('abc あいう')).toBe('abc あいう');
   });
 });
+
+describe('isBusinessDay を filter / map に直接渡しても壊れない', () => {
+  it('第 2 引数に添字(数)が入っても、オプションなしと同じ結果', async () => {
+    const { isBusinessDay } = await import('../scripts/catalog/biz-library/jpHolidays');
+    const days = ['2026-11-02', '2026-11-03', '2026-11-07', '2026-11-09'];
+    // @ts-expect-error filter のコールバックに直接渡すと型は合わないが、実行時は安全に動く
+    expect(days.filter(isBusinessDay)).toEqual(['2026-11-02', '2026-11-09']);
+    expect(days.filter((d) => isBusinessDay(d))).toEqual(['2026-11-02', '2026-11-09']);
+  });
+});

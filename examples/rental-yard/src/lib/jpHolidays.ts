@@ -117,6 +117,8 @@ export function listHolidays(year: number): { date: DateStr; name: string }[] {
 
 export type BusinessDayOptions = { extraHolidays?: readonly DateStr[]; yearEnd?: boolean }; // yearEnd: 12/29〜1/3 を休業日にする
 export function isBusinessDay(date: DateStr, o: BusinessDayOptions = {}): boolean {
+  // Array#filter / map に直接渡すと第 2 引数に添字（数）が入る。オプションとして読めない値は既定として扱う
+  if (typeof o !== 'object' || o === null) o = {};
   const { y, m, d } = parse(date);
   const w = dow(y, m, d);
   if (w === 0 || w === 6 || isHoliday(date) || o.extraHolidays?.includes(date)) return false;

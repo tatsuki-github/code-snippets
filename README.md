@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全639件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全644件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -133,6 +133,16 @@ npm run catalog:check    # 正本との一致を確認
 | `examples/llm-qa-lab` | AI SaaS の品質保証・テスト自動化（The Forward） | LLM 出力の検査、信頼区間、基準との比較によるゲート | `testStats` |
 | `examples/product-catalog` | BtoB商品情報サイトの開発業務（ZOOA） | 版の管理・承認・公開日時の予約・必須項目の確認 | `contentVersions` |
 | `examples/interview-scheduler` | AIを活用したHR領域のフルスタック開発（The Forward） | 面接官と候補者の空き時間からの候補枠、仮押さえ | `meetingSlots` |
+
+44〜48本目のダミー案件は、レバテッククリエイター・テックタレント・SOKUDAN・TechSpace の案件一覧にある案件をもとに、各案件で決まりが多い部分を API とテストまで作ったものです（実在の発注元とは無関係で、応募・連絡はしていません）。
+
+| 案件 | 元の題名（サイト） | 内容 | 追加・修正した部品 |
+|---|---|---|---|
+| `examples/rental-yard` | 建材レンタル管理システムリプレイス（レバテッククリエイター） | 在庫つきの貸出、一部返却、日曜・祝日を除く課金日数、日額/週額/月額の最安、延滞、紛失 | `rentalFee` |
+| `examples/point-service` | ポイントサービス基幹システムのリプレイス（テックタレント） | ロットごとの有効期限、期限の近いものから利用、失効バッチ、返品の戻し | `pointLedger` |
+| `examples/bookkeeping-agency` | 士業向け記帳代行システム開発支援（テックタレント） | 明細の取り込みと重複除去、仕訳の候補、確定と赤伝、試算表、月の締め | `bookkeeping` |
+| `examples/foreign-staff` | 食品業界向け外国人材受入れの法人営業（SOKUDAN） | 在留期限、更新の申請の時期、特例期間、通算の上限、在留カード番号の暗号化 | `residencePeriod`（`fieldCrypto` を再利用） |
+| `examples/daily-reports` | Tableau 含む全国日報ダッシュボード（TechSpace） | 前年同曜日との比較、週/月/会計四半期の集計、提出率と未提出 | `periodCompare` |
 
 ## 品質について
 
