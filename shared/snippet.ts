@@ -31,8 +31,6 @@ export type Reuse=z.infer<typeof reuseSchema>;
 export type SnippetFile=z.infer<typeof fileSchema>;
 export const defaultReuse = (purpose=''):Reuse=>({status:'draft',purpose,useCases:[],notFor:[],aliases:[],runtime:'unknown',ssr:'unknown',dependencies:[],requirements:[],exports:[],exampleFiles:[],steps:[],adaptations:[],invariants:[],limitations:[],checks:[]});
 export function normalizeSnippet(input:unknown):Snippet{
- if(!input||typeof input!=='object')throw Error('スニペットの形式が不正です');
- const s=input as Record<string,unknown>;
- if(s.schemaVersion!==undefined&&s.schemaVersion!==1&&s.schemaVersion!==2)throw Error('未対応のschemaVersionです');
+ const s=z.object({schemaVersion:z.union([z.literal(1),z.literal(2)]).optional()}).passthrough().parse(input);
  return snippetSchema.parse({...s,schemaVersion:2,reuse:s.reuse??defaultReuse(typeof s.description==='string'?s.description:''),files:Array.isArray(s.files)?s.files.map(f=>f&&typeof f==='object'?{...f,role:f.role??(/^Preview\.[jt]sx$/.test(f.name)?'preview':'implementation')}:f):s.files});
 }

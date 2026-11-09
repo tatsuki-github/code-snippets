@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 
 const dir = join(__dirname, '../scripts/catalog/scaffold-library');
 const read = (f: string) => readFileSync(join(dir, f), 'utf8');
@@ -13,7 +13,8 @@ const workflows = ['ci-node.yml', 'deploy-cloudflare.yml', 'docker-publish.yml']
 d('GitHub Actions ワークフロー', () => {
   for (const f of workflows) {
     describe(f, () => {
-      const w = parse('yaml', f);
+      let w: Record<string, any>;
+      beforeAll(() => { w = parse('yaml', f); });
       it('YAML として正しく、権限は明示され最小限（write は必要なものだけ）', () => {
         expect(w.name).toBeTruthy();
         expect(w.permissions, 'permissions を明示する').toBeTruthy();
@@ -66,7 +67,8 @@ d('GitHub Actions ワークフロー', () => {
 });
 
 d('docker-compose.dev.yml', () => {
-  const c = parse('yaml', 'docker-compose.dev.yml');
+  let c: Record<string, any>;
+  beforeAll(() => { c = parse('yaml', 'docker-compose.dev.yml'); });
   it('docker compose config で検証でき、パスワード未設定なら明確なエラーになる', () => {
     const ok = spawnSync('docker', ['compose', '-f', join(dir, 'docker-compose.dev.yml'), 'config', '-q'], { env: { ...process.env, POSTGRES_PASSWORD: 'x' }, encoding: 'utf8' });
     if (ok.error || /docker: command not found/.test(ok.stderr)) return; // docker が無い環境ではスキップ

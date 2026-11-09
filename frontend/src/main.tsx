@@ -1,4 +1,4 @@
-import { rankSnippets } from '../../shared/search';
+import { snippetList } from './snippet-list';
 import { defaultReuse, type Snippet } from '../../shared/snippet';
 import { ReuseFields, ReuseSummary } from './components/ReuseFields';
 import { SnippetPreview } from './SnippetPreview';
@@ -16,7 +16,7 @@ function App(){
  const [params,setParams]=useSearchParams();const navigate=useNavigate();const query=params.get('q')||'';
  async function load(){try{setItems(await api('/snippets'));setError('');}catch(e){setError((e as Error).message)}}
  useEffect(()=>{void load()},[]);
- const list=useMemo(()=>rankSnippets(items,query).map(x=>x.snippet as Snippet & {verificationStatus?:string}).filter(s=>{return (!favorite||s.favorite)&&(category==='すべて'||s.category===category)&&(technology==='すべて'||s.technologies.includes(technology))&&(!tag||s.tags.includes(tag));}).sort((a,b)=>order==='title'?a.title.localeCompare(b.title,'ja'):b.updatedAt.localeCompare(a.updatedAt)),[items,query,favorite,category,technology,tag,order]);
+ const list=useMemo(()=>snippetList(items,query,{favorite,category,technology,tag,order}),[items,query,favorite,category,technology,tag,order]);
  const technologies=useMemo(()=>{const m=new Map<string,number>();for(const s of items)for(const t of s.technologies)m.set(t,(m.get(t)||0)+1);return [...m.entries()].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0]))},[items]);const current=items.find(s=>s.id===selected);const categories=Array.from(new Set(['Hooks','Components','Types','Utilities',...items.map(x=>x.category)])).filter(Boolean);
  function edit(s:Snippet){setDraft(structuredClone(s));setTagsText(s.tags.join(', '));}
  function close(){if(draft&&confirm('編集内容を破棄しますか？'))setDraft(null)}
