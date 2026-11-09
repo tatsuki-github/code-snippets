@@ -1,0 +1,148 @@
+{
+  "schemaVersion": 2,
+  "id": "f1aaa965-9eeb-4f84-8e5e-c588a7ed0ff6",
+  "title": "レンタル料金（課金日数・休日の除外・日額/週額/月額の最安・延滞料）",
+  "description": "貸出日から返却日までの課金日数（日曜・祝日・年末年始などを除く）を数え、日額・週額・月額のうち最も安くなる組み合わせで料金を求め（半端な日数は週額・月額 1 つのほうが安ければそれにする）、予定の返却日を過ぎた分を日額の倍率で延滞料にする純粋関数。\n前提・注意: 週額・月額は「その課金日数分の料金」で、契約の定めに合わせて days と rate を渡す（週額 = 6 課金日など）。除く日は isExcluded で呼び出し側が決める（日曜・祝日・年末年始）。税・保証金・送料・破損/紛失の弁償は含めない。数量が複数の明細は、返却ごと・数量ごとに呼び出して合計する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "レンタル",
+    "料金",
+    "建材",
+    "機材",
+    "延滞",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "rentalFee.ts",
+      "language": "typescript",
+      "code": "/**\n * レンタル料金（建材・機材・車両・イベント備品）。貸出日から返却日までの課金日数と、日額・週額・月額のうち最も安くなる組み合わせ。\n * - billableDays: 貸出日・返却日を含めて数え、休日（日曜・祝日・年末年始など）を課金日数から除く。除く日は isExcluded で呼び出し側が決める\n * - rentalFee: 課金日数を、ブロック（週額 = 6 日分、月額 = 26 日分など）と日額で最も安く覆う（半端な日数はブロック 1 つの料金のほうが安ければそれにする）。最低課金日数つき\n * - rentalCharge: 予定の返却日を過ぎた分は延滞日数として、日額 × 倍率（既定 1.5 倍）で別に課金する\n * 金額は円の整数、日付は 'YYYY-MM-DD'（日本時間の暦の日付）。税・保証金・送料は含めない。\n */\nexport type Block = { days: number; rate: number; label?: string };\nexport type Terms = { dailyRate: number; blocks?: readonly Block[]; /** 最低課金日数（既定 1） */ minDays?: number; /** 延滞日数にかける日額の倍率（既定 1.5） */ overdueMultiplier?: number };\nexport type Line = { kind: 'block' | 'day'; label: string; count: number; amount: number };\n\nconst DAY = 86_400_000;\nfunction dayNum(s: string): number {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(s);\n  const t = m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : NaN;\n  if (!m || new Date(t).toISOString().slice(0, 10) !== s) throw new RangeError(`invalid date: ${s}`);\n  return t / DAY;\n}\nconst dateOf = (n: number) => new Date(n * DAY).toISOString().slice(0, 10);\n\n/** 貸出日から返却日まで（両端を含む）の課金日数。isExcluded が true の日は数えない。返却日が貸出日より前なら例外。 */\nexport function billableDays(outOn: string, returnOn: string, isExcluded: (date: string) => boolean = () => false): { span: number; billable: number } {\n  const a = dayNum(outOn); const b = dayNum(returnOn);\n  if (b < a) throw new RangeError('returnOn must not be before outOn');\n  let billable = 0;\n  for (let n = a; n <= b; n++) if (!isExcluded(dateOf(n))) billable++;\n  return { span: b - a + 1, billable };\n}\n\nfunction checkTerms(t: Terms): void {\n  if (!Number.isSafeInteger(t.dailyRate) || t.dailyRate < 0) throw new RangeError('dailyRate must be a non-negative integer');\n  for (const b of t.blocks ?? []) if (!Number.isSafeInteger(b.days) || b.days < 2 || !Number.isSafeInteger(b.rate) || b.rate < 0) throw new RangeError('block days must be an integer >= 2 and rate a non-negative integer');\n  if (t.minDays !== undefined && (!Number.isInteger(t.minDays) || t.minDays < 1)) throw new RangeError('minDays must be a positive integer');\n  if (t.overdueMultiplier !== undefined && !(t.overdueMultiplier >= 1 && t.overdueMultiplier <= 10)) throw new RangeError('overdueMultiplier must be between 1 and 10');\n}\n\n/** 課金日数 days を最も安く覆う料金。ブロックは「その日数分の料金」で、半端な日数に使ってもよい（週額が日額 5 日分より安ければ 5 日でも週額）。 */\nexport function rentalFee(days: number, t: Terms): { fee: number; lines: Line[] } {\n  checkTerms(t);\n  if (!Number.isSafeInteger(days) || days < 0) throw new RangeError('days must be a non-negative integer');\n  const billed = days === 0 ? 0 : Math.max(days, t.minDays ?? 1);\n  const blocks = t.blocks ?? [];\n  const cost: number[] = [0]; const how: ({ b: number } | 'day')[] = [];\n  for (let d = 1; d <= billed; d++) {\n    let best = cost[d - 1]! + t.dailyRate; let pick: { b: number } | 'day' = 'day';\n    blocks.forEach((b, i) => { const c = cost[Math.max(0, d - b.days)]! + b.rate; if (c < best) { best = c; pick = { b: i }; } });\n    cost[d] = best; how[d] = pick;\n  }\n  const counts = new Map<string, Line>();\n  for (let d = billed; d > 0;) {\n    const h = how[d]!;\n    if (h === 'day') { const l = counts.get('day') ?? { kind: 'day' as const, label: '日額', count: 0, amount: 0 }; l.count++; l.amount += t.dailyRate; counts.set('day', l); d--; }\n    else { const b = blocks[h.b]!; const key = `b${h.b}`; const l = counts.get(key) ?? { kind: 'block' as const, label: b.label ?? `${b.days}日`, count: 0, amount: 0 }; l.count++; l.amount += b.rate; counts.set(key, l); d = Math.max(0, d - b.days); }\n  }\n  return { fee: cost[billed] ?? 0, lines: [...counts.values()].sort((x, y) => (x.kind === y.kind ? y.amount - x.amount : x.kind === 'block' ? -1 : 1)) };\n}\n\n/** 貸出から返却までの料金。plannedReturnOn を過ぎて返却したら、過ぎた日数（課金日だけ）を日額 × 倍率で延滞料にする。 */\nexport function rentalCharge(o: { outOn: string; returnOn: string; plannedReturnOn?: string }, t: Terms, isExcluded: (date: string) => boolean = () => false): { rental: number; overdue: number; total: number; billableDays: number; overdueDays: number; lines: Line[] } {\n  const planned = o.plannedReturnOn && dayNum(o.plannedReturnOn) < dayNum(o.returnOn) ? o.plannedReturnOn : o.returnOn;\n  if (dayNum(planned) < dayNum(o.outOn)) throw new RangeError('plannedReturnOn must not be before outOn');\n  const base = billableDays(o.outOn, planned, isExcluded).billable;\n  const overdueDays = planned === o.returnOn ? 0 : billableDays(dateOf(dayNum(planned) + 1), o.returnOn, isExcluded).billable;\n  const { fee, lines } = rentalFee(base, t);\n  const overdue = Math.floor(overdueDays * t.dailyRate * (t.overdueMultiplier ?? 1.5) + 1e-9);\n  return { rental: fee, overdue, total: fee + overdue, billableDays: base, overdueDays, lines };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { rentalCharge } from './rentalFee';\n\n// 日曜は課金しない。日額 1,000 円、週額(6 課金日)5,000 円、月額(26 課金日)18,000 円\nconst terms = { dailyRate: 1000, blocks: [{ days: 6, rate: 5000, label: '週額' }, { days: 26, rate: 18000, label: '月額' }] };\nconst noSunday = (d: string) => new Date(`${d}T00:00:00Z`).getUTCDay() === 0;\nconsole.log(rentalCharge({ outOn: '2026-11-02', returnOn: '2026-11-14' }, terms, noSunday)); // 2 週間(日曜を除く 12 日)= 週額 2 つ\nconsole.log(rentalCharge({ outOn: '2026-11-02', returnOn: '2026-11-20', plannedReturnOn: '2026-11-14' }, terms, noSunday).overdue); // 延滞 6 日分\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T02:55:41.502Z",
+  "updatedAt": "2026-11-09T02:55:41.502Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "貸出日から返却日までの課金日数（日曜・祝日・年末年始などを除く）を数え、日額・週額・月額のうち最も安くなる組み合わせで料金を求め（半端な日数は週額・月額 1 つのほうが安ければそれにする）、予定の返却日を過ぎた分を日額の倍率で延滞料にする純粋関数。",
+    "useCases": [
+      "レンタル料金（課金日数・休日の除外・日額/週額/月額の最安・延滞料）が必要な案件の実装で。",
+      "貸出日から返却日までの課金日数（日曜・祝日・年末年始などを除く）を数え、日額・週額・月額のうち最も安くなる組み合わせで料金を求め（半端な日数は週額・月額 1 つのほうが安ければそれにする）、予定の返却日を過ぎた分を日額の倍率で延滞料にする純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "rentalFee",
+      "データ・API",
+      "レンタル料金",
+      "建材レンタル",
+      "機材レンタル",
+      "日額",
+      "週額",
+      "月額",
+      "延滞料",
+      "課金日数",
+      "休日除外",
+      "貸出",
+      "返却",
+      "レンタル",
+      "料金",
+      "建材",
+      "機材",
+      "延滞"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "rentalFee.ts",
+        "name": "Block",
+        "declaration": "export type Block = { days: number; rate: number; label?: string };"
+      },
+      {
+        "file": "rentalFee.ts",
+        "name": "Terms",
+        "declaration": "export type Terms = { dailyRate: number; blocks?: readonly Block[]; /** 最低課金日数（既定 1） */ minDays?: number; /** 延滞日数にかける日額の倍率（既定 1.5） */ overdueMultiplier?: number };"
+      },
+      {
+        "file": "rentalFee.ts",
+        "name": "Line",
+        "declaration": "export type Line = { kind: 'block' | 'day'; label: string; count: number; amount: number };"
+      },
+      {
+        "file": "rentalFee.ts",
+        "name": "billableDays",
+        "declaration": "export function billableDays(outOn: string, returnOn: string, isExcluded: (date: string) => boolean = () => false): { span: number; billable: number };"
+      },
+      {
+        "file": "rentalFee.ts",
+        "name": "rentalFee",
+        "declaration": "export function rentalFee(days: number, t: Terms): { fee: number; lines: Line[] };"
+      },
+      {
+        "file": "rentalFee.ts",
+        "name": "rentalCharge",
+        "declaration": "export function rentalCharge(o: { outOn: string; returnOn: string; plannedReturnOn?: string }, t: Terms, isExcluded: (date: string) => boolean = () => false): { rental: number; overdue: number; total: number; billableDays: number; overdueDays: number; lines: Line[] };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル rentalFee.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "週額・月額は「その課金日数分の料金」で、契約の定めに合わせて days と rate を渡す（週額 = 6 課金日など）。除く日は isExcluded で呼び出し側が決める（日曜・祝日・年末年始）。税・保証金・送料・破損/紛失の弁償は含めない。数量が複数の明細は、返却ごと・数量ごとに呼び出して合計する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/rentalFee.ts",
+    "commit": null,
+    "sha256": "7fd22f10e52e6a7e15d9ee4cee8d18c9ebf2b2644e082fe79291eace8d4ec8eb",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "rentalFee.ts",
+      "path": "scripts/catalog/biz-library/rentalFee.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
