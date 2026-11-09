@@ -1,0 +1,142 @@
+{
+  "schemaVersion": 2,
+  "id": "54e94a26-9e37-43aa-8145-e6f92f90dd70",
+  "title": "積載計画（荷物を車両に振り分ける。重量と容積の両方・混載禁止・最も安い車両）",
+  "description": "荷物の重量と容積の 2 つの制約を守り、大きい荷物から順に車両へ振り分け（First Fit Decreasing）、同時に積めない組み合わせを避け、各車両を荷物が入る最も安い車種に小さくする純粋関数。載らない荷物は理由つきで返し、結果は入力の順に左右されない。\n前提・注意: 厳密な最適解ではない近似（台数は最適の 11/9 倍以内の保証）。荷物の形（3 次元の積み付け）・積む順番（配送順）・軸重・温度帯は扱わない。重量・容積は整数（kg・リットルなど）で、容積は梱包後の値を渡す。同じ車両に積めない組み合わせは group と noMixWith で指定する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "積載",
+    "配車",
+    "物流",
+    "ビンパッキング",
+    "車両",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "binPack.ts",
+      "language": "typescript",
+      "code": "/**\n * 積載計画（荷物を車両に振り分ける）。重量と容積の 2 つの制約を同時に守り、車両の台数と費用を小さくする。\n * - 大きい荷物から順に、入る車両へ入れる（First Fit Decreasing）。大きさは「最大の車両に対する重量と容積の割合の大きいほう」\n * - 同時に積めない組み合わせ（食品と洗剤、危険物と他の荷物）は noMix で指定\n * - 振り分けたあと、各車両を「その荷物が入る最も安い車両」に小さくする（4t に積んだが 2t で足りる、など）\n * 厳密な最適解ではない（ビンパッキングは難しい問題）。FFD は最適の 11/9 倍以内の台数に収まることが知られている。結果は入力の順に左右されない。\n * 重量・容積は整数（kg・リットル）、費用は円。\n */\nexport type Item = { id: string; weight: number; volume: number; /** 同じグループだけ同じ車両に積める（省略なら制限なし） */ group?: string; /** この ID のグループとは同じ車両に積めない */ noMixWith?: readonly string[] };\nexport type Vehicle = { type: string; maxWeight: number; maxVolume: number; cost: number };\nexport type Load = { vehicle: Vehicle; items: Item[]; weight: number; volume: number; /** 重量と容積のうち高いほうの積載率（0〜1） */ utilization: number };\nexport type Plan = { loads: Load[]; unplaced: { item: Item; reason: 'too_heavy' | 'too_large' | 'invalid' }[]; cost: number };\n\nfunction check(items: readonly Item[], vehicles: readonly Vehicle[]): void {\n  if (vehicles.length === 0) throw new RangeError('vehicles must not be empty');\n  for (const v of vehicles) for (const n of [v.maxWeight, v.maxVolume]) if (!Number.isSafeInteger(n) || n <= 0) throw new RangeError(`vehicle capacity must be a positive integer: ${v.type}`);\n  for (const v of vehicles) if (!Number.isSafeInteger(v.cost) || v.cost < 0) throw new RangeError(`vehicle cost must be a non-negative integer: ${v.type}`);\n  const ids = new Set<string>();\n  for (const it of items) {\n    if (ids.has(it.id)) throw new RangeError(`duplicate item id: ${it.id}`);\n    ids.add(it.id);\n  }\n  const types = new Set<string>();\n  for (const v of vehicles) { if (types.has(v.type)) throw new RangeError(`duplicate vehicle type: ${v.type}`); types.add(v.type); }\n}\nconst conflicts = (a: Item, b: Item) =>\n  (a.group !== undefined && b.group !== undefined && a.group !== b.group && (a.noMixWith?.includes(b.group) || b.noMixWith?.includes(a.group) || false))\n  || (a.noMixWith?.includes(b.group ?? '\\0') ?? false) || (b.noMixWith?.includes(a.group ?? '\\0') ?? false);\n\nexport function planLoad(items: readonly Item[], vehicles: readonly Vehicle[]): Plan {\n  check(items, vehicles);\n  const maxW = Math.max(...vehicles.map((v) => v.maxWeight));\n  const maxV = Math.max(...vehicles.map((v) => v.maxVolume));\n  const unplaced: Plan['unplaced'] = [];\n  const todo: Item[] = [];\n  for (const it of items) {\n    if (!Number.isSafeInteger(it.weight) || !Number.isSafeInteger(it.volume) || it.weight < 0 || it.volume < 0) unplaced.push({ item: it, reason: 'invalid' });\n    else if (it.weight > maxW) unplaced.push({ item: it, reason: 'too_heavy' });\n    else if (it.volume > maxV || !fitsSomeVehicle(vehicles, it.weight, it.volume)) unplaced.push({ item: it, reason: 'too_large' });\n    else todo.push(it);\n  }\n  const size = (it: Item) => Math.max(it.weight / maxW, it.volume / maxV);\n  todo.sort((a, b) => size(b) - size(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));\n  const bins: { items: Item[]; weight: number; volume: number }[] = [];\n  for (const it of todo) {\n    // 1 台の車両で入る範囲（最大の重量・容積の車両）で詰める。後で車両を小さくする\n    const bin = bins.find((b) => b.weight + it.weight <= maxW && b.volume + it.volume <= maxV && fitsSomeVehicle(vehicles, b.weight + it.weight, b.volume + it.volume) && b.items.every((x) => !conflicts(x, it)));\n    if (bin) { bin.items.push(it); bin.weight += it.weight; bin.volume += it.volume; } else bins.push({ items: [it], weight: it.weight, volume: it.volume });\n  }\n  const loads = bins.map((b): Load => {\n    const candidates = vehicles.filter((v) => b.weight <= v.maxWeight && b.volume <= v.maxVolume);\n    const v = candidates.reduce((m, c) => (c.cost < m.cost || (c.cost === m.cost && c.maxWeight * c.maxVolume < m.maxWeight * m.maxVolume) || (c.cost === m.cost && c.maxWeight * c.maxVolume === m.maxWeight * m.maxVolume && c.type < m.type) ? c : m));\n    return { vehicle: v, items: b.items, weight: b.weight, volume: b.volume, utilization: Math.max(b.weight / v.maxWeight, b.volume / v.maxVolume) };\n  });\n  return { loads, unplaced, cost: loads.reduce((s, l) => s + l.vehicle.cost, 0) };\n}\n/** 重量と容積の両方を満たす車両が 1 台でもあるか（最大の重量の車両と最大の容積の車両が別のとき、両方を満たす車両は無い場合がある）。 */\nconst fitsSomeVehicle = (vehicles: readonly Vehicle[], w: number, v: number) => vehicles.some((x) => w <= x.maxWeight && v <= x.maxVolume);\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { planLoad, type Vehicle } from './binPack';\n\nconst vehicles: Vehicle[] = [\n  { type: '軽', maxWeight: 350, maxVolume: 2000, cost: 8000 },\n  { type: '2t', maxWeight: 2000, maxVolume: 12000, cost: 22000 },\n  { type: '4t', maxWeight: 4000, maxVolume: 25000, cost: 38000 },\n];\nconst items = [\n  { id: 'A', weight: 1500, volume: 9000 }, { id: 'B', weight: 1200, volume: 8000 }, { id: 'C', weight: 300, volume: 1500 },\n  { id: 'D', weight: 800, volume: 3000, group: '食品', noMixWith: ['洗剤'] }, { id: 'E', weight: 500, volume: 2000, group: '洗剤' },\n];\nconst plan = planLoad(items, vehicles);\nconsole.log(plan.loads.map((l) => `${l.vehicle.type}: ${l.items.map((i) => i.id).join('+')} (${Math.round(l.utilization * 100)}%)`), plan.cost);\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T02:38:29.589Z",
+  "updatedAt": "2026-11-09T02:38:29.589Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "荷物の重量と容積の 2 つの制約を守り、大きい荷物から順に車両へ振り分け（First Fit Decreasing）、同時に積めない組み合わせを避け、各車両を荷物が入る最も安い車種に小さくする純粋関数。載らない荷物は理由つきで返し、結果は入力の順に左右されない。",
+    "useCases": [
+      "積載計画（荷物を車両に振り分ける。重量と容積の両方・混載禁止・最も安い車両）が必要な案件の実装で。",
+      "荷物の重量と容積の 2 つの制約を守り、大きい荷物から順に車両へ振り分け（First Fit Decreasing）、同時に積めない組み合わせを避け、各車両を荷物が入る最も安い車種に小さくする純粋関数。載らない荷物は理由つきで返し、結果は入力の順に左右されない。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "binPack",
+      "データ・API",
+      "積載計画",
+      "配車",
+      "積み付け",
+      "混載",
+      "車両選定",
+      "運送",
+      "物流",
+      "ビンパッキング",
+      "積載率",
+      "荷物",
+      "積載",
+      "配車",
+      "物流",
+      "ビンパッキング",
+      "車両"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "binPack.ts",
+        "name": "Item",
+        "declaration": "export type Item = { id: string; weight: number; volume: number; /** 同じグループだけ同じ車両に積める（省略なら制限なし） */ group?: string; /** この ID のグループとは同じ車両に積めない */ noMixWith?: readonly string[] };"
+      },
+      {
+        "file": "binPack.ts",
+        "name": "Vehicle",
+        "declaration": "export type Vehicle = { type: string; maxWeight: number; maxVolume: number; cost: number };"
+      },
+      {
+        "file": "binPack.ts",
+        "name": "Load",
+        "declaration": "export type Load = { vehicle: Vehicle; items: Item[]; weight: number; volume: number; /** 重量と容積のうち高いほうの積載率（0〜1） */ utilization: number };"
+      },
+      {
+        "file": "binPack.ts",
+        "name": "Plan",
+        "declaration": "export type Plan = { loads: Load[]; unplaced: { item: Item; reason: 'too_heavy' | 'too_large' | 'invalid' }[]; cost: number };"
+      },
+      {
+        "file": "binPack.ts",
+        "name": "planLoad",
+        "declaration": "export function planLoad(items: readonly Item[], vehicles: readonly Vehicle[]): Plan;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル binPack.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "厳密な最適解ではない近似（台数は最適の 11/9 倍以内の保証）。荷物の形（3 次元の積み付け）・積む順番（配送順）・軸重・温度帯は扱わない。重量・容積は整数（kg・リットルなど）で、容積は梱包後の値を渡す。同じ車両に積めない組み合わせは group と noMixWith で指定する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/binPack.ts",
+    "commit": null,
+    "sha256": "0ecf6795c24bf119f29de2b29eeaae18b08f02b9cdf1d59d8f870ee28fbb8544",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "binPack.ts",
+      "path": "scripts/catalog/biz-library/binPack.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
