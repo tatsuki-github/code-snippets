@@ -1,8 +1,8 @@
 # 電話番号の正規化・種別判定・整形
 
 ID: 50f7bd41-4bff-42ad-b35e-e542b91ac82c
-Revision: 1
-Fingerprint: 71f0da8922f4dca5b20866205101d3221ea79d4ba868a51eb0d47ddcd4baf3a0
+Revision: 2
+Fingerprint: b9e1ee50603f16199c35ae7a2af60e732b8d33b70632ecb4efdfcbccc9bfce19
 
 ## 用途
 日本の電話番号を正規化し、携帯/固定/IP/フリーダイヤルの種別判定・整形・E.164 変換を行う。
@@ -39,7 +39,7 @@ Runtime: universal; SSR: compatible
 - 入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。
 
 ## 制約
-- 固定電話の市外局番は網羅していないため、03/06 以外は整形せず null を返す。番号の実在や利用可否は判定しない。
+- 固定電話の市外局番は網羅していないため、03/06 以外は整形せず null を返す。番号の実在や利用可否は判定しない。parsePhone は桁数が合えば kind が unknown で返すので、入力欄の検証には isValidPhone（unknown を除く）を使う。
 - 外部サービスとの実接続・負荷条件は利用先で確認する。
 
 ## 導入先での確認
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/jpPhone.ts",
     "commit": null,
-    "sha256": "c55f16d8dcb67f57276e5b2fda7b7a692094ff449d67b5ef84619194301c0872",
+    "sha256": "7ce9891c4dba1ba4af33933c08dcbe9ff594bd1a75911ff1a05b7628b0a2353d",
     "modified": false
   },
   "provenance": [

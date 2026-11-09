@@ -1,0 +1,164 @@
+{
+  "schemaVersion": 2,
+  "id": "42ad5bff-8ae2-4d35-b8b7-01ef3f2d0bcb",
+  "title": "利用者負担の月額上限と上限額管理（障害福祉サービスの 1 割負担・世帯区分の上限・複数事業所の割り振り・単位×単価）",
+  "description": "単位数×地域区分の単価（小数 2 桁）で総費用を出し（端数切り捨て）、利用者負担を負担割合（既定 1 割）と世帯の区分ごとの月額上限の小さいほうにして、給付費（公費）と上限で減らした額を返す。複数の事業所を使う利用者は、事業所ごとの負担額の合計が上限を超える場合に、指定の順に上限の残りまで負担させる上限額管理の結果を返す純粋関数。\n前提・注意: 月額上限の金額（CAP_BY_CATEGORY）は制度改正で変わる例なので、必ず最新の告示で確認する。サービス別の加算・減算、同一世帯の合算、高額障害福祉サービス費、食費などの実費は含めない。上限額管理の割り振りの順序は様式・制度の取り扱いに従い、order で渡す。請求の様式（国保連の CSV）や受給者証番号の保護（fieldCrypto など）は呼び出し側。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "日本向け",
+    "福祉",
+    "障害福祉",
+    "利用者負担",
+    "上限額管理",
+    "国保連",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "copayCap.ts",
+      "language": "typescript",
+      "code": "/**\n * 利用者負担の月額上限（障害福祉サービスなどの 1 割負担と、世帯の区分ごとの月額上限）と、複数の事業所を使うときの上限額管理。\n * - serviceCost: 単位数 × 単価（地域区分ごと、円/単位）で総費用（円、端数は切り捨て）\n * - copayment: 総費用の負担割合（既定 10%、端数切り捨て）と月額上限の小さいほう。給付費 = 総費用 − 利用者負担\n * - manageCap: 複数の事業所の利用者負担の合計が上限を超えるときの、事業所ごとの「管理後の負担額」（上限額管理）。割り振りは order の順に、上限の残りまで\n * - CAP_BY_CATEGORY: 世帯の所得区分ごとの月額上限の例（制度改正で変わる。必ず最新の告示で確認する）\n * 金額は円の整数。単価は 10 以上の小数（例 10.84）も可。\n */\nexport const CAP_BY_CATEGORY = { welfare: 0, lowIncome: 0, general1: 9300, general2: 37200 } as const; // 生活保護・低所得・一般 1（所得割 16 万円未満）・一般 2\nexport type Category = keyof typeof CAP_BY_CATEGORY;\n\nconst int = (n: number, what: string, min = 0) => { if (!Number.isSafeInteger(n) || n < min) throw new RangeError(`${what} must be an integer >= ${min}`); return n; };\n\n/** 単位数 × 単価（円/単位）。浮動小数の誤差で 1 円ずれないよう、単価を 1/100 円の整数で計算する。 */\nexport function serviceCost(units: number, unitPrice: number): number {\n  int(units, 'units');\n  if (!(Number.isFinite(unitPrice) && unitPrice >= 1 && unitPrice <= 100)) throw new RangeError('unitPrice must be between 1 and 100');\n  const cents = Math.round(unitPrice * 100);\n  if (Math.abs(cents - unitPrice * 100) > 1e-6) throw new RangeError('unitPrice must have at most 2 decimals');\n  return Math.floor((units * cents) / 100);\n}\n\nexport type Copay = { total: number; /** 利用者負担（上限適用後）。 */ copay: number; /** 給付費（公費）。 */ benefit: number; /** 上限で減らした額。 */ capped: number };\nexport function copayment(total: number, o: { cap: number; ratePct?: number }): Copay {\n  int(total, 'total'); int(o.cap, 'cap');\n  const rate = o.ratePct ?? 10;\n  if (!(Number.isFinite(rate) && rate >= 0 && rate <= 100)) throw new RangeError('ratePct must be 0..100');\n  const raw = Math.floor((total * rate) / 100);\n  const copay = Math.min(raw, o.cap);\n  return { total, copay, benefit: total - copay, capped: raw - copay };\n}\n\nexport type OfficeCopay = { office: string; /** 事業所ごとに計算した利用者負担（上限適用前）。 */ copay: number };\n/**\n * 上限額管理。事業所ごとの負担額の合計が上限以内ならそのまま、超えるなら order（事業所の並び。既定は渡した順）に上限の残りまで負担させ、後ろの事業所は残りを負担する。\n * 結果の合計は min(合計, cap)。事業所ごとの減額分は reduced。\n */\nexport function manageCap(offices: readonly OfficeCopay[], cap: number, order?: readonly string[]): { total: number; results: { office: string; before: number; after: number; reduced: number }[] } {\n  int(cap, 'cap');\n  if (offices.length === 0) throw new RangeError('offices is empty');\n  const names = offices.map((o) => o.office);\n  if (new Set(names).size !== names.length) throw new RangeError('duplicate office');\n  const seq = order ?? names;\n  if (seq.length !== names.length || seq.some((n) => !names.includes(n)) || new Set(seq).size !== seq.length) throw new RangeError('order must list every office exactly once');\n  let left = cap;\n  const after = new Map<string, number>();\n  for (const name of seq) { const c = int(offices.find((o) => o.office === name)!.copay, 'copay'); const pay = Math.min(c, left); after.set(name, pay); left -= pay; }\n  const results = offices.map((o) => ({ office: o.office, before: o.copay, after: after.get(o.office)!, reduced: o.copay - after.get(o.office)! }));\n  return { total: results.reduce((s, r) => s + r.after, 0), results };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { CAP_BY_CATEGORY, copayment, manageCap, serviceCost } from './copayCap';\n\nconst total = serviceCost(18_200, 10.84); // 地域区分の単価 10.84 円/単位 → 197,288 円\nconsole.log(total, copayment(total, { cap: CAP_BY_CATEGORY.general1 })); // 1 割は 19,728 円だが、一般 1 の上限 9,300 円で止まる\nconsole.log(manageCap([{ office: 'A事業所', copay: 6000 }, { office: 'B事業所', copay: 5000 }], 9300)); // 合計 11,000 円 → A 6,000 円・B 3,300 円（B は 1,700 円減）\nconsole.log(manageCap([{ office: 'A事業所', copay: 6000 }, { office: 'B事業所', copay: 5000 }], 9300, ['B事業所', 'A事業所'])); // 管理事業所を B にして順を変える\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T08:36:46.656Z",
+  "updatedAt": "2026-11-09T08:36:46.656Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "単位数×地域区分の単価（小数 2 桁）で総費用を出し（端数切り捨て）、利用者負担を負担割合（既定 1 割）と世帯の区分ごとの月額上限の小さいほうにして、給付費（公費）と上限で減らした額を返す。複数の事業所を使う利用者は、事業所ごとの負担額の合計が上限を超える場合に、指定の順に上限の残りまで負担させる上限額管理の結果を返す純粋関数。",
+    "useCases": [
+      "利用者負担の月額上限と上限額管理（障害福祉サービスの 1 割負担・世帯区分の上限・複数事業所の割り振り・単位×単価）が必要な案件の実装で。",
+      "単位数×地域区分の単価（小数 2 桁）で総費用を出し（端数切り捨て）、利用者負担を負担割合（既定 1 割）と世帯の区分ごとの月額上限の小さいほうにして、給付費（公費）と上限で減らした額を返す。複数の事業所を使う利用者は、事業所ごとの負担額の合計が上限を超える場合に、指定の順に上限の残りまで負担させる上限額管理の結果を返す純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "copayCap",
+      "日本向け",
+      "利用者負担",
+      "上限額",
+      "月額上限",
+      "上限額管理",
+      "障害福祉サービス",
+      "給付費",
+      "単位数",
+      "地域区分",
+      "1割負担",
+      "受給者証",
+      "国保連請求",
+      "福祉",
+      "障害福祉",
+      "利用者負担",
+      "上限額管理",
+      "国保連"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "copayCap.ts",
+        "name": "CAP_BY_CATEGORY",
+        "declaration": "export const CAP_BY_CATEGORY"
+      },
+      {
+        "file": "copayCap.ts",
+        "name": "Category",
+        "declaration": "export type Category = keyof typeof CAP_BY_CATEGORY;"
+      },
+      {
+        "file": "copayCap.ts",
+        "name": "serviceCost",
+        "declaration": "export function serviceCost(units: number, unitPrice: number): number;"
+      },
+      {
+        "file": "copayCap.ts",
+        "name": "Copay",
+        "declaration": "export type Copay = { total: number; /** 利用者負担（上限適用後）。 */ copay: number; /** 給付費（公費）。 */ benefit: number; /** 上限で減らした額。 */ capped: number };"
+      },
+      {
+        "file": "copayCap.ts",
+        "name": "copayment",
+        "declaration": "export function copayment(total: number, o: { cap: number; ratePct?: number }): Copay;"
+      },
+      {
+        "file": "copayCap.ts",
+        "name": "OfficeCopay",
+        "declaration": "export type OfficeCopay = { office: string; /** 事業所ごとに計算した利用者負担（上限適用前）。 */ copay: number };"
+      },
+      {
+        "file": "copayCap.ts",
+        "name": "manageCap",
+        "declaration": "export function manageCap(offices: readonly OfficeCopay[], cap: number, order?: readonly string[]): { total: number; results: { office: string; before: number; after: number; reduced: number }[] };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル copayCap.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "月額上限の金額（CAP_BY_CATEGORY）は制度改正で変わる例なので、必ず最新の告示で確認する。サービス別の加算・減算、同一世帯の合算、高額障害福祉サービス費、食費などの実費は含めない。上限額管理の割り振りの順序は様式・制度の取り扱いに従い、order で渡す。請求の様式（国保連の CSV）や受給者証番号の保護（fieldCrypto など）は呼び出し側。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/copayCap.ts",
+    "commit": null,
+    "sha256": "5f28f26929f1d1598200984486663d298d85e797ecc33c475eddce8596dbc6fe",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "copayCap.ts",
+      "path": "scripts/catalog/biz-library/copayCap.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "b1f3ee3e0e66314de6f646db6fdf35ab56f89d288da29231b8442f037d784765",
+    "checkedAt": "2026-11-09T09:06:07.125Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

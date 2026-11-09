@@ -1,0 +1,67 @@
+#!/usr/bin/env node
+// 新しいダミー案件の雛形を examples/<name> に作る(認証・RBAC・監査ログ・テスト基盤つきの API 案件)。
+// 使い方: node scripts/new-example.mjs <name> [--roles admin,operator] [--need "検索語(タイトルの先頭)[:配置先]"]... [--install] [--pii]
+//   例: node scripts/new-example.mjs rest-orders --roles admin,staff --need "在庫の引当" --install
+// その後: src/service.ts・src/app.ts のルート・db/app_schema.sql・test/ を書き、`npm run fetch:snippets` で部品を取得する。
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execSync } from 'node:child_process';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const repo = resolve(here, '..');
+const args = process.argv.slice(2);
+const name = args.shift();
+if (!name || !/^[a-z][a-z0-9-]*$/.test(name)) { console.error('使い方: node scripts/new-example.mjs <name> [--roles a,b] [--need "検索語[:配置先]"]... [--install] [--pii]'); process.exit(1); }
+let roles = ['admin', 'operator']; const needs = []; let install = false; let pii = false;
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '--roles') roles = args[++i].split(',');
+  else if (args[i] === '--need') needs.push(args[++i]);
+  else if (args[i] === '--install') install = true;
+  else if (args[i] === '--pii') pii = true; // 暗号化する項目がある案件: PII_KEY(環境変数)・piiKey(AppConfig)・fieldCrypto を足す
+}
+const out = join(repo, 'examples', name);
+if (existsSync(out)) { console.error(`${out} は既にあります`); process.exit(1); }
+
+// 全案件で使う基本の部品(最後のロールが既定のロール)
+const BASE = ['認証 API（登録・ログイン', 'API ミドルウェア集', 'Node.js で fetch ハンドラー', '環境変数の検証', 'API テストキット', '入力検証（型推論つきスキーマ', 'SQLite（node:sqlite）の接続', 'SQLite 用の UserStore', 'ユーザー・ロール・権限・セッションのスキーマ', '監査ログ（トリガー', '見積書テンプレート', '納品前セキュリティチェックリスト', 'プロジェクト README テンプレート', '日本の祝日判定・営業日計算'];
+const dests = { 'ユーザー・ロール・権限・セッションのスキーマ': 'db', '監査ログ（トリガー': 'db', '見積書テンプレート': 'docs/templates', '納品前セキュリティチェックリスト': 'docs/templates', 'プロジェクト README テンプレート': 'docs/templates' };
+if (pii) needs.push('個人情報の項目暗号化');
+const list = [...BASE.map((q) => [q, dests[q] ?? 'src/lib']), ...needs.map((n) => { const m = /^(.*):([\w./-]+)$/.exec(n); return m ? [m[1], m[2]] : [n, 'src/lib']; })];
+
+// 検索語は ai/catalog.json のタイトルと突き合わせて解決する(前方一致を優先、無ければ部分一致。0 件・複数件ならエラーにして、別の部品を黙って取らない)
+const cat = JSON.parse(readFileSync(join(repo, 'ai/catalog.json'), 'utf8'));
+const titles = (cat.snippets ?? cat.items ?? cat).map((x) => x.title);
+let bad = false;
+for (const row of list) {
+  const [q] = row;
+  const starts = titles.filter((t) => t.startsWith(q)); const hits = starts.length ? starts : titles.filter((t) => t.includes(q));
+  if (hits.length === 1) row[0] = hits[0];
+  else { bad = true; console.error(`${hits.length === 0 ? '見つかりません' : '複数あります'}: ${q}${hits.length ? '\n  ' + hits.slice(0, 5).join('\n  ') : ''}`); }
+}
+if (bad) process.exit(1);
+
+const sub = (s) => s.replaceAll('__NAME__', name).replaceAll('__FIRST_ROLE__', roles[0])
+  .replaceAll('__PII_CFG__', pii ? ' piiKey: string;' : '').replaceAll('__PII_SVC__', pii ? ', piiKey: cfg.piiKey' : '').replaceAll('__PII_ARG__', pii ? ', piiKey: config.PII_KEY' : '')
+  .replaceAll('__PII_ENV__', pii ? "  PII_KEY: env.string({ required: true, secret: true }), // 32 バイトの鍵を base64 で(openssl rand -base64 32)\n" : '').replaceAll('__PII_BASE__', pii ? " piiKey: Buffer.alloc(32, 7).toString('base64')," : '').replaceAll('__ROLE_UNION__', roles.map((r) => `'${r}'`).join(' | ')).replaceAll('__DEFAULT_ROLE__', roles[roles.length - 1]).replaceAll('__ROLE_LIST__', roles.map((r) => `'${r}'`).join(', '));
+const copy = (src, dst) => {
+  mkdirSync(dst, { recursive: true });
+  for (const f of readdirSync(src)) {
+    const s = join(src, f), d = join(dst, f);
+    if (statSync(s).isDirectory()) copy(s, d); else writeFileSync(d, sub(readFileSync(s, 'utf8')));
+  }
+};
+copy(join(here, 'example-template'), out);
+for (const d of ['db', 'docs/templates', 'src/lib', 'scripts']) mkdirSync(join(out, d), { recursive: true });
+
+// 部品の取得スクリプト(daily-reports と同じ。NEEDS だけ案件ごと)
+const fetchSrc = readFileSync(join(repo, 'examples/daily-reports/scripts/fetch-snippets.mjs'), 'utf8')
+  .replace(/const NEEDS = \[[\s\S]*?\n\];/, `const NEEDS = [\n${list.map(([q, d]) => `  [${JSON.stringify(q)}, '${d}'],`).join('\n')}\n];`)
+  .replaceAll('daily-reports-setup', `${name}-setup`);
+writeFileSync(join(out, 'scripts/fetch-snippets.mjs'), fetchSrc);
+writeFileSync(join(out, 'db/app_schema.sql'), `-- ${name}。rbac_schema.sql、audit_log.sql を先に適用する。\n-- 予約済みの表名(使えない): audit_log, app_context, users, roles, permissions, role_permissions, user_roles, sessions(ログインのセッション)。予約・充電の「セッション」などは別名にする\nINSERT INTO roles (name) VALUES ${roles.map((r) => `('${r}')`).join(', ')};\n`);
+console.log(`作成: ${out}\nロール: ${roles.join(', ')}\n部品: ${list.length} 件`);
+if (install) {
+  execSync('npm ci --no-audit --no-fund', { cwd: out, stdio: 'inherit' });
+  console.log('次: npm run fetch:snippets(リポジトリ直下で npm run build:mcp が済んでいること)');
+}

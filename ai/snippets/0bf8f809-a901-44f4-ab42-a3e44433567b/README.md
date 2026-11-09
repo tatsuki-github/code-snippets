@@ -1,8 +1,8 @@
 # 冪等性キーの SQLite 版（再起動をまたいで二重実行を防ぐ）
 
 ID: 0bf8f809-a901-44f4-ab42-a3e44433567b
-Revision: 2
-Fingerprint: 879bb6a7e558d76a909f0be2c96ffb5884831301bbee06ad65fc01f9bfcc2cf2
+Revision: 3
+Fingerprint: b89bdd3e79a259bbb12e8a4ef8b1d7c5c74d3c02cfbfcfb51fc7cc8b893ff2ad
 
 ## 用途
 Idempotency-Key を SQLite に保存し、処理の実行と結果の記録を同じトランザクションにする。成功したときだけ記録され、再送には保存済みの結果を返す。注文・決済向け。
@@ -50,15 +50,15 @@ Runtime: node; SSR: compatible
 - 本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。
 
 ## 検証記録
-状態: unverified
-未確認
+状態: current
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/scaffold-library/sqliteIdempotency.ts",
     "commit": null,
-    "sha256": "678628d6ea50ba4e7924c2e0e429d2f27887b998a5750d5a28696262bb27c229",
+    "sha256": "f4ad1aed606ac739be8e4c0c28144a6c862d9bf0f4e63b1cef8a7bda876843fd",
     "modified": false
   },
   "provenance": [

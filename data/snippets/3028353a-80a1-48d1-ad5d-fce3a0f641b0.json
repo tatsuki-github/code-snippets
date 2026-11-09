@@ -1,0 +1,175 @@
+{
+  "schemaVersion": 2,
+  "id": "3028353a-80a1-48d1-ad5d-fce3a0f641b0",
+  "title": "個人データの保存期間と削除（種別ごとの保存期限・法定の保存義務・法的な保全・削除請求・請求の対応期限）",
+  "description": "決済・会員・問い合わせの個人データについて、種別ごとの規則（起点 = 作成日・解約日・最終利用日 + 年/月/日、期限後は削除か匿名化）から保存期限を求め、今日の時点で保存・削除・匿名化・法定保存のため残す、のどれにするかを返す。本人からの削除請求（法定の保存義務のある種別は期限まで残す）、法的な保全（訴訟・調査）中の保全、期限を過ぎた対象の一括処理（古い順・上限件数）、開示・削除の請求の対応期限（暦日または営業日）と状態を扱う純粋関数。\n前提・注意: 保存期間の年数・起点・法定の範囲は法令（会社法・法人税法・個人情報保護法など）と社内規程で決まる例なので、必ず法務に確認する。実際の削除・匿名化の実行（DB・バックアップ・ログ・外部委託先の削除）は呼び出し側で行い、バックアップの扱いも別に決める。本人確認、請求の受付窓口、第三者への提供の停止は含めない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "日本向け",
+    "個人情報",
+    "保存期間",
+    "削除請求",
+    "匿名化",
+    "データ保護",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "retentionPolicy.ts",
+      "language": "typescript",
+      "code": "/**\n * 個人データの保存期間と削除（決済・会員・問い合わせの個人情報）。種別ごとの保存期間、法定の保存義務、法的な保全（訴訟・調査）、本人からの削除請求への対応、請求の対応期限。\n * - retainUntil: 種別の規則（起点 + 年/月/日）から保存期限。起点（解約日など）がまだ無ければ期限なし（null）\n * - evaluate: 今日の時点で、そのデータをどうするか: keep（保存）/ delete / anonymize（個人を特定できなくする）/ retain_for_legal（法定の保存義務のため削除請求でも残す。処理は制限し、期限で消す）\n * - purgeBatch: 期限を過ぎて消す（または匿名化する）対象を、期限の古い順に上限件数まで\n * - requestDeadline / requestStatus: 開示・削除の請求の対応期限（暦日または営業日）と、その状態\n * 日付は 'YYYY-MM-DD'（日本時間の暦の日付）。\n */\nconst DAY = 86_400_000;\nconst num = (s: string): number => {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(s);\n  const t = m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : NaN;\n  if (!m || new Date(t).toISOString().slice(0, 10) !== s) throw new RangeError(`invalid date: ${s}`);\n  return t / DAY;\n};\nconst str = (n: number) => new Date(n * DAY).toISOString().slice(0, 10);\nconst pad = (n: number, w = 2) => String(n).padStart(w, '0');\nfunction addMonths(date: string, months: number): string {\n  num(date);\n  const [y, m, d] = date.split('-').map(Number) as [number, number, number];\n  const idx = y * 12 + (m - 1) + months;\n  const ny = Math.floor(idx / 12); const nm = (idx % 12) + 1;\n  return `${pad(ny, 4)}-${pad(nm)}-${pad(Math.min(d, new Date(Date.UTC(ny, nm, 0)).getUTCDate()))}`;\n}\n\nexport type Rule = {\n  category: string;\n  /** 保存期間の起点。created=作成日、closed=解約・完了日、lastUsed=最後の利用日。 */ from: 'created' | 'closed' | 'lastUsed';\n  years?: number; months?: number; days?: number;\n  /** 期限を過ぎたとき: 削除するか、匿名化するか。 */ onExpire: 'delete' | 'anonymize';\n  /** 法定の保存義務がある種別（削除請求があっても期限まで残す）。 */ legal?: boolean;\n};\nexport type RecordInfo = { category: string; createdAt: string; closedAt?: string | null; lastUsedAt?: string | null };\n\nfunction checkRule(r: Rule): void {\n  for (const k of ['years', 'months', 'days'] as const) { const v = r[k]; if (v !== undefined && (!Number.isInteger(v) || v < 0 || v > 1200)) throw new RangeError(`${r.category}: ${k} must be a non-negative integer`); }\n  if ((r.years ?? 0) + (r.months ?? 0) + (r.days ?? 0) === 0 && r.from !== 'closed' && r.from !== 'lastUsed') throw new RangeError(`${r.category}: 保存期間が 0 です`);\n}\nfunction ruleFor(rules: readonly Rule[], category: string): Rule {\n  const r = rules.find((x) => x.category === category);\n  if (!r) throw new RangeError(`保存期間の規則がありません: ${category}`);\n  checkRule(r);\n  return r;\n}\n\n/** 保存期限（この日まで保存してよい・しなければならない。翌日から期限切れ）。起点が無ければ null。 */\nexport function retainUntil(rec: RecordInfo, rules: readonly Rule[]): { until: string | null; rule: Rule } {\n  const rule = ruleFor(rules, rec.category);\n  const base = rule.from === 'created' ? rec.createdAt : rule.from === 'closed' ? rec.closedAt : rec.lastUsedAt;\n  if (!base) return { until: null, rule };\n  const withMonths = addMonths(base, (rule.years ?? 0) * 12 + (rule.months ?? 0));\n  return { until: str(num(withMonths) + (rule.days ?? 0)), rule };\n}\n\nexport type Action = 'keep' | 'delete' | 'anonymize' | 'retain_for_legal';\nexport type Decision = { action: Action; until: string | null; reason: 'open' | 'legal_hold' | 'within_retention' | 'expired' | 'erasure_request' | 'legal_retention' };\nexport function evaluate(rec: RecordInfo, today: string, rules: readonly Rule[], o: { legalHold?: boolean; erasureRequested?: boolean } = {}): Decision {\n  const { until, rule } = retainUntil(rec, rules);\n  const t = num(today);\n  if (o.legalHold) return { action: 'keep', until, reason: 'legal_hold' };\n  if (until === null) return o.erasureRequested && !rule.legal ? { action: rule.onExpire, until, reason: 'erasure_request' } : { action: 'keep', until, reason: 'open' };\n  if (t > num(until)) return { action: rule.onExpire, until, reason: 'expired' };\n  if (o.erasureRequested) return rule.legal ? { action: 'retain_for_legal', until, reason: 'legal_retention' } : { action: rule.onExpire, until, reason: 'erasure_request' };\n  return { action: 'keep', until, reason: 'within_retention' };\n}\n\n/** 期限を過ぎて処理する対象（delete / anonymize）を、期限の古い順に最大 limit 件。法的な保全中は含めない。 */\nexport function purgeBatch<T extends RecordInfo & { id: string; legalHold?: boolean }>(records: readonly T[], today: string, rules: readonly Rule[], limit = 500): { record: T; action: 'delete' | 'anonymize'; until: string }[] {\n  if (!Number.isInteger(limit) || limit < 1 || limit > 100_000) throw new RangeError('limit must be 1..100000');\n  const out: { record: T; action: 'delete' | 'anonymize'; until: string }[] = [];\n  for (const r of records) {\n    const d = evaluate(r, today, rules, { legalHold: r.legalHold });\n    if (d.reason === 'expired' && (d.action === 'delete' || d.action === 'anonymize')) out.push({ record: r, action: d.action, until: d.until! });\n  }\n  return out.sort((a, b) => (a.until < b.until ? -1 : a.until > b.until ? 1 : a.record.id < b.record.id ? -1 : 1)).slice(0, limit);\n}\n\n/** 請求の対応期限。受付日から days 日（暦日。既定 30）。isBusinessDay を渡すと営業日で数える。 */\nexport function requestDeadline(receivedOn: string, days = 30, isBusinessDay?: (date: string) => boolean): string {\n  if (!Number.isInteger(days) || days < 1 || days > 365) throw new RangeError('days must be 1..365');\n  const start = num(receivedOn);\n  if (!isBusinessDay) return str(start + days);\n  let d = start; let left = days; let guard = 0;\n  while (left > 0) { d++; if (++guard > 2000) throw new RangeError('営業日が見つかりません'); if (isBusinessDay(str(d))) left--; }\n  return str(d);\n}\nexport function requestStatus(deadline: string, today: string, warnDays = 7): { state: 'open' | 'due_soon' | 'overdue'; daysLeft: number } {\n  const daysLeft = num(deadline) - num(today);\n  return { state: daysLeft < 0 ? 'overdue' : daysLeft <= warnDays ? 'due_soon' : 'open', daysLeft };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { evaluate, purgeBatch, requestDeadline, requestStatus, type Rule } from './retentionPolicy';\n\nconst rules: Rule[] = [\n  { category: 'transaction', from: 'created', years: 7, onExpire: 'delete', legal: true },   // 取引記録: 作成から 7 年（法定）\n  { category: 'profile', from: 'closed', days: 30, onExpire: 'anonymize' },                  // 会員情報: 解約から 30 日で匿名化\n  { category: 'support', from: 'closed', years: 3, onExpire: 'anonymize' },                  // 問い合わせ: 完了から 3 年で匿名化\n];\nconsole.log(evaluate({ category: 'transaction', createdAt: '2020-01-15' }, '2026-11-09', rules)); // 2027-01-15 まで保存 → keep\nconsole.log(evaluate({ category: 'transaction', createdAt: '2020-01-15' }, '2026-11-09', rules, { erasureRequested: true })); // 削除請求でも 法定保存のため retain_for_legal\nconsole.log(evaluate({ category: 'profile', createdAt: '2024-01-01', closedAt: '2026-10-01' }, '2026-11-09', rules)); // 解約から 30 日を過ぎた → anonymize\nconsole.log(purgeBatch([{ id: 't1', category: 'transaction', createdAt: '2019-05-01' }, { id: 't2', category: 'transaction', createdAt: '2025-05-01' }], '2026-11-09', rules).map((x) => x.record.id)); // ['t1']\nconst d = requestDeadline('2026-11-09'); console.log(d, requestStatus(d, '2026-12-05')); // 2026-12-09 { state: 'due_soon', daysLeft: 4 }\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T08:59:38.925Z",
+  "updatedAt": "2026-11-09T08:59:38.925Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "決済・会員・問い合わせの個人データについて、種別ごとの規則（起点 = 作成日・解約日・最終利用日 + 年/月/日、期限後は削除か匿名化）から保存期限を求め、今日の時点で保存・削除・匿名化・法定保存のため残す、のどれにするかを返す。本人からの削除請求（法定の保存義務のある種別は期限まで残す）、法的な保全（訴訟・調査）中の保全、期限を過ぎた対象の一括処理（古い順・上限件数）、開示・削除の請求の対応期限（暦日または営業日）と状態を扱う純粋関数。",
+    "useCases": [
+      "個人データの保存期間と削除（種別ごとの保存期限・法定の保存義務・法的な保全・削除請求・請求の対応期限）が必要な案件の実装で。",
+      "決済・会員・問い合わせの個人データについて、種別ごとの規則（起点 = 作成日・解約日・最終利用日 + 年/月/日、期限後は削除か匿名化）から保存期限を求め、今日の時点で保存・削除・匿名化・法定保存のため残す、のどれにするかを返す。本人からの削除請求（法定の保存義務のある種別は期限まで残す）、法的な保全（訴訟・調査）中の保全、期限を過ぎた対象の一括処理（古い順・上限件数）、開示・削除の請求の対応期限（暦日または営業日）と状態を扱う純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "retentionPolicy",
+      "日本向け",
+      "保存期間",
+      "個人情報の削除",
+      "削除請求",
+      "開示請求",
+      "法定保存",
+      "匿名化",
+      "保持期間",
+      "データ保持",
+      "リーガルホールド",
+      "GDPR",
+      "個人情報保護法",
+      "忘れられる権利",
+      "個人情報",
+      "保存期間",
+      "削除請求",
+      "匿名化",
+      "データ保護"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "retentionPolicy.ts",
+        "name": "Rule",
+        "declaration": "export type Rule = {\n  category: string;\n  /** 保存期間の起点。created=作成日、closed=解約・完了日、lastUsed=最後の利用日。 */ from: 'created' | 'closed' | 'lastUsed';\n  years?: number; months?: number; days?: number;\n  /** 期限を過ぎたとき: 削除するか、匿名化するか。 */ onExpire: 'delete' | 'anonymize';\n  /** 法定の保存義務がある種別（削除請求があっても期限まで残す）。 */ legal?: boolean;\n};"
+      },
+      {
+        "file": "retentionPolicy.ts",
+        "name": "RecordInfo",
+        "declaration": "export type RecordInfo = { category: string; createdAt: string; closedAt?: string | null; lastUsedAt?: string | null };"
+      },
+      {
+        "file": "retentionPolicy.ts",
+        "name": "retainUntil",
+        "declaration": "export function retainUntil(rec: RecordInfo, rules: readonly Rule[]): { until: string | null; rule: Rule };"
+      },
+      {
+        "file": "retentionPolicy.ts",
+        "name": "Action",
+        "declaration": "export type Action = 'keep' | 'delete' | 'anonymize' | 'retain_for_legal';"
+      },
+      {
+        "file": "retentionPolicy.ts",
+        "name": "Decision",
+        "declaration": "export type Decision = { action: Action; until: string | null; reason: 'open' | 'legal_hold' | 'within_retention' | 'expired' | 'erasure_request' | 'legal_retention' };"
+      },
+      {
+        "file": "retentionPolicy.ts",
+        "name": "evaluate",
+        "declaration": "export function evaluate(rec: RecordInfo, today: string, rules: readonly Rule[], o: { legalHold?: boolean; erasureRequested?: boolean } = {}): Decision;"
+      },
+      {
+        "file": "retentionPolicy.ts",
+        "name": "purgeBatch",
+        "declaration": "export function purgeBatch<T extends RecordInfo & { id: string; legalHold?: boolean }>(records: readonly T[], today: string, rules: readonly Rule[], limit = 500): { record: T; action: 'delete' | 'anonymize'; until: string }[];"
+      },
+      {
+        "file": "retentionPolicy.ts",
+        "name": "requestDeadline",
+        "declaration": "export function requestDeadline(receivedOn: string, days = 30, isBusinessDay?: (date: string) => boolean): string;"
+      },
+      {
+        "file": "retentionPolicy.ts",
+        "name": "requestStatus",
+        "declaration": "export function requestStatus(deadline: string, today: string, warnDays = 7): { state: 'open' | 'due_soon' | 'overdue'; daysLeft: number };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル retentionPolicy.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "保存期間の年数・起点・法定の範囲は法令（会社法・法人税法・個人情報保護法など）と社内規程で決まる例なので、必ず法務に確認する。実際の削除・匿名化の実行（DB・バックアップ・ログ・外部委託先の削除）は呼び出し側で行い、バックアップの扱いも別に決める。本人確認、請求の受付窓口、第三者への提供の停止は含めない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/retentionPolicy.ts",
+    "commit": null,
+    "sha256": "699c705a40544bdc45b354a1cd2bf82907b8d6d214b60175f83b08252dab0ee3",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "retentionPolicy.ts",
+      "path": "scripts/catalog/biz-library/retentionPolicy.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "97e844b79ff69f59f68355dd0852fdf1722e2e3cad8d775b37c6b3fc1250d0e0",
+    "checkedAt": "2026-11-09T09:06:07.094Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

@@ -78,6 +78,13 @@ export async function readJsonOptional(req: Request, maxBytes = 1_000_000): Prom
 type Route = { method: Method; segments: string[]; handler: Handler };
 const split = (path: string) => path.split('/').filter(Boolean);
 
+/** `expose: true` と 4xx の `status` を持つ例外は、メッセージごと利用者へ返してよい例外として扱う(部品側の例外が HttpError に依存せずに 4xx を返すための約束)。 */
+export const isExposedClientError = (e: unknown): e is Error & { status: number; code?: string; expose: true } => {
+  if (!(e instanceof Error)) return false;
+  const { status, expose } = e as unknown as { status?: unknown; expose?: unknown };
+  return expose === true && typeof status === 'number' && Number.isInteger(status) && status >= 400 && status < 500;
+};
+
 export function createApp(options: { onError?: (err: unknown, c: Ctx) => void } = {}) {
   const routes: Route[] = [];
   const middlewares: Middleware[] = [];
@@ -112,6 +119,8 @@ export function createApp(options: { onError?: (err: unknown, c: Ctx) => void } 
       if (err.status >= 500) options.onError?.(err, c);
       return json({ error: { code: err.code, message: err.message, details: err.status < 500 ? err.details : undefined, requestId: c.state.requestId } }, { status: err.status });
     }
+    // 利用者向けのエラーだと自分で名乗る例外(expose: true と 4xx の status を持つ。冪等性キーの再利用など)は、その status で返す。名乗らない例外は 500
+    if (isExposedClientError(err)) return json({ error: { code: err.code ?? 'error', message: err.message, requestId: c.state.requestId } }, { status: err.status });
     options.onError?.(err, c);
     return json({ error: { code: 'internal', message: 'サーバーエラーが発生しました', requestId: c.state.requestId } }, { status: 500 });
   };

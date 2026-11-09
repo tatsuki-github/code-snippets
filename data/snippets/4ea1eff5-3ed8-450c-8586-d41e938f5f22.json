@@ -1,0 +1,184 @@
+{
+  "schemaVersion": 2,
+  "id": "4ea1eff5-3ed8-450c-8586-d41e938f5f22",
+  "title": "定期便の配送サイクル（毎週・毎月の出荷日・月末の補正・スキップと一時停止・変更の締切・回数に応じた割引）",
+  "description": "基準日から数える毎週・隔週・毎月の周期で k 回目の名目の日を決め（月末は月末にそろえつつ以降の日付をずらさない）、出荷できない日は次（または前）の出荷日へずらし、これからの予定をスキップ・一時停止つきで返し、変更（スキップ・内容変更）の締切（出荷の n 出荷日前）と、n 回目の注文の割引率（回数に応じて段階的）を求める純粋関数。\n前提・注意: 出荷できない日（日曜・祝日・年末年始・臨時休業）は isShippable で呼び出し側が渡す（jpHolidays.isBusinessDay などは (d) => … の形で包む。土曜出荷の事業者は土曜を除かない）。課金（決済日・与信）、在庫の引当、請求書の発行は含めない。スキップは名目の日（scheduleDate の戻り値）で指定する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "金額・決済",
+    "定期便",
+    "サブスク",
+    "定期購入",
+    "配送",
+    "D2C",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "subscriptionCycle.ts",
+      "language": "typescript",
+      "code": "/**\n * 定期便（サブスクリプション商品の定期購入）の配送サイクル。毎週・毎月の周期から出荷日を決め、スキップ・一時停止・変更の締切・回数に応じた割引を扱う純粋関数。\n * - scheduleDate: k 回目（0 始まり）の名目の日。基準日（anchor）から数えるので、月末の補正（31 日 → 2 月は 28 日）や休業日のずらしで以降の日付がずれ込まない\n * - shipDate: 名目の日が出荷できない日（日曜・祝日・年末年始）なら次の出荷日へ\n * - upcoming: これからの予定（出荷日・名目の日）。スキップした回と一時停止の期間の回は status で区別して返す\n * - canChange: 変更（スキップ・内容変更）の締切。出荷日の cutoffDays 出荷日前の日の終わりまで\n * - tierDiscount: n 回目の注文に適用する割引率（回数に応じて段階的）\n * 日付は 'YYYY-MM-DD'（日本時間の暦の日付）。\n */\nconst DAY = 86_400_000;\nconst num = (s: string): number => {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(s);\n  const t = m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : NaN;\n  if (!m || new Date(t).toISOString().slice(0, 10) !== s) throw new RangeError(`invalid date: ${s}`);\n  return t / DAY;\n};\nconst str = (n: number) => new Date(n * DAY).toISOString().slice(0, 10);\nconst pad = (n: number, w = 2) => String(n).padStart(w, '0');\n\nexport type Plan = { /** 最初の名目の日（これを基準に数える）。 */ anchor: string; /** 周期（1〜52 週、または 1〜24 か月ごと）。 */ every: number; unit: 'week' | 'month' };\nexport function checkPlan(plan: Plan): void {\n  num(plan.anchor);\n  const max = plan.unit === 'week' ? 52 : plan.unit === 'month' ? 24 : 0;\n  if (!Number.isInteger(plan.every) || plan.every < 1 || plan.every > max) throw new RangeError('every must be 1..52 (week) or 1..24 (month)');\n}\n\n/** k 回目（0 始まり）の名目の日。 */\nexport function scheduleDate(plan: Plan, k: number): string {\n  checkPlan(plan);\n  if (!Number.isInteger(k) || k < 0 || k > 10_000) throw new RangeError('k must be a non-negative integer');\n  if (plan.unit === 'week') return str(num(plan.anchor) + 7 * plan.every * k);\n  const [y, m, d] = plan.anchor.split('-').map(Number) as [number, number, number];\n  const idx = y * 12 + (m - 1) + plan.every * k;\n  const ny = Math.floor(idx / 12); const nm = (idx % 12) + 1;\n  return `${pad(ny, 4)}-${pad(nm)}-${pad(Math.min(d, new Date(Date.UTC(ny, nm, 0)).getUTCDate()))}`;\n}\n\n/** 名目の日が出荷できなければ、次の出荷日（既定。adjust: 'previous' で前の出荷日）。14 日探して無ければ例外。 */\nexport function shipDate(nominal: string, isShippable: (date: string) => boolean, adjust: 'next' | 'previous' = 'next'): string {\n  const base = num(nominal); const step = adjust === 'previous' ? -1 : 1;\n  for (let i = 0; i <= 14; i++) { const d = str(base + step * i); if (isShippable(d)) return d; }\n  throw new RangeError('出荷日が見つかりません（出荷できない日が 15 日続きます）');\n}\n\nexport type Window = { from: string; to: string };\nexport type Upcoming = { index: number; nominal: string; ship: string; status: 'scheduled' | 'skipped' | 'paused' };\nexport type UpcomingOptions = { isShippable: (date: string) => boolean; /** スキップした回の名目の日。 */ skipped?: readonly string[]; /** 一時停止の期間（名目の日がこの期間に入る回は paused）。 */ paused?: readonly Window[]; adjust?: 'next' | 'previous' };\n/** 出荷日が from 以降の回を、count 件（スキップ・停止も数える）返す。 */\nexport function upcoming(plan: Plan, from: string, count: number, o: UpcomingOptions): Upcoming[] {\n  checkPlan(plan);\n  if (!Number.isInteger(count) || count < 1 || count > 500) throw new RangeError('count must be 1..500');\n  const f = num(from);\n  const skipped = new Set(o.skipped ?? []);\n  const paused = (o.paused ?? []).map((w) => { if (num(w.to) < num(w.from)) throw new RangeError('paused window is reversed'); return [num(w.from), num(w.to)] as const; });\n  const out: Upcoming[] = [];\n  for (let k = 0; out.length < count; k++) {\n    if (k > 100_000) throw new RangeError('too many iterations');\n    const nominal = scheduleDate(plan, k);\n    const ship = shipDate(nominal, o.isShippable, o.adjust);\n    if (num(ship) < f) continue;\n    const n = num(nominal);\n    out.push({ index: k, nominal, ship, status: skipped.has(nominal) ? 'skipped' : paused.some(([a, b]) => n >= a && n <= b) ? 'paused' : 'scheduled' });\n  }\n  return out;\n}\n\n/** 変更の締切: 出荷日の cutoffDays 出荷日前（出荷できる日で数える）の日の終わりまで。today が締切の日以前なら true。 */\nexport function canChange(ship: string, today: string, o: { cutoffDays: number; isShippable: (date: string) => boolean }): { ok: boolean; deadline: string } {\n  if (!Number.isInteger(o.cutoffDays) || o.cutoffDays < 0 || o.cutoffDays > 60) throw new RangeError('cutoffDays must be 0..60');\n  let d = num(ship); let left = o.cutoffDays; let guard = 0;\n  while (left > 0) { d -= 1; if (++guard > 400) throw new RangeError('締切の日が見つかりません'); if (o.isShippable(str(d))) left--; }\n  return { ok: num(today) <= d, deadline: str(d) };\n}\n\nexport type Tier = { /** この注文回数（1 始まり）から。 */ from: number; pct: number };\n/** n 回目（1 始まり）の注文の割引率（%）。from が最も大きい該当の段。該当なしは 0。 */\nexport function tierDiscount(orderNo: number, tiers: readonly Tier[]): number {\n  if (!Number.isInteger(orderNo) || orderNo < 1) throw new RangeError('orderNo must be an integer >= 1');\n  let best: Tier | undefined;\n  for (const t of tiers) {\n    if (!Number.isInteger(t.from) || t.from < 1 || !(t.pct >= 0 && t.pct <= 100)) throw new RangeError('invalid tier');\n    if (t.from <= orderNo && (!best || t.from > best.from)) best = t;\n  }\n  return best?.pct ?? 0;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { canChange, scheduleDate, shipDate, tierDiscount, upcoming } from './subscriptionCycle';\n\nconst isShippable = (d: string) => new Date(`${d}T00:00:00Z`).getUTCDay() !== 0; // 日曜は出荷なし\nconst plan = { anchor: '2026-01-31', every: 1, unit: 'month' as const };\nconsole.log([0, 1, 2].map((k) => scheduleDate(plan, k))); // 01-31, 02-28, 03-31（2 月に寄せた日付が以降をずらさない）\nconsole.log(shipDate('2026-02-28', isShippable)); // 2/28 は土曜なのでそのまま。日曜なら翌日\nconsole.log(upcoming(plan, '2026-02-01', 3, { isShippable, skipped: ['2026-03-31'] }).map((u) => `${u.nominal}→${u.ship} ${u.status}`));\nconsole.log(canChange('2026-03-02', '2026-02-27', { cutoffDays: 3, isShippable })); // 出荷の 3 出荷日前（日曜をはさむ）が締切\nconsole.log(tierDiscount(1, [{ from: 1, pct: 10 }, { from: 4, pct: 15 }]), tierDiscount(5, [{ from: 1, pct: 10 }, { from: 4, pct: 15 }])); // 10, 15\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T08:43:40.853Z",
+  "updatedAt": "2026-11-09T08:43:40.853Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "基準日から数える毎週・隔週・毎月の周期で k 回目の名目の日を決め（月末は月末にそろえつつ以降の日付をずらさない）、出荷できない日は次（または前）の出荷日へずらし、これからの予定をスキップ・一時停止つきで返し、変更（スキップ・内容変更）の締切（出荷の n 出荷日前）と、n 回目の注文の割引率（回数に応じて段階的）を求める純粋関数。",
+    "useCases": [
+      "定期便の配送サイクル（毎週・毎月の出荷日・月末の補正・スキップと一時停止・変更の締切・回数に応じた割引）が必要な案件の実装で。",
+      "基準日から数える毎週・隔週・毎月の周期で k 回目の名目の日を決め（月末は月末にそろえつつ以降の日付をずらさない）、出荷できない日は次（または前）の出荷日へずらし、これからの予定をスキップ・一時停止つきで返し、変更（スキップ・内容変更）の締切（出荷の n 出荷日前）と、n 回目の注文の割引率（回数に応じて段階的）を求める純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "subscriptionCycle",
+      "金額・決済",
+      "定期便",
+      "定期購入",
+      "サブスクリプション",
+      "次回出荷日",
+      "スキップ",
+      "一時停止",
+      "変更締切",
+      "回数割引",
+      "隔週",
+      "毎月配送",
+      "D2C",
+      "定期便",
+      "サブスク",
+      "定期購入",
+      "配送",
+      "D2C"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "subscriptionCycle.ts",
+        "name": "Plan",
+        "declaration": "export type Plan = { /** 最初の名目の日（これを基準に数える）。 */ anchor: string; /** 周期（1〜52 週、または 1〜24 か月ごと）。 */ every: number; unit: 'week' | 'month' };"
+      },
+      {
+        "file": "subscriptionCycle.ts",
+        "name": "checkPlan",
+        "declaration": "export function checkPlan(plan: Plan): void;"
+      },
+      {
+        "file": "subscriptionCycle.ts",
+        "name": "scheduleDate",
+        "declaration": "export function scheduleDate(plan: Plan, k: number): string;"
+      },
+      {
+        "file": "subscriptionCycle.ts",
+        "name": "shipDate",
+        "declaration": "export function shipDate(nominal: string, isShippable: (date: string) => boolean, adjust: 'next' | 'previous' = 'next'): string;"
+      },
+      {
+        "file": "subscriptionCycle.ts",
+        "name": "Window",
+        "declaration": "export type Window = { from: string; to: string };"
+      },
+      {
+        "file": "subscriptionCycle.ts",
+        "name": "Upcoming",
+        "declaration": "export type Upcoming = { index: number; nominal: string; ship: string; status: 'scheduled' | 'skipped' | 'paused' };"
+      },
+      {
+        "file": "subscriptionCycle.ts",
+        "name": "UpcomingOptions",
+        "declaration": "export type UpcomingOptions = { isShippable: (date: string) => boolean; /** スキップした回の名目の日。 */ skipped?: readonly string[]; /** 一時停止の期間（名目の日がこの期間に入る回は paused）。 */ paused?: readonly Window[]; adjust?: 'next' | 'previous' };"
+      },
+      {
+        "file": "subscriptionCycle.ts",
+        "name": "upcoming",
+        "declaration": "export function upcoming(plan: Plan, from: string, count: number, o: UpcomingOptions): Upcoming[];"
+      },
+      {
+        "file": "subscriptionCycle.ts",
+        "name": "canChange",
+        "declaration": "export function canChange(ship: string, today: string, o: { cutoffDays: number; isShippable: (date: string) => boolean }): { ok: boolean; deadline: string };"
+      },
+      {
+        "file": "subscriptionCycle.ts",
+        "name": "Tier",
+        "declaration": "export type Tier = { /** この注文回数（1 始まり）から。 */ from: number; pct: number };"
+      },
+      {
+        "file": "subscriptionCycle.ts",
+        "name": "tierDiscount",
+        "declaration": "export function tierDiscount(orderNo: number, tiers: readonly Tier[]): number;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル subscriptionCycle.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "出荷できない日（日曜・祝日・年末年始・臨時休業）は isShippable で呼び出し側が渡す（jpHolidays.isBusinessDay などは (d) => … の形で包む。土曜出荷の事業者は土曜を除かない）。課金（決済日・与信）、在庫の引当、請求書の発行は含めない。スキップは名目の日（scheduleDate の戻り値）で指定する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/subscriptionCycle.ts",
+    "commit": null,
+    "sha256": "e5a3c5400a2f35bbc50f9008a268d4e75f876bd3db7d9a1fdad190c66a060959",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "subscriptionCycle.ts",
+      "path": "scripts/catalog/biz-library/subscriptionCycle.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "a86107c398d43d25b371dac1ca67d4619edc055659c07ced2aab95e32e7c0438",
+    "checkedAt": "2026-11-09T09:06:07.180Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

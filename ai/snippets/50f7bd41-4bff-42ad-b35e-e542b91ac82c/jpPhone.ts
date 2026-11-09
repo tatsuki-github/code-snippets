@@ -25,6 +25,8 @@ export function parsePhone(input: string): PhoneInfo | null {
   if (d.length === 10 && /^0[1-9]/.test(d) && !/^0[789]0|^050|^0120|^0570/.test(d)) return { digits: d, kind: 'landline', formatted: null };
   return { digits: d, kind: 'unknown', formatted: null };
 }
+/** 入力欄の検証用。桁数だけ合う番号（090 で始まるのに桁数が足りない・11 桁の固定電話風など、kind が 'unknown'）は false。 */
+export const isValidPhone = (input: string): boolean => { const p = parsePhone(input); return p !== null && p.kind !== 'unknown'; };
 export const isMobilePhone = (input: string) => parsePhone(input)?.kind === 'mobile';
 /** SMS 送信などで使う E.164 形式（+81...）。日本の番号でなければ null。 */
 export function toE164(input: string): string | null {

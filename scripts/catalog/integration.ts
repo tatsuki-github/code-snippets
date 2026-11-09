@@ -3,6 +3,7 @@ import { mkdtemp,mkdir,writeFile,readFile,rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname,join,resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { CatalogStore,projectRoot } from '../../backend/src/catalog/store';
@@ -16,7 +17,9 @@ const transport=new StdioClientTransport({command:process.execPath,args:[join(pr
 async function tool(name:string,args:Record<string,unknown>){const r=await client.callTool({name,arguments:args});if(r.isError)throw Error(JSON.stringify(r));const c=r.content as {type:string;text:string}[];return JSON.parse(c.find(x=>x.type==='text')!.text)}
 const all=await new CatalogStore().list();const selected=all.filter(s=>['バリアント付きボタン','ラベル・エラー付き入力','型付きデータテーブル','useOutsideClick','useNeedsVerticalScroll','同時実行数を制限したmap'].includes(s.title));
 const run=(command:string,args:string[])=>execFileSync(command,args,{cwd:dir,stdio:'inherit',env:{...process.env,NEXT_TELEMETRY_DISABLED:'1'},timeout:180000});
-const npmCli=join(dirname(process.execPath),'node_modules/npm/bin/npm-cli.js');
+// npm の場所: npm 経由で実行していればその実体、なければ Node と同じ場所（Windows）・../lib（macOS/Linux・nvm）の順に探す
+const npmCli=[process.env.npm_execpath,join(dirname(process.execPath),'node_modules/npm/bin/npm-cli.js'),join(dirname(process.execPath),'../lib/node_modules/npm/bin/npm-cli.js')].find(p=>p&&/npm-cli\.js$/.test(p)&&existsSync(p));
+if(!npmCli)throw new Error('npm-cli.js が見つかりません（npm 経由で実行するか、Node と同じ場所に npm を入れてください）');
 try{
  await client.connect(transport);await tool('search_snippets',{query:'フォーム'});const bundle=await tool('get_integration_bundle',{ids:selected.map(s=>s.id),target:{framework:'vite',runtime:'browser'}});
  for(const s of selected){const detail=await tool('get_snippet',{id:s.id});const target=join(dir,'src/library',s.id);await mkdir(target,{recursive:true});for(const f of detail.files){const content=await tool('get_snippet_file',{id:s.id,filename:f.name});await writeFile(join(target,f.name),content.code)}}

@@ -213,6 +213,26 @@ MCP サーバー経由でスニペットを取得し、「会員登録・ログ�
 
 案件側で作り込んだ誤りも、テストで固定した: 完了報告で並列ステップの貸し出し情報を消す、応答に内部の集約（承認者 ID）を含める、確認後に増えた計算を確認せず承認できる、など。
 
+### 4h. 追加の案件（49〜58 本目: site-schedule・restaurant-orders・welfare-claims・dental-recall・subscription-box・smart-building・inspection-plan・ev-charging・pii-vault・theme-park-tickets）で見つかった問題
+
+10 案件（GEECHS の案件一覧をもとにした）で新規に 10 部品（`projectSchedule`・`billSplit`・`copayCap`・`recallSchedule`・`subscriptionCycle`・`recurrence`・`inspectionCycle`・`chargePlan`・`retentionPolicy`・`dayPricing`）を追加した（644 → 654 件）。既存の部品の不具合・不足と、案件づくりの仕組みの問題は次のとおり。
+
+| 見つかった問題 | 対応 |
+|---|---|
+| **冪等性キーの例外（`IdempotencyConflictError`、status 422）が `httpApp` では HttpError でないため 500 になる**（50 本目 `restaurant-orders` のテストで発見） | 「`expose: true` と 4xx の `status` を持つ例外はその status とメッセージで返す」規約を `httpApp`（`isExposedClientError`）に追加し、SQLite 版・メモリ版の例外に `expose`・`code` を付けた。名乗らない例外・5xx は従来どおり 500。テスト追加 |
+| `parsePhone` は桁数が合えば `kind: unknown` で返すため、「090-1234-567」のような桁不足の番号が入力検証を通る（52 本目 `dental-recall`） | `isValidPhone`（unknown を除く）を追加。注意書き・使用例・テストに反映 |
+| クエリの日付を「形式だけ」で検証すると `2026-13-01` が通り、`toISOString()` が RangeError を投げて 500 になる（55 本目 `inspection-plan`。先に作った 3 案件も同じ書き方） | 雛形の `dateQ` を形式・`Date.parse`・往復一致で実在の日付を確かめる形にし、4 案件にも反映。site-schedule のサービス内の検証も修正 |
+| 案件の表名 `sessions`（充電・予約のセッション）が `rbac_schema.sql`（ログインのセッション）と衝突する（56 本目 `ev-charging`） | 雛形の `app_schema.sql` の先頭に予約済みの表名を明記 |
+| 雛形生成で `--need` の名前を間違えると、取得時に別の部品を黙って取ってしまう（52 本目） | 生成時に `ai/catalog.json` のタイトルと突き合わせ、0 件・複数件ならエラー、一意なら完全なタイトルへ解決する |
+| 暗号化項目（`piiKey`）の配線・`jpHolidays`（`toJstDate`）の取得を案件ごとに手で書いていた（51 本目） | 雛形に `--pii` と、基本の取得対象への `jpHolidays` を追加 |
+| 部品の反映の手順（登録 → 検査 → 生成 → MCP のビルド）が 4〜5 個のコマンドの手作業で、パイプで検査の失敗を見逃したまま次へ進める（今回、型エラーのある部品を配りかけた） | `npm run catalog:sync`（`&&` でつなぎ、どれかが失敗したら止まる）を追加し、README に記載 |
+| `tests/catalog.test.ts` が件数 644 に固定され、部品を足すたびに落ちる | 下限の確認に変更 |
+| `check:integration` が nvm 環境で npm の場所（`bin/node_modules/npm`）を誤って解決し失敗する | `npm_execpath`・`../lib/node_modules/npm` の順に探すようにした（実行して通過を確認） |
+| 案件側で作り込んだ誤り: 確定バッチが「出荷日が今日以降」の回しか見ず、止まっていた間の回を取りこぼす（53 本目 `subscription-box`）、月末の補正を前回の日付から繰り返すと日付がずれ込む（同）、小数の単価を浮動小数で掛けると 1 円ずれる（51 本目） | 遡り期間（45 日）を設けて直した。月末の補正は基準日から数える設計、単価は 1/100 円の整数で計算する設計にして、テストで固定 |
+| 期待値を暗算で書いて誤ったテストが多い（祝日を飛ばす日数・木曜休診の日付・法律どおりの年齢の境・閲覧目的の文字数など） | いずれも部品は仕様どおりだった。テストを直し、手計算の過程と境の日をテストに残した |
+
+案件側で作り込んだ誤りも、テストで固定した: 同じ席に来店を二重に開けない、取り消した明細・回を会計・回数に数えない、締めた月の実績・報告を変えない、受給者証番号・メール・電話を平文で保存しない（匿名化で暗号文と索引値を消す）、元の個人情報の閲覧を目的つきで追記専用に記録する、休館日を定例の予約に入れない、来ない予約を開始から 10 分で解放する、同じ日の定例を作り直さない、拠点の上限を超えて充電を割り当てない、年間パスを利用できない日・二重の入場を拒否する。
+
 ## 5. 再実行
 
 ```bash

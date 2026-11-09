@@ -1,0 +1,189 @@
+{
+  "schemaVersion": 2,
+  "id": "3aa2da7e-0314-46d0-8789-63bc6205428a",
+  "title": "EV 充電の計画（時間帯別料金で安い時間に充電・契約電力内での複数台の割り当て・すぐ充電した場合との費用比較）",
+  "description": "夜間割引・ピークなど日本時間の時間帯別の料金表から、差し込みから出発までのスロット（既定 30 分）のうち単価の安い順（同じ単価なら早い順）に必要な電力量（電池への量 ÷ 充電効率 = 系統から買う量）を割り当てて費用を求め、間に合わない分を返し、すぐ最大出力で充電した場合の費用との差（節約額）を比べられる。拠点の契約電力（上限 kW）の中での複数台は出発の早い順に貪欲に割り当てる。\n前提・注意: 料金表は単純な時間帯別の単価のみ（基本料金・再エネ賦課金・燃料費調整・曜日や季節による違い・デマンド料金は含めない）。充電の出力は一定として扱い、電池の状態（SOC が高いと出力が落ちる）は考慮しない。複数台の割り当ては貪欲法で最適解ではない。実際の充電器の制御（OCPP など）や車両との通信は含めない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "EV",
+    "充電",
+    "電力料金",
+    "時間帯別",
+    "エネルギーマネジメント",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "chargePlan.ts",
+      "language": "typescript",
+      "code": "/**\n * EV 充電の計画（時間帯別料金で安い時間に充電する）。時間帯別の料金表（夜間割引・ピーク）、1 台の充電計画、契約電力（拠点全体の上限 kW）の中での複数台の計画。\n * - priceAt: 日本時間の時刻から単価（円/kWh）。時間帯は 23:00〜07:00 のように日付をまたげる\n * - planCharging: 差し込みから出発までのスロット（既定 30 分）のうち、単価の安い順（同じ単価なら早い順）に必要な電力量を満たすまで割り当てる。電池への充電量 ÷ 効率 = 系統から買う量\n * - planSite: 複数台。出発の早い順に、拠点の上限（siteKw）に空きのあるスロットへ割り当てる（貪欲法）。ピーク kW も返す\n * - immediateCost: 差し込んですぐ最大出力で充電した場合の費用（節約額の比較用）\n * 時刻は Date またはミリ秒（UTC の絶対時刻）。スロットは境界（スロット幅の倍数の時刻）にそろえ、差し込み・出発が境界でなければ内側に丸める。\n */\nconst MIN = 60_000;\nexport type Band = { /** 'HH:MM'（日本時間）。 */ from: string; to: string; yen: number };\nexport type Tariff = { /** 帯に当たらない時間帯の単価（円/kWh）。 */ base: number; bands: readonly Band[] };\nconst mins = (t: string): number => { const m = /^([01]\\d|2[0-3]):([0-5]\\d)$/.exec(t); if (!m) throw new RangeError(`invalid time: ${t}`); return Number(m[1]) * 60 + Number(m[2]); };\nconst ms = (t: Date | number): number => { const n = t instanceof Date ? t.getTime() : t; if (!Number.isFinite(n)) throw new RangeError('invalid time'); return n; };\n\nexport function checkTariff(t: Tariff): void {\n  if (!(Number.isFinite(t.base) && t.base >= 0)) throw new RangeError('base must be a non-negative number');\n  for (const b of t.bands) { mins(b.from); mins(b.to); if (!(Number.isFinite(b.yen) && b.yen >= 0)) throw new RangeError('yen must be a non-negative number'); if (b.from === b.to) throw new RangeError('band is empty'); }\n}\n/** 日本時間の時刻の単価。from ≤ t < to（to が from より前なら翌日にまたがる）。重なる帯は先に書いたものが優先。 */\nexport function priceAt(tariff: Tariff, at: Date | number): number {\n  const jst = new Date(ms(at) + 9 * 3600_000);\n  const m = jst.getUTCHours() * 60 + jst.getUTCMinutes();\n  for (const b of tariff.bands) { const f = mins(b.from), t = mins(b.to); if (f < t ? m >= f && m < t : m >= f || m < t) return b.yen; }\n  return tariff.base;\n}\n\nexport type Slot = { start: number; end: number; yen: number };\nexport function buildSlots(from: Date | number, to: Date | number, tariff: Tariff, slotMin = 30): Slot[] {\n  checkTariff(tariff);\n  if (![5, 10, 15, 20, 30, 60].includes(slotMin)) throw new RangeError('slotMin must be one of 5, 10, 15, 20, 30, 60');\n  const w = slotMin * MIN;\n  const start = Math.ceil(ms(from) / w) * w; const end = Math.floor(ms(to) / w) * w;\n  if ((end - start) / w > 4000) throw new RangeError('期間が長すぎます');\n  const out: Slot[] = [];\n  for (let t = start; t + w <= end; t += w) out.push({ start: t, end: t + w, yen: priceAt(tariff, t) });\n  return out;\n}\n\nexport type Request = { id?: string; /** 電池に入れたい電力量（kWh）。 */ needKwh: number; /** 充電器の出力（kW）。 */ powerKw: number; plugAt: Date | number; readyBy: Date | number; /** 充電効率（電池へ入る割合、既定 0.9）。 */ efficiency?: number };\nexport type Alloc = { start: number; end: number; /** 系統から買う電力量（kWh）。 */ kwh: number; yen: number };\nexport type Plan = { slots: Alloc[]; /** 系統から買う合計（kWh）。 */ gridKwh: number; cost: number; /** 満たせなかった分（電池への kWh）。 */ shortfallKwh: number };\nconst r3 = (x: number) => Math.round(x * 1000) / 1000;\nconst r2 = (x: number) => Math.round(x * 100) / 100;\n\nfunction check(req: Request) {\n  if (!(Number.isFinite(req.needKwh) && req.needKwh >= 0 && req.needKwh <= 1000)) throw new RangeError('needKwh must be 0..1000');\n  if (!(Number.isFinite(req.powerKw) && req.powerKw > 0 && req.powerKw <= 500)) throw new RangeError('powerKw must be > 0 and <= 500');\n  const e = req.efficiency ?? 0.9;\n  if (!(e > 0 && e <= 1)) throw new RangeError('efficiency must be > 0 and <= 1');\n  if (ms(req.readyBy) <= ms(req.plugAt)) throw new RangeError('readyBy must be after plugAt');\n  return e;\n}\n/** slots から、残りの出力に空きがあるものを安い順に使う。cap(slot) はそのスロットで使える最大出力（kW）。 */\nfunction fill(req: Request, slots: readonly Slot[], cap: (s: Slot) => number, slotMin: number): { plan: Plan; used: Map<number, number> } {\n  const eff = check(req);\n  const h = slotMin / 60;\n  let need = req.needKwh / eff; // 系統から買う量\n  const order = slots.slice().sort((a, b) => a.yen - b.yen || a.start - b.start);\n  const take = new Map<number, number>();\n  for (const s of order) {\n    if (need <= 1e-9) break;\n    const kw = Math.min(req.powerKw, cap(s));\n    if (kw <= 1e-9) continue;\n    const kwh = Math.min(kw * h, need);\n    take.set(s.start, kwh); need -= kwh;\n  }\n  const alloc: Alloc[] = slots.filter((s) => take.has(s.start)).map((s) => ({ start: s.start, end: s.end, kwh: r3(take.get(s.start)!), yen: s.yen }));\n  const grid = take.size ? [...take.values()].reduce((a, b) => a + b, 0) : 0;\n  const cost = slots.reduce((sum, s) => sum + (take.get(s.start) ?? 0) * s.yen, 0);\n  return { plan: { slots: alloc, gridKwh: r3(grid), cost: r2(cost), shortfallKwh: r3(Math.max(0, need) * eff) }, used: take };\n}\n\nexport function planCharging(req: Request, tariff: Tariff, o: { slotMin?: number } = {}): Plan {\n  const slotMin = o.slotMin ?? 30;\n  return fill(req, buildSlots(req.plugAt, req.readyBy, tariff, slotMin), (s) => (void s, req.powerKw), slotMin).plan;\n}\n\n/** すぐ最大出力で充電した場合（差し込み直後のスロットから順に）。節約額 = これ − planCharging の cost。 */\nexport function immediateCost(req: Request, tariff: Tariff, o: { slotMin?: number } = {}): Plan {\n  const slotMin = o.slotMin ?? 30; const eff = check(req); const h = slotMin / 60;\n  const slots = buildSlots(req.plugAt, req.readyBy, tariff, slotMin);\n  let need = req.needKwh / eff; const alloc: Alloc[] = []; let cost = 0;\n  for (const s of slots) { if (need <= 1e-9) break; const kwh = Math.min(req.powerKw * h, need); alloc.push({ start: s.start, end: s.end, kwh: r3(kwh), yen: s.yen }); cost += kwh * s.yen; need -= kwh; }\n  return { slots: alloc, gridKwh: r3(alloc.reduce((a, b) => a + b.kwh, 0)), cost: r2(cost), shortfallKwh: r3(Math.max(0, need) * eff) };\n}\n\n/** 拠点の上限 siteKw の中での複数台の計画。出発の早い順（同じなら id 順）に貪欲に割り当てる。 */\nexport function planSite(reqs: readonly (Request & { id: string })[], tariff: Tariff, o: { siteKw: number; slotMin?: number }): { plans: Record<string, Plan>; peakKw: number } {\n  if (!(Number.isFinite(o.siteKw) && o.siteKw > 0)) throw new RangeError('siteKw must be positive');\n  const slotMin = o.slotMin ?? 30; const h = slotMin / 60;\n  const ids = new Set<string>();\n  for (const r of reqs) { if (ids.has(r.id)) throw new RangeError(`duplicate id: ${r.id}`); ids.add(r.id); }\n  const usedKwh = new Map<number, number>(); // スロット開始 → 使った電力量\n  const plans: Record<string, Plan> = {};\n  for (const r of reqs.slice().sort((a, b) => ms(a.readyBy) - ms(b.readyBy) || (a.id < b.id ? -1 : 1))) {\n    const slots = buildSlots(r.plugAt, r.readyBy, tariff, slotMin);\n    const { plan, used } = fill(r, slots, (s) => (o.siteKw * h - (usedKwh.get(s.start) ?? 0)) / h, slotMin);\n    for (const [start, kwh] of used) usedKwh.set(start, (usedKwh.get(start) ?? 0) + kwh);\n    plans[r.id] = plan;\n  }\n  const peakKw = r3(Math.max(0, ...[...usedKwh.values()]) / h);\n  return { plans, peakKw };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { immediateCost, planCharging, planSite, priceAt, type Tariff } from './chargePlan';\n\nconst tariff: Tariff = { base: 31, bands: [{ from: '23:00', to: '07:00', yen: 18.5 }, { from: '17:00', to: '23:00', yen: 37.5 }] }; // 夜間割引・夕方のピーク\nconst jst = (s: string) => new Date(`${s}+09:00`);\nconsole.log(priceAt(tariff, jst('2026-11-09T23:30:00')), priceAt(tariff, jst('2026-11-09T12:00:00'))); // 18.5, 31\nconst req = { needKwh: 30, powerKw: 6, plugAt: jst('2026-11-09T18:00:00'), readyBy: jst('2026-11-10T07:00:00') };\nconst plan = planCharging(req, tariff);\nconsole.log(plan.cost, immediateCost(req, tariff).cost); // 616.67（夜間に寄せる） と 1186.67（すぐ充電）\nconsole.log(planSite([{ id: 'A', ...req }, { id: 'B', ...req }], tariff, { siteKw: 8 }).peakKw); // 拠点の上限 8 kW に収まる\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T08:55:52.107Z",
+  "updatedAt": "2026-11-09T08:55:52.107Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "夜間割引・ピークなど日本時間の時間帯別の料金表から、差し込みから出発までのスロット（既定 30 分）のうち単価の安い順（同じ単価なら早い順）に必要な電力量（電池への量 ÷ 充電効率 = 系統から買う量）を割り当てて費用を求め、間に合わない分を返し、すぐ最大出力で充電した場合の費用との差（節約額）を比べられる。拠点の契約電力（上限 kW）の中での複数台は出発の早い順に貪欲に割り当てる。",
+    "useCases": [
+      "EV 充電の計画（時間帯別料金で安い時間に充電・契約電力内での複数台の割り当て・すぐ充電した場合との費用比較）が必要な案件の実装で。",
+      "夜間割引・ピークなど日本時間の時間帯別の料金表から、差し込みから出発までのスロット（既定 30 分）のうち単価の安い順（同じ単価なら早い順）に必要な電力量（電池への量 ÷ 充電効率 = 系統から買う量）を割り当てて費用を求め、間に合わない分を返し、すぐ最大出力で充電した場合の費用との差（節約額）を比べられる。拠点の契約電力（上限 kW）の中での複数台は出発の早い順に貪欲に割り当てる。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "chargePlan",
+      "データ・API",
+      "EV充電",
+      "充電計画",
+      "時間帯別料金",
+      "夜間電力",
+      "スマート充電",
+      "契約電力",
+      "デマンド",
+      "電気料金",
+      "V1G",
+      "ピークシフト",
+      "充電スケジュール",
+      "EV",
+      "充電",
+      "電力料金",
+      "時間帯別",
+      "エネルギーマネジメント"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "chargePlan.ts",
+        "name": "Band",
+        "declaration": "export type Band = { /** 'HH:MM'（日本時間）。 */ from: string; to: string; yen: number };"
+      },
+      {
+        "file": "chargePlan.ts",
+        "name": "Tariff",
+        "declaration": "export type Tariff = { /** 帯に当たらない時間帯の単価（円/kWh）。 */ base: number; bands: readonly Band[] };"
+      },
+      {
+        "file": "chargePlan.ts",
+        "name": "checkTariff",
+        "declaration": "export function checkTariff(t: Tariff): void;"
+      },
+      {
+        "file": "chargePlan.ts",
+        "name": "priceAt",
+        "declaration": "export function priceAt(tariff: Tariff, at: Date | number): number;"
+      },
+      {
+        "file": "chargePlan.ts",
+        "name": "Slot",
+        "declaration": "export type Slot = { start: number; end: number; yen: number };"
+      },
+      {
+        "file": "chargePlan.ts",
+        "name": "buildSlots",
+        "declaration": "export function buildSlots(from: Date | number, to: Date | number, tariff: Tariff, slotMin = 30): Slot[];"
+      },
+      {
+        "file": "chargePlan.ts",
+        "name": "Request",
+        "declaration": "export type Request = { id?: string; /** 電池に入れたい電力量（kWh）。 */ needKwh: number; /** 充電器の出力（kW）。 */ powerKw: number; plugAt: Date | number; readyBy: Date | number; /** 充電効率（電池へ入る割合、既定 0.9）。 */ efficiency?: number };"
+      },
+      {
+        "file": "chargePlan.ts",
+        "name": "Alloc",
+        "declaration": "export type Alloc = { start: number; end: number; /** 系統から買う電力量（kWh）。 */ kwh: number; yen: number };"
+      },
+      {
+        "file": "chargePlan.ts",
+        "name": "Plan",
+        "declaration": "export type Plan = { slots: Alloc[]; /** 系統から買う合計（kWh）。 */ gridKwh: number; cost: number; /** 満たせなかった分（電池への kWh）。 */ shortfallKwh: number };"
+      },
+      {
+        "file": "chargePlan.ts",
+        "name": "planCharging",
+        "declaration": "export function planCharging(req: Request, tariff: Tariff, o: { slotMin?: number } = {}): Plan;"
+      },
+      {
+        "file": "chargePlan.ts",
+        "name": "immediateCost",
+        "declaration": "export function immediateCost(req: Request, tariff: Tariff, o: { slotMin?: number } = {}): Plan;"
+      },
+      {
+        "file": "chargePlan.ts",
+        "name": "planSite",
+        "declaration": "export function planSite(reqs: readonly (Request & { id: string })[], tariff: Tariff, o: { siteKw: number; slotMin?: number }): { plans: Record<string, Plan>; peakKw: number };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル chargePlan.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "料金表は単純な時間帯別の単価のみ（基本料金・再エネ賦課金・燃料費調整・曜日や季節による違い・デマンド料金は含めない）。充電の出力は一定として扱い、電池の状態（SOC が高いと出力が落ちる）は考慮しない。複数台の割り当ては貪欲法で最適解ではない。実際の充電器の制御（OCPP など）や車両との通信は含めない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/chargePlan.ts",
+    "commit": null,
+    "sha256": "fd9ec3952baf99a8e4fdd8147aa187e3af466c8fd49d1a8506d5d896d2b46b71",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "chargePlan.ts",
+      "path": "scripts/catalog/biz-library/chargePlan.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "ad6f728b0927b434b02b4b0576ed9db4cc9d68db7a00f78bea2322bb4f06992f",
+    "checkedAt": "2026-11-09T09:06:07.113Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets"
+      }
+    ]
+  }
+}

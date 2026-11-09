@@ -1,8 +1,8 @@
 # 静的ファイル配信（SPA フォールバック・トラバーサル対策）
 
 ID: 996dfb18-6833-49a9-8a7b-88cbea79cb8c
-Revision: 4
-Fingerprint: e40441fd1ba8ff8cc37c071492f42afc12a972899c78f30379ac71950bac6446
+Revision: 6
+Fingerprint: 568434c40037782149574a936d95b7292e415e812bd1da0c0b265f3a4052a451
 
 ## 用途
 ビルド済みフロントを配信するミドルウェア。未知の画面パスは index.html へ、拡張子付きの未存在ファイルは 404、ハッシュ付き assets は長期キャッシュ。
@@ -50,15 +50,15 @@ Runtime: node; SSR: compatible
 - 本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。
 
 ## 検証記録
-状態: unverified
-未確認
+状態: current
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/scaffold-library/staticFiles.ts",
     "commit": null,
-    "sha256": "0bcbc54a7526b0145ffcc8cf74d9657bbebaffaaedf6838fb01354dead2c5b7f",
+    "sha256": "0e72e40cda8541e902ead94d8b83b7ceb60f8d814800cc7d86b9cc41d9514c88",
     "modified": false
   },
   "provenance": [

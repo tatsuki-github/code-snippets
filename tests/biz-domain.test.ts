@@ -6,7 +6,7 @@ import { addBusinessDays, endOfMonth, getHoliday, isBusinessDay, listHolidays } 
 import { fromWareki, toWareki } from '../scripts/catalog/biz-library/wareki';
 import { halfKanaToFull, hiraganaToKatakana, isKatakana, katakanaToHiragana, normalizeForSearch, toFullWidthAscii, toHalfWidthAscii } from '../scripts/catalog/biz-library/kana';
 import { formatPostalCode, isValidPostalCode, lookupAddress, normalizePostalCode } from '../scripts/catalog/biz-library/postalCode';
-import { isMobilePhone, normalizePhone, parsePhone, toE164 } from '../scripts/catalog/biz-library/jpPhone';
+import { isMobilePhone, isValidPhone, normalizePhone, parsePhone, toE164 } from '../scripts/catalog/biz-library/jpPhone';
 import { decodeShiftJis, encodeShiftJis, parseCsv, parseCsvObjects, stringifyCsv } from '../scripts/catalog/biz-library/csv';
 
 describe('money', () => {
@@ -253,6 +253,10 @@ describe('postalCode / jpPhone', () => {
     expect(toE164('090-1234-5678')).toBe('+819012345678');
     expect(toE164('xx')).toBeNull();
     expect(normalizePhone('(03) 1234.5678')).toBe('0312345678');
+  });
+  it('isValidPhone: 桁数だけ合う番号(kind が unknown)を弾く。全角・ハイフン・+81 は正規化して判定', () => {
+    for (const ok of ['090-1234-5678', '０９０－１２３４－５６７８', '03-1234-5678', '+81 90 1234 5678', '0120-123-456', '0120123456', '0467-12-3456']) expect(isValidPhone(ok), ok).toBe(true);
+    for (const ng of ['090-1234-567', '0901234567', '12345', '', '電話', '010-1234-56789', '0901234567890', '00-1234-5678']) expect(isValidPhone(ng), ng).toBe(false);
   });
 });
 

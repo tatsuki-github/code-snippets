@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全644件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全654件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -143,6 +143,32 @@ npm run catalog:check    # 正本との一致を確認
 | `examples/bookkeeping-agency` | 士業向け記帳代行システム開発支援（テックタレント） | 明細の取り込みと重複除去、仕訳の候補、確定と赤伝、試算表、月の締め | `bookkeeping` |
 | `examples/foreign-staff` | 食品業界向け外国人材受入れの法人営業（SOKUDAN） | 在留期限、更新の申請の時期、特例期間、通算の上限、在留カード番号の暗号化 | `residencePeriod`（`fieldCrypto` を再利用） |
 | `examples/daily-reports` | Tableau 含む全国日報ダッシュボード（TechSpace） | 前年同曜日との比較、週/月/会計四半期の集計、提出率と未提出 | `periodCompare` |
+
+49〜58本目のダミー案件は、GEECHS（ギークス）の案件一覧にある案件（TypeScript 以外の案件も、決まりが多い部分を TypeScript で）をもとに、API とテストまで作ったものです（実在の発注元とは無関係で、応募・連絡はしていません）。この 10 本から、案件の雛形を作る `scripts/new-example.mjs` が生まれました（下記）。
+
+| 案件 | 元の題名（サイト） | 内容 | 追加・修正した部品 |
+|---|---|---|---|
+| `examples/site-schedule` | 建築現場向け工程管理Webシステム開発（GEECHS） | 稼働日の工程表・余裕日数・クリティカルパス・休工日（雨天）・遅れの影響・基準との差 | `projectSchedule` |
+| `examples/restaurant-orders` | 飲食店向けオーダーシステム開発（GEECHS） | 席・注文・厨房・店内 10%/テイクアウト 8% の会計・割り勘・二重送信の防止 | `billSplit`、`httpApp`・冪等性キーの例外（`expose`） |
+| `examples/welfare-claims` | 福祉事業所向けSaaS型業務システム開発（GEECHS） | 提供実績・1 割負担と月額上限・上限額管理・月の締め・受給者証番号の暗号化 | `copayCap` |
+| `examples/dental-recall` | 歯科医院向けAI活用SaaSの開発（GEECHS） | リコールの目安日・案内の時期と連絡の間隔・休診日 | `recallSchedule`、`jpPhone`（`isValidPhone`） |
+| `examples/subscription-box` | 大手美容D2C基幹システムの保守運用（GEECHS） | 定期便の出荷日・スキップ・一時停止・変更の締切・回数割引・注文の確定 | `subscriptionCycle` |
+| `examples/smart-building` | スマートビルアプリの新機能開発（GEECHS） | 会議室の定例予約（繰り返し）・休館日・チェックインと自動解放 | `recurrence` |
+| `examples/inspection-plan` | 交通インフラにおける点検業務自動化（GEECHS） | 点検の期限・判定による周期の短縮・1 日の上限での作業計画 | `inspectionCycle` |
+| `examples/ev-charging` | EV領域のエネルギーマネジメント事業（GEECHS） | 時間帯別料金で安い時間に充電・拠点の上限内で複数台・節約額・請求 | `chargePlan` |
+| `examples/pii-vault` | 決済プラットフォーム個人情報保護基盤（GEECHS） | 項目の暗号化・閲覧記録・保存期間・開示/削除請求・匿名化バッチ | `retentionPolicy`（`fieldCrypto`・`piiMask` を再利用） |
+| `examples/theme-park-tickets` | テーマパーク向け基幹システム刷新（GEECHS） | 日別ランク料金・年齢区分・前売割引・定員・返金・年間パス | `dayPricing` |
+
+### 新しい案件の雛形を作る
+
+認証・RBAC・監査ログ・テスト基盤・部品の取得スクリプトつきの API 案件を、1 コマンドで作れます（先に `npm run build:mcp`）。`--need` はカタログのタイトルと突き合わせ、見つからなければ失敗します。
+
+```sh
+node scripts/new-example.mjs my-project --roles admin,staff --need "部品のタイトルの先頭" --pii --install
+cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得して配置
+```
+
+その後 `db/app_schema.sql`（表名に注意: `sessions` などは予約済み）・`src/service.ts`・`src/app.ts` のルート・`test/` を書きます。新しい部品は `scripts/catalog/biz-library/` に追加し（`register-biz-library.ts` の `SPECS` に 1 行足す）、`npm run catalog:sync`（登録 → `check:snippets` → 生成 → MCP のビルド。どれかが失敗したら止まる）で反映します。
 
 ## 品質について
 

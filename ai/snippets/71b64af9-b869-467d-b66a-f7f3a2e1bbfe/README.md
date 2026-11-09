@@ -1,8 +1,8 @@
 # HTTP API の最小フレームワーク（ルーティング・ミドルウェア・エラー処理）
 
 ID: 71b64af9-b869-467d-b66a-f7f3a2e1bbfe
-Revision: 4
-Fingerprint: c56f5b4082c674c914cd35e56641a0ddf028f32f6700fda2a403e7c480028dc7
+Revision: 6
+Fingerprint: 018b84dd2ae6722e85306310c24a75a704f342f2267186acd1a23fad61dd808b
 
 ## 用途
 Request/Response だけで動くルーター + ミドルウェア + 統一エラー形式。Workers / Node / Deno / Bun で共通。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。
 
 ## 検証記録
-状態: unverified
-未確認
+状態: current
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/scaffold-library/httpApp.ts",
     "commit": null,
-    "sha256": "d9625221581bebe1357467304fee249ba07c310522adb24df98dbbfccf660d71",
+    "sha256": "1d458794b3887c078b7db7822407b13d05b7631dcec9bb685431a2f1fca5f415",
     "modified": false
   },
   "provenance": [

@@ -1,8 +1,8 @@
 # 入力検証（型推論つきスキーマ・422 エラー）
 
 ID: bff18d88-6236-4caa-835d-9525a041b75e
-Revision: 9
-Fingerprint: aaaa7ed13a8fe1f767100590835a81b24e71deaf4f1b6b985f2dcc53a4b47a9e
+Revision: 11
+Fingerprint: 623dc096690932b9b9583c0e0b87e38276d8f55cf6245f54f809d0d8b28cb71c
 
 ## 用途
 JSON ボディ／クエリを型付きで検証し、未定義キーを捨てる（マスアサインメント対策）。項目別のエラーを 422 で返す。種類によって形が違う項目（discriminated）と、実在する日付（date）・時差つきの日時（dateTime）にも対応。
@@ -49,15 +49,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。
 
 ## 検証記録
-状態: unverified
-未確認
+状態: current
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/scaffold-library/validateInput.ts",
     "commit": null,
-    "sha256": "1e6dfc78906b6c52a1c6db1dedd558ae58038efdaccb27afddb590dc050cf1b8",
+    "sha256": "fb502c8a95defa2b933712593fbec2ed3a3e6ac68402a2e1ac972fa8b089a1f5",
     "modified": false
   },
   "provenance": [

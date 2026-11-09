@@ -13,6 +13,9 @@ export const IDEMPOTENCY_SQL = `CREATE TABLE IF NOT EXISTS idempotency_keys (
 
 export class IdempotencyConflictError extends Error {
   readonly status = 422;
+  readonly code = 'idempotency_key_reused';
+  /** HTTP フレームワークがメッセージを利用者へ返してよい例外であることの印(httpApp は expose: true の 4xx をそのまま返す)。 */
+  readonly expose = true;
   constructor() {
     super('Idempotency-Key was reused with a different request');
     this.name = 'IdempotencyConflictError';

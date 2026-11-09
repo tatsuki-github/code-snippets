@@ -1,6 +1,9 @@
 /** 冪等性キー（Idempotency-Key）の実行ラッパー。二重送信・リトライ時に同じ処理を 2 回実行しない。メモリ実装（複数台構成では Redis/DB へ差し替え）。 */
 export class IdempotencyConflictError extends Error {
   readonly status = 422;
+  readonly code = 'idempotency_key_reused';
+  /** HTTP フレームワークがメッセージを利用者へ返してよい例外であることの印(httpApp は expose: true の 4xx をそのまま返す)。 */
+  readonly expose = true;
   constructor() {
     super('Idempotency-Key was reused with a different request');
     this.name = 'IdempotencyConflictError';
