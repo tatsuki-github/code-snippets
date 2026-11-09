@@ -1,0 +1,148 @@
+{
+  "schemaVersion": 2,
+  "id": "cd9bc2f7-8f6c-45d7-b9eb-10e3b5e4dbbd",
+  "title": "勤務割の制約チェック（勤務間インターバル・連続勤務・期間ごとの上限・深夜の回数・休日の確保）",
+  "description": "割り当てた勤務（シフト・乗務・当直）の一覧に対し、重なり・勤務間インターバル・1 勤務の長さ・連続勤務日数・直近 n 日の勤務時間・深夜勤務の回数・休日の確保を調べて違反を返し、割り当てを足したときに新しく出る違反だけを返す純粋関数。日本時間の暦の日で数え、日をまたぐ勤務は両方の日に数える。\n前提・注意: 上限の数値（11 時間・6 日・28 日 100 時間など）は法令・労使協定・社内基準で決まるもので、この部品は持たない（渡された規則を機械的に調べるだけ）。航空・医療・運送などの法定の乗務時間基準は所管の最新の規定で確認すること。日をまたぐ勤務の日付は開始・終了の両方の日に数える。祝日・所定休日・変形労働時間制の細かな判定は含めない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "勤務割",
+    "シフト",
+    "乗務",
+    "勤務間インターバル",
+    "労務",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "dutyRoster.ts",
+      "language": "typescript",
+      "code": "/**\n * 勤務割（シフト・乗務・当直）の制約チェック。勤務の重なり・勤務間インターバル・1 勤務の長さ・連続勤務日数・\n * 期間ごとの勤務時間の上限（直近 n 日）・深夜勤務の回数・休日の確保 を、割り当ての案に対して調べる。航空の乗員・看護・運行管理・工場の交代制向け。\n * - 日付は日本時間（UTC+9）の暦の日。日をまたぐ勤務は、触れた両方の日を勤務日に数える。時刻は ISO 8601（タイムゾーン付き）\n * - checkRoster: 既存の割り当て全体の違反を並べる。canAssign: 新しい割り当てを足したときに「新しく出る違反」だけを返す（既存の違反は責めない）\n * - 上限の数値（11 時間・6 日・28 日 100 時間など）は法令・協約・社内基準で決まる。この部品は数値を持たず、渡された規則を機械的に調べる\n * 結果は入力の順に左右されない。純粋関数。\n */\nexport type Duty = {\n  id: string;\n  start: string;\n  end: string;\n  /** 数える勤務時間（分）。乗務時間のように拘束時間と違うときに渡す。省略なら end − start */\n  minutes?: number;\n};\nexport type Rules = {\n  /** 勤務と勤務のあいだの最低の休息（分） */\n  minRestMin?: number;\n  /** 1 勤務の拘束時間の上限（分） */\n  maxDutyMin?: number;\n  /** 連続して勤務してよい日数の上限 */\n  maxConsecutiveDays?: number;\n  /** 直近 days 日（当日を含む）の勤務時間の合計の上限（分）。複数指定可 */\n  windows?: readonly { days: number; maxMin: number }[];\n  /** 深夜（22:00〜翌 5:00）にかかる勤務の、直近 days 日の回数の上限 */\n  nightLimit?: { days: number; maxCount: number };\n  /** 任意の連続 days 日のうち、勤務のない日が最低 off 日 */\n  daysOff?: { days: number; off: number };\n};\nexport type Rule = 'overlap' | 'rest' | 'duty_length' | 'consecutive_days' | 'window_minutes' | 'night_count' | 'days_off';\nexport type Violation = { rule: Rule; dutyId: string; message: string; detail: Record<string, number | string> };\n\nconst MIN = 60_000;\nconst DAY = 86_400_000;\nconst JST = 9 * 3_600_000;\nconst tms = (s: string): number => {\n  const ms = /(?:Z|[+-]\\d{2}:?\\d{2})$/.test(s) ? Date.parse(s) : NaN;\n  if (Number.isNaN(ms)) throw new RangeError(`invalid time (ISO 8601 with time zone): ${s}`);\n  return ms;\n};\n/** 日本時間の暦の日の通し番号 */\nconst dayOf = (ms: number) => Math.floor((ms + JST) / DAY);\nconst dateStr = (n: number) => new Date(n * DAY).toISOString().slice(0, 10);\n\ntype D = { id: string; s: number; e: number; minutes: number };\nfunction prepare(duties: readonly Duty[]): D[] {\n  const ids = new Set<string>();\n  const out = duties.map((d) => {\n    if (ids.has(d.id)) throw new RangeError(`duplicate duty id: ${d.id}`);\n    ids.add(d.id);\n    const s = tms(d.start); const e = tms(d.end);\n    if (e <= s) throw new RangeError(`duty must end after it starts: ${d.id}`);\n    const minutes = d.minutes ?? Math.round((e - s) / MIN);\n    if (!Number.isFinite(minutes) || minutes < 0) throw new RangeError(`minutes must be non-negative: ${d.id}`);\n    return { id: d.id, s, e, minutes };\n  });\n  return out.sort((a, b) => a.s - b.s || a.e - b.e || (a.id < b.id ? -1 : 1));\n}\nfunction checkRules(r: Rules): void {\n  const pos = (n: number | undefined, name: string) => { if (n !== undefined && (!Number.isInteger(n) || n < 0)) throw new RangeError(`${name} must be a non-negative integer`); };\n  pos(r.minRestMin, 'minRestMin'); pos(r.maxDutyMin, 'maxDutyMin'); pos(r.maxConsecutiveDays, 'maxConsecutiveDays');\n  for (const w of r.windows ?? []) { pos(w.maxMin, 'window.maxMin'); if (!Number.isInteger(w.days) || w.days < 1) throw new RangeError('window.days must be a positive integer'); }\n  if (r.nightLimit && (!Number.isInteger(r.nightLimit.days) || r.nightLimit.days < 1)) throw new RangeError('nightLimit.days must be a positive integer');\n  if (r.daysOff && (!Number.isInteger(r.daysOff.days) || r.daysOff.days < 1 || !Number.isInteger(r.daysOff.off) || r.daysOff.off < 0 || r.daysOff.off > r.daysOff.days)) throw new RangeError('invalid daysOff');\n}\n/** 22:00〜翌 5:00（日本時間）に 1 分でもかかるか */\nfunction touchesNight(s: number, e: number): boolean {\n  for (let d = dayOf(s) - 1; d <= dayOf(e); d++) {\n    const from = d * DAY - JST + 22 * 3_600_000; // d 日の 22:00\n    const to = from + 7 * 3_600_000; // 翌 5:00\n    if (s < to && e > from) return true;\n  }\n  return false;\n}\nconst hm = (min: number) => `${Math.floor(min / 60)}時間${min % 60 ? `${min % 60}分` : ''}`;\n\nexport function checkRoster(duties: readonly Duty[], rules: Rules): Violation[] {\n  checkRules(rules);\n  const ds = prepare(duties);\n  const v: Violation[] = [];\n  const seen = new Set<string>();\n  const add = (x: Violation) => { const k = `${x.rule}:${x.dutyId}`; if (!seen.has(k)) { seen.add(k); v.push(x); } };\n\n  for (let i = 0; i < ds.length; i++) {\n    const d = ds[i]!;\n    if (rules.maxDutyMin !== undefined && Math.round((d.e - d.s) / MIN) > rules.maxDutyMin) add({ rule: 'duty_length', dutyId: d.id, message: `1 勤務が上限 ${hm(rules.maxDutyMin)} を超えています`, detail: { minutes: Math.round((d.e - d.s) / MIN), max: rules.maxDutyMin } });\n    const prev = ds[i - 1];\n    if (prev) {\n      // 直前の勤務ではなく、それまでで最も遅く終わる勤務との間で見る（長い勤務に短い勤務が包まれる場合）\n      const latestEnd = Math.max(...ds.slice(0, i).map((x) => x.e));\n      const lastId = ds.slice(0, i).find((x) => x.e === latestEnd)!.id;\n      const gap = Math.floor((d.s - latestEnd) / MIN);\n      if (gap < 0) add({ rule: 'overlap', dutyId: d.id, message: `勤務 ${lastId} と重なっています`, detail: { with: lastId, overlapMin: -gap } });\n      else if (rules.minRestMin !== undefined && gap < rules.minRestMin) add({ rule: 'rest', dutyId: d.id, message: `前の勤務との間が ${hm(gap)} で、最低 ${hm(rules.minRestMin)} が必要です`, detail: { restMin: gap, required: rules.minRestMin, after: lastId } });\n    }\n  }\n  // 勤務のある日（日をまたぐ勤務は両方の日）\n  const workDays = new Map<number, string[]>();\n  for (const d of ds) for (let n = dayOf(d.s); n <= dayOf(d.e - 1); n++) (workDays.get(n) ?? workDays.set(n, []).get(n)!).push(d.id);\n  const days = [...workDays.keys()].sort((a, b) => a - b);\n\n  if (rules.maxConsecutiveDays !== undefined) {\n    let run = 0; let prevDay = Number.NaN;\n    for (const n of days) {\n      run = n === prevDay + 1 ? run + 1 : 1; prevDay = n;\n      if (run > rules.maxConsecutiveDays) add({ rule: 'consecutive_days', dutyId: workDays.get(n)![0]!, message: `${dateStr(n)} で ${run} 日連続の勤務になり、上限 ${rules.maxConsecutiveDays} 日を超えます`, detail: { date: dateStr(n), days: run, max: rules.maxConsecutiveDays } });\n    }\n  }\n  for (const w of rules.windows ?? []) {\n    for (const d of ds) {\n      const day = dayOf(d.s);\n      const sum = ds.filter((x) => dayOf(x.s) <= day && dayOf(x.s) > day - w.days && x.s <= d.s).reduce((s, x) => s + x.minutes, 0);\n      if (sum > w.maxMin) add({ rule: 'window_minutes', dutyId: d.id, message: `直近 ${w.days} 日の勤務が ${hm(sum)} で、上限 ${hm(w.maxMin)} を超えます`, detail: { days: w.days, minutes: sum, max: w.maxMin } });\n    }\n  }\n  if (rules.nightLimit) {\n    const nl = rules.nightLimit;\n    const nights = ds.filter((d) => touchesNight(d.s, d.e));\n    for (const d of nights) {\n      const day = dayOf(d.s);\n      const count = nights.filter((x) => dayOf(x.s) <= day && dayOf(x.s) > day - nl.days && x.s <= d.s).length;\n      if (count > nl.maxCount) add({ rule: 'night_count', dutyId: d.id, message: `直近 ${nl.days} 日の深夜勤務が ${count} 回で、上限 ${nl.maxCount} 回を超えます`, detail: { days: nl.days, count, max: nl.maxCount } });\n    }\n  }\n  if (rules.daysOff && days.length) {\n    const { days: span, off } = rules.daysOff;\n    for (let s = days[0]!; s <= days[days.length - 1]! - span + 1; s++) {\n      let worked = 0; let last = '';\n      for (let n = s; n < s + span; n++) if (workDays.has(n)) { worked++; last = workDays.get(n)![0]!; }\n      if (span - worked < off && last) add({ rule: 'days_off', dutyId: last, message: `${dateStr(s)}〜${dateStr(s + span - 1)} の ${span} 日間に休みが ${span - worked} 日しかなく、最低 ${off} 日が必要です`, detail: { from: dateStr(s), days: span, off: span - worked, required: off } });\n    }\n  }\n  return v.sort((a, b) => ds.findIndex((x) => x.id === a.dutyId) - ds.findIndex((x) => x.id === b.dutyId) || (a.rule < b.rule ? -1 : a.rule > b.rule ? 1 : 0));\n}\n\n/** 割り当てを足したときに新しく出る違反（足す前から出ていた違反は含めない）。 */\nexport function canAssign(existing: readonly Duty[], candidate: Duty, rules: Rules): { ok: boolean; violations: Violation[] } {\n  const before = new Set(checkRoster(existing, rules).map((x) => `${x.rule}:${x.dutyId}`));\n  const after = checkRoster([...existing, candidate], rules);\n  const violations = after.filter((x) => !before.has(`${x.rule}:${x.dutyId}`));\n  return { ok: violations.length === 0, violations };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { canAssign, checkRoster } from './dutyRoster';\n\nconst rules = { minRestMin: 11 * 60, maxConsecutiveDays: 6, windows: [{ days: 28, maxMin: 100 * 60 }] };\nconst existing = [{ id: 'd1', start: '2026-11-09T06:00:00+09:00', end: '2026-11-09T14:00:00+09:00' }];\n// 同じ日の夜にもう 1 勤務 → 休息が 4 時間しかない\nconsole.log(canAssign(existing, { id: 'd2', start: '2026-11-09T18:00:00+09:00', end: '2026-11-10T02:00:00+09:00' }, rules).violations[0]?.message);\nconsole.log(checkRoster(existing, rules)); // []\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T02:10:55.605Z",
+  "updatedAt": "2026-11-09T02:10:55.605Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "割り当てた勤務（シフト・乗務・当直）の一覧に対し、重なり・勤務間インターバル・1 勤務の長さ・連続勤務日数・直近 n 日の勤務時間・深夜勤務の回数・休日の確保を調べて違反を返し、割り当てを足したときに新しく出る違反だけを返す純粋関数。日本時間の暦の日で数え、日をまたぐ勤務は両方の日に数える。",
+    "useCases": [
+      "勤務割の制約チェック（勤務間インターバル・連続勤務・期間ごとの上限・深夜の回数・休日の確保）が必要な案件の実装で。",
+      "割り当てた勤務（シフト・乗務・当直）の一覧に対し、重なり・勤務間インターバル・1 勤務の長さ・連続勤務日数・直近 n 日の勤務時間・深夜勤務の回数・休日の確保を調べて違反を返し、割り当てを足したときに新しく出る違反だけを返す純粋関数。日本時間の暦の日で数え、日をまたぐ勤務は両方の日に数える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "dutyRoster",
+      "データ・API",
+      "勤務割",
+      "シフト",
+      "シフト管理",
+      "乗員",
+      "乗務割",
+      "勤務間インターバル",
+      "連続勤務",
+      "休日",
+      "当直",
+      "交代制",
+      "労務管理",
+      "勤務割",
+      "シフト",
+      "乗務",
+      "勤務間インターバル",
+      "労務"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "dutyRoster.ts",
+        "name": "Duty",
+        "declaration": "export type Duty = {\n  id: string;\n  start: string;\n  end: string;\n  /** 数える勤務時間（分）。乗務時間のように拘束時間と違うときに渡す。省略なら end − start */\n  minutes?: number;\n};"
+      },
+      {
+        "file": "dutyRoster.ts",
+        "name": "Rules",
+        "declaration": "export type Rules = {\n  /** 勤務と勤務のあいだの最低の休息（分） */\n  minRestMin?: number;\n  /** 1 勤務の拘束時間の上限（分） */\n  maxDutyMin?: number;\n  /** 連続して勤務してよい日数の上限 */\n  maxConsecutiveDays?: number;\n  /** 直近 days 日（当日を含む）の勤務時間の合計の上限（分）。複数指定可 */\n  windows?: readonly { days: number; maxMin: number }[];\n  /** 深夜（22:00〜翌 5:00）にかかる勤務の、直近 days 日の回数の上限 */\n  nightLimit?: { days: number; maxCount: number };\n  /** 任意の連続 days 日のうち、勤務のない日が最低 off 日 */\n  daysOff?: { days: number; off: number };\n};"
+      },
+      {
+        "file": "dutyRoster.ts",
+        "name": "Rule",
+        "declaration": "export type Rule = 'overlap' | 'rest' | 'duty_length' | 'consecutive_days' | 'window_minutes' | 'night_count' | 'days_off';"
+      },
+      {
+        "file": "dutyRoster.ts",
+        "name": "Violation",
+        "declaration": "export type Violation = { rule: Rule; dutyId: string; message: string; detail: Record<string, number | string> };"
+      },
+      {
+        "file": "dutyRoster.ts",
+        "name": "checkRoster",
+        "declaration": "export function checkRoster(duties: readonly Duty[], rules: Rules): Violation[];"
+      },
+      {
+        "file": "dutyRoster.ts",
+        "name": "canAssign",
+        "declaration": "export function canAssign(existing: readonly Duty[], candidate: Duty, rules: Rules): { ok: boolean; violations: Violation[] };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル dutyRoster.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "上限の数値（11 時間・6 日・28 日 100 時間など）は法令・労使協定・社内基準で決まるもので、この部品は持たない（渡された規則を機械的に調べるだけ）。航空・医療・運送などの法定の乗務時間基準は所管の最新の規定で確認すること。日をまたぐ勤務の日付は開始・終了の両方の日に数える。祝日・所定休日・変形労働時間制の細かな判定は含めない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/dutyRoster.ts",
+    "commit": null,
+    "sha256": "894d0066105c06a3c9e9a008ba812a9acf14c3205755d5e815387cd29e013695",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "dutyRoster.ts",
+      "path": "scripts/catalog/biz-library/dutyRoster.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
