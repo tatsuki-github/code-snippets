@@ -1,8 +1,8 @@
 # slugified（Swift）
 
 ID: c5f57d25-e810-43ae-a4cf-81c2d7e2d907
-Revision: 1
-Fingerprint: 5a95f1b54b70d39bf024db81aecf4cb242ef9f0fd9f22f69d16210006a3802dd
+Revision: 2
+Fingerprint: 405c8de551b34e4df99fcfdd64cb98231983e18786c0d3394140226508d002a4
 
 ## 用途
 String 拡張としてのスラッグ変換。
@@ -45,14 +45,14 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Apple Swift 6.2.4; macOS arm64; compiled and ran the example with slug assertions; npm test -- tests/lang.test.ts -t Swift
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/lang-library/swift/Slugify.swift",
     "commit": null,
-    "sha256": "4a47e773927ff047ac7580f734af86c93995fedb83323b0e60feb3060eff2615",
+    "sha256": "350106a058a649a619b10b59d0a2cf7e0ae3717aa3a771dc76d5c995e2800d25",
     "modified": false
   },
   "provenance": [

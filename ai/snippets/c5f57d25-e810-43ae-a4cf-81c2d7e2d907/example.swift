@@ -1,3 +1,8 @@
 // このファイルを main.swift として Slugify.swift と一緒にコンパイルする。
-print("Hello, World!".slugified)         // hello-world
-print("Crème Brûlée Recipe".slugified)  // creme-brulee-recipe
+let greeting = "Hello, World!".slugified
+let recipe = "Crème Brûlée Recipe".slugified
+precondition(greeting == "hello-world")
+precondition(recipe == "creme-brulee-recipe")
+precondition("Cre\u{301}me / 123".slugified == "creme-123")
+print(greeting)
+print(recipe)
