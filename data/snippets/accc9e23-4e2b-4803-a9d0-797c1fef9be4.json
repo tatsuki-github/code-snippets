@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 2,
+  "id": "accc9e23-4e2b-4803-a9d0-797c1fef9be4",
+  "title": "記帳代行（明細から仕訳の候補・試算表・期間が重なる明細の重複除去）",
+  "description": "銀行・カードの明細の摘要を正規化（半角カナ・法人格の略記など）してルールで勘定科目を決め、出金は借方=科目/貸方=預金、入金は借方=預金/貸方=科目の仕訳の候補を作り（当たらなければ仮払金・仮受金で要確認）、試算表で科目ごとの残高と貸借の一致を確かめ、取り込み期間が重なる明細の重複を残高や件数で除く純粋関数。\n前提・注意: 消費税の内訳（税込から税額を出す）は jpTax と組み合わせる。ルールは顧問先ごとに持ち、仕訳の候補はあくまで候補（確定は人が確認）。借方/貸方は 1 対 1 の単純な仕訳のみ（複合仕訳・源泉徴収・預り金の分解は含めない）。残高の無い明細の重複除去は件数での突き合わせなので、期間の重ならない明細を取り込むのが前提。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "記帳",
+    "仕訳",
+    "会計",
+    "試算表",
+    "明細",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "bookkeeping.ts",
+      "language": "typescript",
+      "code": "/**\n * 記帳代行（銀行・カードの明細から仕訳の候補を作り、試算表で貸借を確かめる）。\n * - normalizeText: 明細の摘要の表記ゆれをそろえる（半角カナ・全角英数・大文字小文字・連続の空白・「ｶ)」などの法人格の略記）\n * - suggestJournal: 摘要のルール（含む語・正規表現・金額の条件。優先度の高い順、同じなら具体的な＝長い語を先に）で勘定科目を決める。出金は 借方=費用など / 貸方=預金、入金は 借方=預金 / 貸方=収益など。どのルールにも当たらなければ仮払金・仮受金にして要確認を立てる\n * - trialBalance: 仕訳から勘定科目ごとの借方・貸方の合計と残高（科目の区分ごとの正常残高の側に）。借方と貸方の総額が一致するか\n * - dedupeLines: 期間が重なる明細を取り込むときの重複の除去。残高つきの明細は残高まで同じものだけを重複、残高が無い明細は同じ内容の件数で突き合わせる（同じ日に同じ金額の支払いが 2 件あっても正しい）\n * 金額は円の整数。出金は負、入金は正。日付は 'YYYY-MM-DD'。税の計算（消費税の内訳）は jpTax を使う。\n */\nexport type AccountType = 'asset' | 'liability' | 'equity' | 'revenue' | 'expense';\nexport type Accounts = Record<string, { name: string; type: AccountType }>;\nexport type Line = { date: string; description: string; /** 出金は負、入金は正 */ amount: number; balance?: number };\nexport type Rule = { id: string; /** どれか 1 つを含めば当たる（正規化した摘要に対して） */ contains?: readonly string[]; regex?: string; /** 金額の条件（絶対値） */ minAmount?: number; maxAmount?: number; direction?: 'out' | 'in'; account: string; priority?: number };\nexport type Entry = { date: string; description: string; debit: { account: string; amount: number }; credit: { account: string; amount: number }; ruleId: string | null; /** 仮勘定に入れた（要確認） */ needsReview: boolean };\n\n/** 摘要の正規化: NFKC（半角カナ・全角英数を通常の形に）、大文字を小文字に、空白をまとめる、法人格の略記（ｶ)、(株)、㈱ など）を取り除く。 */\nexport function normalizeText(s: string): string {\n  return s.normalize('NFKC').toLowerCase()\n    .replace(/[（(]\\s*(株|有|合|社|財|医|学)\\s*[）)]/g, '').replace(/[㈱㈲]/g, '').replace(/(^|\\s)(株式会社|有限会社|合同会社)(\\s|$)/g, ' ')\n    .replace(/\\s+/g, ' ').trim();\n}\n\nconst SUSPENSE = { out: 'suspense_payment', in: 'suspense_receipt' } as const;\nexport function suggestJournal(line: Line, rules: readonly Rule[], o: { bank: string; suspense?: { out: string; in: string } }): Entry {\n  if (!Number.isSafeInteger(line.amount) || line.amount === 0) throw new RangeError('amount must be a non-zero integer');\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(line.date)) throw new RangeError(`invalid date: ${line.date}`);\n  const dir: 'out' | 'in' = line.amount < 0 ? 'out' : 'in';\n  const abs = Math.abs(line.amount);\n  const text = normalizeText(line.description);\n  const hit = rules\n    .filter((r) => (!r.direction || r.direction === dir) && (r.minAmount === undefined || abs >= r.minAmount) && (r.maxAmount === undefined || abs <= r.maxAmount)\n      && ((r.contains?.some((w) => text.includes(normalizeText(w))) ?? false) || (r.regex !== undefined && new RegExp(r.regex, 'i').test(text))))\n    .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || longest(b) - longest(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))[0];\n  const account = hit?.account ?? (o.suspense ?? SUSPENSE)[dir];\n  const base = { date: line.date, description: line.description, ruleId: hit?.id ?? null, needsReview: !hit };\n  return dir === 'out'\n    ? { ...base, debit: { account, amount: abs }, credit: { account: o.bank, amount: abs } }\n    : { ...base, debit: { account: o.bank, amount: abs }, credit: { account, amount: abs } };\n}\nconst longest = (r: Rule) => Math.max(0, ...(r.contains ?? []).map((w) => normalizeText(w).length), r.regex ? r.regex.length : 0);\n\nexport type TrialRow = { account: string; name: string; type: AccountType; debit: number; credit: number; balance: number };\n/** 借方科目（資産・費用）は 借方 − 貸方、貸方科目（負債・純資産・収益）は 貸方 − 借方 を残高にする。未登録の科目は例外。 */\nexport function trialBalance(entries: readonly Pick<Entry, 'debit' | 'credit'>[], accounts: Accounts): { rows: TrialRow[]; debitTotal: number; creditTotal: number; balanced: boolean } {\n  const sums = new Map<string, { debit: number; credit: number }>();\n  const add = (code: string, side: 'debit' | 'credit', n: number) => {\n    if (!accounts[code]) throw new RangeError(`unknown account: ${code}`);\n    if (!Number.isSafeInteger(n) || n < 0) throw new RangeError('amount must be a non-negative integer');\n    const s = sums.get(code) ?? sums.set(code, { debit: 0, credit: 0 }).get(code)!;\n    s[side] += n;\n  };\n  for (const e of entries) {\n    if (e.debit.amount !== e.credit.amount) throw new RangeError('entry is not balanced (debit != credit)');\n    add(e.debit.account, 'debit', e.debit.amount); add(e.credit.account, 'credit', e.credit.amount);\n  }\n  const rows = [...sums].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([account, s]): TrialRow => {\n    const a = accounts[account]!;\n    const debitSide = a.type === 'asset' || a.type === 'expense';\n    return { account, name: a.name, type: a.type, debit: s.debit, credit: s.credit, balance: debitSide ? s.debit - s.credit : s.credit - s.debit };\n  });\n  const debitTotal = rows.reduce((x, r) => x + r.debit, 0); const creditTotal = rows.reduce((x, r) => x + r.credit, 0);\n  return { rows, debitTotal, creditTotal, balanced: debitTotal === creditTotal };\n}\n\nconst keyOf = (l: Line) => `${l.date}\\u0000${l.amount}\\u0000${normalizeText(l.description)}`;\n/**\n * 既に取り込んだ明細 existing と、新しく取り込む明細 incoming から、新規の分だけを返す（入力の順を保つ）。\n * 残高つきの明細: 日付・金額・摘要・残高が同じものを重複とする。残高が無い明細: 同じ内容の件数で突き合わせる\n * （existing に 1 件、incoming に 2 件あれば、新規は 1 件。同じ日に同じ金額の支払いが 2 回あっても、2 回目を落とさない）。\n */\nexport function dedupeLines(existing: readonly Line[], incoming: readonly Line[]): { fresh: Line[]; duplicates: Line[] } {\n  const withBal = new Set(existing.filter((l) => l.balance !== undefined).map((l) => `${keyOf(l)}\\u0000${l.balance}`));\n  const counts = new Map<string, number>();\n  for (const l of existing) if (l.balance === undefined) counts.set(keyOf(l), (counts.get(keyOf(l)) ?? 0) + 1);\n  const fresh: Line[] = []; const duplicates: Line[] = [];\n  for (const l of incoming) {\n    if (l.balance !== undefined) {\n      const k = `${keyOf(l)}\\u0000${l.balance}`;\n      if (withBal.has(k)) duplicates.push(l); else { fresh.push(l); withBal.add(k); }\n    } else {\n      const k = keyOf(l); const n = counts.get(k) ?? 0;\n      if (n > 0) { counts.set(k, n - 1); duplicates.push(l); } else fresh.push(l);\n    }\n  }\n  return { fresh, duplicates };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { normalizeText, suggestJournal, trialBalance, type Accounts, type Rule } from './bookkeeping';\n\nconst accounts: Accounts = { bank: { name: '普通預金', type: 'asset' }, travel: { name: '旅費交通費', type: 'expense' }, sales: { name: '売上高', type: 'revenue' }, suspense_payment: { name: '仮払金', type: 'asset' }, suspense_receipt: { name: '仮受金', type: 'liability' } };\nconst rules: Rule[] = [{ id: 'jr', contains: ['JR', 'ｽｲｶ'], account: 'travel', direction: 'out' }, { id: 'sales', contains: ['振込 カ)テスト'], account: 'sales', direction: 'in' }];\nconsole.log(normalizeText('ｶ)ﾃｽﾄ  ｼｮｳｼﾞ')); // 'テスト ショウジ' に近い形にそろう\nconst a = suggestJournal({ date: '2026-11-02', description: 'ｽｲｶ ﾁｬｰｼﾞ', amount: -3000 }, rules, { bank: 'bank' });\nconst b = suggestJournal({ date: '2026-11-03', description: '不明な支払い', amount: -1200 }, rules, { bank: 'bank' }); // 仮払金・要確認\nconsole.log(a.debit.account, b.needsReview, trialBalance([a, b], accounts).balanced);\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T02:59:48.330Z",
+  "updatedAt": "2026-11-09T02:59:48.330Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "銀行・カードの明細の摘要を正規化（半角カナ・法人格の略記など）してルールで勘定科目を決め、出金は借方=科目/貸方=預金、入金は借方=預金/貸方=科目の仕訳の候補を作り（当たらなければ仮払金・仮受金で要確認）、試算表で科目ごとの残高と貸借の一致を確かめ、取り込み期間が重なる明細の重複を残高や件数で除く純粋関数。",
+    "useCases": [
+      "記帳代行（明細から仕訳の候補・試算表・期間が重なる明細の重複除去）が必要な案件の実装で。",
+      "銀行・カードの明細の摘要を正規化（半角カナ・法人格の略記など）してルールで勘定科目を決め、出金は借方=科目/貸方=預金、入金は借方=預金/貸方=科目の仕訳の候補を作り（当たらなければ仮払金・仮受金で要確認）、試算表で科目ごとの残高と貸借の一致を確かめ、取り込み期間が重なる明細の重複を残高や件数で除く純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "bookkeeping",
+      "データ・API",
+      "記帳代行",
+      "仕訳",
+      "自動仕訳",
+      "銀行明細",
+      "試算表",
+      "勘定科目",
+      "摘要",
+      "会計ソフト",
+      "重複",
+      "仮払金",
+      "記帳",
+      "仕訳",
+      "会計",
+      "試算表",
+      "明細"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "bookkeeping.ts",
+        "name": "AccountType",
+        "declaration": "export type AccountType = 'asset' | 'liability' | 'equity' | 'revenue' | 'expense';"
+      },
+      {
+        "file": "bookkeeping.ts",
+        "name": "Accounts",
+        "declaration": "export type Accounts = Record<string, { name: string; type: AccountType }>;"
+      },
+      {
+        "file": "bookkeeping.ts",
+        "name": "Line",
+        "declaration": "export type Line = { date: string; description: string; /** 出金は負、入金は正 */ amount: number; balance?: number };"
+      },
+      {
+        "file": "bookkeeping.ts",
+        "name": "Rule",
+        "declaration": "export type Rule = { id: string; /** どれか 1 つを含めば当たる（正規化した摘要に対して） */ contains?: readonly string[]; regex?: string; /** 金額の条件（絶対値） */ minAmount?: number; maxAmount?: number; direction?: 'out' | 'in'; account: string; priority?: number };"
+      },
+      {
+        "file": "bookkeeping.ts",
+        "name": "Entry",
+        "declaration": "export type Entry = { date: string; description: string; debit: { account: string; amount: number }; credit: { account: string; amount: number }; ruleId: string | null; /** 仮勘定に入れた（要確認） */ needsReview: boolean };"
+      },
+      {
+        "file": "bookkeeping.ts",
+        "name": "normalizeText",
+        "declaration": "export function normalizeText(s: string): string;"
+      },
+      {
+        "file": "bookkeeping.ts",
+        "name": "suggestJournal",
+        "declaration": "export function suggestJournal(line: Line, rules: readonly Rule[], o: { bank: string; suspense?: { out: string; in: string } }): Entry;"
+      },
+      {
+        "file": "bookkeeping.ts",
+        "name": "TrialRow",
+        "declaration": "export type TrialRow = { account: string; name: string; type: AccountType; debit: number; credit: number; balance: number };"
+      },
+      {
+        "file": "bookkeeping.ts",
+        "name": "trialBalance",
+        "declaration": "export function trialBalance(entries: readonly Pick<Entry, 'debit' | 'credit'>[], accounts: Accounts): { rows: TrialRow[]; debitTotal: number; creditTotal: number; balanced: boolean };"
+      },
+      {
+        "file": "bookkeeping.ts",
+        "name": "dedupeLines",
+        "declaration": "export function dedupeLines(existing: readonly Line[], incoming: readonly Line[]): { fresh: Line[]; duplicates: Line[] };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル bookkeeping.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "消費税の内訳（税込から税額を出す）は jpTax と組み合わせる。ルールは顧問先ごとに持ち、仕訳の候補はあくまで候補（確定は人が確認）。借方/貸方は 1 対 1 の単純な仕訳のみ（複合仕訳・源泉徴収・預り金の分解は含めない）。残高の無い明細の重複除去は件数での突き合わせなので、期間の重ならない明細を取り込むのが前提。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/bookkeeping.ts",
+    "commit": null,
+    "sha256": "dbdbc575c0fb9675c1771cd2b484ed5f330f2bf6b0f6001de989b101f05d3398",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "bookkeeping.ts",
+      "path": "scripts/catalog/biz-library/bookkeeping.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
