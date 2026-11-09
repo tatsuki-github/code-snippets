@@ -1,0 +1,158 @@
+{
+  "schemaVersion": 2,
+  "id": "fc506059-2f3b-4a00-bde5-ad665ccfb761",
+  "title": "債権管理（年齢別の滞留集計と、消滅時効の完成日・更新・猶予）",
+  "description": "期限からの経過日数で債権の残高を区分して集計し（エイジング）、民法の消滅時効（5 年・起算日の翌日・応当日の前日に満了）の完成日を、承認による更新・催告の 6 か月猶予・裁判上の請求と確定判決（10 年）を踏まえて求める純粋関数。\n前提・注意: 時効が完成しても債務者が援用して初めて債権が消える（この部品は完成しているかだけを返す）。通常の債権（5 年）以外の短期・特別の時効（不法行為、判決で確定した債権は 10 年など）は years と judgment で表すが、法務の確認を前提にする。一部の弁済を acknowledge として記録し忘れると更新を見落とす。協議を行う旨の合意による猶予・仮差押えなどは扱わない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "債権",
+    "時効",
+    "エイジング",
+    "売掛金",
+    "回収",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "receivables.ts",
+      "language": "typescript",
+      "code": "/**\n * 債権管理: 年齢別の滞留（エイジング）と、消滅時効の完成日（民法 166・147〜153 条）。\n * - agingBucket / agingReport: 期限からの経過日数で「期限前・1〜30 日・31〜60 日・61〜90 日・91 日以上」に分けて集計する\n * - limitationStatus: 時効の完成日（期間の最後の日）を求める。起算日は期限の翌日（初日不算入）、5 年なら応当日の前日に満了（閏日の 2/29 期限は 2/28）\n *   - 承認（一部の弁済・承認書）: その日から新たに時効が進む（更新）\n *   - 催告（督促状など）: 6 か月は完成を猶予する。猶予中の再度の催告に効力はなく、1 回だけ\n *   - 裁判上の請求: 手続きの間は進まない。確定判決で、その日から 10 年に更新。判決なしで終わったら終了から 6 か月は猶予\n * 日付は 'YYYY-MM-DD'（日本時間の暦の日付）。時効は完成しても、債務者が援用して初めて消える（この関数は「完成しているか」を返す）。\n */\nconst DAY = 86_400_000;\nfunction dayNum(s: string): number {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(s);\n  const t = m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : NaN;\n  if (!m || new Date(t).toISOString().slice(0, 10) !== s) throw new RangeError(`invalid date: ${s}`);\n  return t / DAY;\n}\nconst dateOf = (n: number) => new Date(n * DAY).toISOString().slice(0, 10);\nconst addDays = (s: string, n: number) => dateOf(dayNum(s) + n);\n/** 月末にそろえる（1/31 + 1 か月 = 2/28）。応当日が無い月は月末。 */\nfunction addMonths(s: string, n: number): string {\n  const [y, m, d] = s.split('-').map(Number) as [number, number, number];\n  const total = y * 12 + (m - 1) + n;\n  const ny = Math.floor(total / 12);\n  const nm = (total % 12) + 1;\n  const last = new Date(Date.UTC(ny, nm, 0)).getUTCDate();\n  return `${String(ny).padStart(4, '0')}-${String(nm).padStart(2, '0')}-${String(Math.min(d, last)).padStart(2, '0')}`;\n}\n\nexport type Bucket = 'not_due' | 'd1_30' | 'd31_60' | 'd61_90' | 'd91_plus';\nexport const BUCKETS: readonly Bucket[] = ['not_due', 'd1_30', 'd31_60', 'd61_90', 'd91_plus'];\n/** 期限からの経過日数（期限当日は 0 = 期限前扱い）。 */\nexport function overdueDays(dueOn: string, asOf: string): number {\n  return Math.max(0, dayNum(asOf) - dayNum(dueOn));\n}\nexport function agingBucket(dueOn: string, asOf: string): Bucket {\n  const d = overdueDays(dueOn, asOf);\n  return d === 0 ? 'not_due' : d <= 30 ? 'd1_30' : d <= 60 ? 'd31_60' : d <= 90 ? 'd61_90' : 'd91_plus';\n}\n/** 取引先ごと・全体の残高を、経過日数の区分で集計する。残高が 0 以下の債権は含めない。 */\nexport function agingReport<T extends { customerId: string; dueOn: string; balance: number }>(claims: readonly T[], asOf: string): { total: Record<Bucket, number>; byCustomer: Record<string, Record<Bucket, number>> } {\n  const zero = (): Record<Bucket, number> => ({ not_due: 0, d1_30: 0, d31_60: 0, d61_90: 0, d91_plus: 0 });\n  const total = zero();\n  const byCustomer: Record<string, Record<Bucket, number>> = {};\n  for (const c of claims) {\n    if (!Number.isSafeInteger(c.balance)) throw new RangeError('balance must be an integer');\n    if (c.balance <= 0) continue;\n    const b = agingBucket(c.dueOn, asOf);\n    total[b] += c.balance;\n    (byCustomer[c.customerId] ??= zero())[b] += c.balance;\n  }\n  return { total, byCustomer };\n}\n\nexport type LimitationEvent =\n  | { kind: 'acknowledge'; on: string }\n  | { kind: 'demand'; on: string }\n  | { kind: 'suit'; on: string }\n  | { kind: 'suit_ended'; on: string }\n  | { kind: 'judgment'; on: string };\nexport type LimitationStatus = {\n  /** 時効が完成する日（その日の終了で完成）。訴訟が続いている間は null */\n  expiresOn: string | null;\n  status: 'running' | 'suspended' | 'expired';\n  /** 基準日から完成日までの日数（完成済みは 0 以下、訴訟中は null） */\n  remainingDays: number | null;\n  notes: string[];\n};\n\n/**\n * 時効の完成日と状態。years は 5（通常の債権。権利を行使できると知った時から）。\n * 出来事は日付順に処理する（同じ日は 承認 → 催告 → 訴訟 → 終了 → 判決 の順）。\n */\nexport function limitationStatus(c: { dueOn: string; years?: number }, events: readonly LimitationEvent[], asOf: string): LimitationStatus {\n  const years = c.years ?? 5;\n  if (!Number.isInteger(years) || years < 1 || years > 30) throw new RangeError('years must be an integer between 1 and 30');\n  dayNum(c.dueOn); dayNum(asOf);\n  const order = { acknowledge: 0, demand: 1, suit: 2, suit_ended: 3, judgment: 4 } as const;\n  const sorted = [...events].sort((a, b) => dayNum(a.on) - dayNum(b.on) || order[a.kind] - order[b.kind]);\n  const notes: string[] = [];\n  /** 起算日の翌日（初日不算入）から数え、応当日の前日に満了 */\n  const expiryM = (from: string, months: number) => addDays(addMonths(addDays(from, 1), months), -1);\n  const expiry = (from: string, y: number) => expiryM(from, y * 12);\n  let expiresOn: string | null = expiry(c.dueOn, years);\n  let demandUsed = false;\n  let suitOpen = false;\n  for (const e of sorted) {\n    if (dayNum(e.on) > dayNum(asOf)) break; // 基準日より先の出来事は見ない\n    if (e.kind === 'acknowledge') {\n      expiresOn = expiry(e.on, years); demandUsed = false; suitOpen = false;\n      notes.push(`${e.on} 承認（一部の弁済など）で更新`);\n    } else if (e.kind === 'demand') {\n      if (suitOpen) { notes.push(`${e.on} 訴訟係属中の催告は記録のみ`); continue; }\n      const alreadyExpired = expiresOn !== null && dayNum(e.on) > dayNum(expiresOn);\n      if (alreadyExpired) { notes.push(`${e.on} 催告は完成後のため効力なし`); continue; }\n      if (demandUsed) { notes.push(`${e.on} 催告は 2 回目のため猶予なし`); continue; }\n      demandUsed = true;\n      const until = expiryM(e.on, 6);\n      if (expiresOn !== null && dayNum(until) > dayNum(expiresOn)) expiresOn = until;\n      notes.push(`${e.on} 催告で 6 か月猶予`);\n    } else if (e.kind === 'suit') {\n      if (expiresOn !== null && dayNum(e.on) > dayNum(expiresOn)) { notes.push(`${e.on} 提訴は完成後`); continue; }\n      suitOpen = true; expiresOn = null;\n      notes.push(`${e.on} 裁判上の請求で進行停止`);\n    } else if (e.kind === 'suit_ended') {\n      if (!suitOpen) { notes.push(`${e.on} 係属中の訴訟がないため、終了の記録は無視`); continue; }\n      suitOpen = false; expiresOn = expiryM(e.on, 6);\n      notes.push(`${e.on} 判決なしで終了、6 か月猶予`);\n    } else {\n      if (!suitOpen) { notes.push(`${e.on} 係属中の訴訟がないため、判決の記録は無視`); continue; }\n      suitOpen = false; demandUsed = false; expiresOn = expiry(e.on, 10);\n      notes.push(`${e.on} 確定判決で 10 年に更新`);\n    }\n  }\n  if (suitOpen || expiresOn === null) return { expiresOn: null, status: 'suspended', remainingDays: null, notes };\n  const remainingDays = dayNum(expiresOn) - dayNum(asOf);\n  return { expiresOn, status: remainingDays < 0 ? 'expired' : 'running', remainingDays, notes };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { agingReport, limitationStatus } from './receivables';\n\n// 期限 2026-10-31 の売掛金は 2031-10-31 の終了で時効が完成する\nconsole.log(limitationStatus({ dueOn: '2026-10-31' }, [], '2026-11-09'));\n// 2028-06-01 に一部を弁済(承認) → その翌日から新たに 5 年\nconsole.log(limitationStatus({ dueOn: '2026-10-31' }, [{ kind: 'acknowledge', on: '2028-06-01' }], '2028-06-02').expiresOn); // 2033-06-01\n\nconsole.log(agingReport([{ customerId: 'A', dueOn: '2026-08-31', balance: 100000 }, { customerId: 'A', dueOn: '2026-10-31', balance: 50000 }], '2026-11-09').total);\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T01:50:06.663Z",
+  "updatedAt": "2026-11-09T01:51:21.408Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "期限からの経過日数で債権の残高を区分して集計し（エイジング）、民法の消滅時効（5 年・起算日の翌日・応当日の前日に満了）の完成日を、承認による更新・催告の 6 か月猶予・裁判上の請求と確定判決（10 年）を踏まえて求める純粋関数。",
+    "useCases": [
+      "債権管理（年齢別の滞留集計と、消滅時効の完成日・更新・猶予）が必要な案件の実装で。",
+      "期限からの経過日数で債権の残高を区分して集計し（エイジング）、民法の消滅時効（5 年・起算日の翌日・応当日の前日に満了）の完成日を、承認による更新・催告の 6 か月猶予・裁判上の請求と確定判決（10 年）を踏まえて求める純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "receivables",
+      "データ・API",
+      "債権管理",
+      "売掛金",
+      "未収金",
+      "エイジング",
+      "滞留",
+      "消滅時効",
+      "時効の更新",
+      "時効の完成猶予",
+      "催告",
+      "債権回収",
+      "貸倒",
+      "債権",
+      "時効",
+      "エイジング",
+      "売掛金",
+      "回収"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "receivables.ts",
+        "name": "Bucket",
+        "declaration": "export type Bucket = 'not_due' | 'd1_30' | 'd31_60' | 'd61_90' | 'd91_plus';"
+      },
+      {
+        "file": "receivables.ts",
+        "name": "BUCKETS",
+        "declaration": "export const BUCKETS: readonly Bucket[]"
+      },
+      {
+        "file": "receivables.ts",
+        "name": "overdueDays",
+        "declaration": "export function overdueDays(dueOn: string, asOf: string): number;"
+      },
+      {
+        "file": "receivables.ts",
+        "name": "agingBucket",
+        "declaration": "export function agingBucket(dueOn: string, asOf: string): Bucket;"
+      },
+      {
+        "file": "receivables.ts",
+        "name": "agingReport",
+        "declaration": "export function agingReport<T extends { customerId: string; dueOn: string; balance: number }>(claims: readonly T[], asOf: string): { total: Record<Bucket, number>; byCustomer: Record<string, Record<Bucket, number>> };"
+      },
+      {
+        "file": "receivables.ts",
+        "name": "LimitationEvent",
+        "declaration": "export type LimitationEvent =\n  | { kind: 'acknowledge'; on: string }\n  | { kind: 'demand'; on: string }\n  | { kind: 'suit'; on: string }\n  | { kind: 'suit_ended'; on: string }\n  | { kind: 'judgment'; on: string };"
+      },
+      {
+        "file": "receivables.ts",
+        "name": "LimitationStatus",
+        "declaration": "export type LimitationStatus = {\n  /** 時効が完成する日（その日の終了で完成）。訴訟が続いている間は null */\n  expiresOn: string | null;\n  status: 'running' | 'suspended' | 'expired';\n  /** 基準日から完成日までの日数（完成済みは 0 以下、訴訟中は null） */\n  remainingDays: number | null;\n  notes: string[];\n};"
+      },
+      {
+        "file": "receivables.ts",
+        "name": "limitationStatus",
+        "declaration": "export function limitationStatus(c: { dueOn: string; years?: number }, events: readonly LimitationEvent[], asOf: string): LimitationStatus;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル receivables.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "時効が完成しても債務者が援用して初めて債権が消える（この部品は完成しているかだけを返す）。通常の債権（5 年）以外の短期・特別の時効（不法行為、判決で確定した債権は 10 年など）は years と judgment で表すが、法務の確認を前提にする。一部の弁済を acknowledge として記録し忘れると更新を見落とす。協議を行う旨の合意による猶予・仮差押えなどは扱わない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/receivables.ts",
+    "commit": null,
+    "sha256": "f336d5820aaf69cd0f76c2c78dedec425acab7b083da74a621b0b1f7108da189",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "receivables.ts",
+      "path": "scripts/catalog/biz-library/receivables.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
