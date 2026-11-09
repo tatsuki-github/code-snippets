@@ -1,8 +1,8 @@
 # イベントソーシングの保存層（追記専用・楽観的同時実行・冪等・プロジェクション）
 
 ID: ff604fbf-6a48-4708-8578-dcd088abcdb8
-Revision: 1
-Fingerprint: 4da4f844cfb825a9eb495244197835b52fd619bff30ff99ed446a13907ec748e
+Revision: 2
+Fingerprint: 884439306b497c6e1e650ab7af57000165444cc8d37b240a135242fb833d6e8c
 
 ## 用途
 状態を更新せず「起きたこと」を追記専用で保存する SQLite の保存層。読んだ版を指定した追記（衝突は ConcurrencyError）、冪等キーでの再送対策、スナップショット、チェックポイントと同一トランザクションで参照用の表を更新するプロジェクション（再構築つき）。
@@ -16,6 +16,7 @@ Fingerprint: 4da4f844cfb825a9eb495244197835b52fd619bff30ff99ed446a13907ec748e
 ## 環境と依存
 Runtime: node; SSR: compatible
 - sqlite: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。
 - 対象プロジェクトに合わせて配置する。
 - TypeScript（strict）。
 

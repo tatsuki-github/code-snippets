@@ -165,6 +165,8 @@ for (const s of SPECS) {
   const exampleName = `example.${ext}`;
   const example = { name: exampleName, language: lang, code: await read(`${s.name}.example.${ext}`), role: 'example' as const };
   const analyzed = analyzeFiles([impl, ...extras]);
+  const usesSqlite = analyzed.imports.includes('node:sqlite');
+  const sqliteRequirement = 'Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。';
   const node = s.runtime === 'node';
   const isGas = s.tech?.[0] === 'Google Apps Script';
   const snippet = normalizeSnippet({
@@ -172,7 +174,7 @@ for (const s of SPECS) {
     description: [
       s.purpose,
       `前提・注意: ${s.caution}`,
-      s.env ? s.env : isGas ? '動作環境: Google Apps Script（V8）。外部ライブラリ不要。' : node ? '動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。' : '動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。',
+      usesSqlite ? `動作環境: ${sqliteRequirement}` : s.env ? s.env : isGas ? '動作環境: Google Apps Script（V8）。外部ライブラリ不要。' : node ? '動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。' : '動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。',
       `検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。`,
       '出典: 本リポジトリで作成（scripts/catalog/biz-library）。',
     ].join('\n'),
@@ -182,7 +184,7 @@ for (const s of SPECS) {
       status: 'ready', purpose: s.purpose, useCases: [`${s.title}が必要な案件の実装で。`, s.purpose],
       notFor: ['実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え', '法令・税務・セキュリティの最終判断（利用先で確認する）'],
       aliases: [s.name, GROUP_LABEL[s.group], ...s.aliases, ...s.tags], runtime: s.runtime ?? 'universal', ssr: 'compatible', dependencies: importDeps(analyzed.imports),
-      requirements: [isGas ? 'Google Apps Script プロジェクトへ貼り付ける。' : node ? 'Node.js 20 以上。' : 'Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。'],
+      requirements: [usesSqlite ? sqliteRequirement : isGas ? 'Google Apps Script プロジェクトへ貼り付ける。' : node ? 'Node.js 20 以上。' : 'Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。'],
       exports: analyzed.exports, exampleFiles: [exampleName],
       steps: ['対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。', `実装ファイル ${[impl, ...extras].map((f) => f.name).join('、')} を同じフォルダへ配置し、import パスを調整する。`, `${exampleName} を参考に呼び出しを組み込む。`, '前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。'],
       adaptations: ['配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。', 'ログ出力・環境変数の取得方法を対象環境に合わせる。'],
@@ -193,7 +195,7 @@ for (const s of SPECS) {
     source: { path: rel, commit: null, sha256: createHash('sha256').update([impl, ...extras].map((f) => f.code).join('\n')).digest('hex'), modified: false },
     provenance: [impl, ...extras].map((f) => ({ file: f.name, path: `scripts/catalog/biz-library/${f.name}`, commit: null, note: '本リポジトリで作成。' })),
   });
-  if (prev && JSON.stringify(prev.files) === JSON.stringify(snippet.files) && prev.description === snippet.description && JSON.stringify(prev.reuse.exports) === JSON.stringify(snippet.reuse.exports) && JSON.stringify(prev.reuse.dependencies) === JSON.stringify(snippet.reuse.dependencies) && JSON.stringify(prev.reuse.limitations) === JSON.stringify(snippet.reuse.limitations)) continue;
+  if (prev && JSON.stringify(prev.files) === JSON.stringify(snippet.files) && prev.description === snippet.description && JSON.stringify(prev.reuse.exports) === JSON.stringify(snippet.reuse.exports) && JSON.stringify(prev.reuse.dependencies) === JSON.stringify(snippet.reuse.dependencies) && JSON.stringify(prev.reuse.limitations) === JSON.stringify(snippet.reuse.limitations) && JSON.stringify(prev.reuse.requirements) === JSON.stringify(snippet.reuse.requirements)) continue;
   await store.write(snippet);
   if (prev) updated++;
   else added++;

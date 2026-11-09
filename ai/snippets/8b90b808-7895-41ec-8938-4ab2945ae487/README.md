@@ -1,8 +1,8 @@
 # SQLite（node:sqlite）の接続・トランザクション・監査用操作者・Webhook 1回処理
 
 ID: 8b90b808-7895-41ec-8938-4ab2945ae487
-Revision: 2
-Fingerprint: 527d9a1d7fe76aff137a628d4504aed08480ff2983339f5bf6fa3f03e4248a0d
+Revision: 3
+Fingerprint: 03eeb9508695a1b43549b7f05768b85967f7e124cbf9db023c94a1e74249f6d5
 
 ## 用途
 WAL・外部キー・ロック待ちの設定、BEGIN IMMEDIATE のトランザクション、監査ログ用の操作者設定（withActor）、Webhook など重複して届くイベントを 1 回だけ処理する processOnce。
@@ -16,6 +16,7 @@ WAL・外部キー・ロック待ちの設定、BEGIN IMMEDIATE のトランザ�
 ## 環境と依存
 Runtime: node; SSR: compatible
 - sqlite: 対応バージョン未確認 (builtin) node:sqlite（Node.js 22.13 以上）。
+- Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。
 - 対象プロジェクトに合わせて配置する。
 - TypeScript（strict）。
 

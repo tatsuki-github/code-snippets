@@ -1,8 +1,8 @@
 # 書類番号の採番（請求書・注文番号。欠番なし・月/年ごとの振り直し・JST）
 
 ID: 1bf1829c-cc10-4a07-b836-86fe29b776c8
-Revision: 3
-Fingerprint: 981c8c37d183ff7f2c520ce34c070fd8d944dff5770bb204a793e759c6116a4d
+Revision: 4
+Fingerprint: c6125f7bfa00f58ddff0f1cfeaf0994215fada30ed2207f84360f31eb26f63b2
 
 ## 用途
 INV-202611-0001 形式の番号をカウンター表の 1 文アップサート（RETURNING）で採番する。同時採番でも重複せず、登録と同じトランザクションで取り消せば番号も戻る。月・年ごとに 1 から振り直し、年月は JST で判定する。
@@ -16,6 +16,7 @@ INV-202611-0001 形式の番号をカウンター表の 1 文アップサート�
 ## 環境と依存
 Runtime: node; SSR: compatible
 - sqlite: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。
 - 対象プロジェクトに合わせて配置する。
 - TypeScript（strict）。
 

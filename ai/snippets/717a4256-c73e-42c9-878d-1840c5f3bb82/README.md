@@ -1,8 +1,8 @@
 # multiTenant 用の SQLite アダプター（node:sqlite）
 
 ID: 717a4256-c73e-42c9-878d-1840c5f3bb82
-Revision: 1
-Fingerprint: 91f8ff7addd570d8ecb9ade4cd9179dbdc193a206241ff5b07cbc8331184286d
+Revision: 2
+Fingerprint: 0f27397c4832744ba4c32513f24de144d96777d8c9307565cc8b0ac188b77f59
 
 ## 用途
 multiTenant の Adapter を node:sqlite で実装する。キーと列名の対応を宣言するだけで、テナント条件つきの検索・登録・更新・削除ができる（null 条件は IS NULL）。
@@ -16,7 +16,7 @@ multiTenant の Adapter を node:sqlite で実装する。キーと列名の対�
 ## 環境と依存
 Runtime: node; SSR: compatible
 - sqlite: 対応バージョン未確認 (builtin) 標準ライブラリ。
-- Node.js 20 以上。
+- Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。
 
 ## 配置する実装
 - sqliteTenantAdapter.ts

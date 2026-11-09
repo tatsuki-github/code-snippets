@@ -1,8 +1,8 @@
 # 冪等性キーの SQLite 版（再起動をまたいで二重実行を防ぐ）
 
 ID: 0bf8f809-a901-44f4-ab42-a3e44433567b
-Revision: 1
-Fingerprint: 4de841d8d8373a4152e5dfccc882efdc60f415a911ea63fd3ff0e39b23c6b9d9
+Revision: 2
+Fingerprint: 879bb6a7e558d76a909f0be2c96ffb5884831301bbee06ad65fc01f9bfcc2cf2
 
 ## 用途
 Idempotency-Key を SQLite に保存し、処理の実行と結果の記録を同じトランザクションにする。成功したときだけ記録され、再送には保存済みの結果を返す。注文・決済向け。
@@ -16,6 +16,7 @@ Idempotency-Key を SQLite に保存し、処理の実行と結果の記録を�
 ## 環境と依存
 Runtime: node; SSR: compatible
 - sqlite: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。
 - 対象プロジェクトに合わせて配置する。
 - TypeScript（strict）。
 

@@ -3,17 +3,26 @@ import semver from 'semver';
 import type { Snippet } from '../../../shared/snippet';
 import { fingerprint,verificationState } from './analyze';
 import { CatalogStore,CatalogError } from './store';
+import { placementPlan } from './placement';
 export type Target={runtime?:'browser'|'node';framework?:'vite'|'nextjs'|'express';packages?:Record<string,string>};
 export function compatibility(s:Snippet,target:Target={}){
  const issues:string[]=[];
+ if(s.reuse.status==='draft')issues.push('draft: 案件固有の前提を確認し、再利用に必要な変更を行ってください');
  if(target.runtime&&s.reuse.runtime!=='universal'&&s.reuse.runtime!==target.runtime)issues.push(s.reuse.runtime==='unknown'?'実行環境が未確認':`${s.reuse.runtime}専用の実装です`);
  if(target.framework==='nextjs'&&s.reuse.ssr!=='compatible')issues.push(s.reuse.ssr==='client-only'?"Next.jsでは'use client'境界内で使用してください":'SSR互換性は未確認です');
- for(const dep of s.reuse.dependencies){const version=target.packages?.[dep.name];if(!version)continue;if(!dep.range||!semver.validRange(version)||!semver.validRange(dep.range))issues.push(`${dep.name}のバージョン互換性は未確認です`);else if(!semver.intersects(version,dep.range))issues.push(`${dep.name}: 要求${dep.range}と対象${version}が不一致`);}
+ for(const dep of s.reuse.dependencies){
+  if(dep.kind==='builtin'||target.packages===undefined)continue;
+  const version=Object.hasOwn(target.packages,dep.name)?target.packages[dep.name]:undefined;
+  if(version===undefined){issues.push(`${dep.name}: 対象の依存一覧にありません。追加または既存構成での提供方法を確認してください`);continue;}
+  if(!dep.range||!semver.validRange(version)||!semver.validRange(dep.range))issues.push(`${dep.name}のバージョン互換性は未確認です`);
+  else if(!semver.intersects(version,dep.range))issues.push(`${dep.name}: 要求${dep.range}と対象${version}が不一致`);
+  else if(!semver.subset(version,dep.range))issues.push(`${dep.name}: 対象${version}の一部は要求${dep.range}の範囲外です。ロックファイルの実バージョンを確認してください`);
+ }
  return {status:issues.length?'review-required':'no-known-conflict',issues,notice:'条件の照合であり、対象アプリでの動作保証ではありません'};
 }
 export function summary(s:Snippet,target?:Target){return {id:s.id,revision:s.revision,title:s.title,purpose:s.reuse.purpose,category:s.category,tags:s.tags,runtime:s.reuse.runtime,readiness:s.reuse.status,verification:verificationState(s),compatibility:compatibility(s,target)}}
-export function search(snippets:Snippet[],query='',options:{category?:string;runtime?:Target['runtime'];limit?:number;target?:Target}={}){
- const candidates=snippets.filter(s=>!options.category||s.category===options.category).filter(s=>!options.runtime||s.reuse.runtime===options.runtime||s.reuse.runtime==='universal');
+export function search(snippets:Snippet[],query='',options:{readiness?:Snippet['reuse']['status'];category?:string;runtime?:Target['runtime'];limit?:number;target?:Target}={}){
+ const candidates=snippets.filter(s=>!options.readiness||s.reuse.status===options.readiness).filter(s=>!options.category||s.category===options.category).filter(s=>!options.runtime||s.reuse.runtime===options.runtime||s.reuse.runtime==='universal');
  return rankSnippets(candidates,query).slice(0,Math.max(1,Math.min(20,options.limit??10))).map(x=>({...summary(x.snippet,options.target),reasons:x.reasons.length?x.reasons:['条件に一致']}));
 }
 export function guide(s:Snippet,target?:Target){
@@ -29,6 +38,6 @@ export class CatalogService{
   const snippets=await Promise.all([...new Set(ids)].map(id=>this.store.get(id)));const groups=new Map<string,{range:string;id:string}[]>();
   for(const s of snippets)for(const d of s.reuse.dependencies)if(d.range){const entries=groups.get(d.name)||[];entries.push({range:d.range,id:s.id});groups.set(d.name,entries)}
   const conflicts:string[]=[];for(const [name,deps] of groups)for(let i=0;i<deps.length;i++)for(let j=i+1;j<deps.length;j++){if(!semver.validRange(deps[i].range)||!semver.validRange(deps[j].range)||!semver.intersects(deps[i].range,deps[j].range))conflicts.push(`${name}: ${deps[i].range} (${deps[i].id}) / ${deps[j].range} (${deps[j].id})`)}
-  return {target,conflicts,dependencies:snippets.flatMap(s=>s.reuse.dependencies.map(d=>({...d,snippetId:s.id}))),guides:snippets.map(s=>({id:s.id,revision:s.revision,markdown:guide(s,target),files:s.files.map(({code,...f})=>f)})),workflow:['対象アプリのAGENTS.md・依存・既存UIを読む','必要な実装ファイルと使用例をget_snippet_fileで取得する','競合と制約を確認し、構成に合わせて配置・調整する','対象アプリの型チェック・テスト・UI操作を確認する','以下のusageTemplateを.snippet-usage.jsonへ既存記録を残して追記し、配置先・変更点・実測結果を埋める'],usageTemplate:{schemaVersion:1,snippets:snippets.map(s=>({id:s.id,revision:s.revision,fingerprint:fingerprint(s),placements:[],adaptations:[],verification:[]}))}};
+  return {target,conflicts,placement:placementPlan(snippets),compatibility:snippets.map(s=>({id:s.id,...compatibility(s,target)})),dependencies:snippets.flatMap(s=>s.reuse.dependencies.map(d=>({...d,snippetId:s.id}))),guides:snippets.map(s=>({id:s.id,revision:s.revision,markdown:guide(s,target),files:s.files.map(({code,...f})=>f)})),workflow:['対象アプリのAGENTS.md・依存・既存UIを読む','placement の衝突と配置例を確認し、必要な実装ファイルと使用例をget_snippet_fileで取得する','競合と制約を確認し、構成に合わせて配置・調整する','対象アプリの型チェック・テスト・UI操作を確認する','以下のusageTemplateを.snippet-usage.jsonへ既存記録を残して追記し、配置先・変更点・実測結果を埋める'],usageTemplate:{schemaVersion:1,snippets:snippets.map(s=>({id:s.id,revision:s.revision,fingerprint:fingerprint(s),placements:[],adaptations:[],verification:[]}))}};
  }
 }

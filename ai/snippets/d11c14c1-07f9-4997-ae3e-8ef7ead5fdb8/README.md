@@ -1,8 +1,8 @@
 # SQLite 用の汎用 Repository（CRUD API 一式と組み合わせる）
 
 ID: d11c14c1-07f9-4997-ae3e-8ef7ead5fdb8
-Revision: 12
-Fingerprint: f16a57d1868c3ddddb4a9b4728285e9a7302b3fd39e0d74bad1efc948deeb218
+Revision: 13
+Fingerprint: ef8f0d8b083009bdc4f004ab73c293ec10a38304d2fc224ccc0918fe69d5e1f4
 
 ## 用途
 エンティティのキーと列名の対応を宣言するだけで、一覧（ページング・並び替え・部分一致検索）・取得・作成・更新（楽観ロック）・削除を実装する。制約違反は 409 に変換する。
@@ -16,6 +16,7 @@ Fingerprint: f16a57d1868c3ddddb4a9b4728285e9a7302b3fd39e0d74bad1efc948deeb218
 ## 環境と依存
 Runtime: node; SSR: compatible
 - sqlite: 対応バージョン未確認 (builtin) node:sqlite（Node.js 22.13 以上）。
+- Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。
 - 対象プロジェクトに合わせて配置する。
 - TypeScript（strict）。
 

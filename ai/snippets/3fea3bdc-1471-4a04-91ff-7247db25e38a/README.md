@@ -1,8 +1,8 @@
 # SQLite 用の UserStore（認証 API とロール付与・テナント所属を同一トランザクションで）
 
 ID: 3fea3bdc-1471-4a04-91ff-7247db25e38a
-Revision: 9
-Fingerprint: f3af68bc4e0d6179cb264d1ff2c57226be01270c30065b7b673719af15b14592
+Revision: 10
+Fingerprint: ce55f84972d95bb1003e84bcd7bcb970e1a66fa58a4b8a2559165f061943b1ea
 
 ## 用途
 authApi の UserStore を rbac_schema.sql に対して実装する。作成とロール付与を 1 トランザクションにし、onCreate で案件固有の追加処理（テナント所属など）も同じトランザクションに入れる。
@@ -17,6 +17,7 @@ authApi の UserStore を rbac_schema.sql に対して実装する。作成と�
 Runtime: node; SSR: compatible
 - sqlite: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - crypto: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。
 - 対象プロジェクトに合わせて配置する。
 - TypeScript（strict）。
 

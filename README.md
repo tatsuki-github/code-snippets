@@ -147,3 +147,5 @@ npm run catalog:check    # 正本との一致を確認
 ## 品質について
 
 全スニペットのレビュー結果・修正内容・保証できない範囲は [docs/quality-review.md](docs/quality-review.md) を参照してください。`readiness: draft`（タグ `app-specific`）のスニペットは、元アプリ固有の要素を含むため、そのままでは他案件に流用できません。
+
+他案件への導入しやすさについては [再利用レビュー](docs/reuse-review.md) を参照してください。MCP では `readiness: "ready"` で候補を絞り、bundle の依存不足・同名ファイルの衝突・配置例を確認できます。[導入手順](docs/ai/README.md#別案件へ導入する最短の手順)に沿って、必要な実装と使用例を取得してください。

@@ -1,0 +1,105 @@
+import { describe, expect, it } from 'vitest';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { build } from 'esbuild';
+import ts from 'typescript';
+import { normalizeSnippet } from '../shared/snippet';
+import { CatalogStore } from '../backend/src/catalog/store';
+import { CatalogService, compatibility, guide, search } from '../backend/src/catalog/service';
+import { placementPlan } from '../backend/src/catalog/placement';
+
+const sample=()=>normalizeSnippet({
+ id:'550e8400-e29b-41d4-a716-446655440000',title:'helper',description:'helper',
+ technologies:['TypeScript'],category:'Utilities',tags:[],favorite:false,
+ createdAt:'',updatedAt:'',revision:1,
+ files:[{name:'helper.ts',language:'typescript',code:'export const value=1;'}],
+});
+
+describe('cross-project reuse',()=>{
+ it('ships the relative import targets of every TS/JS implementation and example',async()=>{
+  for(const s of await new CatalogStore().list())for(const f of s.files){
+   if(!/\.[jt]sx?$/.test(f.name))continue;
+   for(const ref of ts.preProcessFile(f.code,true,true).importedFiles){
+    if(!ref.fileName.startsWith('.'))continue;
+    const name=ref.fileName.replace(/^\.\//,'');
+    const base=name.replace(/\.(js|jsx)$/,'');
+    const candidates=[name,...['.ts','.tsx','.js','.jsx'].map(ext=>name+ext),base+'.ts',base+'.tsx'];
+    expect(s.files.some(file=>candidates.includes(file.name)),`${s.title}: ${f.name} imports ${ref.fileName}`).toBe(true);
+   }
+  }
+ });
+ it('filters readiness before falling back to partial search matches',()=>{
+  const ready=sample();ready.reuse.status='ready';ready.title='フォーム';
+  const draft=sample();draft.id='550e8400-e29b-41d4-a716-446655440001';draft.title='フォーム 検証';
+  expect(search([ready,draft],'フォーム 検証',{readiness:'ready'}).map(s=>s.id)).toEqual([ready.id]);
+  expect(search([ready,draft],'',{readiness:'draft'}).map(s=>s.id)).toEqual([draft.id]);
+  expect(compatibility(draft).status).toBe('review-required');
+  expect(guide(draft)).toContain('draft: 案件固有の前提');
+ });
+ it('reports missing packages without suggesting npm installs for builtins',()=>{
+  const s=sample();s.reuse.status='ready';
+  s.reuse.dependencies=[
+   {name:'react',range:'^18',kind:'peer',notes:''},
+   {name:'tailwindcss',range:'^3',kind:'style',notes:''},
+   {name:'crypto',range:null,kind:'builtin',notes:''},
+  ];
+  const c=compatibility(s,{packages:{}});
+  expect(c.issues).toHaveLength(2);
+  expect(c.issues.join()).toContain('react: 対象の依存一覧にありません');
+  expect(c.issues.join()).toContain('tailwindcss: 対象の依存一覧にありません');
+  expect(c.issues.join()).not.toContain('crypto');
+  expect(compatibility(s).issues).toEqual([]); // no inventory supplied
+ });
+ it('does not equate a partly overlapping dependency range with compatibility',()=>{
+  const s=sample();s.reuse.status='ready';s.reuse.dependencies=[{name:'react',range:'^18',kind:'peer',notes:''}];
+  expect(compatibility(s,{packages:{react:'^18 || ^19'}}).issues.join()).toContain('一部');
+  expect(compatibility(s,{packages:{react:'19.0.0'}}).issues.join()).toContain('不一致');
+  expect(compatibility(s,{packages:{react:'18.3.1'}}).status).toBe('no-known-conflict');
+  expect(compatibility(s,{packages:{react:'workspace:*'}}).issues.join()).toContain('未確認');
+ });
+ it('separates different bodies and case-insensitive filename collisions',()=>{
+  const a=sample(),b=sample();b.id='550e8400-e29b-41d4-a716-446655440001';
+  b.files[0]={...b.files[0],name:'Helper.ts',code:'export const value=2;'};
+  const p=placementPlan([a,b]);
+  expect(p.collisions).toEqual([{filename:'helper.ts',identical:false,sources:[
+   {snippetId:a.id,filename:'helper.ts'},{snippetId:b.id,filename:'Helper.ts'},
+  ]}]);
+  expect(new Set(p.files.map(f=>f.stagingPath.toLowerCase())).size).toBe(2);
+  expect(JSON.stringify(p)).not.toContain('export const');
+  b.files[0].code=a.files[0].code;
+  expect(placementPlan([a,b]).collisions[0].identical).toBe(true);
+ });
+ it('states the correct environment in all SQLite catalog entries',async()=>{
+  const snippets=(await new CatalogStore().list()).filter(s=>s.files.some(f=>f.role==='implementation'&&f.code.includes('node:sqlite')));
+  expect(snippets).toHaveLength(8);
+  for(const s of snippets){
+   expect(s.description).not.toContain('Node.js 20');
+   expect(s.reuse.requirements.join()).toContain('Node.js 22.13');
+  }
+ });
+ it('copies real bundles to a fresh consumer and runs the SQLite example without the repository',async()=>{
+  const service=new CatalogService();const all=await service.store.list();
+  const idem=all.find(s=>s.source?.path==='scripts/catalog/scaffold-library/sqliteIdempotency.ts')!;
+  const db=all.find(s=>s.source?.path==='scripts/catalog/scaffold-library/sqliteDb.ts')!;
+  const bundle=await service.bundle([idem.id,db.id],{runtime:'node',packages:{}});
+  expect(bundle.placement.collisions.find(c=>c.filename==='sqliteDb.ts')?.identical).toBe(true);
+  expect(bundle.placement.collisions.find(c=>c.filename==='example.ts')?.identical).toBe(false);
+  const dir=await mkdtemp(join(tmpdir(),'reuse-consumer-'));
+  try{
+   for(const f of bundle.placement.files){
+    const content=await service.file(f.snippetId,f.filename);
+    const path=join(dir,f.stagingPath);
+    await mkdir(dirname(path),{recursive:true});await writeFile(path,content.code);
+   }
+   const example=join(dir,`snippets/${idem.id}/example.ts`);
+   await build({entryPoints:[example],bundle:true,platform:'node',format:'esm',outfile:join(dir,'example.mjs')});
+   const output=execFileSync(process.execPath,['example.mjs'],{cwd:dir,encoding:'utf8'});
+   expect(output).toContain('replayed: false');
+   expect(output).toContain('replayed: true');
+   expect(output.match(/id: 1,/g)).toHaveLength(2);
+   expect(output).toContain('IdempotencyConflictError');
+  }finally{await rm(dir,{recursive:true,force:true})}
+ });
+});

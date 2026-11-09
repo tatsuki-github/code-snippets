@@ -1,8 +1,8 @@
 # 改ざん検知つき追記型ログ（ハッシュチェーン・外部アンカー）
 
 ID: 7d7e590e-d6e5-4819-a505-bbe94e57c422
-Revision: 3
-Fingerprint: cb78d088c9c1350482e282a67f2c99cfc05c3b53fb437e3e1409619dc366615b
+Revision: 4
+Fingerprint: 3b8692666dfa1646e70c8b49845483f4898e472f51d8e63082d98bdb8102c475
 
 ## 用途
 各行のハッシュに直前の行のハッシュを含め、書き換え・削除・差し込みを検証で検出する追記型ログ（SQLite）。更新・削除禁止と連番の飛び検査のトリガー SQL 付き。外部保管のアンカー（seq とハッシュ）で、末尾の切り詰めや全行の作り直しも検出する。
@@ -17,7 +17,7 @@ Fingerprint: cb78d088c9c1350482e282a67f2c99cfc05c3b53fb437e3e1409619dc366615b
 Runtime: node; SSR: compatible
 - sqlite: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - crypto: 対応バージョン未確認 (builtin) 標準ライブラリ。
-- Node.js 20 以上。
+- Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。
 
 ## 配置する実装
 - hashChain.ts

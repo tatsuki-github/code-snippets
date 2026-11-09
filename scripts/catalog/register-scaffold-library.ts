@@ -82,6 +82,8 @@ for (const s of SPECS) {
   const ext = s.example.slice(s.example.indexOf('.example') + '.example'.length) || '.md';
   const example = { name: `example${ext}`, language: langOf(`x${ext}`), code: await read(s.example), role: 'example' as const };
   const analyzed = analyzeFiles([impl, ...extras]);
+  const usesSqlite = analyzed.imports.includes('node:sqlite');
+  const sqliteRequirement = 'Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。';
   const deps = s.deps ?? importDeps(analyzed.imports);
   const isTs = /\.tsx?$/.test(s.main);
   const snippet = normalizeSnippet({
@@ -89,7 +91,7 @@ for (const s of SPECS) {
     description: [
       s.purpose,
       `前提・注意: ${s.caution}`,
-      isTs && !s.deps && s.runtime !== 'node' ? `動作環境: ${WEB}` : s.runtime === 'node' ? '動作環境: Node.js 20 以上。' : s.place ? `配置先: ${s.place}` : '',
+      usesSqlite ? `動作環境: ${sqliteRequirement}` : isTs && !s.deps && s.runtime !== 'node' ? `動作環境: ${WEB}` : s.runtime === 'node' ? '動作環境: Node.js 20 以上。' : s.place ? `配置先: ${s.place}` : '',
       `検証: ${s.verified}`,
       '出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。',
     ].filter(Boolean).join('\n'),
@@ -100,7 +102,7 @@ for (const s of SPECS) {
       notFor: ['内容を確認せずそのまま本番へ適用すること', '実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え'],
       aliases: [s.main, s.area, ...s.aliases, ...s.tags], runtime: s.runtime && s.runtime !== 'unknown' ? s.runtime : 'universal', ssr: 'compatible',
       dependencies: deps.map((d) => ({ name: d.name, range: null as string | null, kind: d.kind, notes: d.notes })),
-      requirements: [s.place ? `配置先: ${s.place}` : '対象プロジェクトに合わせて配置する。', isTs ? 'TypeScript（strict）。' : '対象ツールのバージョンを確認する。'],
+      requirements: [...(usesSqlite ? [sqliteRequirement] : []), s.place ? `配置先: ${s.place}` : '対象プロジェクトに合わせて配置する。', isTs ? 'TypeScript（strict）。' : '対象ツールのバージョンを確認する。'],
       exports: analyzed.exports, exampleFiles: [example.name],
       steps: ['対象プロジェクトの規約・既存の構成を確認する。', `実装ファイル ${[impl, ...extras].map((f) => f.name).join('、')} を配置する${s.place ? `（${s.place}）` : ''}。`, `${example.name} を参考に組み込む。`, '前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。'],
       adaptations: ['名前・パス・ポート・バージョンを対象プロジェクトに合わせる。', 'ログ・環境変数・認証の方式を既存の設計に合わせる。'],
@@ -111,7 +113,7 @@ for (const s of SPECS) {
     source: { path: rel, commit: null, sha256: createHash('sha256').update([impl, ...extras].map((f) => f.code).join('\n')).digest('hex'), modified: false },
     provenance: [impl, ...extras].map((f) => ({ file: f.name, path: `scripts/catalog/scaffold-library/${f.name}`, commit: null, note: '本リポジトリで作成。' })),
   });
-  if (prev && JSON.stringify(prev.files) === JSON.stringify(snippet.files) && prev.description === snippet.description && JSON.stringify(prev.reuse.exports) === JSON.stringify(snippet.reuse.exports) && JSON.stringify(prev.reuse.dependencies) === JSON.stringify(snippet.reuse.dependencies) && JSON.stringify(prev.reuse.limitations) === JSON.stringify(snippet.reuse.limitations)) continue;
+  if (prev && JSON.stringify(prev.files) === JSON.stringify(snippet.files) && prev.description === snippet.description && JSON.stringify(prev.reuse.exports) === JSON.stringify(snippet.reuse.exports) && JSON.stringify(prev.reuse.dependencies) === JSON.stringify(snippet.reuse.dependencies) && JSON.stringify(prev.reuse.limitations) === JSON.stringify(snippet.reuse.limitations) && JSON.stringify(prev.reuse.requirements) === JSON.stringify(snippet.reuse.requirements)) continue;
   await store.write(snippet);
   if (prev) updated++;
   else added++;
