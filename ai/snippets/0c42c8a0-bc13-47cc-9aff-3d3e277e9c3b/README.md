@@ -1,8 +1,8 @@
 # 画像の検査とメタデータ除去（EXIF/GPS）
 
 ID: 0c42c8a0-bc13-47cc-9aff-3d3e277e9c3b
-Revision: 1
-Fingerprint: eb9a5b830ab7fbac5906b3df0cc348bbc78b74d4d6ca135e907cb1c3f0785787
+Revision: 2
+Fingerprint: 7c04b7a3dc1069685fbf79b695d749255ff094c91ea61a8a4a4d0c59239a5200
 
 ## 用途
 JPEG/PNG/GIF/WebP の形式・サイズ判定、画素爆弾の拒否、EXIF の GPS 検出、JPEG/PNG のメタデータ除去（向きだけ残す）。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/imageMeta.ts",
     "commit": null,
-    "sha256": "da787316e40000877c6b1e82cd2bb593197e5083dd5dd1b75e47121c8152671b",
+    "sha256": "1d59c30bf72aab050b44e44da2cfb2745e4ec14a8b4c6ea5bd04f5dcc7d6bae1",
     "modified": false
   },
   "provenance": [

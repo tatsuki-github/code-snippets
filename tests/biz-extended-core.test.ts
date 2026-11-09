@@ -294,7 +294,7 @@ describe('imageMeta', () => {
   });
   it('JPEG のメタデータ除去: EXIF/GPS/コメント/Photoshop を消し、画像データと JFIF は残す', () => {
     const j = jpeg({ w: 400, h: 300 });
-    const out = stripImageMetadata(j);
+    const out = stripImageMetadata(j, { keepOrientation: false });
     expect(has(out, 'Exif')).toBe(false);
     expect(has(out, 'comment')).toBe(false);
     expect(has(out, 'Photoshop')).toBe(false);
@@ -310,6 +310,10 @@ describe('imageMeta', () => {
     expect(readImageInfo(out)?.width).toBe(400);
     expect(Buffer.from(out).indexOf('JFIF')).toBeLessThan(Buffer.from(out).indexOf('Exif'));
     expect(stripImageMetadata(jpeg({ exif: false }), { keepOrientation: true })).toHaveLength(stripImageMetadata(jpeg({ exif: false })).length);
+  });
+  it('向きは既定で残す(指定し忘れてもスマホ写真が横倒しにならない)。keepOrientation: false で向きも消す', () => {
+    expect(readJpegExif(stripImageMetadata(jpeg({ orientation: 6 })))).toEqual({ orientation: 6, hasGps: false });
+    expect(readJpegExif(stripImageMetadata(jpeg({ orientation: 6 }), { keepOrientation: false }))).toEqual({ orientation: null, hasGps: false });
   });
   it('PNG: テキスト・EXIF・更新日時を除去し、他は維持', () => {
     const out = stripImageMetadata(png(10, 20));

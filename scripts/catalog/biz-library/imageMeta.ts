@@ -91,7 +91,7 @@ export function readJpegExif(b: Uint8Array): Exif {
 const PNG_DROP = new Set(['tEXt', 'zTXt', 'iTXt', 'eXIf', 'tIME']);
 /**
  * 公開前のメタデータ除去（JPEG: EXIF・XMP・Photoshop・コメント / PNG: テキスト・EXIF・更新日時）。色の情報（ICC）と画像データは変更しない。
- * keepOrientation: true なら JPEG の向きだけを含む最小の EXIF を残す（スマホ写真が横倒しになるのを防ぐ）。
+ * JPEG の向きは既定で残す（向きだけを含む最小の EXIF を作り直す）。消すとスマホの縦向き写真が横倒しで表示されるため。向きも消すなら keepOrientation: false。
  */
 export function stripImageMetadata(b: Uint8Array, o: { keepOrientation?: boolean } = {}): Uint8Array {
   const info = readImageInfo(b);
@@ -105,7 +105,7 @@ export function stripImageMetadata(b: Uint8Array, o: { keepOrientation?: boolean
       if (!drop) parts.push(b.slice(s.start, s.end));
       if (!drop && s.marker === 0xe0 && parts.length === 2) insertAt = 2; // JFIF（APP0）の直後に EXIF を置く
     }
-    if (o.keepOrientation && orientation !== null && orientation >= 1 && orientation <= 8) {
+    if (o.keepOrientation !== false && orientation !== null && orientation >= 1 && orientation <= 8) {
       const exif = Uint8Array.of(0xff, 0xe1, 0x00, 0x22, 0x45, 0x78, 0x69, 0x66, 0, 0, 0x4d, 0x4d, 0, 0x2a, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, orientation, 0, 0, 0, 0, 0, 0);
       parts.splice(insertAt, 0, exif);
     }
