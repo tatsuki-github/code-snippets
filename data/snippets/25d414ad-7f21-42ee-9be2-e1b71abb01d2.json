@@ -1,0 +1,294 @@
+{
+  "schemaVersion": 2,
+  "id": "25d414ad-7f21-42ee-9be2-e1b71abb01d2",
+  "title": "WordPress 本文の移行前処理（ショートコードの展開・本文内の旧サイト内部リンクの新パスへの書き換え。HTML / Portable Text）",
+  "description": "[name attr=\"v\"]本文[/name] 形式のショートコードの検出と展開（caption・gallery・embed・audio・video を Gutenberg のブロックのマークアップにして、後段の変換器が画像・ギャラリー・埋め込みにできるようにする。未登録のものは残して名前と件数を返す。<pre>・<code> の中とエスケープ [[x]] は扱わない）。本文中の旧サイトの投稿へのリンク（パーマリンク・?p=123・?page_id=45・日本語パス）を新しいパスへ書き換える（HTML と Portable Text。メディアは数えるだけ、解決できないものは一覧にする）。\n前提・注意: HTML の厳密な解析はしない（a タグの href と <pre>・<code> の区切りだけ）。ショートコードの展開結果は Gutenberg のブロックのマークアップなので、変換先がそれを理解することが前提（EmDash の取り込みは Gutenberg を Portable Text に変換する）。gallery は全画像の URL が分かるときだけ展開する。フォームなどプラグイン由来のものは置き換え先を人が決める。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "WordPress",
+    "ショートコード",
+    "移行",
+    "Portable Text",
+    "内部リンク",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "wpContent.ts",
+      "language": "typescript",
+      "code": "/**\n * WordPress の本文の移行前処理。移行先の取り込み機能（Gutenberg / クラシック HTML → Portable Text の変換）が扱えない部分を補う。\n * - findShortcodes / expandShortcodes: [name attr=\"v\"]本文[/name] の検出と展開。[[name]] はエスケープ（[name] の文字として残す）、<pre>・<code> の中は触らない。\n *   既定の展開（defaultHandlers）は caption・gallery・embed・audio・video を Gutenberg のブロックのマークアップにして、後段の変換器がそれぞれ画像・ギャラリー・埋め込みにできるようにする。\n *   未登録のショートコードはそのまま残し、名前と件数を unknown に返す（プラグイン由来のものは意味がわからないので勝手に消さない）\n * - buildLinkMap / rewriteInternalLinks / rewritePortableTextLinks: 本文中の旧サイト内の投稿へのリンク（パーマリンク・?p=123・?page_id=123）を新しいパスへ。\n *   メディア（/wp-content/uploads/）は移行先のメディア取り込みの書き換えが担当するので、ここでは media として数えるだけ。解決できなかった内部リンクは unresolved に返す\n * 変換は文字列・素のデータのみで、HTML の厳密な解析はしない（属性の href=\"...\" と <pre>・<code> の区切りだけを扱う）。\n */\nimport { normalizeForCompare, safeDecode, splitUrl } from './wpRedirects';\n\n// ---------------- ショートコード ----------------\nexport type Shortcode = { name: string; attrs: Record<string, string>; positional: string[]; content: string | null; raw: string; index: number };\nconst NAME = '[A-Za-z_][A-Za-z0-9_-]*';\n// WordPress の get_shortcode_regex と同じ構造（名前は任意。JavaScript に所有量指定子は無いので、各繰り返しが必ず '[' を消費する形にして戻りを抑える）\nconst SC_RE = new RegExp(`\\\\[(\\\\[?)(${NAME})(?![\\\\w-])([^\\\\]\\\\/]*(?:\\\\/(?!\\\\])[^\\\\]\\\\/]*)*?)(?:(\\\\/)\\\\]|\\\\](?:([^\\\\[]*(?:\\\\[(?!\\\\/\\\\2\\\\])[^\\\\[]*)*)\\\\[\\\\/\\\\2\\\\])?)(\\\\]?)`, 'g');\n\nexport function parseAttrs(s: string): { attrs: Record<string, string>; positional: string[] } {\n  const attrs: Record<string, string> = Object.create(null); const positional: string[] = [];\n  const re = /([A-Za-z_][\\w-]*)\\s*=\\s*\"([^\"]*)\"|([A-Za-z_][\\w-]*)\\s*=\\s*'([^']*)'|([A-Za-z_][\\w-]*)\\s*=\\s*([^\\s\"'\\]]+)|\"([^\"]*)\"|'([^']*)'|(\\S+)/g;\n  for (const m of s.replace(/[ ​]/g, ' ').matchAll(re)) {\n    const k = m[1] ?? m[3] ?? m[5];\n    if (k !== undefined) { if (k !== '__proto__') attrs[k.toLowerCase()] = m[2] ?? m[4] ?? m[6] ?? ''; }\n    else positional.push(m[7] ?? m[8] ?? m[9] ?? '');\n  }\n  return { attrs, positional };\n}\n/** <pre>・<code>・HTML コメントを保護領域として切り分ける。 */\nfunction segments(text: string): { text: string; protect: boolean }[] {\n  const out: { text: string; protect: boolean }[] = []; let last = 0;\n  for (const m of text.matchAll(/<(pre|code)\\b[\\s\\S]*?<\\/\\1>|<!--(?!\\s*\\/?wp:)[\\s\\S]*?-->/gi)) { if (m.index! > last) out.push({ text: text.slice(last, m.index), protect: false }); out.push({ text: m[0], protect: true }); last = m.index! + m[0].length; }\n  if (last < text.length) out.push({ text: text.slice(last), protect: false });\n  return out;\n}\nexport function findShortcodes(text: string): Shortcode[] {\n  const found: Shortcode[] = []; let base = 0;\n  for (const seg of segments(text)) {\n    if (!seg.protect) for (const m of seg.text.matchAll(SC_RE)) {\n      if (m[1] === '[' && m[6] === ']') continue; // [[name]] はエスケープ\n      const { attrs, positional } = parseAttrs(m[3] ?? '');\n      found.push({ name: m[2]!.toLowerCase(), attrs, positional, content: m[4] ? null : m[5] ?? null, raw: m[0], index: base + m.index! });\n    }\n    base += seg.text.length;\n  }\n  return found;\n}\n\nexport type ShortcodeHandler = (sc: Shortcode, ctx: ShortcodeContext) => string | null;\nexport type ShortcodeContext = { /** WordPress の添付 ID から新しい（または旧の）画像 URL。 */ mediaUrl?: (id: number) => string | null };\nconst esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;');\nconst block = (name: string, attrs: Record<string, unknown> | null, html: string) => `<!-- wp:${name}${attrs ? ` ${JSON.stringify(attrs)}` : ''} -->${html}<!-- /wp:${name} -->`;\nconst isHttp = (u: string) => /^https?:\\/\\//i.test(u);\n\nexport const defaultHandlers: Record<string, ShortcodeHandler> = {\n  caption(sc) {\n    const m = /^\\s*(<a\\b[^>]*>\\s*<img\\b[^>]*>\\s*<\\/a>|<img\\b[^>]*>)\\s*([\\s\\S]*)$/i.exec(sc.content ?? '');\n    if (!m) return null;\n    const align = (sc.attrs.align ?? '').replace(/^align/, '');\n    const cap = m[2]!.trim();\n    return block('image', align ? { align } : null, `<figure class=\"wp-block-image${align ? ` align${align}` : ''}\">${m[1]}${cap ? `<figcaption class=\"wp-element-caption\">${cap}</figcaption>` : ''}</figure>`);\n  },\n  gallery(sc, ctx) {\n    const ids = (sc.attrs.ids ?? '').split(',').map((x) => Number(x.trim())).filter((n) => Number.isInteger(n) && n > 0);\n    if (!ids.length || !ctx.mediaUrl) return null;\n    const urls = ids.map((id) => [id, ctx.mediaUrl!(id)] as const);\n    if (urls.some(([, u]) => !u)) return null; // 1 枚でも解決できなければ展開しない（欠けたギャラリーを黙って作らない）\n    const columns = Number(sc.attrs.columns) || 3;\n    return block('gallery', { ids, columns }, `<figure class=\"wp-block-gallery has-nested-images columns-${columns}\">${urls.map(([id, u]) => `<!-- wp:image {\"id\":${id}} --><figure class=\"wp-block-image\"><img src=\"${esc(u!)}\" alt=\"\" class=\"wp-image-${id}\"/></figure><!-- /wp:image -->`).join('')}</figure>`);\n  },\n  embed(sc) {\n    const url = (sc.content ?? '').trim();\n    return isHttp(url) ? block('embed', { url }, `<figure class=\"wp-block-embed\"><div class=\"wp-block-embed__wrapper\">\\n${esc(url)}\\n</div></figure>`) : null;\n  },\n  audio(sc) { const src = sc.attrs.src ?? sc.attrs.mp3 ?? ''; return isHttp(src) ? block('audio', null, `<figure class=\"wp-block-audio\"><audio controls src=\"${esc(src)}\"></audio></figure>`) : null; },\n  video(sc) { const src = sc.attrs.src ?? sc.attrs.mp4 ?? ''; return isHttp(src) ? block('video', null, `<figure class=\"wp-block-video\"><video controls src=\"${esc(src)}\"></video></figure>`) : null; },\n};\n\nexport function expandShortcodes(text: string, o: { handlers?: Record<string, ShortcodeHandler>; context?: ShortcodeContext } = {}): { text: string; replaced: Record<string, number>; unknown: Record<string, number>; left: Record<string, number> } {\n  const handlers = o.handlers ?? defaultHandlers; const ctx = o.context ?? {};\n  const replaced: Record<string, number> = Object.create(null); const unknown: Record<string, number> = Object.create(null); const left: Record<string, number> = Object.create(null); // constructor などの名前でも壊れないよう、プロトタイプなし\n  const bump = (m: Record<string, number>, k: string) => { m[k] = (m[k] ?? 0) + 1; };\n  const out = segments(text).map((seg) => seg.protect ? seg.text : seg.text.replace(SC_RE, (raw, esc1: string, name: string, attrStr: string, selfClose: string, content: string | undefined, esc2: string) => {\n    if (esc1 === '[' && esc2 === ']') return raw.slice(1, -1); // [[name]] → [name]\n    const key = name.toLowerCase(); const h = Object.prototype.hasOwnProperty.call(handlers, key) ? handlers[key] : undefined;\n    if (!h) { bump(unknown, key); return raw; }\n    const { attrs, positional } = parseAttrs(attrStr ?? '');\n    const r = h({ name: key, attrs, positional, content: selfClose ? null : content ?? null, raw, index: 0 }, ctx);\n    if (r === null) { bump(left, key); return raw; }\n    bump(replaced, key); return r;\n  })).join('');\n  return { text: out, replaced, unknown, left };\n}\n\n// ---------------- 内部リンク ----------------\nexport type LinkMap = { byPath: Map<string, string>; byId: Map<number, string>; origins: string[] };\n/** 旧サイトの投稿の link / ID から、新しいパスの表を作る。target が null を返す投稿は含めない。 */\nexport function buildLinkMap(items: readonly { id: number; type: string; status: string; link: string }[], target: (item: { id: number; type: string }) => string | null, origins: readonly string[], statuses: readonly string[] = ['publish']): LinkMap {\n  const byPath = new Map<string, string>(); const byId = new Map<number, string>();\n  for (const it of items) {\n    if (!statuses.includes(it.status) || it.type === 'attachment') continue;\n    const dest = target(it); if (!dest) continue;\n    byId.set(it.id, dest);\n    const u = splitUrl(it.link, origins);\n    if (u && !u.query) byPath.set(normalizeForCompare(u.path), dest);\n  }\n  return { byPath, byId, origins: [...origins] };\n}\nexport type LinkResult = { to: string | null; kind: 'external' | 'media' | 'internal' | 'unresolved' };\nexport function resolveLink(href: string, map: LinkMap): LinkResult {\n  const trimmed = href.trim();\n  if (!trimmed || trimmed.startsWith('#') || /^(mailto:|tel:|javascript:|data:)/i.test(trimmed)) return { to: null, kind: 'external' };\n  const u = splitUrl(trimmed, map.origins); // 別のオリジンの絶対 URL は null\n  if (!u) return { to: null, kind: 'external' };\n  const hash = trimmed.includes('#') ? trimmed.slice(trimmed.indexOf('#')) : '';\n  if (/^\\/wp-content\\/uploads\\//i.test(safeDecode(u.path))) return { to: null, kind: 'media' };\n  const q = new URLSearchParams(u.query);\n  const id = Number(q.get('p') ?? q.get('page_id') ?? '');\n  if (Number.isInteger(id) && id > 0) { const d = map.byId.get(id); return d ? { to: d + hash, kind: 'internal' } : { to: null, kind: 'unresolved' }; }\n  const d = map.byPath.get(normalizeForCompare(u.path));\n  return d ? { to: d + hash, kind: 'internal' } : { to: null, kind: 'unresolved' };\n}\nexport type RewriteReport = { changed: number; media: number; unresolved: string[] };\nexport function rewriteInternalLinks(html: string, map: LinkMap): { html: string; report: RewriteReport } {\n  const report: RewriteReport = { changed: 0, media: 0, unresolved: [] };\n  const out = segments(html).map((seg) => seg.protect ? seg.text : seg.text.replace(/(<a\\b[^>]*?\\shref\\s*=\\s*)(?:\"([^\"]*)\"|'([^']*)')/gi, (m, pre: string, d: string | undefined, s: string | undefined) => {\n    const href = d ?? s ?? ''; const r = resolveLink(href.replace(/&amp;/g, '&'), map);\n    if (r.kind === 'internal') { report.changed++; return `${pre}\"${r.to!.replace(/\"/g, '&quot;')}\"`; }\n    if (r.kind === 'media') report.media++;\n    if (r.kind === 'unresolved') report.unresolved.push(href);\n    return m;\n  })).join('');\n  return { html: out, report };\n}\ntype Json = null | boolean | number | string | Json[] | { [k: string]: Json };\n/** Portable Text（配列）の中の link の mark 定義（_type: 'link'）と画像の link を書き換える。元のデータは変更しない。 */\nexport function rewritePortableTextLinks<T extends Json>(blocks: T, map: LinkMap): { blocks: T; report: RewriteReport } {\n  const report: RewriteReport = { changed: 0, media: 0, unresolved: [] };\n  const fix = (href: string): string => { const r = resolveLink(href, map); if (r.kind === 'internal') { report.changed++; return r.to!; } if (r.kind === 'media') report.media++; if (r.kind === 'unresolved') report.unresolved.push(href); return href; };\n  const walk = (v: Json, depth: number): Json => {\n    if (depth > 64) throw new RangeError('Portable Text が深すぎます');\n    if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1));\n    if (v && typeof v === 'object') {\n      const o: { [k: string]: Json } = {};\n      for (const [k, x] of Object.entries(v)) if (k !== '__proto__') o[k] = walk(x, depth + 1);\n      if (o._type === 'link' && typeof o.href === 'string') o.href = fix(o.href);\n      if (o._type === 'image') { if (typeof o.link === 'string') o.link = fix(o.link); else if (o.link && typeof o.link === 'object' && !Array.isArray(o.link) && typeof (o.link as { href?: Json }).href === 'string') o.link = { ...(o.link as object), href: fix((o.link as { href: string }).href) } as Json; }\n      return o;\n    }\n    return v;\n  };\n  return { blocks: walk(blocks, 0) as T, report };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "wpRedirects.ts",
+      "language": "typescript",
+      "code": "/**\n * WordPress から別の CMS（EmDash など）へ移すときの旧 URL のリダイレクト。WXR の各投稿の link（WordPress 自身が決めた正規 URL）を旧 URL とし、新しい URL へ向ける規則を作り、\n * 規則の検査（自己リダイレクト・重複・連鎖・ループ・移行先が受け付けない形）と、出力（EmDash の seed の redirects・Cloudflare の _redirects・CSV）、\n * 切り替え後の 404 ログからの追加候補の提案までを行う純粋関数。\n * - buildRedirects: 公開済みの投稿・固定ページ・カスタム投稿・カテゴリ/タグ/独自タクソノミーのアーカイブ・投稿者・添付ファイルのページ・フィード・アップロードのファイルを新しい URL へ。\n *   旧 URL と新 URL が同じ（比較は大文字小文字・末尾スラッシュ・%エンコードの違いを無視）なら規則を作らない。クエリ付きの旧 URL（?p=123）はパスだけの規則にできないので queryRules に分けて返す\n * - 日本語など非 ASCII のパスは、ブラウザが送る大文字の %エンコード形と、デコード形の両方を source にする（encoding で変更）\n * - validateRules: EmDash の規則の制約（先頭は単一の /・// で始まらない・.. を含まない・改行なし・type は 301/302/307/308）、重複、自己リダイレクト、連鎖とループ\n * - flattenChains: A→B と B→C を A→C にまとめる\n * - suggestFrom404s: 切り替え後の 404 ログ（パスと件数）から、既存の規則・スラッグの索引で救える候補を件数順に提案\n */\nexport type RedirectType = 301 | 302 | 307 | 308;\nexport type RedirectRule = { source: string; destination: string; type: RedirectType; enabled: boolean; groupName: string };\nexport type SkipReason = { path: string; reason: string };\n\nconst ALLOWED_TYPES: readonly number[] = [301, 302, 307, 308];\nexport const safeDecode = (s: string): string => { try { return decodeURIComponent(s); } catch { return s; } };\nconst encodeUpper = (path: string): string => path.split('/').map((seg) => encodeURIComponent(safeDecode(seg)).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)).join('/');\n/** 比較用の正規形: デコード・小文字・末尾スラッシュなし（ルートは /）。 */\nexport const normalizeForCompare = (p: string): string => { const d = safeDecode(p).normalize('NFC').toLowerCase().replace(/\\/{2,}/g, '/'); return d.length > 1 ? d.replace(/\\/+$/, '') : d || '/'; };\n\n/** URL から パス（元の %エンコードのまま）とクエリを取り出す。オリジンの違うもの・解釈できないものは null。origins を渡すとそのオリジンの URL だけ。 */\nexport function splitUrl(url: string, origins?: readonly string[]): { path: string; query: string } | null {\n  let u: URL;\n  try { u = new URL(url, 'https://placeholder.invalid'); } catch { return null; }\n  const rel = !/^[a-z][a-z0-9+.-]*:|^\\/\\//i.test(url.trim());\n  if (!rel && origins && !origins.some((o) => { try { return new URL(o).origin === u.origin; } catch { return false; } })) return null;\n  return { path: u.pathname || '/', query: u.search.replace(/^\\?/, '') };\n}\n\nexport type BuildOptions = {\n  /** 旧サイトのオリジン（例 https://example.com）。link がこのオリジンのものだけ扱う。省略は wxr.site.link。 */ origins?: readonly string[];\n  /** 投稿タイプごとの新しいパス。null を返すとその投稿は対象外。post / page は必須に近い。 */ targets: Record<string, (item: Item) => string | null>;\n  /** タクソノミーごとの新しいアーカイブのパス（スラッグから）。省略したタクソノミーは対象外。 */ termTargets?: Record<string, (slug: string) => string | null>;\n  /** アーカイブの旧パスの接頭辞（WordPress の設定）。既定は category / tag。 */ termBases?: Record<string, string>;\n  /** 投稿者アーカイブ（/author/ログイン名/）の新しいパス。 */ authorTarget?: (login: string) => string | null;\n  /** 添付ファイルのページの扱い: 親の投稿へ（parent、既定）・メディアの URL へ（media。mediaPath が必要）・対象外（skip）。 */ attachments?: 'parent' | 'media' | 'skip';\n  mediaPath?: (attachmentUrl: string) => string | null;\n  /** フィード（/feed/ など）の新しいパス。 */ feedTarget?: string;\n  type?: RedirectType; groupName?: string; encoding?: 'both' | 'encoded' | 'decoded';\n  /** 末尾スラッシュあり・なしの両方を source にする（既定 true）。 */ trailingSlashVariants?: boolean;\n  /** 公開として扱う status（既定 publish）。 */ statuses?: readonly string[];\n};\nexport type Item = { id: number; type: string; status: string; slug: string; link: string; parentId: number; attachmentUrl: string | null };\nexport type TermLite = { taxonomy: string; id: number; slug: string; parent: string };\nexport type Source = { items: readonly Item[]; terms?: readonly TermLite[]; authors?: readonly { login: string }[]; site: { link: string } };\n\nfunction variants(path: string, enc: 'both' | 'encoded' | 'decoded', slashes: boolean): string[] {\n  const p = path.startsWith('/') ? path : `/${path}`;\n  const base = new Set<string>();\n  const encoded = encodeUpper(p); const decoded = safeDecode(p);\n  if (enc !== 'decoded') base.add(encoded);\n  if (enc !== 'encoded') base.add(decoded);\n  const out = new Set<string>();\n  for (const b of base) {\n    out.add(b);\n    if (slashes && b !== '/') out.add(b.endsWith('/') ? b.slice(0, -1) : `${b}/`);\n  }\n  return [...out];\n}\n\nexport function buildRedirects(src: Source, o: BuildOptions): { rules: RedirectRule[]; queryRules: { query: string; path: string; destination: string }[]; skipped: SkipReason[] } {\n  const type = o.type ?? 301; if (!ALLOWED_TYPES.includes(type)) throw new RangeError('type must be 301, 302, 307 or 308');\n  const groupName = o.groupName ?? 'WordPress migration'; const enc = o.encoding ?? 'both'; const slashes = o.trailingSlashVariants ?? true;\n  const origins = o.origins ?? [src.site.link]; const statuses = o.statuses ?? ['publish'];\n  const rules: RedirectRule[] = []; const queryRules: { query: string; path: string; destination: string }[] = []; const skipped: SkipReason[] = [];\n  const add = (oldPath: string, dest: string, why: string) => {\n    if (normalizeForCompare(oldPath) === normalizeForCompare(dest)) { skipped.push({ path: oldPath, reason: `${why}: 旧 URL と新 URL が同じ` }); return; }\n    for (const s of variants(oldPath, enc, slashes)) rules.push({ source: s, destination: dest, type, enabled: true, groupName });\n  };\n  const byId = new Map(src.items.map((i) => [i.id, i]));\n  const target = (it: Item): string | null => o.targets[it.type]?.(it) ?? null;\n  for (const it of src.items) {\n    if (it.type === 'nav_menu_item' || it.type === 'wp_block' || it.type === 'revision' || it.type === 'customize_changeset') continue;\n    const label = `${it.type} #${it.id}`;\n    if (it.type === 'attachment') {\n      if ((o.attachments ?? 'parent') === 'skip') continue;\n      const parent = byId.get(it.parentId);\n      const dest = (o.attachments ?? 'parent') === 'media' ? (it.attachmentUrl ? o.mediaPath?.(it.attachmentUrl) ?? null : null) : parent && statuses.includes(parent.status) ? target(parent) : null;\n      const u = splitUrl(it.link, origins);\n      if (!dest || !u || u.query) { skipped.push({ path: it.link, reason: `${label}: 添付ページの移行先がない、または ?attachment_id= 形式` }); continue; }\n      add(u.path, dest, label);\n      continue;\n    }\n    if (!statuses.includes(it.status)) continue;\n    const dest = target(it);\n    if (dest === null) { skipped.push({ path: it.link, reason: `${label}: 移行先の URL が決まらない（targets に ${it.type} がない）` }); continue; }\n    const u = splitUrl(it.link, origins);\n    if (!u) { skipped.push({ path: it.link, reason: `${label}: 旧サイトのオリジンの URL ではない` }); continue; }\n    if (u.query) { queryRules.push({ query: u.query, path: u.path, destination: dest }); continue; }\n    add(u.path, dest, label);\n    // ?p=ID / ?page_id=ID（WordPress が必ず解決する短縮形）はクエリ付きなのでパスだけの規則にできない\n    queryRules.push({ query: it.type === 'page' ? `page_id=${it.id}` : `p=${it.id}`, path: '/', destination: dest });\n  }\n  // タクソノミーのアーカイブ（階層は親のスラッグを連ねたパス）\n  const bases = { category: 'category', post_tag: 'tag', ...(o.termBases ?? {}) };\n  const terms = src.terms ?? []; const termByKey = new Map(terms.map((t) => [`${t.taxonomy}:${t.slug}`, t]));\n  const chain = (t: TermLite, seen = new Set<string>()): string[] => { const p = t.parent && termByKey.get(`${t.taxonomy}:${t.parent}`); return p && !seen.has(p.slug) ? [...chain(p, seen.add(t.slug)), t.slug] : [t.slug]; };\n  for (const t of terms) {\n    const make = o.termTargets?.[t.taxonomy]; const base = bases[t.taxonomy as keyof typeof bases] ?? t.taxonomy;\n    if (!make) continue;\n    const dest = make(t.slug);\n    if (!dest) { skipped.push({ path: `/${base}/${t.slug}/`, reason: `${t.taxonomy}:${t.slug} の移行先がない` }); continue; }\n    add(`/${base}/${chain(t).map((x) => encodeURIComponent(safeDecode(x))).join('/')}/`, dest, `${t.taxonomy}:${t.slug}`); // WXR のスラッグは %エンコード済みのことがあるので、二重にエンコードしない\n  }\n  for (const a of src.authors ?? []) { const d = o.authorTarget?.(a.login); if (d) add(`/author/${encodeURIComponent(safeDecode(a.login))}/`, d, `author:${a.login}`); }\n  if (o.feedTarget) { for (const p of ['/feed/', '/rss/', '/feed/rss/', '/feed/rss2/', '/feed/atom/']) add(p, o.feedTarget, 'feed'); queryRules.push({ query: 'feed=rss2', path: '/', destination: o.feedTarget }); }\n  // アップロードのファイル（同じドメインのまま切り替えるとき、旧 /wp-content/uploads/... を新しいメディアへ）\n  if (o.mediaPath) for (const it of src.items) {\n    if (it.type !== 'attachment' || !it.attachmentUrl) continue;\n    const u = splitUrl(it.attachmentUrl, origins); const dest = o.mediaPath(it.attachmentUrl);\n    if (u && dest) add(u.path, dest, `upload #${it.id}`);\n  }\n  return { rules: dedupe(rules), queryRules, skipped };\n}\nfunction dedupe(rules: RedirectRule[]): RedirectRule[] { const seen = new Set<string>(); return rules.filter((r) => (seen.has(r.source) ? false : (seen.add(r.source), true))); }\n\n/** EmDash の規則の制約・重複・自己リダイレクト・連鎖・ループを調べる。問題の一覧（空なら問題なし）。 */\nexport type RuleIssue = { code: 'invalid_path' | 'invalid_type' | 'duplicate' | 'self' | 'chain' | 'loop'; source: string; message: string };\nexport function validateRules(rules: readonly RedirectRule[]): RuleIssue[] {\n  const issues: RuleIssue[] = [];\n  const badPath = (p: string) => !p.startsWith('/') || p.startsWith('//') || /\\.\\.(\\/|$)|\\/\\.\\.|[\\r\\n\\0]|\\\\/.test(p) || /^\\/\\s/.test(p);\n  const bySource = new Map<string, RedirectRule>();\n  for (const r of rules) {\n    if (badPath(r.source) || badPath(r.destination)) issues.push({ code: 'invalid_path', source: r.source, message: `パスが不正です: ${JSON.stringify(r.source).slice(0, 80)} → ${JSON.stringify(r.destination).slice(0, 80)}` });\n    if (!ALLOWED_TYPES.includes(r.type)) issues.push({ code: 'invalid_type', source: r.source, message: `type は 301/302/307/308 です: ${r.type}` });\n    if (r.source === r.destination) issues.push({ code: 'self', source: r.source, message: '自分自身へのリダイレクトです' });\n    const prev = bySource.get(r.source);\n    if (prev) issues.push({ code: 'duplicate', source: r.source, message: prev.destination === r.destination ? '同じ規則が重複しています' : `同じ source に別の移行先があります: ${prev.destination} / ${r.destination}` });\n    else bySource.set(r.source, r);\n  }\n  const key = (p: string) => normalizeForCompare(p);\n  const byKey = new Map([...bySource.values()].map((r) => [key(r.source), r]));\n  for (const r of bySource.values()) {\n    const seen = new Set<string>([key(r.source)]); let cur = r; let hops = 0;\n    for (;;) {\n      const next = byKey.get(key(cur.destination));\n      if (!next) break;\n      hops++;\n      if (seen.has(key(next.source))) { issues.push({ code: 'loop', source: r.source, message: `ループしています: ${r.source} → … → ${next.source}` }); break; }\n      seen.add(key(next.source)); cur = next;\n      if (hops > 20) break;\n    }\n    if (hops >= 1 && !issues.some((i) => i.source === r.source && i.code === 'loop')) issues.push({ code: 'chain', source: r.source, message: `連鎖しています（${hops + 1} 段）: ${r.source} → ${r.destination}` });\n  }\n  return issues;\n}\n\n/** 連鎖を最終の移行先にまとめる。ループしている規則は除く。 */\nexport function flattenChains(rules: readonly RedirectRule[]): RedirectRule[] {\n  const byKey = new Map(rules.map((r) => [normalizeForCompare(r.source), r]));\n  const out: RedirectRule[] = [];\n  for (const r of rules) {\n    let dest = r.destination; const seen = new Set<string>([normalizeForCompare(r.source)]); let loop = false;\n    for (let i = 0; i < 20; i++) { const k = normalizeForCompare(dest); const n = byKey.get(k); if (!n) break; if (seen.has(k)) { loop = true; break; } seen.add(k); dest = n.destination; }\n    if (!loop) out.push({ ...r, destination: dest });\n  }\n  return out;\n}\n\nexport const toSeedRedirects = (rules: readonly RedirectRule[]) => rules.map(({ source, destination, type, enabled, groupName }) => ({ source, destination, type, enabled, groupName }));\n/** Cloudflare の _redirects（source destination status）。: や * を含む source は特殊な意味になるので除く。 */\nexport function toCloudflareRedirects(rules: readonly RedirectRule[]): { text: string; skipped: SkipReason[] } {\n  const skipped: SkipReason[] = []; const lines: string[] = [];\n  for (const r of rules) {\n    if (/[:*\\s]/.test(r.source) || /\\s/.test(r.destination)) { skipped.push({ path: r.source, reason: ': * 空白を含む（_redirects では別の意味になる）' }); continue; }\n    lines.push(`${r.source} ${r.destination} ${r.type}`);\n  }\n  return { text: `${lines.join('\\n')}\\n`, skipped };\n}\nexport function toCsv(rules: readonly RedirectRule[]): string {\n  const q = (s: string) => (/[\",\\n]/.test(s) ? `\"${s.replace(/\"/g, '\"\"')}\"` : s);\n  return `source,destination,type,group\\n${rules.map((r) => [r.source, r.destination, r.type, r.groupName].map((x) => q(String(x))).join(',')).join('\\n')}\\n`;\n}\n\n/** 切り替え後の 404 ログから、救える候補を件数の多い順に。lookup は旧パス→新パスの規則、slugIndex はスラッグ→新パス（任意）。 */\nexport function suggestFrom404s(entries: readonly { path: string; count: number }[], rules: readonly RedirectRule[], slugIndex?: ReadonlyMap<string, string>): { path: string; count: number; destination: string | null; via: 'rule' | 'slug' | null }[] {\n  const byKey = new Map(rules.map((r) => [normalizeForCompare(r.source), r.destination]));\n  const slugs = new Map([...(slugIndex ?? [])].map(([s, d]) => [safeDecode(s).normalize('NFC').toLowerCase(), d]));\n  return entries.map((e) => {\n    const path = splitUrl(e.path)?.path ?? e.path; const key = normalizeForCompare(path);\n    const hit = byKey.get(key);\n    if (hit) return { path: e.path, count: e.count, destination: hit, via: 'rule' as const };\n    const last = key.split('/').filter(Boolean).pop();\n    const bySlug = last ? slugs.get(last) : undefined;\n    return bySlug ? { path: e.path, count: e.count, destination: bySlug, via: 'slug' as const } : { path: e.path, count: e.count, destination: null, via: null };\n  }).sort((a, b) => b.count - a.count);\n}\n\n/** 新しい URL のパターン（例 /posts/{slug}）にスラッグを入れる。スラッグは %エンコードを戻さず、そのまま使う。 */\nexport function urlFromPattern(pattern: string, slug: string): string {\n  if (!pattern.startsWith('/') || !pattern.includes('{slug}')) throw new RangeError('pattern must start with / and contain {slug}');\n  return pattern.replace('{slug}', slug);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { buildLinkMap, expandShortcodes, rewriteInternalLinks } from './wpContent';\n\nconst html = '<p>[caption id=\"a\" align=\"aligncenter\"]<img src=\"/x.jpg\" alt=\"\"> 桜[/caption] [contact-form-7 id=5]</p><a href=\"https://blog.example.com/2026/05/hello/\">前の記事</a>';\nconst step1 = expandShortcodes(html);\nconsole.log(step1.text); // caption は wp:image ブロックのマークアップに。contact-form-7 はそのまま\nconsole.log(step1.unknown); // { 'contact-form-7': 1 }（置き換え先は人が決める）\nconst map = buildLinkMap([{ id: 1, type: 'post', status: 'publish', link: 'https://blog.example.com/2026/05/hello/' }], (i) => `/posts/hello-${i.id}`, ['https://blog.example.com']);\nconsole.log(rewriteInternalLinks(step1.text, map).html.includes('href=\"/posts/hello-1\"')); // true\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T11:05:28.166Z",
+  "updatedAt": "2026-11-09T11:09:17.125Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "[name attr=\"v\"]本文[/name] 形式のショートコードの検出と展開（caption・gallery・embed・audio・video を Gutenberg のブロックのマークアップにして、後段の変換器が画像・ギャラリー・埋め込みにできるようにする。未登録のものは残して名前と件数を返す。<pre>・<code> の中とエスケープ [[x]] は扱わない）。本文中の旧サイトの投稿へのリンク（パーマリンク・?p=123・?page_id=45・日本語パス）を新しいパスへ書き換える（HTML と Portable Text。メディアは数えるだけ、解決できないものは一覧にする）。",
+    "useCases": [
+      "WordPress 本文の移行前処理（ショートコードの展開・本文内の旧サイト内部リンクの新パスへの書き換え。HTML / Portable Text）が必要な案件の実装で。",
+      "[name attr=\"v\"]本文[/name] 形式のショートコードの検出と展開（caption・gallery・embed・audio・video を Gutenberg のブロックのマークアップにして、後段の変換器が画像・ギャラリー・埋め込みにできるようにする。未登録のものは残して名前と件数を返す。<pre>・<code> の中とエスケープ [[x]] は扱わない）。本文中の旧サイトの投稿へのリンク（パーマリンク・?p=123・?page_id=45・日本語パス）を新しいパスへ書き換える（HTML と Portable Text。メディアは数えるだけ、解決できないものは一覧にする）。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "wpContent",
+      "外部連携",
+      "ショートコード",
+      "shortcode",
+      "gallery",
+      "caption",
+      "内部リンク書き換え",
+      "リンク切れ",
+      "Gutenberg",
+      "PortableText",
+      "WordPress移行",
+      "本文変換",
+      "WordPress",
+      "ショートコード",
+      "移行",
+      "Portable Text",
+      "内部リンク"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "wpContent.ts",
+        "name": "Shortcode",
+        "declaration": "export type Shortcode = { name: string; attrs: Record<string, string>; positional: string[]; content: string | null; raw: string; index: number };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "parseAttrs",
+        "declaration": "export function parseAttrs(s: string): { attrs: Record<string, string>; positional: string[] };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "findShortcodes",
+        "declaration": "export function findShortcodes(text: string): Shortcode[];"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "ShortcodeHandler",
+        "declaration": "export type ShortcodeHandler = (sc: Shortcode, ctx: ShortcodeContext) => string | null;"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "ShortcodeContext",
+        "declaration": "export type ShortcodeContext = { /** WordPress の添付 ID から新しい（または旧の）画像 URL。 */ mediaUrl?: (id: number) => string | null };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "defaultHandlers",
+        "declaration": "export const defaultHandlers: Record<string, ShortcodeHandler>"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "expandShortcodes",
+        "declaration": "export function expandShortcodes(text: string, o: { handlers?: Record<string, ShortcodeHandler>; context?: ShortcodeContext } = {}): { text: string; replaced: Record<string, number>; unknown: Record<string, number>; left: Record<string, number> };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "LinkMap",
+        "declaration": "export type LinkMap = { byPath: Map<string, string>; byId: Map<number, string>; origins: string[] };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "buildLinkMap",
+        "declaration": "export function buildLinkMap(items: readonly { id: number; type: string; status: string; link: string }[], target: (item: { id: number; type: string }) => string | null, origins: readonly string[], statuses: readonly string[] = ['publish']): LinkMap;"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "LinkResult",
+        "declaration": "export type LinkResult = { to: string | null; kind: 'external' | 'media' | 'internal' | 'unresolved' };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "resolveLink",
+        "declaration": "export function resolveLink(href: string, map: LinkMap): LinkResult;"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "RewriteReport",
+        "declaration": "export type RewriteReport = { changed: number; media: number; unresolved: string[] };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "rewriteInternalLinks",
+        "declaration": "export function rewriteInternalLinks(html: string, map: LinkMap): { html: string; report: RewriteReport };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "rewritePortableTextLinks",
+        "declaration": "export function rewritePortableTextLinks<T extends Json>(blocks: T, map: LinkMap): { blocks: T; report: RewriteReport };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "RedirectType",
+        "declaration": "export type RedirectType = 301 | 302 | 307 | 308;"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "RedirectRule",
+        "declaration": "export type RedirectRule = { source: string; destination: string; type: RedirectType; enabled: boolean; groupName: string };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "SkipReason",
+        "declaration": "export type SkipReason = { path: string; reason: string };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "safeDecode",
+        "declaration": "export const safeDecode"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "normalizeForCompare",
+        "declaration": "export const normalizeForCompare"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "splitUrl",
+        "declaration": "export function splitUrl(url: string, origins?: readonly string[]): { path: string; query: string } | null;"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "BuildOptions",
+        "declaration": "export type BuildOptions = {\n  /** 旧サイトのオリジン（例 https://example.com）。link がこのオリジンのものだけ扱う。省略は wxr.site.link。 */ origins?: readonly string[];\n  /** 投稿タイプごとの新しいパス。null を返すとその投稿は対象外。post / page は必須に近い。 */ targets: Record<string, (item: Item) => string | null>;\n  /** タクソノミーごとの新しいアーカイブのパス（スラッグから）。省略したタクソノミーは対象外。 */ termTargets?: Record<string, (slug: string) => string | null>;\n  /** アーカイブの旧パスの接頭辞（WordPress の設定）。既定は category / tag。 */ termBases?: Record<string, string>;\n  /** 投稿者アーカイブ（/author/ログイン名/）の新しいパス。 */ authorTarget?: (login: string) => string | null;\n  /** 添付ファイルのページの扱い: 親の投稿へ（parent、既定）・メディアの URL へ（media。mediaPath が必要）・対象外（skip）。 */ attachments?: 'parent' | 'media' | 'skip';\n  mediaPath?: (attachmentUrl: string) => string | null;\n  /** フィード（/feed/ など）の新しいパス。 */ feedTarget?: string;\n  type?: RedirectType; groupName?: string; encoding?: 'both' | 'encoded' | 'decoded';\n  /** 末尾スラッシュあり・なしの両方を source にする（既定 true）。 */ trailingSlashVariants?: boolean;\n  /** 公開として扱う status（既定 publish）。 */ statuses?: readonly string[];\n};"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "Item",
+        "declaration": "export type Item = { id: number; type: string; status: string; slug: string; link: string; parentId: number; attachmentUrl: string | null };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "TermLite",
+        "declaration": "export type TermLite = { taxonomy: string; id: number; slug: string; parent: string };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "Source",
+        "declaration": "export type Source = { items: readonly Item[]; terms?: readonly TermLite[]; authors?: readonly { login: string }[]; site: { link: string } };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "buildRedirects",
+        "declaration": "export function buildRedirects(src: Source, o: BuildOptions): { rules: RedirectRule[]; queryRules: { query: string; path: string; destination: string }[]; skipped: SkipReason[] };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "RuleIssue",
+        "declaration": "export type RuleIssue = { code: 'invalid_path' | 'invalid_type' | 'duplicate' | 'self' | 'chain' | 'loop'; source: string; message: string };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "validateRules",
+        "declaration": "export function validateRules(rules: readonly RedirectRule[]): RuleIssue[];"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "flattenChains",
+        "declaration": "export function flattenChains(rules: readonly RedirectRule[]): RedirectRule[];"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "toSeedRedirects",
+        "declaration": "export const toSeedRedirects"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "toCloudflareRedirects",
+        "declaration": "export function toCloudflareRedirects(rules: readonly RedirectRule[]): { text: string; skipped: SkipReason[] };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "toCsv",
+        "declaration": "export function toCsv(rules: readonly RedirectRule[]): string;"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "suggestFrom404s",
+        "declaration": "export function suggestFrom404s(entries: readonly { path: string; count: number }[], rules: readonly RedirectRule[], slugIndex?: ReadonlyMap<string, string>): { path: string; count: number; destination: string | null; via: 'rule' | 'slug' | null }[];"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "urlFromPattern",
+        "declaration": "export function urlFromPattern(pattern: string, slug: string): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル wpContent.ts、wpRedirects.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "HTML の厳密な解析はしない（a タグの href と <pre>・<code> の区切りだけ）。ショートコードの展開結果は Gutenberg のブロックのマークアップなので、変換先がそれを理解することが前提（EmDash の取り込みは Gutenberg を Portable Text に変換する）。gallery は全画像の URL が分かるときだけ展開する。フォームなどプラグイン由来のものは置き換え先を人が決める。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/wpContent.ts",
+    "commit": null,
+    "sha256": "a87c69ecb8c2039c9ae772dfec5f86aa2cfe6bc99cd8f70a6d50f6e2c4f8c711",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "wpContent.ts",
+      "path": "scripts/catalog/biz-library/wpContent.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "wpRedirects.ts",
+      "path": "scripts/catalog/biz-library/wpRedirects.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

@@ -1,0 +1,212 @@
+{
+  "schemaVersion": 2,
+  "id": "c3184deb-7abf-4229-9cfd-7054abcef5df",
+  "title": "WordPress 移行の旧 URL のリダイレクト（投稿・固定ページ・アーカイブ・添付・日本語パスの %エンコード・検査と出力・404 からの救済）",
+  "description": "WXR の各投稿の link（WordPress の正規 URL）を旧 URL とし、新しい URL へ向ける規則を作る。旧と新が同じなら作らず、日本語など非 ASCII のパスは大文字の %エンコード形とデコード形の両方を source にし、?p=123 などクエリ付きは別に返す。規則の検査（EmDash の制約・重複・自己リダイレクト・連鎖・ループ）、連鎖の整理、seed の redirects / Cloudflare の _redirects / CSV への出力、切り替え後の 404 ログからの追加候補の提案ができる。\n前提・注意: クエリ付きの旧 URL（?p=123、?page_id=45）はパスだけの規則にできないので queryRules として返す。ホスト側（Cloudflare の規則など）で扱う。旧サイトのドメインをそのまま使い続ける切り替えを想定しており、新旧でドメインが違う場合は規則の destination に新ドメインの絶対 URL が必要（EmDash の seed は同じサイト内のパスのみ）。ページ送り・日付アーカイブ・フィードの細部は含めない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "WordPress",
+    "リダイレクト",
+    "移行",
+    "SEO",
+    "EmDash",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "wpRedirects.ts",
+      "language": "typescript",
+      "code": "/**\n * WordPress から別の CMS（EmDash など）へ移すときの旧 URL のリダイレクト。WXR の各投稿の link（WordPress 自身が決めた正規 URL）を旧 URL とし、新しい URL へ向ける規則を作り、\n * 規則の検査（自己リダイレクト・重複・連鎖・ループ・移行先が受け付けない形）と、出力（EmDash の seed の redirects・Cloudflare の _redirects・CSV）、\n * 切り替え後の 404 ログからの追加候補の提案までを行う純粋関数。\n * - buildRedirects: 公開済みの投稿・固定ページ・カスタム投稿・カテゴリ/タグ/独自タクソノミーのアーカイブ・投稿者・添付ファイルのページ・フィード・アップロードのファイルを新しい URL へ。\n *   旧 URL と新 URL が同じ（比較は大文字小文字・末尾スラッシュ・%エンコードの違いを無視）なら規則を作らない。クエリ付きの旧 URL（?p=123）はパスだけの規則にできないので queryRules に分けて返す\n * - 日本語など非 ASCII のパスは、ブラウザが送る大文字の %エンコード形と、デコード形の両方を source にする（encoding で変更）\n * - validateRules: EmDash の規則の制約（先頭は単一の /・// で始まらない・.. を含まない・改行なし・type は 301/302/307/308）、重複、自己リダイレクト、連鎖とループ\n * - flattenChains: A→B と B→C を A→C にまとめる\n * - suggestFrom404s: 切り替え後の 404 ログ（パスと件数）から、既存の規則・スラッグの索引で救える候補を件数順に提案\n */\nexport type RedirectType = 301 | 302 | 307 | 308;\nexport type RedirectRule = { source: string; destination: string; type: RedirectType; enabled: boolean; groupName: string };\nexport type SkipReason = { path: string; reason: string };\n\nconst ALLOWED_TYPES: readonly number[] = [301, 302, 307, 308];\nexport const safeDecode = (s: string): string => { try { return decodeURIComponent(s); } catch { return s; } };\nconst encodeUpper = (path: string): string => path.split('/').map((seg) => encodeURIComponent(safeDecode(seg)).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)).join('/');\n/** 比較用の正規形: デコード・小文字・末尾スラッシュなし（ルートは /）。 */\nexport const normalizeForCompare = (p: string): string => { const d = safeDecode(p).normalize('NFC').toLowerCase().replace(/\\/{2,}/g, '/'); return d.length > 1 ? d.replace(/\\/+$/, '') : d || '/'; };\n\n/** URL から パス（元の %エンコードのまま）とクエリを取り出す。オリジンの違うもの・解釈できないものは null。origins を渡すとそのオリジンの URL だけ。 */\nexport function splitUrl(url: string, origins?: readonly string[]): { path: string; query: string } | null {\n  let u: URL;\n  try { u = new URL(url, 'https://placeholder.invalid'); } catch { return null; }\n  const rel = !/^[a-z][a-z0-9+.-]*:|^\\/\\//i.test(url.trim());\n  if (!rel && origins && !origins.some((o) => { try { return new URL(o).origin === u.origin; } catch { return false; } })) return null;\n  return { path: u.pathname || '/', query: u.search.replace(/^\\?/, '') };\n}\n\nexport type BuildOptions = {\n  /** 旧サイトのオリジン（例 https://example.com）。link がこのオリジンのものだけ扱う。省略は wxr.site.link。 */ origins?: readonly string[];\n  /** 投稿タイプごとの新しいパス。null を返すとその投稿は対象外。post / page は必須に近い。 */ targets: Record<string, (item: Item) => string | null>;\n  /** タクソノミーごとの新しいアーカイブのパス（スラッグから）。省略したタクソノミーは対象外。 */ termTargets?: Record<string, (slug: string) => string | null>;\n  /** アーカイブの旧パスの接頭辞（WordPress の設定）。既定は category / tag。 */ termBases?: Record<string, string>;\n  /** 投稿者アーカイブ（/author/ログイン名/）の新しいパス。 */ authorTarget?: (login: string) => string | null;\n  /** 添付ファイルのページの扱い: 親の投稿へ（parent、既定）・メディアの URL へ（media。mediaPath が必要）・対象外（skip）。 */ attachments?: 'parent' | 'media' | 'skip';\n  mediaPath?: (attachmentUrl: string) => string | null;\n  /** フィード（/feed/ など）の新しいパス。 */ feedTarget?: string;\n  type?: RedirectType; groupName?: string; encoding?: 'both' | 'encoded' | 'decoded';\n  /** 末尾スラッシュあり・なしの両方を source にする（既定 true）。 */ trailingSlashVariants?: boolean;\n  /** 公開として扱う status（既定 publish）。 */ statuses?: readonly string[];\n};\nexport type Item = { id: number; type: string; status: string; slug: string; link: string; parentId: number; attachmentUrl: string | null };\nexport type TermLite = { taxonomy: string; id: number; slug: string; parent: string };\nexport type Source = { items: readonly Item[]; terms?: readonly TermLite[]; authors?: readonly { login: string }[]; site: { link: string } };\n\nfunction variants(path: string, enc: 'both' | 'encoded' | 'decoded', slashes: boolean): string[] {\n  const p = path.startsWith('/') ? path : `/${path}`;\n  const base = new Set<string>();\n  const encoded = encodeUpper(p); const decoded = safeDecode(p);\n  if (enc !== 'decoded') base.add(encoded);\n  if (enc !== 'encoded') base.add(decoded);\n  const out = new Set<string>();\n  for (const b of base) {\n    out.add(b);\n    if (slashes && b !== '/') out.add(b.endsWith('/') ? b.slice(0, -1) : `${b}/`);\n  }\n  return [...out];\n}\n\nexport function buildRedirects(src: Source, o: BuildOptions): { rules: RedirectRule[]; queryRules: { query: string; path: string; destination: string }[]; skipped: SkipReason[] } {\n  const type = o.type ?? 301; if (!ALLOWED_TYPES.includes(type)) throw new RangeError('type must be 301, 302, 307 or 308');\n  const groupName = o.groupName ?? 'WordPress migration'; const enc = o.encoding ?? 'both'; const slashes = o.trailingSlashVariants ?? true;\n  const origins = o.origins ?? [src.site.link]; const statuses = o.statuses ?? ['publish'];\n  const rules: RedirectRule[] = []; const queryRules: { query: string; path: string; destination: string }[] = []; const skipped: SkipReason[] = [];\n  const add = (oldPath: string, dest: string, why: string) => {\n    if (normalizeForCompare(oldPath) === normalizeForCompare(dest)) { skipped.push({ path: oldPath, reason: `${why}: 旧 URL と新 URL が同じ` }); return; }\n    for (const s of variants(oldPath, enc, slashes)) rules.push({ source: s, destination: dest, type, enabled: true, groupName });\n  };\n  const byId = new Map(src.items.map((i) => [i.id, i]));\n  const target = (it: Item): string | null => o.targets[it.type]?.(it) ?? null;\n  for (const it of src.items) {\n    if (it.type === 'nav_menu_item' || it.type === 'wp_block' || it.type === 'revision' || it.type === 'customize_changeset') continue;\n    const label = `${it.type} #${it.id}`;\n    if (it.type === 'attachment') {\n      if ((o.attachments ?? 'parent') === 'skip') continue;\n      const parent = byId.get(it.parentId);\n      const dest = (o.attachments ?? 'parent') === 'media' ? (it.attachmentUrl ? o.mediaPath?.(it.attachmentUrl) ?? null : null) : parent && statuses.includes(parent.status) ? target(parent) : null;\n      const u = splitUrl(it.link, origins);\n      if (!dest || !u || u.query) { skipped.push({ path: it.link, reason: `${label}: 添付ページの移行先がない、または ?attachment_id= 形式` }); continue; }\n      add(u.path, dest, label);\n      continue;\n    }\n    if (!statuses.includes(it.status)) continue;\n    const dest = target(it);\n    if (dest === null) { skipped.push({ path: it.link, reason: `${label}: 移行先の URL が決まらない（targets に ${it.type} がない）` }); continue; }\n    const u = splitUrl(it.link, origins);\n    if (!u) { skipped.push({ path: it.link, reason: `${label}: 旧サイトのオリジンの URL ではない` }); continue; }\n    if (u.query) { queryRules.push({ query: u.query, path: u.path, destination: dest }); continue; }\n    add(u.path, dest, label);\n    // ?p=ID / ?page_id=ID（WordPress が必ず解決する短縮形）はクエリ付きなのでパスだけの規則にできない\n    queryRules.push({ query: it.type === 'page' ? `page_id=${it.id}` : `p=${it.id}`, path: '/', destination: dest });\n  }\n  // タクソノミーのアーカイブ（階層は親のスラッグを連ねたパス）\n  const bases = { category: 'category', post_tag: 'tag', ...(o.termBases ?? {}) };\n  const terms = src.terms ?? []; const termByKey = new Map(terms.map((t) => [`${t.taxonomy}:${t.slug}`, t]));\n  const chain = (t: TermLite, seen = new Set<string>()): string[] => { const p = t.parent && termByKey.get(`${t.taxonomy}:${t.parent}`); return p && !seen.has(p.slug) ? [...chain(p, seen.add(t.slug)), t.slug] : [t.slug]; };\n  for (const t of terms) {\n    const make = o.termTargets?.[t.taxonomy]; const base = bases[t.taxonomy as keyof typeof bases] ?? t.taxonomy;\n    if (!make) continue;\n    const dest = make(t.slug);\n    if (!dest) { skipped.push({ path: `/${base}/${t.slug}/`, reason: `${t.taxonomy}:${t.slug} の移行先がない` }); continue; }\n    add(`/${base}/${chain(t).map((x) => encodeURIComponent(safeDecode(x))).join('/')}/`, dest, `${t.taxonomy}:${t.slug}`); // WXR のスラッグは %エンコード済みのことがあるので、二重にエンコードしない\n  }\n  for (const a of src.authors ?? []) { const d = o.authorTarget?.(a.login); if (d) add(`/author/${encodeURIComponent(safeDecode(a.login))}/`, d, `author:${a.login}`); }\n  if (o.feedTarget) { for (const p of ['/feed/', '/rss/', '/feed/rss/', '/feed/rss2/', '/feed/atom/']) add(p, o.feedTarget, 'feed'); queryRules.push({ query: 'feed=rss2', path: '/', destination: o.feedTarget }); }\n  // アップロードのファイル（同じドメインのまま切り替えるとき、旧 /wp-content/uploads/... を新しいメディアへ）\n  if (o.mediaPath) for (const it of src.items) {\n    if (it.type !== 'attachment' || !it.attachmentUrl) continue;\n    const u = splitUrl(it.attachmentUrl, origins); const dest = o.mediaPath(it.attachmentUrl);\n    if (u && dest) add(u.path, dest, `upload #${it.id}`);\n  }\n  return { rules: dedupe(rules), queryRules, skipped };\n}\nfunction dedupe(rules: RedirectRule[]): RedirectRule[] { const seen = new Set<string>(); return rules.filter((r) => (seen.has(r.source) ? false : (seen.add(r.source), true))); }\n\n/** EmDash の規則の制約・重複・自己リダイレクト・連鎖・ループを調べる。問題の一覧（空なら問題なし）。 */\nexport type RuleIssue = { code: 'invalid_path' | 'invalid_type' | 'duplicate' | 'self' | 'chain' | 'loop'; source: string; message: string };\nexport function validateRules(rules: readonly RedirectRule[]): RuleIssue[] {\n  const issues: RuleIssue[] = [];\n  const badPath = (p: string) => !p.startsWith('/') || p.startsWith('//') || /\\.\\.(\\/|$)|\\/\\.\\.|[\\r\\n\\0]|\\\\/.test(p) || /^\\/\\s/.test(p);\n  const bySource = new Map<string, RedirectRule>();\n  for (const r of rules) {\n    if (badPath(r.source) || badPath(r.destination)) issues.push({ code: 'invalid_path', source: r.source, message: `パスが不正です: ${JSON.stringify(r.source).slice(0, 80)} → ${JSON.stringify(r.destination).slice(0, 80)}` });\n    if (!ALLOWED_TYPES.includes(r.type)) issues.push({ code: 'invalid_type', source: r.source, message: `type は 301/302/307/308 です: ${r.type}` });\n    if (r.source === r.destination) issues.push({ code: 'self', source: r.source, message: '自分自身へのリダイレクトです' });\n    const prev = bySource.get(r.source);\n    if (prev) issues.push({ code: 'duplicate', source: r.source, message: prev.destination === r.destination ? '同じ規則が重複しています' : `同じ source に別の移行先があります: ${prev.destination} / ${r.destination}` });\n    else bySource.set(r.source, r);\n  }\n  const key = (p: string) => normalizeForCompare(p);\n  const byKey = new Map([...bySource.values()].map((r) => [key(r.source), r]));\n  for (const r of bySource.values()) {\n    const seen = new Set<string>([key(r.source)]); let cur = r; let hops = 0;\n    for (;;) {\n      const next = byKey.get(key(cur.destination));\n      if (!next) break;\n      hops++;\n      if (seen.has(key(next.source))) { issues.push({ code: 'loop', source: r.source, message: `ループしています: ${r.source} → … → ${next.source}` }); break; }\n      seen.add(key(next.source)); cur = next;\n      if (hops > 20) break;\n    }\n    if (hops >= 1 && !issues.some((i) => i.source === r.source && i.code === 'loop')) issues.push({ code: 'chain', source: r.source, message: `連鎖しています（${hops + 1} 段）: ${r.source} → ${r.destination}` });\n  }\n  return issues;\n}\n\n/** 連鎖を最終の移行先にまとめる。ループしている規則は除く。 */\nexport function flattenChains(rules: readonly RedirectRule[]): RedirectRule[] {\n  const byKey = new Map(rules.map((r) => [normalizeForCompare(r.source), r]));\n  const out: RedirectRule[] = [];\n  for (const r of rules) {\n    let dest = r.destination; const seen = new Set<string>([normalizeForCompare(r.source)]); let loop = false;\n    for (let i = 0; i < 20; i++) { const k = normalizeForCompare(dest); const n = byKey.get(k); if (!n) break; if (seen.has(k)) { loop = true; break; } seen.add(k); dest = n.destination; }\n    if (!loop) out.push({ ...r, destination: dest });\n  }\n  return out;\n}\n\nexport const toSeedRedirects = (rules: readonly RedirectRule[]) => rules.map(({ source, destination, type, enabled, groupName }) => ({ source, destination, type, enabled, groupName }));\n/** Cloudflare の _redirects（source destination status）。: や * を含む source は特殊な意味になるので除く。 */\nexport function toCloudflareRedirects(rules: readonly RedirectRule[]): { text: string; skipped: SkipReason[] } {\n  const skipped: SkipReason[] = []; const lines: string[] = [];\n  for (const r of rules) {\n    if (/[:*\\s]/.test(r.source) || /\\s/.test(r.destination)) { skipped.push({ path: r.source, reason: ': * 空白を含む（_redirects では別の意味になる）' }); continue; }\n    lines.push(`${r.source} ${r.destination} ${r.type}`);\n  }\n  return { text: `${lines.join('\\n')}\\n`, skipped };\n}\nexport function toCsv(rules: readonly RedirectRule[]): string {\n  const q = (s: string) => (/[\",\\n]/.test(s) ? `\"${s.replace(/\"/g, '\"\"')}\"` : s);\n  return `source,destination,type,group\\n${rules.map((r) => [r.source, r.destination, r.type, r.groupName].map((x) => q(String(x))).join(',')).join('\\n')}\\n`;\n}\n\n/** 切り替え後の 404 ログから、救える候補を件数の多い順に。lookup は旧パス→新パスの規則、slugIndex はスラッグ→新パス（任意）。 */\nexport function suggestFrom404s(entries: readonly { path: string; count: number }[], rules: readonly RedirectRule[], slugIndex?: ReadonlyMap<string, string>): { path: string; count: number; destination: string | null; via: 'rule' | 'slug' | null }[] {\n  const byKey = new Map(rules.map((r) => [normalizeForCompare(r.source), r.destination]));\n  const slugs = new Map([...(slugIndex ?? [])].map(([s, d]) => [safeDecode(s).normalize('NFC').toLowerCase(), d]));\n  return entries.map((e) => {\n    const path = splitUrl(e.path)?.path ?? e.path; const key = normalizeForCompare(path);\n    const hit = byKey.get(key);\n    if (hit) return { path: e.path, count: e.count, destination: hit, via: 'rule' as const };\n    const last = key.split('/').filter(Boolean).pop();\n    const bySlug = last ? slugs.get(last) : undefined;\n    return bySlug ? { path: e.path, count: e.count, destination: bySlug, via: 'slug' as const } : { path: e.path, count: e.count, destination: null, via: null };\n  }).sort((a, b) => b.count - a.count);\n}\n\n/** 新しい URL のパターン（例 /posts/{slug}）にスラッグを入れる。スラッグは %エンコードを戻さず、そのまま使う。 */\nexport function urlFromPattern(pattern: string, slug: string): string {\n  if (!pattern.startsWith('/') || !pattern.includes('{slug}')) throw new RangeError('pattern must start with / and contain {slug}');\n  return pattern.replace('{slug}', slug);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { buildRedirects, suggestFrom404s, urlFromPattern, validateRules, toCloudflareRedirects } from './wpRedirects';\n\nconst src = {\n  site: { link: 'https://blog.example.com' },\n  items: [\n    { id: 1, type: 'post', status: 'publish', slug: 'hello', link: 'https://blog.example.com/2026/05/hello/', parentId: 0, attachmentUrl: null },\n    { id: 2, type: 'post', status: 'publish', slug: '%e6%97%a5%e8%a8%98', link: 'https://blog.example.com/%e6%97%a5%e8%a8%98/', parentId: 0, attachmentUrl: null },\n  ],\n};\nconst { rules, queryRules } = buildRedirects(src, { targets: { post: (i) => urlFromPattern('/posts/{slug}', i.id === 2 ? '日記' : i.slug) }, trailingSlashVariants: false });\nconsole.log(rules.map((r) => `${r.source} → ${r.destination}`)); // /2026/05/hello/ → /posts/hello、/%E6%97%A5%E8%A8%98/ → /posts/日記、/日記/ → /posts/日記\nconsole.log(queryRules); // ?p=1 / ?p=2 はパスだけの規則にできないので別（ホスト側の規則で）\nconsole.log(validateRules(rules)); // [] 問題なし\nconsole.log(toCloudflareRedirects(rules).text); // _redirects 形式\nconsole.log(suggestFrom404s([{ path: '/2026/05/hello', count: 12 }], rules)); // 末尾スラッシュの違いも規則で救える\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T11:05:28.166Z",
+  "updatedAt": "2026-11-09T11:09:17.125Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "WXR の各投稿の link（WordPress の正規 URL）を旧 URL とし、新しい URL へ向ける規則を作る。旧と新が同じなら作らず、日本語など非 ASCII のパスは大文字の %エンコード形とデコード形の両方を source にし、?p=123 などクエリ付きは別に返す。規則の検査（EmDash の制約・重複・自己リダイレクト・連鎖・ループ）、連鎖の整理、seed の redirects / Cloudflare の _redirects / CSV への出力、切り替え後の 404 ログからの追加候補の提案ができる。",
+    "useCases": [
+      "WordPress 移行の旧 URL のリダイレクト（投稿・固定ページ・アーカイブ・添付・日本語パスの %エンコード・検査と出力・404 からの救済）が必要な案件の実装で。",
+      "WXR の各投稿の link（WordPress の正規 URL）を旧 URL とし、新しい URL へ向ける規則を作る。旧と新が同じなら作らず、日本語など非 ASCII のパスは大文字の %エンコード形とデコード形の両方を source にし、?p=123 などクエリ付きは別に返す。規則の検査（EmDash の制約・重複・自己リダイレクト・連鎖・ループ）、連鎖の整理、seed の redirects / Cloudflare の _redirects / CSV への出力、切り替え後の 404 ログからの追加候補の提案ができる。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "wpRedirects",
+      "外部連携",
+      "301リダイレクト",
+      "旧URL",
+      "パーマリンク",
+      "URL移行",
+      "_redirects",
+      "404",
+      "リダイレクトマップ",
+      "WordPress移行",
+      "EmDash",
+      "サイト移転",
+      "WordPress",
+      "リダイレクト",
+      "移行",
+      "SEO",
+      "EmDash"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "wpRedirects.ts",
+        "name": "RedirectType",
+        "declaration": "export type RedirectType = 301 | 302 | 307 | 308;"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "RedirectRule",
+        "declaration": "export type RedirectRule = { source: string; destination: string; type: RedirectType; enabled: boolean; groupName: string };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "SkipReason",
+        "declaration": "export type SkipReason = { path: string; reason: string };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "safeDecode",
+        "declaration": "export const safeDecode"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "normalizeForCompare",
+        "declaration": "export const normalizeForCompare"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "splitUrl",
+        "declaration": "export function splitUrl(url: string, origins?: readonly string[]): { path: string; query: string } | null;"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "BuildOptions",
+        "declaration": "export type BuildOptions = {\n  /** 旧サイトのオリジン（例 https://example.com）。link がこのオリジンのものだけ扱う。省略は wxr.site.link。 */ origins?: readonly string[];\n  /** 投稿タイプごとの新しいパス。null を返すとその投稿は対象外。post / page は必須に近い。 */ targets: Record<string, (item: Item) => string | null>;\n  /** タクソノミーごとの新しいアーカイブのパス（スラッグから）。省略したタクソノミーは対象外。 */ termTargets?: Record<string, (slug: string) => string | null>;\n  /** アーカイブの旧パスの接頭辞（WordPress の設定）。既定は category / tag。 */ termBases?: Record<string, string>;\n  /** 投稿者アーカイブ（/author/ログイン名/）の新しいパス。 */ authorTarget?: (login: string) => string | null;\n  /** 添付ファイルのページの扱い: 親の投稿へ（parent、既定）・メディアの URL へ（media。mediaPath が必要）・対象外（skip）。 */ attachments?: 'parent' | 'media' | 'skip';\n  mediaPath?: (attachmentUrl: string) => string | null;\n  /** フィード（/feed/ など）の新しいパス。 */ feedTarget?: string;\n  type?: RedirectType; groupName?: string; encoding?: 'both' | 'encoded' | 'decoded';\n  /** 末尾スラッシュあり・なしの両方を source にする（既定 true）。 */ trailingSlashVariants?: boolean;\n  /** 公開として扱う status（既定 publish）。 */ statuses?: readonly string[];\n};"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "Item",
+        "declaration": "export type Item = { id: number; type: string; status: string; slug: string; link: string; parentId: number; attachmentUrl: string | null };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "TermLite",
+        "declaration": "export type TermLite = { taxonomy: string; id: number; slug: string; parent: string };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "Source",
+        "declaration": "export type Source = { items: readonly Item[]; terms?: readonly TermLite[]; authors?: readonly { login: string }[]; site: { link: string } };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "buildRedirects",
+        "declaration": "export function buildRedirects(src: Source, o: BuildOptions): { rules: RedirectRule[]; queryRules: { query: string; path: string; destination: string }[]; skipped: SkipReason[] };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "RuleIssue",
+        "declaration": "export type RuleIssue = { code: 'invalid_path' | 'invalid_type' | 'duplicate' | 'self' | 'chain' | 'loop'; source: string; message: string };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "validateRules",
+        "declaration": "export function validateRules(rules: readonly RedirectRule[]): RuleIssue[];"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "flattenChains",
+        "declaration": "export function flattenChains(rules: readonly RedirectRule[]): RedirectRule[];"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "toSeedRedirects",
+        "declaration": "export const toSeedRedirects"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "toCloudflareRedirects",
+        "declaration": "export function toCloudflareRedirects(rules: readonly RedirectRule[]): { text: string; skipped: SkipReason[] };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "toCsv",
+        "declaration": "export function toCsv(rules: readonly RedirectRule[]): string;"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "suggestFrom404s",
+        "declaration": "export function suggestFrom404s(entries: readonly { path: string; count: number }[], rules: readonly RedirectRule[], slugIndex?: ReadonlyMap<string, string>): { path: string; count: number; destination: string | null; via: 'rule' | 'slug' | null }[];"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "urlFromPattern",
+        "declaration": "export function urlFromPattern(pattern: string, slug: string): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル wpRedirects.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "クエリ付きの旧 URL（?p=123、?page_id=45）はパスだけの規則にできないので queryRules として返す。ホスト側（Cloudflare の規則など）で扱う。旧サイトのドメインをそのまま使い続ける切り替えを想定しており、新旧でドメインが違う場合は規則の destination に新ドメインの絶対 URL が必要（EmDash の seed は同じサイト内のパスのみ）。ページ送り・日付アーカイブ・フィードの細部は含めない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/wpRedirects.ts",
+    "commit": null,
+    "sha256": "169bd01ce74066837b6ff4b4988e6e5acaec855c705981a8b1aa3ee9648e272f",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "wpRedirects.ts",
+      "path": "scripts/catalog/biz-library/wpRedirects.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

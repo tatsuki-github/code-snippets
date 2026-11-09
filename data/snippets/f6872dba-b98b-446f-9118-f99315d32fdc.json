@@ -1,0 +1,261 @@
+{
+  "schemaVersion": 2,
+  "id": "f6872dba-b98b-446f-9118-f99315d32fdc",
+  "title": "WordPress から EmDash への取り込み後の補完（カスタムフィールド・SEO・公開日・分類・byline を content_update の形で組み立てる）",
+  "description": "WXR の投稿から、取り込み後の記事へ当てる更新内容（slug・data・publishedAt・seo・taxonomies・bylines）を組み立てる。カスタムフィールドは移行先のフィールドの型に合わせて変換（数値・真偽値・ACF の日付 Ymd・url の安全性・JSON・メディアの ID 解決）し、変換できないものは理由つきで返す。Yoast / Rank Math / All in One SEO のタイトル・説明・canonical・noindex を移行先の SEO に（%%title%% などは解決し、長さの上限に合わせる）。\n前提・注意: 更新 API は読み取り時の版（_rev）が必要なので、読み取りと呼び出しは呼び出し側。EmDash の実在のフィールドの型は schema から取得して fieldTypes に渡す。リッチテキストの本文はここでは扱わない（本文の変換は取り込み機能）。SEO のタイトル上限 200・説明上限 500 は EmDash の入力の制約。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "WordPress",
+    "EmDash",
+    "移行",
+    "SEO",
+    "カスタムフィールド",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "wpEmdashPatch.ts",
+      "language": "typescript",
+      "code": "/**\n * WordPress の投稿から、取り込み後の EmDash の記事へ補う更新内容（content_update / REST の PUT の本文）を組み立てる。\n * 公式の WXR 取り込みは任意のカスタムフィールド・SEO・分類の割り当て（独自タクソノミー）などを写さないため、取り込み後に差分を当てる。\n * - buildPatch: 1 件分の { slug, data, seo, publishedAt, taxonomies, bylines } と、写せなかった項目の理由（skipped）\n *     data: fieldMap で選んだメタを、移行先のフィールドの型（fieldTypes）に合わせて変換（数値・真偽値・日付 YYYYMMDD・url の安全性・JSON）。image / file は mediaMap で解決できたものだけ\n *     seo: Yoast / Rank Math / All in One SEO の title・description・canonical・noindex。%%title%% などのテンプレート変数は解決し、解決できないタイトルは捨てる。長さの上限に合わせて切る\n *     publishedAt: wp:post_date_gmt（UTC）。無ければ入れない\n *     taxonomies: { taxonomy: [term slug] }。カテゴリ → category、タグ → tag（変更可）。日本語のスラッグはデコードして整える\n * - coerceValue: 値を移行先のフィールドの型に変換できるか（できなければ理由つきで null）\n * 取り込み先の更新 API は _rev（読み取り時の版）が必要なので、_rev の取得と実際の呼び出しは呼び出し側で行う。\n */\nimport type { WxrItem } from './wxrParse';\nimport { cleanSlug } from './wpSlugs';\n\nexport type FieldType = 'string' | 'text' | 'number' | 'integer' | 'boolean' | 'datetime' | 'url' | 'select' | 'json' | 'repeater' | 'image' | 'file' | 'slug' | 'multiSelect' | 'portableText';\nexport type FieldMapEntry = { field: string; /** 値の変換を差し替える（省略は型に合わせた既定の変換）。 */ convert?: (value: unknown, item: WxrItem) => unknown };\nexport type PatchOptions = {\n  fieldMap?: Record<string, FieldMapEntry>; fieldTypes?: Record<string, FieldType>;\n  /** WordPress の添付 ID → 移行先のメディアの値（{ id, src, alt, ... }）。 */ mediaMap?: (wpId: number) => unknown | null;\n  /** 計画済みのスラッグ（wpSlugs.planSlugs の結果）。 */ slug?: string;\n  taxonomyNames?: Record<string, string>; termSlug?: (slug: string) => string; skipTaxonomies?: readonly string[];\n  bylineOf?: (login: string) => string | null;\n  seo?: boolean; siteName?: string; separator?: string; /** 旧サイトのオリジンと新サイトのオリジン。canonical が旧サイトを指していたら新サイトへ。 */ origins?: { old: string; next: string };\n};\nexport type Patch = {\n  slug?: string; data: Record<string, unknown>; seo?: { title?: string | null; description?: string | null; canonical?: string | null; noIndex?: boolean };\n  publishedAt?: string; taxonomies?: Record<string, string[]>; bylines?: { bylineId: string }[]; skipped: { key: string; reason: string }[];\n};\nexport const SEO_TITLE_MAX = 200; export const SEO_DESCRIPTION_MAX = 500;\n\n/** 移行先の url フィールドの規則: 絶対の http(s)・mailto・tel・サイト内のパス・フラグメント。// ・バックスラッシュ・制御文字・script を実行できるスキームは不可。 */\nexport function isSafeUrl(u: string): boolean {\n  if (!u || /[\\u0000-\\u001f\\u007f\\\\]/.test(u) || u.startsWith('//')) return false;\n  if (/^(https?:\\/\\/|mailto:|tel:)/i.test(u)) { try { if (/^https?:/i.test(u)) new URL(u); return true; } catch { return false; } }\n  return u.startsWith('/') || u.startsWith('#');\n}\nconst TRUE = new Set(['1', 'true', 'on', 'yes', 'y']); const FALSE = new Set(['0', 'false', 'off', 'no', 'n', '']);\nexport function coerceValue(value: unknown, type: FieldType, o: { mediaMap?: PatchOptions['mediaMap'] } = {}): { ok: true; value: unknown } | { ok: false; reason: string } {\n  const bad = (reason: string) => ({ ok: false as const, reason });\n  const s = typeof value === 'string' ? value : value === null || value === undefined ? '' : typeof value === 'object' ? '' : String(value);\n  switch (type) {\n    case 'string': case 'text': case 'slug': case 'select':\n      return typeof value === 'object' && value !== null ? bad('配列・オブジェクトは文字列にできない') : { ok: true, value: s };\n    case 'number': case 'integer': {\n      const n = Number(s.replace(/[,\\s]/g, '')); if (s.trim() === '' || !Number.isFinite(n)) return bad(`数値にできない: ${s.slice(0, 30)}`);\n      return type === 'integer' && !Number.isInteger(n) ? bad(`整数ではない: ${s}`) : { ok: true, value: n };\n    }\n    case 'boolean': { const k = s.trim().toLowerCase(); return TRUE.has(k) ? { ok: true, value: true } : FALSE.has(k) ? { ok: true, value: false } : bad(`真偽値にできない: ${s.slice(0, 20)}`); }\n    case 'datetime': {\n      const ymd = /^(\\d{4})(\\d{2})(\\d{2})$/.exec(s.trim()); // ACF の日付は Ymd\n      if (ymd) { const d = `${ymd[1]}-${ymd[2]}-${ymd[3]}T00:00:00Z`; return Number.isNaN(Date.parse(d)) ? bad(`日付にできない: ${s}`) : { ok: true, value: d }; }\n      const t = Date.parse(/^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/.test(s) ? `${s.replace(' ', 'T')}Z` : s);\n      return Number.isNaN(t) ? bad(`日時にできない: ${s.slice(0, 30)}`) : { ok: true, value: new Date(t).toISOString() };\n    }\n    case 'url': return isSafeUrl(s.trim()) ? { ok: true, value: s.trim() } : bad(`url の規則に合わない: ${s.slice(0, 40)}`);\n    case 'json': case 'repeater': case 'multiSelect': {\n      let v = value;\n      if (typeof v === 'string' && /^\\s*[[{]/.test(v)) { try { v = JSON.parse(v); } catch { return bad('JSON として読めない'); } }\n      // PHP のシリアライズ値が展開されずに文字列のまま残っている（wxrParse の警告になった値）。そのまま書くと壊れたデータになる\n      if (typeof v === 'string' && /^(?:N;|[abidsO]:\\d*)/.test(v.trim())) return bad('PHP のシリアライズ値が展開されていない（元データの壊れ）');\n      if ((type === 'repeater' || type === 'multiSelect') && !Array.isArray(v)) return bad(`${type} は配列が必要です`);\n      return { ok: true, value: v };\n    }\n    case 'image': case 'file': {\n      const id = Number(s); if (!Number.isInteger(id) || id <= 0) return bad('添付 ID ではない');\n      const m = o.mediaMap?.(id); return m ? { ok: true, value: m } : bad(`添付 ${id} が移行先のメディアに無い（先にメディアを取り込む）`);\n    }\n    case 'portableText': return bad('リッチテキストは本文の変換で扱う（メタからは写さない）');\n    default: return bad(`未対応の型: ${String(type)}`);\n  }\n}\n\nconst first = (it: WxrItem, ...keys: string[]): unknown => { for (const k of keys) if (k in it.meta && it.meta[k] !== '' && it.meta[k] !== null) return it.meta[k]; return undefined; };\n/** %%title%% などのテンプレート変数を解決する。解決できない変数が残ったら null。 */\nexport function resolveSeoTemplate(t: string, ctx: { title: string; sitename: string; sep: string }): string | null {\n  const out = t.replace(/%%(title|sitename|sitedesc|sep|page)%%/g, (_, k: string) => ({ title: ctx.title, sitename: ctx.sitename, sitedesc: '', sep: ctx.sep, page: '' }[k] ?? ''));\n  return /%%[a-z_]+%%/i.test(out) || /%[a-z_]+%/i.test(out) ? null : out.replace(/\\s{2,}/g, ' ').trim();\n}\nconst cut = (s: string, max: number) => { const a = Array.from(s); return a.length > max ? a.slice(0, max - 1).join('') + '…' : s; };\n\nexport function buildPatch(item: WxrItem, o: PatchOptions = {}): Patch {\n  const patch: Patch = { data: {}, skipped: [] }; const skip = (key: string, reason: string) => patch.skipped.push({ key, reason });\n  if (o.slug) patch.slug = o.slug;\n  if (item.dateGmt) patch.publishedAt = item.dateGmt; else if (item.status === 'publish') skip('publishedAt', '公開日（GMT）が無い');\n  for (const [key, entry] of Object.entries(o.fieldMap ?? {})) {\n    if (!(key in item.meta)) continue;\n    const raw = item.meta[key]; const type = o.fieldTypes?.[entry.field];\n    if (entry.convert) { try { patch.data[entry.field] = entry.convert(raw, item); } catch (e) { skip(key, `変換に失敗: ${(e as Error).message}`); } continue; }\n    if (!type) { skip(key, `移行先のフィールド ${entry.field} の型が分からない（fieldTypes に追加）`); continue; }\n    const r = coerceValue(raw, type, { mediaMap: o.mediaMap });\n    if (r.ok) patch.data[entry.field] = r.value; else skip(key, `${entry.field}: ${r.reason}`);\n  }\n  if (o.seo) {\n    const ctx = { title: item.title, sitename: o.siteName ?? '', sep: o.separator ?? '-' };\n    const seo: NonNullable<Patch['seo']> = {};\n    const t = first(item, '_yoast_wpseo_title', 'rank_math_title', '_aioseo_title');\n    if (typeof t === 'string') { const r = resolveSeoTemplate(t, ctx); if (r) seo.title = cut(r, SEO_TITLE_MAX); else skip('seo.title', `解決できないテンプレート変数: ${t.slice(0, 40)}`); }\n    const d = first(item, '_yoast_wpseo_metadesc', 'rank_math_description', '_aioseo_description');\n    if (typeof d === 'string') { const r = resolveSeoTemplate(d, ctx); if (r) seo.description = cut(r, SEO_DESCRIPTION_MAX); else skip('seo.description', `解決できないテンプレート変数: ${d.slice(0, 40)}`); }\n    const c = first(item, '_yoast_wpseo_canonical', 'rank_math_canonical_url');\n    if (typeof c === 'string') {\n      let url = c.trim();\n      if (o.origins && url.startsWith(o.origins.old)) url = o.origins.next + url.slice(o.origins.old.length);\n      try { new URL(url); seo.canonical = url; } catch { skip('seo.canonical', `URL として読めない: ${c.slice(0, 40)}`); }\n    }\n    const robots = first(item, 'rank_math_robots');\n    const noindex = item.meta['_yoast_wpseo_meta-robots-noindex'] === '1' || (Array.isArray(robots) && robots.includes('noindex')) || item.meta._aioseo_noindex === '1';\n    if (noindex) seo.noIndex = true;\n    if (Object.keys(seo).length) patch.seo = seo;\n  }\n  const names = { category: 'category', post_tag: 'tag', ...(o.taxonomyNames ?? {}) }; const tax: Record<string, string[]> = {};\n  for (const t of item.terms) {\n    if (o.skipTaxonomies?.includes(t.domain) || ['post_format', 'nav_menu', 'link_category'].includes(t.domain)) continue;\n    const name = names[t.domain as keyof typeof names] ?? t.domain; const slug = (o.termSlug ?? ((x: string) => cleanSlug(x).slug))(t.slug);\n    if (!slug) { skip(`terms.${t.domain}`, `用語のスラッグが空: ${t.name}`); continue; }\n    (tax[name] ??= []).includes(slug) || tax[name]!.push(slug);\n  }\n  if (Object.keys(tax).length) patch.taxonomies = tax;\n  if (o.bylineOf && item.author) { const b = o.bylineOf(item.author); if (b) patch.bylines = [{ bylineId: b }]; else skip('bylines', `投稿者 ${item.author} の byline が無い`); }\n  return patch;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "wxrParse.ts",
+      "language": "typescript",
+      "code": "/**\n * WordPress の WXR（Tools → Export の XML）の読み取り。サイト情報・投稿者・用語（カテゴリ・タグ・独自タクソノミー）・投稿（投稿タイプ・固定ページ・添付ファイル・ナビメニュー項目・ブロック）・\n * カスタムフィールド（PHP のシリアライズ値は展開）・コメントを、依存なしで素のデータにする。移行前の監査・リダイレクトの生成・取り込み後の突き合わせに使う\n * （CMS への取り込みそのものは移行先の取り込み機能が担当する）。\n * - parseWxr: 文字列の XML → Wxr。CDATA・実体参照・名前空間つきの要素を扱う。DOCTYPE の実体宣言は展開しない（XXE / billion laughs 対策）。深さ・サイズに上限\n * - phpUnserialize: PHP の serialize() 形式（a: s: i: d: b: N; O:）の読み取り。s: の長さは UTF-8 のバイト数\n * - rewriteWxrContent: 本文（content:encoded）だけを差し替えた WXR を書き出す（整えた本文を移行先の WXR 取り込みへ渡す）。他の部分は変えない\n * - 日付: wp:post_date_gmt は UTC の ISO 文字列。'0000-00-00 00:00:00' は null。wp:post_date はサイトのタイムゾーンの文字列のまま（localDate）\n * 外部入力なので、壊れた XML・不正な PHP 値は例外か warnings に出し、処理を止めずに続けられる範囲は続ける。\n */\nconst MAX_XML_BYTES = 300 * 1024 * 1024;\nconst MAX_DEPTH = 64;\n\n// ---------------- 最小の XML 読み取り ----------------\ntype XNode = { name: string; attrs: Record<string, string>; children: XNode[]; text: string };\nconst ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\" };\nconst decode = (s: string): string => s.replace(/&(#x[0-9a-fA-F]+|#\\d+|[a-zA-Z]+);/g, (m, e: string) => {\n  if (e[0] === '#') { const n = e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10); return Number.isInteger(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m; }\n  return ENTITIES[e] ?? m;\n});\nfunction parseXml(src: string): XNode {\n  if (src.length > MAX_XML_BYTES) throw new RangeError('XML が大きすぎます');\n  if (/<!ENTITY/i.test(src)) throw new RangeError('DOCTYPE の実体宣言を含む XML は読みません');\n  const root: XNode = { name: '#root', attrs: {}, children: [], text: '' };\n  const stack: XNode[] = [root];\n  const re = /<!--[\\s\\S]*?-->|<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>|<\\?[\\s\\S]*?\\?>|<!DOCTYPE[^>]*>|<\\/([^\\s>]+)\\s*>|<([^\\s/>!?]+)((?:\\s+[^\\s=>/]+(?:\\s*=\\s*(?:\"[^\"]*\"|'[^']*'))?)*)\\s*(\\/?)>|([^<]+)/g;\n  let m: RegExpExecArray | null;\n  while ((m = re.exec(src))) {\n    const top = stack[stack.length - 1]!;\n    if (m[1] !== undefined) top.text += m[1];\n    else if (m[2] !== undefined) {\n      if (stack.length < 2 || top.name !== m[2]) throw new RangeError(`XML の閉じタグが対応していません: </${m[2]}>`);\n      stack.pop();\n    } else if (m[3] !== undefined) {\n      const attrs: Record<string, string> = {};\n      for (const a of m[4]!.matchAll(/([^\\s=]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')/g)) attrs[a[1]!] = decode(a[2] ?? a[3] ?? '');\n      const node: XNode = { name: m[3], attrs, children: [], text: '' };\n      top.children.push(node);\n      if (m[5] !== '/') { if (stack.length >= MAX_DEPTH) throw new RangeError('XML が深すぎます'); stack.push(node); }\n    } else if (m[6] !== undefined) top.text += decode(m[6]);\n  }\n  if (stack.length !== 1) throw new RangeError('XML が途中で終わっています（閉じていない要素があります）');\n  return root;\n}\nconst kids = (n: XNode, name: string) => n.children.filter((c) => c.name === name);\nconst kid = (n: XNode | undefined, name: string) => n?.children.find((c) => c.name === name);\nconst txt = (n: XNode | undefined, name: string) => kid(n, name)?.text.trim() ?? '';\n\n// ---------------- PHP serialize ----------------\nexport function isSerialized(s: string): boolean { return /^(?:N;|[bidsaO]:)/.test(s.trim()); }\n/** PHP の serialize() を JS の値へ。配列は連番キーなら配列、それ以外はオブジェクト。オブジェクトは { __class, ...props }。壊れた入力は例外。 */\nexport function phpUnserialize(input: string, limits: { maxDepth?: number; maxItems?: number } = {}): unknown {\n  const bytes = new TextEncoder().encode(input);\n  const dec = new TextDecoder('utf-8', { fatal: false });\n  const maxDepth = limits.maxDepth ?? 32; let budget = limits.maxItems ?? 200_000;\n  let p = 0;\n  const fail = (msg: string): never => { throw new SyntaxError(`PHP serialize: ${msg} (位置 ${p})`); };\n  const readUntil = (ch: number): string => { const s = p; while (p < bytes.length && bytes[p] !== ch) p++; if (p >= bytes.length) fail('途中で終わっています'); return dec.decode(bytes.subarray(s, p)); };\n  const expect = (ch: string) => { if (bytes[p] !== ch.charCodeAt(0)) fail(`'${ch}' が必要です`); p++; };\n  const int = (s: string) => { if (!/^-?\\d+$/.test(s)) fail('整数が不正です'); return Number(s); };\n  function value(depth: number): unknown {\n    if (depth > maxDepth) fail('入れ子が深すぎます');\n    if (--budget < 0) fail('要素が多すぎます');\n    const t = String.fromCharCode(bytes[p++] ?? 0);\n    if (t === 'N') { expect(';'); return null; }\n    if (t === 'b' || t === 'i' || t === 'd') { expect(':'); const s = readUntil(0x3b); p++; if (t === 'b') return s === '1'; if (t === 'i') return int(s); const n = Number(s === 'INF' ? Infinity : s === '-INF' ? -Infinity : s === 'NAN' ? NaN : s); if (Number.isNaN(n) && s !== 'NAN') fail('数値が不正です'); return n; }\n    if (t === 's') { expect(':'); const len = int(readUntil(0x3a)); p++; expect('\"'); if (len < 0 || p + len > bytes.length) fail('文字列の長さが不正です'); const s = dec.decode(bytes.subarray(p, p + len)); p += len; expect('\"'); expect(';'); return s; }\n    if (t === 'a' || t === 'O') {\n      expect(':'); let cls: string | null = null;\n      if (t === 'O') { const nl = int(readUntil(0x3a)); p++; expect('\"'); cls = dec.decode(bytes.subarray(p, p + nl)); p += nl; expect('\"'); expect(':'); }\n      const n = int(readUntil(0x3a)); p++; expect('{');\n      if (n < 0 || n > budget) fail('要素数が不正です');\n      const entries: [string | number, unknown][] = [];\n      for (let i = 0; i < n; i++) { const k = value(depth + 1); if (typeof k !== 'string' && typeof k !== 'number') fail('キーが不正です'); entries.push([k as string | number, value(depth + 1)]); }\n      expect('}');\n      const isList = t === 'a' && entries.every(([k], i) => k === i);\n      if (isList) return entries.map(([, v]) => v);\n      const o: Record<string, unknown> = Object.create(null);\n      for (const [k, v] of entries) if (k !== '__proto__') o[String(k)] = v;\n      return cls ? { __class: cls, ...o } : o;\n    }\n    return fail(`未対応の型です: ${t}`);\n  }\n  const v = value(0);\n  return v;\n}\n\n// ---------------- WXR ----------------\nexport type WxrComment = { id: number; author: string; email: string; url: string; dateGmt: string | null; content: string; approved: string; parentId: number; type: string; userId: number };\nexport type WxrTermRef = { domain: string; slug: string; name: string };\nexport type WxrItem = {\n  id: number; type: string; status: string; title: string; link: string; guid: string; slug: string;\n  dateGmt: string | null; /** サイトのタイムゾーンの 'YYYY-MM-DD HH:MM:SS'（0000-00-00 は null）。 */ localDate: string | null;\n  content: string; excerpt: string; parentId: number; menuOrder: number; author: string; sticky: boolean; hasPassword: boolean; commentStatus: string;\n  terms: WxrTermRef[]; meta: Record<string, unknown>; metaAll: [string, unknown][]; attachmentUrl: string | null; comments: WxrComment[];\n};\nexport type WxrTerm = { taxonomy: string; id: number; slug: string; name: string; parent: string; description: string };\nexport type Wxr = {\n  version: string; site: { title: string; link: string; description: string; baseSiteUrl: string; baseBlogUrl: string; language: string };\n  authors: { id: number; login: string; email: string; displayName: string }[]; terms: WxrTerm[]; items: WxrItem[]; warnings: string[];\n};\nconst gmt = (s: string): string | null => (!s || s.startsWith('0000-00-00') ? null : /^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/.test(s) ? `${s.replace(' ', 'T')}Z` : null);\nconst local = (s: string): string | null => (!s || s.startsWith('0000-00-00') ? null : /^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/.test(s) ? s : null);\nconst num = (s: string) => { const n = parseInt(s, 10); return Number.isFinite(n) ? n : 0; };\n\nexport function parseWxr(xml: string): Wxr {\n  const doc = parseXml(xml);\n  const rss = kid(doc, 'rss'); const ch = kid(rss, 'channel');\n  if (!rss || !ch) throw new RangeError('WXR ではありません（rss/channel がありません）');\n  const warnings: string[] = [];\n  const wxr: Wxr = {\n    version: txt(ch, 'wp:wxr_version'),\n    site: { title: txt(ch, 'title'), link: txt(ch, 'link'), description: txt(ch, 'description'), baseSiteUrl: txt(ch, 'wp:base_site_url'), baseBlogUrl: txt(ch, 'wp:base_blog_url'), language: txt(ch, 'language') },\n    authors: kids(ch, 'wp:author').map((a) => ({ id: num(txt(a, 'wp:author_id')), login: txt(a, 'wp:author_login'), email: txt(a, 'wp:author_email'), displayName: txt(a, 'wp:author_display_name') })),\n    terms: [\n      ...kids(ch, 'wp:category').map((c) => ({ taxonomy: 'category', id: num(txt(c, 'wp:term_id')), slug: txt(c, 'wp:category_nicename'), name: txt(c, 'wp:cat_name'), parent: txt(c, 'wp:category_parent'), description: txt(c, 'wp:category_description') })),\n      ...kids(ch, 'wp:tag').map((c) => ({ taxonomy: 'post_tag', id: num(txt(c, 'wp:term_id')), slug: txt(c, 'wp:tag_slug'), name: txt(c, 'wp:tag_name'), parent: '', description: txt(c, 'wp:tag_description') })),\n      ...kids(ch, 'wp:term').map((c) => ({ taxonomy: txt(c, 'wp:term_taxonomy'), id: num(txt(c, 'wp:term_id')), slug: txt(c, 'wp:term_slug'), name: txt(c, 'wp:term_name'), parent: txt(c, 'wp:term_parent'), description: txt(c, 'wp:term_description') })),\n    ],\n    items: [], warnings,\n  };\n  for (const it of kids(ch, 'item')) {\n    const id = num(txt(it, 'wp:post_id'));\n    const metaAll: [string, unknown][] = [];\n    for (const m of kids(it, 'wp:postmeta')) {\n      const key = txt(m, 'wp:meta_key'); const raw = kid(m, 'wp:meta_value')?.text ?? '';\n      let val: unknown = raw;\n      if (isSerialized(raw)) { try { val = phpUnserialize(raw); } catch (e) { warnings.push(`投稿 ${id} のメタ ${key}: ${(e as Error).message}`); } }\n      metaAll.push([key, val]);\n    }\n    const meta: Record<string, unknown> = Object.create(null);\n    for (const [k, v] of metaAll) if (!(k in meta) && k !== '__proto__') meta[k] = v;\n    wxr.items.push({\n      id, type: txt(it, 'wp:post_type'), status: txt(it, 'wp:status'), title: txt(it, 'title'), link: txt(it, 'link'), guid: txt(it, 'guid'), slug: txt(it, 'wp:post_name'),\n      dateGmt: gmt(txt(it, 'wp:post_date_gmt')), localDate: local(txt(it, 'wp:post_date')), content: txt(it, 'content:encoded') ? kid(it, 'content:encoded')!.text : '', excerpt: kid(it, 'excerpt:encoded')?.text ?? '',\n      parentId: num(txt(it, 'wp:post_parent')), menuOrder: num(txt(it, 'wp:menu_order')), author: txt(it, 'dc:creator'), sticky: txt(it, 'wp:is_sticky') === '1', hasPassword: txt(it, 'wp:post_password') !== '', commentStatus: txt(it, 'wp:comment_status'),\n      terms: kids(it, 'category').map((c) => ({ domain: c.attrs.domain ?? 'category', slug: c.attrs.nicename ?? '', name: c.text.trim() })),\n      meta, metaAll, attachmentUrl: txt(it, 'wp:attachment_url') || null,\n      comments: kids(it, 'wp:comment').map((c) => ({ id: num(txt(c, 'wp:comment_id')), author: txt(c, 'wp:comment_author'), email: txt(c, 'wp:comment_author_email'), url: txt(c, 'wp:comment_author_url'), dateGmt: gmt(txt(c, 'wp:comment_date_gmt')), content: kid(c, 'wp:comment_content')?.text ?? '', approved: txt(c, 'wp:comment_approved'), parentId: num(txt(c, 'wp:comment_parent')), type: txt(c, 'wp:comment_type'), userId: num(txt(c, 'wp:comment_user_id')) })),\n    });\n  }\n  return wxr;\n}\n\n/**\n * WXR の本文（content:encoded）だけを差し替えた新しい WXR を返す。移行前処理（ショートコードの展開・内部リンクの書き換え）をかけた本文を、\n * 移行先の WXR 取り込みへそのまま渡すために使う。replacements は wp:post_id → 新しい本文。それ以外の部分（メタ・用語・日付など）は 1 文字も変えない。\n * CDATA の中の \"]]>\" は分割して安全に埋め込む。対象の投稿に content:encoded が無ければ何もしない。\n */\nexport function rewriteWxrContent(xml: string, replacements: ReadonlyMap<number, string>): { xml: string; replaced: number } {\n  let replaced = 0;\n  const out = xml.replace(/<item>[\\s\\S]*?<\\/item>/g, (itemXml) => {\n    const idm = /<wp:post_id>\\s*(\\d+)\\s*<\\/wp:post_id>/.exec(itemXml);\n    const next = idm ? replacements.get(Number(idm[1])) : undefined;\n    if (next === undefined || !/<content:encoded>[\\s\\S]*?<\\/content:encoded>/.test(itemXml)) return itemXml;\n    replaced++;\n    const cdata = `<![CDATA[${next.replace(/\\]\\]>/g, ']]]]><![CDATA[>')}]]>`;\n    return itemXml.replace(/<content:encoded>[\\s\\S]*?<\\/content:encoded>/, () => `<content:encoded>${cdata}</content:encoded>`);\n  });\n  return { xml: out, replaced };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "wpSlugs.ts",
+      "language": "typescript",
+      "code": "/**\n * WordPress の post_name（スラッグ）を移行先のスラッグに整える。日本語のスラッグは WordPress の書き出し（WXR）では %e6%97%a5… のように %エンコードされて入っているため、\n * デコードして NFC に正規化し、URL として問題のある文字（空白・/ ? # % & = +）を - にする。空なら `${type}-${id}`。\n * 移行先がコレクション内でスラッグを一意に扱う場合に備えて、同じコレクションで重複したらサフィックスを付ける（階層のある固定ページは親のスラッグを先頭に付ける）。\n * - cleanSlug: 1 件の整形（ASCII の英字は小文字。日本語などはそのまま）\n * - planSlugs: 全件の計画（変更の理由つき）。id の小さい順に先に確保する\n */\nexport type SlugInput = { id: number; type: string; slug: string; parentId: number };\nexport type SlugChange = 'decoded' | 'sanitized' | 'empty' | 'parent_prefix' | 'duplicate';\nexport type SlugPlan = { id: number; type: string; collection: string; original: string; slug: string; changes: SlugChange[] };\nconst MAX_LEN = 200;\nconst decodeOnce = (s: string): string => { try { return decodeURIComponent(s); } catch { return s; } };\n\nexport function cleanSlug(raw: string, maxLen = MAX_LEN): { slug: string; changes: SlugChange[] } {\n  const changes: SlugChange[] = [];\n  let s = raw.trim();\n  const dec = /%[0-9a-f]{2}/i.test(s) ? decodeOnce(s) : s;\n  if (dec !== s) { changes.push('decoded'); s = dec; }\n  const cleaned = Array.from(s.normalize('NFC')).map((c) => (/[\\s/\\\\?#%&=+]/.test(c) || /[\\u0000-\\u001f\\u007f]/.test(c) ? '-' : /[A-Z]/.test(c) ? c.toLowerCase() : c)).join('').replace(/-{2,}/g, '-').replace(/^-+|-+$/g, '');\n  if (cleaned !== s.normalize('NFC')) changes.push('sanitized'); // 小文字化・不正な文字の置き換え・NFC 化のいずれか\n  return { slug: Array.from(cleaned).slice(0, maxLen).join(''), changes };\n}\n\n/**\n * collectionOf は投稿タイプからコレクションのスラッグ（対象外は null）。existing は移行先にすでにあるスラッグ（コレクションごと）。\n */\nexport function planSlugs(items: readonly SlugInput[], collectionOf: (type: string) => string | null, o: { existing?: ReadonlyMap<string, ReadonlySet<string>>; maxLen?: number } = {}): SlugPlan[] {\n  const taken = new Map<string, Set<string>>();\n  const used = (c: string) => taken.get(c) ?? taken.set(c, new Set(o.existing?.get(c) ?? [])).get(c)!;\n  const byId = new Map(items.map((i) => [i.id, i]));\n  const plans = new Map<number, SlugPlan>();\n  const parentSlug = (i: SlugInput): string | null => { const p = byId.get(i.parentId); return p ? plans.get(p.id)?.slug ?? cleanSlug(p.slug).slug : null; };\n  for (const it of [...items].sort((a, b) => a.id - b.id)) {\n    const collection = collectionOf(it.type); if (!collection) continue;\n    let { slug, changes } = cleanSlug(it.slug, o.maxLen);\n    if (!slug) { slug = `${it.type}-${it.id}`; changes = [...changes, 'empty']; }\n    const set = used(collection);\n    if (set.has(slug)) {\n      const ps = it.type === 'page' ? parentSlug(it) : null;\n      if (ps && !set.has(`${ps}-${slug}`)) { slug = `${ps}-${slug}`; changes = [...changes, 'parent_prefix']; }\n      else { let n = 2; while (set.has(`${slug}-${n}`)) n++; slug = `${slug}-${n}`; changes = [...changes, 'duplicate']; }\n    }\n    set.add(slug);\n    plans.set(it.id, { id: it.id, type: it.type, collection, original: it.slug, slug, changes });\n  }\n  return items.map((i) => plans.get(i.id)).filter((p): p is SlugPlan => !!p);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { buildPatch } from './wpEmdashPatch';\nimport type { WxrItem } from './wxrParse';\n\nconst item = { id: 1, type: 'post', status: 'publish', title: '桜の季節', slug: 'sakura', dateGmt: '2026-04-01T03:00:00Z', author: 'admin',\n  terms: [{ domain: 'category', slug: 'news', name: 'お知らせ' }, { domain: 'post_tag', slug: '%e6%a1%9c', name: '桜' }],\n  meta: { price: '1,200', _yoast_wpseo_title: '%%title%% %%sep%% %%sitename%%', _yoast_wpseo_metadesc: '桜の便り' } } as unknown as WxrItem;\nconst patch = buildPatch(item, { slug: 'sakura', seo: true, siteName: '日記', fieldMap: { price: { field: 'price' } }, fieldTypes: { price: 'number' }, bylineOf: () => 'BYL1' });\nconsole.log(JSON.stringify(patch));\n// → content_update の本文: { slug, data: { price: 1200 }, publishedAt, seo: { title: '桜の季節 - 日記', description: '桜の便り' }, taxonomies: { category: ['news'], tag: ['桜'] }, bylines: [{ bylineId: 'BYL1' }] }\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T11:05:28.166Z",
+  "updatedAt": "2026-11-09T11:09:17.125Z",
+  "revision": 3,
+  "reuse": {
+    "status": "ready",
+    "purpose": "WXR の投稿から、取り込み後の記事へ当てる更新内容（slug・data・publishedAt・seo・taxonomies・bylines）を組み立てる。カスタムフィールドは移行先のフィールドの型に合わせて変換（数値・真偽値・ACF の日付 Ymd・url の安全性・JSON・メディアの ID 解決）し、変換できないものは理由つきで返す。Yoast / Rank Math / All in One SEO のタイトル・説明・canonical・noindex を移行先の SEO に（%%title%% などは解決し、長さの上限に合わせる）。",
+    "useCases": [
+      "WordPress から EmDash への取り込み後の補完（カスタムフィールド・SEO・公開日・分類・byline を content_update の形で組み立てる）が必要な案件の実装で。",
+      "WXR の投稿から、取り込み後の記事へ当てる更新内容（slug・data・publishedAt・seo・taxonomies・bylines）を組み立てる。カスタムフィールドは移行先のフィールドの型に合わせて変換（数値・真偽値・ACF の日付 Ymd・url の安全性・JSON・メディアの ID 解決）し、変換できないものは理由つきで返す。Yoast / Rank Math / All in One SEO のタイトル・説明・canonical・noindex を移行先の SEO に（%%title%% などは解決し、長さの上限に合わせる）。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "wpEmdashPatch",
+      "外部連携",
+      "content_update",
+      "Yoast",
+      "Rank Math",
+      "ACF変換",
+      "WXRで落ちる情報",
+      "取り込み後の補完",
+      "taxonomies",
+      "byline",
+      "publishedAt",
+      "WordPress移行",
+      "WordPress",
+      "EmDash",
+      "移行",
+      "SEO",
+      "カスタムフィールド"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "wpEmdashPatch.ts",
+        "name": "FieldType",
+        "declaration": "export type FieldType = 'string' | 'text' | 'number' | 'integer' | 'boolean' | 'datetime' | 'url' | 'select' | 'json' | 'repeater' | 'image' | 'file' | 'slug' | 'multiSelect' | 'portableText';"
+      },
+      {
+        "file": "wpEmdashPatch.ts",
+        "name": "FieldMapEntry",
+        "declaration": "export type FieldMapEntry = { field: string; /** 値の変換を差し替える（省略は型に合わせた既定の変換）。 */ convert?: (value: unknown, item: WxrItem) => unknown };"
+      },
+      {
+        "file": "wpEmdashPatch.ts",
+        "name": "PatchOptions",
+        "declaration": "export type PatchOptions = {\n  fieldMap?: Record<string, FieldMapEntry>; fieldTypes?: Record<string, FieldType>;\n  /** WordPress の添付 ID → 移行先のメディアの値（{ id, src, alt, ... }）。 */ mediaMap?: (wpId: number) => unknown | null;\n  /** 計画済みのスラッグ（wpSlugs.planSlugs の結果）。 */ slug?: string;\n  taxonomyNames?: Record<string, string>; termSlug?: (slug: string) => string; skipTaxonomies?: readonly string[];\n  bylineOf?: (login: string) => string | null;\n  seo?: boolean; siteName?: string; separator?: string; /** 旧サイトのオリジンと新サイトのオリジン。canonical が旧サイトを指していたら新サイトへ。 */ origins?: { old: string; next: string };\n};"
+      },
+      {
+        "file": "wpEmdashPatch.ts",
+        "name": "Patch",
+        "declaration": "export type Patch = {\n  slug?: string; data: Record<string, unknown>; seo?: { title?: string | null; description?: string | null; canonical?: string | null; noIndex?: boolean };\n  publishedAt?: string; taxonomies?: Record<string, string[]>; bylines?: { bylineId: string }[]; skipped: { key: string; reason: string }[];\n};"
+      },
+      {
+        "file": "wpEmdashPatch.ts",
+        "name": "SEO_TITLE_MAX",
+        "declaration": "export const SEO_TITLE_MAX"
+      },
+      {
+        "file": "wpEmdashPatch.ts",
+        "name": "SEO_DESCRIPTION_MAX",
+        "declaration": "export const SEO_DESCRIPTION_MAX"
+      },
+      {
+        "file": "wpEmdashPatch.ts",
+        "name": "isSafeUrl",
+        "declaration": "export function isSafeUrl(u: string): boolean;"
+      },
+      {
+        "file": "wpEmdashPatch.ts",
+        "name": "coerceValue",
+        "declaration": "export function coerceValue(value: unknown, type: FieldType, o: { mediaMap?: PatchOptions['mediaMap'] } = {}): { ok: true; value: unknown } | { ok: false; reason: string };"
+      },
+      {
+        "file": "wpEmdashPatch.ts",
+        "name": "resolveSeoTemplate",
+        "declaration": "export function resolveSeoTemplate(t: string, ctx: { title: string; sitename: string; sep: string }): string | null;"
+      },
+      {
+        "file": "wpEmdashPatch.ts",
+        "name": "buildPatch",
+        "declaration": "export function buildPatch(item: WxrItem, o: PatchOptions = {}): Patch;"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "isSerialized",
+        "declaration": "export function isSerialized(s: string): boolean;"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "phpUnserialize",
+        "declaration": "export function phpUnserialize(input: string, limits: { maxDepth?: number; maxItems?: number } = {}): unknown;"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "WxrComment",
+        "declaration": "export type WxrComment = { id: number; author: string; email: string; url: string; dateGmt: string | null; content: string; approved: string; parentId: number; type: string; userId: number };"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "WxrTermRef",
+        "declaration": "export type WxrTermRef = { domain: string; slug: string; name: string };"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "WxrItem",
+        "declaration": "export type WxrItem = {\n  id: number; type: string; status: string; title: string; link: string; guid: string; slug: string;\n  dateGmt: string | null; /** サイトのタイムゾーンの 'YYYY-MM-DD HH:MM:SS'（0000-00-00 は null）。 */ localDate: string | null;\n  content: string; excerpt: string; parentId: number; menuOrder: number; author: string; sticky: boolean; hasPassword: boolean; commentStatus: string;\n  terms: WxrTermRef[]; meta: Record<string, unknown>; metaAll: [string, unknown][]; attachmentUrl: string | null; comments: WxrComment[];\n};"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "WxrTerm",
+        "declaration": "export type WxrTerm = { taxonomy: string; id: number; slug: string; name: string; parent: string; description: string };"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "Wxr",
+        "declaration": "export type Wxr = {\n  version: string; site: { title: string; link: string; description: string; baseSiteUrl: string; baseBlogUrl: string; language: string };\n  authors: { id: number; login: string; email: string; displayName: string }[]; terms: WxrTerm[]; items: WxrItem[]; warnings: string[];\n};"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "parseWxr",
+        "declaration": "export function parseWxr(xml: string): Wxr;"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "rewriteWxrContent",
+        "declaration": "export function rewriteWxrContent(xml: string, replacements: ReadonlyMap<number, string>): { xml: string; replaced: number };"
+      },
+      {
+        "file": "wpSlugs.ts",
+        "name": "SlugInput",
+        "declaration": "export type SlugInput = { id: number; type: string; slug: string; parentId: number };"
+      },
+      {
+        "file": "wpSlugs.ts",
+        "name": "SlugChange",
+        "declaration": "export type SlugChange = 'decoded' | 'sanitized' | 'empty' | 'parent_prefix' | 'duplicate';"
+      },
+      {
+        "file": "wpSlugs.ts",
+        "name": "SlugPlan",
+        "declaration": "export type SlugPlan = { id: number; type: string; collection: string; original: string; slug: string; changes: SlugChange[] };"
+      },
+      {
+        "file": "wpSlugs.ts",
+        "name": "cleanSlug",
+        "declaration": "export function cleanSlug(raw: string, maxLen = MAX_LEN): { slug: string; changes: SlugChange[] };"
+      },
+      {
+        "file": "wpSlugs.ts",
+        "name": "planSlugs",
+        "declaration": "export function planSlugs(items: readonly SlugInput[], collectionOf: (type: string) => string | null, o: { existing?: ReadonlyMap<string, ReadonlySet<string>>; maxLen?: number } = {}): SlugPlan[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル wpEmdashPatch.ts、wxrParse.ts、wpSlugs.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "更新 API は読み取り時の版（_rev）が必要なので、読み取りと呼び出しは呼び出し側。EmDash の実在のフィールドの型は schema から取得して fieldTypes に渡す。リッチテキストの本文はここでは扱わない（本文の変換は取り込み機能）。SEO のタイトル上限 200・説明上限 500 は EmDash の入力の制約。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/wpEmdashPatch.ts",
+    "commit": null,
+    "sha256": "5226d86a4f60a3b862c9b868e486ae82d4996852d07da49d6d6bc2b7c62cc9a3",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "wpEmdashPatch.ts",
+      "path": "scripts/catalog/biz-library/wpEmdashPatch.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "wxrParse.ts",
+      "path": "scripts/catalog/biz-library/wxrParse.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "wpSlugs.ts",
+      "path": "scripts/catalog/biz-library/wpSlugs.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

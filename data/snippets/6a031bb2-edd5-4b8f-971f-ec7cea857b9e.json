@@ -1,0 +1,388 @@
+{
+  "schemaVersion": 2,
+  "id": "6a031bb2-edd5-4b8f-971f-ec7cea857b9e",
+  "title": "WordPress 移行前の監査（ショートコード・ページビルダー・動的ブロック・カスタムフィールド・スラッグ・メディア・内部リンクと、移行先で落ちる点の一覧）",
+  "description": "WXR から、投稿タイプ × ステータスの件数、ショートコード（展開できる/できない）、ページビルダー（Elementor・Divi・WPBakery・Beaver・SiteOrigin）、サーバー側で描画する動的ブロックとプラグインのブロック、カスタムフィールド（ACF・SEO プラグイン・その他）、独自タクソノミー、%エンコードや重複や空のスラッグ、日付の問題、取り込めないメディアのホスト、本文内の旧サイトへのリンク、パスワード保護・メニュー・コメントを洗い出し、移行先の取り込みの既知の挙動（公式ドキュメント・ソース）に照らした注意点を重大度・件数つきで返す。Markdown に出力できる。\n前提・注意: 注意点の文言は移行先（EmDash）の取り込みの公開情報に基づく。実環境の挙動は変わりうるので、「可能性」とあるものは試験の取り込みで確認する。Gutenberg のブロックの判定はコメントの区切りのみ。SEO プラグイン・ページビルダーの網羅は主なものだけ。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "WordPress",
+    "移行",
+    "監査",
+    "EmDash",
+    "調査",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "wpMigrationAudit.ts",
+      "language": "typescript",
+      "code": "/**\n * WordPress → 別の CMS（EmDash など）へ移す前の監査。WXR（parseWxr の結果）から「移行先の取り込みで落ちる・変わる・手作業になる」点を件数つきで洗い出す。\n * - 投稿タイプ × ステータスの件数、ショートコード（名前・件数。展開できるもの/できないもの）、ページビルダー（Elementor・Divi・WPBakery・Beaver・SiteOrigin）、\n *   ブロック（サーバー側で描画する動的ブロック・プラグインのブロック）、カスタムフィールド（ACF・SEO プラグイン・その他）、独自タクソノミー、\n *   スラッグ（%エンコード・重複・空）、日付（0000-00-00・予約の取りこぼし）、メディア（取り込めないホスト）、本文内の内部リンク、パスワード保護、メニュー・コメント\n * - risks: 移行先の取り込みの既知の挙動（公式ドキュメント・ソース）に照らした注意点を、重大度・コード・件数つきで返す。判断に使う「人が決めること」の一覧\n * - auditToMarkdown: レポートを人が読める Markdown に\n * 移行先の挙動は変わりうるので、risks の文言は「公式ドキュメントでは…」「…の可能性」の形で、実環境の確認を前提にしている。\n */\nimport { defaultHandlers, findShortcodes } from './wpContent';\nimport { splitUrl } from './wpRedirects';\nimport type { Wxr, WxrItem } from './wxrParse';\n\nexport type Level = 'high' | 'medium' | 'low';\nexport type Risk = { level: Level; code: string; message: string; count: number };\nexport type Audit = {\n  site: { title: string; link: string; language: string };\n  counts: Record<string, Record<string, number>>;\n  shortcodes: { name: string; count: number; posts: number; handled: boolean }[];\n  builders: Record<'elementor' | 'divi' | 'wpbakery' | 'beaver' | 'siteorigin' | 'gutenberg' | 'classic', number>;\n  blocks: { dynamic: { name: string; count: number }[]; plugin: { name: string; count: number }[] };\n  meta: { key: string; count: number; kind: 'acf' | 'seo' | 'thumbnail' | 'builder' | 'custom'; sample: string }[];\n  taxonomies: { taxonomy: string; terms: number; custom: boolean }[];\n  slugs: { encoded: number; empty: number; duplicates: { type: string; slug: string; ids: number[] }[]; tooLong: number };\n  dates: { zeroGmt: number; missedSchedule: number };\n  media: { attachments: number; withoutUrl: number; hosts: Record<string, number>; privateHosts: string[] };\n  internalLinks: { total: number; shortForm: number; media: number };\n  other: { passwordProtected: number; menuItems: number; reusableBlocks: number; comments: { total: number; approved: number; spam: number }; authors: number; stickyPosts: number };\n  risks: Risk[];\n};\nconst DYNAMIC_CORE = new Set(['latest-posts', 'latest-comments', 'archives', 'categories', 'calendar', 'tag-cloud', 'search', 'rss', 'page-list', 'navigation', 'query', 'post-template', 'loginout', 'social-links', 'site-title', 'site-logo', 'site-tagline', 'post-title', 'post-content', 'post-featured-image', 'post-excerpt', 'post-date', 'post-author', 'post-terms', 'query-pagination', 'avatar', 'comments']);\nconst SPECIAL_TAXONOMIES = new Set(['category', 'post_tag', 'nav_menu', 'link_category', 'post_format']);\nconst SEO_PREFIX = /^(_yoast_wpseo_|_aioseo_|rank_math_|_seopress_|_genesis_)/;\nconst INTERNAL_META = /^(_edit_lock|_edit_last|_wp_|_encloseme|_pingme|_oembed_|_menu_item_)/;\nconst PRIVATE_HOST = /^(localhost|127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|\\[?::1\\]?)|\\.(local|test|localhost|internal|lan)$/i;\nconst inc = (m: Record<string, number>, k: string, n = 1) => { m[k] = (m[k] ?? 0) + n; };\n\nfunction sample(v: unknown): string {\n  const s = typeof v === 'string' ? v : JSON.stringify(v) ?? String(v);\n  return s.length > 60 ? `${s.slice(0, 57)}…` : s;\n}\nconst isContent = (i: WxrItem) => !['attachment', 'nav_menu_item', 'revision', 'customize_changeset', 'oembed_cache', 'wp_global_styles', 'wp_navigation', 'wp_template', 'wp_template_part'].includes(i.type);\n\nexport function auditWxr(wxr: Wxr, o: { now?: Date } = {}): Audit {\n  const now = o.now ?? new Date();\n  const items = wxr.items; const content = items.filter(isContent);\n  const counts: Audit['counts'] = Object.create(null);\n  for (const i of items) { counts[i.type] ??= Object.create(null); inc(counts[i.type]!, i.status); }\n\n  const sc = new Map<string, { count: number; posts: Set<number> }>();\n  const builders: Audit['builders'] = { elementor: 0, divi: 0, wpbakery: 0, beaver: 0, siteorigin: 0, gutenberg: 0, classic: 0 };\n  const dyn: Record<string, number> = Object.create(null); const plug: Record<string, number> = Object.create(null);\n  let linksTotal = 0, linksShort = 0, linksMedia = 0;\n  const origin = [wxr.site.link, wxr.site.baseSiteUrl, wxr.site.baseBlogUrl].filter(Boolean);\n  for (const i of content) {\n    const c = i.content;\n    for (const s of findShortcodes(c)) { const e = sc.get(s.name) ?? { count: 0, posts: new Set<number>() }; e.count++; e.posts.add(i.id); sc.set(s.name, e); }\n    const hasBlocks = /<!--\\s*wp:/.test(c);\n    if ('_elementor_data' in i.meta || /data-elementor-type|elementor-widget/.test(c)) builders.elementor++;\n    if (/\\[et_pb_/.test(c) || i.meta._et_pb_use_builder === 'on') builders.divi++;\n    if (/\\[vc_row/.test(c) || '_wpb_vc_js_status' in i.meta) builders.wpbakery++;\n    if ('_fl_builder_data' in i.meta) builders.beaver++;\n    if ('panels_data' in i.meta) builders.siteorigin++;\n    if (hasBlocks) builders.gutenberg++; else if (c.trim()) builders.classic++;\n    for (const m of c.matchAll(/<!--\\s*wp:([a-z0-9][a-z0-9-]*(?:\\/[a-z0-9][a-z0-9-]*)?)(\\s+\\{[\\s\\S]*?\\})?\\s*(\\/)?-->/g)) {\n      const name = m[1]!; const bare = name.replace(/^core\\//, ''); const selfClosing = m[3] === '/';\n      if (name.includes('/') && !name.startsWith('core/')) inc(plug, name);\n      else if ((selfClosing && !['more', 'nextpage'].includes(bare)) || DYNAMIC_CORE.has(bare)) inc(dyn, `core/${bare}`); // 保存済みのマークアップが無い（サーバー側で描画する）ブロック\n    }\n    for (const m of c.matchAll(/<a\\b[^>]*?\\shref\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')/gi)) {\n      const u = splitUrl((m[1] ?? m[2] ?? '').replace(/&amp;/g, '&'), origin); if (!u) continue;\n      linksTotal++; if (/(^|&)(p|page_id|attachment_id)=\\d+/.test(u.query)) linksShort++; if (/\\/wp-content\\/uploads\\//i.test(u.path)) linksMedia++;\n    }\n  }\n\n  const metaMap = new Map<string, { count: number; sample: unknown }>();\n  for (const i of content) for (const [k, v] of Object.entries(i.meta)) if (!INTERNAL_META.test(k)) { const e = metaMap.get(k) ?? { count: 0, sample: v }; e.count++; metaMap.set(k, e); }\n  // ACF は値の本体（name）と、フィールド定義への参照（_name = field_xxxx）を対で保存する。参照のキーは一覧から除き、本体を acf として示す\n  const acfRef = new Set<string>(); const acfFields = new Set<string>();\n  for (const [k, e] of metaMap) if (k.startsWith('_') && typeof e.sample === 'string' && /^field_[0-9a-f]+$/i.test(e.sample)) { acfRef.add(k); acfFields.add(k.slice(1)); }\n  const meta: Audit['meta'] = [...metaMap].filter(([k]) => !acfRef.has(k)).map(([key, e]) => ({\n    key, count: e.count, sample: sample(e.sample),\n    kind: acfFields.has(key) ? 'acf' as const : SEO_PREFIX.test(key) ? 'seo' as const : key === '_thumbnail_id' ? 'thumbnail' as const : /^_?(elementor|et_pb|wpb|fl_builder|panels)/.test(key) ? 'builder' as const : 'custom' as const,\n  })).sort((a, b) => b.count - a.count || (a.key < b.key ? -1 : 1));\n\n  const termCounts = new Map<string, number>();\n  for (const t of wxr.terms) termCounts.set(t.taxonomy, (termCounts.get(t.taxonomy) ?? 0) + 1);\n  for (const i of items) for (const t of i.terms) if (!termCounts.has(t.domain)) termCounts.set(t.domain, 0);\n  const taxonomies = [...termCounts].map(([taxonomy, terms]) => ({ taxonomy, terms, custom: !SPECIAL_TAXONOMIES.has(taxonomy) }));\n\n  const bySlug = new Map<string, number[]>();\n  let encoded = 0, empty = 0, tooLong = 0;\n  for (const i of content) {\n    if (/%[0-9a-f]{2}/i.test(i.slug)) encoded++;\n    if (!i.slug && i.status !== 'auto-draft') empty++;\n    if (Array.from(i.slug).length > 200) tooLong++;\n    if (i.slug) { const k = `${i.type}\\u0000${i.slug.toLowerCase()}`; bySlug.set(k, [...(bySlug.get(k) ?? []), i.id]); }\n  }\n  const duplicates = [...bySlug].filter(([, ids]) => ids.length > 1).map(([k, ids]) => ({ type: k.split('\\u0000')[0]!, slug: k.split('\\u0000')[1]!, ids }));\n\n  const zeroGmt = content.filter((i) => i.dateGmt === null && i.status !== 'auto-draft').length;\n  const missedSchedule = content.filter((i) => i.status === 'future' && i.dateGmt !== null && Date.parse(i.dateGmt) <= now.getTime()).length;\n\n  const atts = items.filter((i) => i.type === 'attachment'); const hosts: Record<string, number> = Object.create(null);\n  for (const a of atts) { if (!a.attachmentUrl) continue; try { inc(hosts, new URL(a.attachmentUrl).host); } catch { inc(hosts, '(不正な URL)'); } }\n  const privateHosts = Object.keys(hosts).filter((h) => PRIVATE_HOST.test(h.replace(/:\\d+$/, '')));\n  const allComments = items.flatMap((i) => i.comments);\n\n  const audit: Audit = {\n    site: { title: wxr.site.title, link: wxr.site.link, language: wxr.site.language }, counts,\n    shortcodes: [...sc].map(([name, e]) => ({ name, count: e.count, posts: e.posts.size, handled: Object.prototype.hasOwnProperty.call(defaultHandlers, name) })).sort((a, b) => b.count - a.count || (a.name < b.name ? -1 : 1)),\n    builders, blocks: { dynamic: Object.entries(dyn).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count), plugin: Object.entries(plug).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count) },\n    meta, taxonomies, slugs: { encoded, empty, duplicates, tooLong }, dates: { zeroGmt, missedSchedule },\n    media: { attachments: atts.length, withoutUrl: atts.filter((a) => !a.attachmentUrl).length, hosts, privateHosts },\n    internalLinks: { total: linksTotal, shortForm: linksShort, media: linksMedia },\n    other: { passwordProtected: content.filter((i) => i.hasPassword).length, menuItems: items.filter((i) => i.type === 'nav_menu_item').length, reusableBlocks: items.filter((i) => i.type === 'wp_block').length, comments: { total: allComments.length, approved: allComments.filter((c) => c.approved === '1').length, spam: allComments.filter((c) => c.approved === 'spam').length }, authors: wxr.authors.length, stickyPosts: content.filter((i) => i.sticky).length },\n    risks: [],\n  };\n  audit.risks = risksOf(audit, content, wxr.warnings.length);\n  return audit;\n}\n\nfunction risksOf(a: Audit, content: WxrItem[], warnings: number): Risk[] {\n  const r: Risk[] = []; const add = (level: Level, code: string, message: string, count: number) => { if (count > 0) r.push({ level, code, message, count }); };\n  const customMeta = a.meta.filter((m) => m.kind === 'custom' || m.kind === 'acf');\n  add('high', 'custom_meta', 'カスタムフィールド（メタ）: 公式ドキュメントでは WXR の取り込みは任意のメタキーをコピーしない。取り込み後に content_update などで補う（キー: ' + customMeta.slice(0, 5).map((m) => m.key).join('・') + (customMeta.length > 5 ? ' ほか' : '') + '）', customMeta.length);\n  add('high', 'acf', 'ACF のフィールド: リピーター・関係・画像などは WordPress の ID を指すので、移行先の ID に置き換えるまで使えない', a.meta.filter((m) => m.kind === 'acf').length);\n  const b = a.builders;\n  add('high', 'page_builder', `ページビルダーの記事（Elementor ${b.elementor}・Divi ${b.divi}・WPBakery ${b.wpbakery}・Beaver ${b.beaver}・SiteOrigin ${b.siteorigin}）: 変換結果が崩れやすい。描画後の HTML から作り直すか手で再構成する`, b.elementor + b.divi + b.wpbakery + b.beaver + b.siteorigin);\n  add('high', 'dynamic_blocks', 'サーバー側で描画する動的ブロック（' + a.blocks.dynamic.slice(0, 4).map((x) => `${x.name}×${x.count}`).join('・') + '）: 公式ドキュメントでは保存済みのマークアップが無く、HTML ブロックとして残って何も表示されない。作り直すか削除する', a.blocks.dynamic.reduce((s, x) => s + x.count, 0));\n  add('medium', 'plugin_blocks', 'プラグインのブロック（' + a.blocks.plugin.slice(0, 4).map((x) => x.name).join('・') + '）: 変換結果を確認する', a.blocks.plugin.reduce((s, x) => s + x.count, 0));\n  const unhandled = a.shortcodes.filter((s) => !s.handled);\n  add('medium', 'shortcodes_unhandled', 'ショートコード（' + unhandled.slice(0, 5).map((s) => `[${s.name}]×${s.count}`).join('・') + '）: 変換器は意味を知らないので、置き換え先（フォーム・埋め込み・コンポーネント）を決める', unhandled.reduce((s, x) => s + x.count, 0));\n  add('low', 'shortcodes_handled', '展開できるショートコード（caption・gallery・embed・audio・video）: 取り込み前に wpContent.expandShortcodes でブロックのマークアップにそろえられる', a.shortcodes.filter((s) => s.handled).reduce((s, x) => s + x.count, 0));\n  add('high', 'status_downgrade', '公開以外のステータス（private・pending・trash など）は下書きとして入る。公式ドキュメントでは WordPress の公開範囲のルールは再現されない。公開前に 1 件ずつ確認する', content.filter((i) => !['publish', 'draft', 'future', 'auto-draft', 'inherit'].includes(i.status)).length);\n  add('medium', 'missed_schedule', '予約投稿のまま日付が過ぎた記事（future で過去日）: 取り込みでは下書きになり、日付は元のまま', a.dates.missedSchedule);\n  add('medium', 'zero_date', '公開日（GMT）が無い記事: 取り込み後に公開すると現在の日時になる', a.dates.zeroGmt);\n  add('high', 'custom_taxonomy', '独自タクソノミー（' + a.taxonomies.filter((t) => t.custom).map((t) => t.taxonomy).join('・') + '）: WXR では移行先に定義が無いと割り当てがスキップされる。先に定義を作る', a.taxonomies.filter((t) => t.custom).length);\n  add('high', 'slug_encoded', '日本語など %エンコードされたスラッグ: 公式の WXR パーサーは post_name をそのまま保持するため、取り込み後のスラッグが %エンコードのままになる可能性がある。実環境で確認し、wpSlugs.planSlugs で整えたスラッグに更新する', a.slugs.encoded);\n  add('high', 'slug_duplicate', '同じ投稿タイプで重複するスラッグ（階層のある固定ページなど）: 移行先はコレクション・スラッグ・ロケールで既存と照合し、重複はスキップされる。planSlugs で一意にする', a.slugs.duplicates.length);\n  add('medium', 'slug_empty', 'スラッグが空の記事: タイトルから自動生成される（日本語タイトルだと意図しない形になる）', a.slugs.empty);\n  add('high', 'media_private_host', 'メディアが公開されていないホスト（' + a.media.privateHosts.join('・') + '）にある: 移行先のサーバーからダウンロードできない。トンネルなどで一時的に公開する', a.media.privateHosts.length);\n  add('medium', 'media_missing_url', '添付ファイルの URL が無い: ダウンロードできない', a.media.withoutUrl);\n  add('medium', 'internal_links', '本文内の旧サイトの投稿へのリンク（?p=123 形式 ' + a.internalLinks.shortForm + ' 件）: パーマリンクが変わるとリンク切れ。wpContent.rewriteInternalLinks で書き換え、旧 URL はリダイレクトで救う', a.internalLinks.total - a.internalLinks.media);\n  add('medium', 'password', 'パスワード保護の記事: 保護の状態は移行されない。公開範囲を決めてから取り込む', a.other.passwordProtected);\n  add('medium', 'menus', 'メニュー（ナビ項目）: WXR の取り込みでは移行されない（公式ドキュメントではエクスポーター 1.2.0 以降のみ）。手で作り直すか menu API で作る', a.other.menuItems);\n  add('medium', 'comments', 'コメント: WXR の取り込みでは移行されない（エクスポーター 1.2.0 以降のみ）。スパム ' + a.other.comments.spam + ' 件を含む', a.other.comments.total);\n  add('low', 'reusable_blocks', '再利用ブロック（wp_block）: セクションとして取り込まれる。本文からの参照（wp:block）は別途確認', a.other.reusableBlocks);\n  add('low', 'parse_warnings', 'WXR の読み取りで警告があった（壊れたシリアライズ値など）', warnings);\n  return r.sort((x, y) => ({ high: 0, medium: 1, low: 2 }[x.level] - { high: 0, medium: 1, low: 2 }[y.level]) || y.count - x.count);\n}\n\nexport function auditToMarkdown(a: Audit): string {\n  const L: string[] = [`# 移行前の監査: ${a.site.title}`, '', `- サイト: ${a.site.link}（${a.site.language || '言語不明'}）`, ''];\n  L.push('## 件数（投稿タイプ × ステータス）', '', '| 投稿タイプ | ステータス |', '|---|---|');\n  for (const [t, s] of Object.entries(a.counts)) L.push(`| ${t} | ${Object.entries(s).map(([k, n]) => `${k} ${n}`).join('・')} |`);\n  L.push('', '## 注意点', '', '| 重大度 | コード | 内容 | 件数 |', '|---|---|---|--:|');\n  for (const x of a.risks) L.push(`| ${x.level} | ${x.code} | ${x.message.replace(/\\|/g, '\\\\|')} | ${x.count} |`);\n  if (!a.risks.length) L.push('| - | - | 注意点はありません | 0 |');\n  L.push('', '## カスタムフィールド', '', '| キー | 件数 | 種別 | 例 |', '|---|--:|---|---|');\n  for (const m of a.meta.slice(0, 30)) L.push(`| ${m.key} | ${m.count} | ${m.kind} | ${m.sample.replace(/\\|/g, '\\\\|').replace(/\\n/g, ' ')} |`);\n  L.push('', `メディア ${a.media.attachments} 件（${Object.entries(a.media.hosts).map(([h, n]) => `${h} ${n}`).join('・') || 'なし'}）`, '');\n  return L.join('\\n');\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "wxrParse.ts",
+      "language": "typescript",
+      "code": "/**\n * WordPress の WXR（Tools → Export の XML）の読み取り。サイト情報・投稿者・用語（カテゴリ・タグ・独自タクソノミー）・投稿（投稿タイプ・固定ページ・添付ファイル・ナビメニュー項目・ブロック）・\n * カスタムフィールド（PHP のシリアライズ値は展開）・コメントを、依存なしで素のデータにする。移行前の監査・リダイレクトの生成・取り込み後の突き合わせに使う\n * （CMS への取り込みそのものは移行先の取り込み機能が担当する）。\n * - parseWxr: 文字列の XML → Wxr。CDATA・実体参照・名前空間つきの要素を扱う。DOCTYPE の実体宣言は展開しない（XXE / billion laughs 対策）。深さ・サイズに上限\n * - phpUnserialize: PHP の serialize() 形式（a: s: i: d: b: N; O:）の読み取り。s: の長さは UTF-8 のバイト数\n * - rewriteWxrContent: 本文（content:encoded）だけを差し替えた WXR を書き出す（整えた本文を移行先の WXR 取り込みへ渡す）。他の部分は変えない\n * - 日付: wp:post_date_gmt は UTC の ISO 文字列。'0000-00-00 00:00:00' は null。wp:post_date はサイトのタイムゾーンの文字列のまま（localDate）\n * 外部入力なので、壊れた XML・不正な PHP 値は例外か warnings に出し、処理を止めずに続けられる範囲は続ける。\n */\nconst MAX_XML_BYTES = 300 * 1024 * 1024;\nconst MAX_DEPTH = 64;\n\n// ---------------- 最小の XML 読み取り ----------------\ntype XNode = { name: string; attrs: Record<string, string>; children: XNode[]; text: string };\nconst ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\" };\nconst decode = (s: string): string => s.replace(/&(#x[0-9a-fA-F]+|#\\d+|[a-zA-Z]+);/g, (m, e: string) => {\n  if (e[0] === '#') { const n = e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10); return Number.isInteger(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m; }\n  return ENTITIES[e] ?? m;\n});\nfunction parseXml(src: string): XNode {\n  if (src.length > MAX_XML_BYTES) throw new RangeError('XML が大きすぎます');\n  if (/<!ENTITY/i.test(src)) throw new RangeError('DOCTYPE の実体宣言を含む XML は読みません');\n  const root: XNode = { name: '#root', attrs: {}, children: [], text: '' };\n  const stack: XNode[] = [root];\n  const re = /<!--[\\s\\S]*?-->|<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>|<\\?[\\s\\S]*?\\?>|<!DOCTYPE[^>]*>|<\\/([^\\s>]+)\\s*>|<([^\\s/>!?]+)((?:\\s+[^\\s=>/]+(?:\\s*=\\s*(?:\"[^\"]*\"|'[^']*'))?)*)\\s*(\\/?)>|([^<]+)/g;\n  let m: RegExpExecArray | null;\n  while ((m = re.exec(src))) {\n    const top = stack[stack.length - 1]!;\n    if (m[1] !== undefined) top.text += m[1];\n    else if (m[2] !== undefined) {\n      if (stack.length < 2 || top.name !== m[2]) throw new RangeError(`XML の閉じタグが対応していません: </${m[2]}>`);\n      stack.pop();\n    } else if (m[3] !== undefined) {\n      const attrs: Record<string, string> = {};\n      for (const a of m[4]!.matchAll(/([^\\s=]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')/g)) attrs[a[1]!] = decode(a[2] ?? a[3] ?? '');\n      const node: XNode = { name: m[3], attrs, children: [], text: '' };\n      top.children.push(node);\n      if (m[5] !== '/') { if (stack.length >= MAX_DEPTH) throw new RangeError('XML が深すぎます'); stack.push(node); }\n    } else if (m[6] !== undefined) top.text += decode(m[6]);\n  }\n  if (stack.length !== 1) throw new RangeError('XML が途中で終わっています（閉じていない要素があります）');\n  return root;\n}\nconst kids = (n: XNode, name: string) => n.children.filter((c) => c.name === name);\nconst kid = (n: XNode | undefined, name: string) => n?.children.find((c) => c.name === name);\nconst txt = (n: XNode | undefined, name: string) => kid(n, name)?.text.trim() ?? '';\n\n// ---------------- PHP serialize ----------------\nexport function isSerialized(s: string): boolean { return /^(?:N;|[bidsaO]:)/.test(s.trim()); }\n/** PHP の serialize() を JS の値へ。配列は連番キーなら配列、それ以外はオブジェクト。オブジェクトは { __class, ...props }。壊れた入力は例外。 */\nexport function phpUnserialize(input: string, limits: { maxDepth?: number; maxItems?: number } = {}): unknown {\n  const bytes = new TextEncoder().encode(input);\n  const dec = new TextDecoder('utf-8', { fatal: false });\n  const maxDepth = limits.maxDepth ?? 32; let budget = limits.maxItems ?? 200_000;\n  let p = 0;\n  const fail = (msg: string): never => { throw new SyntaxError(`PHP serialize: ${msg} (位置 ${p})`); };\n  const readUntil = (ch: number): string => { const s = p; while (p < bytes.length && bytes[p] !== ch) p++; if (p >= bytes.length) fail('途中で終わっています'); return dec.decode(bytes.subarray(s, p)); };\n  const expect = (ch: string) => { if (bytes[p] !== ch.charCodeAt(0)) fail(`'${ch}' が必要です`); p++; };\n  const int = (s: string) => { if (!/^-?\\d+$/.test(s)) fail('整数が不正です'); return Number(s); };\n  function value(depth: number): unknown {\n    if (depth > maxDepth) fail('入れ子が深すぎます');\n    if (--budget < 0) fail('要素が多すぎます');\n    const t = String.fromCharCode(bytes[p++] ?? 0);\n    if (t === 'N') { expect(';'); return null; }\n    if (t === 'b' || t === 'i' || t === 'd') { expect(':'); const s = readUntil(0x3b); p++; if (t === 'b') return s === '1'; if (t === 'i') return int(s); const n = Number(s === 'INF' ? Infinity : s === '-INF' ? -Infinity : s === 'NAN' ? NaN : s); if (Number.isNaN(n) && s !== 'NAN') fail('数値が不正です'); return n; }\n    if (t === 's') { expect(':'); const len = int(readUntil(0x3a)); p++; expect('\"'); if (len < 0 || p + len > bytes.length) fail('文字列の長さが不正です'); const s = dec.decode(bytes.subarray(p, p + len)); p += len; expect('\"'); expect(';'); return s; }\n    if (t === 'a' || t === 'O') {\n      expect(':'); let cls: string | null = null;\n      if (t === 'O') { const nl = int(readUntil(0x3a)); p++; expect('\"'); cls = dec.decode(bytes.subarray(p, p + nl)); p += nl; expect('\"'); expect(':'); }\n      const n = int(readUntil(0x3a)); p++; expect('{');\n      if (n < 0 || n > budget) fail('要素数が不正です');\n      const entries: [string | number, unknown][] = [];\n      for (let i = 0; i < n; i++) { const k = value(depth + 1); if (typeof k !== 'string' && typeof k !== 'number') fail('キーが不正です'); entries.push([k as string | number, value(depth + 1)]); }\n      expect('}');\n      const isList = t === 'a' && entries.every(([k], i) => k === i);\n      if (isList) return entries.map(([, v]) => v);\n      const o: Record<string, unknown> = Object.create(null);\n      for (const [k, v] of entries) if (k !== '__proto__') o[String(k)] = v;\n      return cls ? { __class: cls, ...o } : o;\n    }\n    return fail(`未対応の型です: ${t}`);\n  }\n  const v = value(0);\n  return v;\n}\n\n// ---------------- WXR ----------------\nexport type WxrComment = { id: number; author: string; email: string; url: string; dateGmt: string | null; content: string; approved: string; parentId: number; type: string; userId: number };\nexport type WxrTermRef = { domain: string; slug: string; name: string };\nexport type WxrItem = {\n  id: number; type: string; status: string; title: string; link: string; guid: string; slug: string;\n  dateGmt: string | null; /** サイトのタイムゾーンの 'YYYY-MM-DD HH:MM:SS'（0000-00-00 は null）。 */ localDate: string | null;\n  content: string; excerpt: string; parentId: number; menuOrder: number; author: string; sticky: boolean; hasPassword: boolean; commentStatus: string;\n  terms: WxrTermRef[]; meta: Record<string, unknown>; metaAll: [string, unknown][]; attachmentUrl: string | null; comments: WxrComment[];\n};\nexport type WxrTerm = { taxonomy: string; id: number; slug: string; name: string; parent: string; description: string };\nexport type Wxr = {\n  version: string; site: { title: string; link: string; description: string; baseSiteUrl: string; baseBlogUrl: string; language: string };\n  authors: { id: number; login: string; email: string; displayName: string }[]; terms: WxrTerm[]; items: WxrItem[]; warnings: string[];\n};\nconst gmt = (s: string): string | null => (!s || s.startsWith('0000-00-00') ? null : /^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/.test(s) ? `${s.replace(' ', 'T')}Z` : null);\nconst local = (s: string): string | null => (!s || s.startsWith('0000-00-00') ? null : /^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/.test(s) ? s : null);\nconst num = (s: string) => { const n = parseInt(s, 10); return Number.isFinite(n) ? n : 0; };\n\nexport function parseWxr(xml: string): Wxr {\n  const doc = parseXml(xml);\n  const rss = kid(doc, 'rss'); const ch = kid(rss, 'channel');\n  if (!rss || !ch) throw new RangeError('WXR ではありません（rss/channel がありません）');\n  const warnings: string[] = [];\n  const wxr: Wxr = {\n    version: txt(ch, 'wp:wxr_version'),\n    site: { title: txt(ch, 'title'), link: txt(ch, 'link'), description: txt(ch, 'description'), baseSiteUrl: txt(ch, 'wp:base_site_url'), baseBlogUrl: txt(ch, 'wp:base_blog_url'), language: txt(ch, 'language') },\n    authors: kids(ch, 'wp:author').map((a) => ({ id: num(txt(a, 'wp:author_id')), login: txt(a, 'wp:author_login'), email: txt(a, 'wp:author_email'), displayName: txt(a, 'wp:author_display_name') })),\n    terms: [\n      ...kids(ch, 'wp:category').map((c) => ({ taxonomy: 'category', id: num(txt(c, 'wp:term_id')), slug: txt(c, 'wp:category_nicename'), name: txt(c, 'wp:cat_name'), parent: txt(c, 'wp:category_parent'), description: txt(c, 'wp:category_description') })),\n      ...kids(ch, 'wp:tag').map((c) => ({ taxonomy: 'post_tag', id: num(txt(c, 'wp:term_id')), slug: txt(c, 'wp:tag_slug'), name: txt(c, 'wp:tag_name'), parent: '', description: txt(c, 'wp:tag_description') })),\n      ...kids(ch, 'wp:term').map((c) => ({ taxonomy: txt(c, 'wp:term_taxonomy'), id: num(txt(c, 'wp:term_id')), slug: txt(c, 'wp:term_slug'), name: txt(c, 'wp:term_name'), parent: txt(c, 'wp:term_parent'), description: txt(c, 'wp:term_description') })),\n    ],\n    items: [], warnings,\n  };\n  for (const it of kids(ch, 'item')) {\n    const id = num(txt(it, 'wp:post_id'));\n    const metaAll: [string, unknown][] = [];\n    for (const m of kids(it, 'wp:postmeta')) {\n      const key = txt(m, 'wp:meta_key'); const raw = kid(m, 'wp:meta_value')?.text ?? '';\n      let val: unknown = raw;\n      if (isSerialized(raw)) { try { val = phpUnserialize(raw); } catch (e) { warnings.push(`投稿 ${id} のメタ ${key}: ${(e as Error).message}`); } }\n      metaAll.push([key, val]);\n    }\n    const meta: Record<string, unknown> = Object.create(null);\n    for (const [k, v] of metaAll) if (!(k in meta) && k !== '__proto__') meta[k] = v;\n    wxr.items.push({\n      id, type: txt(it, 'wp:post_type'), status: txt(it, 'wp:status'), title: txt(it, 'title'), link: txt(it, 'link'), guid: txt(it, 'guid'), slug: txt(it, 'wp:post_name'),\n      dateGmt: gmt(txt(it, 'wp:post_date_gmt')), localDate: local(txt(it, 'wp:post_date')), content: txt(it, 'content:encoded') ? kid(it, 'content:encoded')!.text : '', excerpt: kid(it, 'excerpt:encoded')?.text ?? '',\n      parentId: num(txt(it, 'wp:post_parent')), menuOrder: num(txt(it, 'wp:menu_order')), author: txt(it, 'dc:creator'), sticky: txt(it, 'wp:is_sticky') === '1', hasPassword: txt(it, 'wp:post_password') !== '', commentStatus: txt(it, 'wp:comment_status'),\n      terms: kids(it, 'category').map((c) => ({ domain: c.attrs.domain ?? 'category', slug: c.attrs.nicename ?? '', name: c.text.trim() })),\n      meta, metaAll, attachmentUrl: txt(it, 'wp:attachment_url') || null,\n      comments: kids(it, 'wp:comment').map((c) => ({ id: num(txt(c, 'wp:comment_id')), author: txt(c, 'wp:comment_author'), email: txt(c, 'wp:comment_author_email'), url: txt(c, 'wp:comment_author_url'), dateGmt: gmt(txt(c, 'wp:comment_date_gmt')), content: kid(c, 'wp:comment_content')?.text ?? '', approved: txt(c, 'wp:comment_approved'), parentId: num(txt(c, 'wp:comment_parent')), type: txt(c, 'wp:comment_type'), userId: num(txt(c, 'wp:comment_user_id')) })),\n    });\n  }\n  return wxr;\n}\n\n/**\n * WXR の本文（content:encoded）だけを差し替えた新しい WXR を返す。移行前処理（ショートコードの展開・内部リンクの書き換え）をかけた本文を、\n * 移行先の WXR 取り込みへそのまま渡すために使う。replacements は wp:post_id → 新しい本文。それ以外の部分（メタ・用語・日付など）は 1 文字も変えない。\n * CDATA の中の \"]]>\" は分割して安全に埋め込む。対象の投稿に content:encoded が無ければ何もしない。\n */\nexport function rewriteWxrContent(xml: string, replacements: ReadonlyMap<number, string>): { xml: string; replaced: number } {\n  let replaced = 0;\n  const out = xml.replace(/<item>[\\s\\S]*?<\\/item>/g, (itemXml) => {\n    const idm = /<wp:post_id>\\s*(\\d+)\\s*<\\/wp:post_id>/.exec(itemXml);\n    const next = idm ? replacements.get(Number(idm[1])) : undefined;\n    if (next === undefined || !/<content:encoded>[\\s\\S]*?<\\/content:encoded>/.test(itemXml)) return itemXml;\n    replaced++;\n    const cdata = `<![CDATA[${next.replace(/\\]\\]>/g, ']]]]><![CDATA[>')}]]>`;\n    return itemXml.replace(/<content:encoded>[\\s\\S]*?<\\/content:encoded>/, () => `<content:encoded>${cdata}</content:encoded>`);\n  });\n  return { xml: out, replaced };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "wpContent.ts",
+      "language": "typescript",
+      "code": "/**\n * WordPress の本文の移行前処理。移行先の取り込み機能（Gutenberg / クラシック HTML → Portable Text の変換）が扱えない部分を補う。\n * - findShortcodes / expandShortcodes: [name attr=\"v\"]本文[/name] の検出と展開。[[name]] はエスケープ（[name] の文字として残す）、<pre>・<code> の中は触らない。\n *   既定の展開（defaultHandlers）は caption・gallery・embed・audio・video を Gutenberg のブロックのマークアップにして、後段の変換器がそれぞれ画像・ギャラリー・埋め込みにできるようにする。\n *   未登録のショートコードはそのまま残し、名前と件数を unknown に返す（プラグイン由来のものは意味がわからないので勝手に消さない）\n * - buildLinkMap / rewriteInternalLinks / rewritePortableTextLinks: 本文中の旧サイト内の投稿へのリンク（パーマリンク・?p=123・?page_id=123）を新しいパスへ。\n *   メディア（/wp-content/uploads/）は移行先のメディア取り込みの書き換えが担当するので、ここでは media として数えるだけ。解決できなかった内部リンクは unresolved に返す\n * 変換は文字列・素のデータのみで、HTML の厳密な解析はしない（属性の href=\"...\" と <pre>・<code> の区切りだけを扱う）。\n */\nimport { normalizeForCompare, safeDecode, splitUrl } from './wpRedirects';\n\n// ---------------- ショートコード ----------------\nexport type Shortcode = { name: string; attrs: Record<string, string>; positional: string[]; content: string | null; raw: string; index: number };\nconst NAME = '[A-Za-z_][A-Za-z0-9_-]*';\n// WordPress の get_shortcode_regex と同じ構造（名前は任意。JavaScript に所有量指定子は無いので、各繰り返しが必ず '[' を消費する形にして戻りを抑える）\nconst SC_RE = new RegExp(`\\\\[(\\\\[?)(${NAME})(?![\\\\w-])([^\\\\]\\\\/]*(?:\\\\/(?!\\\\])[^\\\\]\\\\/]*)*?)(?:(\\\\/)\\\\]|\\\\](?:([^\\\\[]*(?:\\\\[(?!\\\\/\\\\2\\\\])[^\\\\[]*)*)\\\\[\\\\/\\\\2\\\\])?)(\\\\]?)`, 'g');\n\nexport function parseAttrs(s: string): { attrs: Record<string, string>; positional: string[] } {\n  const attrs: Record<string, string> = Object.create(null); const positional: string[] = [];\n  const re = /([A-Za-z_][\\w-]*)\\s*=\\s*\"([^\"]*)\"|([A-Za-z_][\\w-]*)\\s*=\\s*'([^']*)'|([A-Za-z_][\\w-]*)\\s*=\\s*([^\\s\"'\\]]+)|\"([^\"]*)\"|'([^']*)'|(\\S+)/g;\n  for (const m of s.replace(/[ ​]/g, ' ').matchAll(re)) {\n    const k = m[1] ?? m[3] ?? m[5];\n    if (k !== undefined) { if (k !== '__proto__') attrs[k.toLowerCase()] = m[2] ?? m[4] ?? m[6] ?? ''; }\n    else positional.push(m[7] ?? m[8] ?? m[9] ?? '');\n  }\n  return { attrs, positional };\n}\n/** <pre>・<code>・HTML コメントを保護領域として切り分ける。 */\nfunction segments(text: string): { text: string; protect: boolean }[] {\n  const out: { text: string; protect: boolean }[] = []; let last = 0;\n  for (const m of text.matchAll(/<(pre|code)\\b[\\s\\S]*?<\\/\\1>|<!--(?!\\s*\\/?wp:)[\\s\\S]*?-->/gi)) { if (m.index! > last) out.push({ text: text.slice(last, m.index), protect: false }); out.push({ text: m[0], protect: true }); last = m.index! + m[0].length; }\n  if (last < text.length) out.push({ text: text.slice(last), protect: false });\n  return out;\n}\nexport function findShortcodes(text: string): Shortcode[] {\n  const found: Shortcode[] = []; let base = 0;\n  for (const seg of segments(text)) {\n    if (!seg.protect) for (const m of seg.text.matchAll(SC_RE)) {\n      if (m[1] === '[' && m[6] === ']') continue; // [[name]] はエスケープ\n      const { attrs, positional } = parseAttrs(m[3] ?? '');\n      found.push({ name: m[2]!.toLowerCase(), attrs, positional, content: m[4] ? null : m[5] ?? null, raw: m[0], index: base + m.index! });\n    }\n    base += seg.text.length;\n  }\n  return found;\n}\n\nexport type ShortcodeHandler = (sc: Shortcode, ctx: ShortcodeContext) => string | null;\nexport type ShortcodeContext = { /** WordPress の添付 ID から新しい（または旧の）画像 URL。 */ mediaUrl?: (id: number) => string | null };\nconst esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;');\nconst block = (name: string, attrs: Record<string, unknown> | null, html: string) => `<!-- wp:${name}${attrs ? ` ${JSON.stringify(attrs)}` : ''} -->${html}<!-- /wp:${name} -->`;\nconst isHttp = (u: string) => /^https?:\\/\\//i.test(u);\n\nexport const defaultHandlers: Record<string, ShortcodeHandler> = {\n  caption(sc) {\n    const m = /^\\s*(<a\\b[^>]*>\\s*<img\\b[^>]*>\\s*<\\/a>|<img\\b[^>]*>)\\s*([\\s\\S]*)$/i.exec(sc.content ?? '');\n    if (!m) return null;\n    const align = (sc.attrs.align ?? '').replace(/^align/, '');\n    const cap = m[2]!.trim();\n    return block('image', align ? { align } : null, `<figure class=\"wp-block-image${align ? ` align${align}` : ''}\">${m[1]}${cap ? `<figcaption class=\"wp-element-caption\">${cap}</figcaption>` : ''}</figure>`);\n  },\n  gallery(sc, ctx) {\n    const ids = (sc.attrs.ids ?? '').split(',').map((x) => Number(x.trim())).filter((n) => Number.isInteger(n) && n > 0);\n    if (!ids.length || !ctx.mediaUrl) return null;\n    const urls = ids.map((id) => [id, ctx.mediaUrl!(id)] as const);\n    if (urls.some(([, u]) => !u)) return null; // 1 枚でも解決できなければ展開しない（欠けたギャラリーを黙って作らない）\n    const columns = Number(sc.attrs.columns) || 3;\n    return block('gallery', { ids, columns }, `<figure class=\"wp-block-gallery has-nested-images columns-${columns}\">${urls.map(([id, u]) => `<!-- wp:image {\"id\":${id}} --><figure class=\"wp-block-image\"><img src=\"${esc(u!)}\" alt=\"\" class=\"wp-image-${id}\"/></figure><!-- /wp:image -->`).join('')}</figure>`);\n  },\n  embed(sc) {\n    const url = (sc.content ?? '').trim();\n    return isHttp(url) ? block('embed', { url }, `<figure class=\"wp-block-embed\"><div class=\"wp-block-embed__wrapper\">\\n${esc(url)}\\n</div></figure>`) : null;\n  },\n  audio(sc) { const src = sc.attrs.src ?? sc.attrs.mp3 ?? ''; return isHttp(src) ? block('audio', null, `<figure class=\"wp-block-audio\"><audio controls src=\"${esc(src)}\"></audio></figure>`) : null; },\n  video(sc) { const src = sc.attrs.src ?? sc.attrs.mp4 ?? ''; return isHttp(src) ? block('video', null, `<figure class=\"wp-block-video\"><video controls src=\"${esc(src)}\"></video></figure>`) : null; },\n};\n\nexport function expandShortcodes(text: string, o: { handlers?: Record<string, ShortcodeHandler>; context?: ShortcodeContext } = {}): { text: string; replaced: Record<string, number>; unknown: Record<string, number>; left: Record<string, number> } {\n  const handlers = o.handlers ?? defaultHandlers; const ctx = o.context ?? {};\n  const replaced: Record<string, number> = Object.create(null); const unknown: Record<string, number> = Object.create(null); const left: Record<string, number> = Object.create(null); // constructor などの名前でも壊れないよう、プロトタイプなし\n  const bump = (m: Record<string, number>, k: string) => { m[k] = (m[k] ?? 0) + 1; };\n  const out = segments(text).map((seg) => seg.protect ? seg.text : seg.text.replace(SC_RE, (raw, esc1: string, name: string, attrStr: string, selfClose: string, content: string | undefined, esc2: string) => {\n    if (esc1 === '[' && esc2 === ']') return raw.slice(1, -1); // [[name]] → [name]\n    const key = name.toLowerCase(); const h = Object.prototype.hasOwnProperty.call(handlers, key) ? handlers[key] : undefined;\n    if (!h) { bump(unknown, key); return raw; }\n    const { attrs, positional } = parseAttrs(attrStr ?? '');\n    const r = h({ name: key, attrs, positional, content: selfClose ? null : content ?? null, raw, index: 0 }, ctx);\n    if (r === null) { bump(left, key); return raw; }\n    bump(replaced, key); return r;\n  })).join('');\n  return { text: out, replaced, unknown, left };\n}\n\n// ---------------- 内部リンク ----------------\nexport type LinkMap = { byPath: Map<string, string>; byId: Map<number, string>; origins: string[] };\n/** 旧サイトの投稿の link / ID から、新しいパスの表を作る。target が null を返す投稿は含めない。 */\nexport function buildLinkMap(items: readonly { id: number; type: string; status: string; link: string }[], target: (item: { id: number; type: string }) => string | null, origins: readonly string[], statuses: readonly string[] = ['publish']): LinkMap {\n  const byPath = new Map<string, string>(); const byId = new Map<number, string>();\n  for (const it of items) {\n    if (!statuses.includes(it.status) || it.type === 'attachment') continue;\n    const dest = target(it); if (!dest) continue;\n    byId.set(it.id, dest);\n    const u = splitUrl(it.link, origins);\n    if (u && !u.query) byPath.set(normalizeForCompare(u.path), dest);\n  }\n  return { byPath, byId, origins: [...origins] };\n}\nexport type LinkResult = { to: string | null; kind: 'external' | 'media' | 'internal' | 'unresolved' };\nexport function resolveLink(href: string, map: LinkMap): LinkResult {\n  const trimmed = href.trim();\n  if (!trimmed || trimmed.startsWith('#') || /^(mailto:|tel:|javascript:|data:)/i.test(trimmed)) return { to: null, kind: 'external' };\n  const u = splitUrl(trimmed, map.origins); // 別のオリジンの絶対 URL は null\n  if (!u) return { to: null, kind: 'external' };\n  const hash = trimmed.includes('#') ? trimmed.slice(trimmed.indexOf('#')) : '';\n  if (/^\\/wp-content\\/uploads\\//i.test(safeDecode(u.path))) return { to: null, kind: 'media' };\n  const q = new URLSearchParams(u.query);\n  const id = Number(q.get('p') ?? q.get('page_id') ?? '');\n  if (Number.isInteger(id) && id > 0) { const d = map.byId.get(id); return d ? { to: d + hash, kind: 'internal' } : { to: null, kind: 'unresolved' }; }\n  const d = map.byPath.get(normalizeForCompare(u.path));\n  return d ? { to: d + hash, kind: 'internal' } : { to: null, kind: 'unresolved' };\n}\nexport type RewriteReport = { changed: number; media: number; unresolved: string[] };\nexport function rewriteInternalLinks(html: string, map: LinkMap): { html: string; report: RewriteReport } {\n  const report: RewriteReport = { changed: 0, media: 0, unresolved: [] };\n  const out = segments(html).map((seg) => seg.protect ? seg.text : seg.text.replace(/(<a\\b[^>]*?\\shref\\s*=\\s*)(?:\"([^\"]*)\"|'([^']*)')/gi, (m, pre: string, d: string | undefined, s: string | undefined) => {\n    const href = d ?? s ?? ''; const r = resolveLink(href.replace(/&amp;/g, '&'), map);\n    if (r.kind === 'internal') { report.changed++; return `${pre}\"${r.to!.replace(/\"/g, '&quot;')}\"`; }\n    if (r.kind === 'media') report.media++;\n    if (r.kind === 'unresolved') report.unresolved.push(href);\n    return m;\n  })).join('');\n  return { html: out, report };\n}\ntype Json = null | boolean | number | string | Json[] | { [k: string]: Json };\n/** Portable Text（配列）の中の link の mark 定義（_type: 'link'）と画像の link を書き換える。元のデータは変更しない。 */\nexport function rewritePortableTextLinks<T extends Json>(blocks: T, map: LinkMap): { blocks: T; report: RewriteReport } {\n  const report: RewriteReport = { changed: 0, media: 0, unresolved: [] };\n  const fix = (href: string): string => { const r = resolveLink(href, map); if (r.kind === 'internal') { report.changed++; return r.to!; } if (r.kind === 'media') report.media++; if (r.kind === 'unresolved') report.unresolved.push(href); return href; };\n  const walk = (v: Json, depth: number): Json => {\n    if (depth > 64) throw new RangeError('Portable Text が深すぎます');\n    if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1));\n    if (v && typeof v === 'object') {\n      const o: { [k: string]: Json } = {};\n      for (const [k, x] of Object.entries(v)) if (k !== '__proto__') o[k] = walk(x, depth + 1);\n      if (o._type === 'link' && typeof o.href === 'string') o.href = fix(o.href);\n      if (o._type === 'image') { if (typeof o.link === 'string') o.link = fix(o.link); else if (o.link && typeof o.link === 'object' && !Array.isArray(o.link) && typeof (o.link as { href?: Json }).href === 'string') o.link = { ...(o.link as object), href: fix((o.link as { href: string }).href) } as Json; }\n      return o;\n    }\n    return v;\n  };\n  return { blocks: walk(blocks, 0) as T, report };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "wpRedirects.ts",
+      "language": "typescript",
+      "code": "/**\n * WordPress から別の CMS（EmDash など）へ移すときの旧 URL のリダイレクト。WXR の各投稿の link（WordPress 自身が決めた正規 URL）を旧 URL とし、新しい URL へ向ける規則を作り、\n * 規則の検査（自己リダイレクト・重複・連鎖・ループ・移行先が受け付けない形）と、出力（EmDash の seed の redirects・Cloudflare の _redirects・CSV）、\n * 切り替え後の 404 ログからの追加候補の提案までを行う純粋関数。\n * - buildRedirects: 公開済みの投稿・固定ページ・カスタム投稿・カテゴリ/タグ/独自タクソノミーのアーカイブ・投稿者・添付ファイルのページ・フィード・アップロードのファイルを新しい URL へ。\n *   旧 URL と新 URL が同じ（比較は大文字小文字・末尾スラッシュ・%エンコードの違いを無視）なら規則を作らない。クエリ付きの旧 URL（?p=123）はパスだけの規則にできないので queryRules に分けて返す\n * - 日本語など非 ASCII のパスは、ブラウザが送る大文字の %エンコード形と、デコード形の両方を source にする（encoding で変更）\n * - validateRules: EmDash の規則の制約（先頭は単一の /・// で始まらない・.. を含まない・改行なし・type は 301/302/307/308）、重複、自己リダイレクト、連鎖とループ\n * - flattenChains: A→B と B→C を A→C にまとめる\n * - suggestFrom404s: 切り替え後の 404 ログ（パスと件数）から、既存の規則・スラッグの索引で救える候補を件数順に提案\n */\nexport type RedirectType = 301 | 302 | 307 | 308;\nexport type RedirectRule = { source: string; destination: string; type: RedirectType; enabled: boolean; groupName: string };\nexport type SkipReason = { path: string; reason: string };\n\nconst ALLOWED_TYPES: readonly number[] = [301, 302, 307, 308];\nexport const safeDecode = (s: string): string => { try { return decodeURIComponent(s); } catch { return s; } };\nconst encodeUpper = (path: string): string => path.split('/').map((seg) => encodeURIComponent(safeDecode(seg)).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)).join('/');\n/** 比較用の正規形: デコード・小文字・末尾スラッシュなし（ルートは /）。 */\nexport const normalizeForCompare = (p: string): string => { const d = safeDecode(p).normalize('NFC').toLowerCase().replace(/\\/{2,}/g, '/'); return d.length > 1 ? d.replace(/\\/+$/, '') : d || '/'; };\n\n/** URL から パス（元の %エンコードのまま）とクエリを取り出す。オリジンの違うもの・解釈できないものは null。origins を渡すとそのオリジンの URL だけ。 */\nexport function splitUrl(url: string, origins?: readonly string[]): { path: string; query: string } | null {\n  let u: URL;\n  try { u = new URL(url, 'https://placeholder.invalid'); } catch { return null; }\n  const rel = !/^[a-z][a-z0-9+.-]*:|^\\/\\//i.test(url.trim());\n  if (!rel && origins && !origins.some((o) => { try { return new URL(o).origin === u.origin; } catch { return false; } })) return null;\n  return { path: u.pathname || '/', query: u.search.replace(/^\\?/, '') };\n}\n\nexport type BuildOptions = {\n  /** 旧サイトのオリジン（例 https://example.com）。link がこのオリジンのものだけ扱う。省略は wxr.site.link。 */ origins?: readonly string[];\n  /** 投稿タイプごとの新しいパス。null を返すとその投稿は対象外。post / page は必須に近い。 */ targets: Record<string, (item: Item) => string | null>;\n  /** タクソノミーごとの新しいアーカイブのパス（スラッグから）。省略したタクソノミーは対象外。 */ termTargets?: Record<string, (slug: string) => string | null>;\n  /** アーカイブの旧パスの接頭辞（WordPress の設定）。既定は category / tag。 */ termBases?: Record<string, string>;\n  /** 投稿者アーカイブ（/author/ログイン名/）の新しいパス。 */ authorTarget?: (login: string) => string | null;\n  /** 添付ファイルのページの扱い: 親の投稿へ（parent、既定）・メディアの URL へ（media。mediaPath が必要）・対象外（skip）。 */ attachments?: 'parent' | 'media' | 'skip';\n  mediaPath?: (attachmentUrl: string) => string | null;\n  /** フィード（/feed/ など）の新しいパス。 */ feedTarget?: string;\n  type?: RedirectType; groupName?: string; encoding?: 'both' | 'encoded' | 'decoded';\n  /** 末尾スラッシュあり・なしの両方を source にする（既定 true）。 */ trailingSlashVariants?: boolean;\n  /** 公開として扱う status（既定 publish）。 */ statuses?: readonly string[];\n};\nexport type Item = { id: number; type: string; status: string; slug: string; link: string; parentId: number; attachmentUrl: string | null };\nexport type TermLite = { taxonomy: string; id: number; slug: string; parent: string };\nexport type Source = { items: readonly Item[]; terms?: readonly TermLite[]; authors?: readonly { login: string }[]; site: { link: string } };\n\nfunction variants(path: string, enc: 'both' | 'encoded' | 'decoded', slashes: boolean): string[] {\n  const p = path.startsWith('/') ? path : `/${path}`;\n  const base = new Set<string>();\n  const encoded = encodeUpper(p); const decoded = safeDecode(p);\n  if (enc !== 'decoded') base.add(encoded);\n  if (enc !== 'encoded') base.add(decoded);\n  const out = new Set<string>();\n  for (const b of base) {\n    out.add(b);\n    if (slashes && b !== '/') out.add(b.endsWith('/') ? b.slice(0, -1) : `${b}/`);\n  }\n  return [...out];\n}\n\nexport function buildRedirects(src: Source, o: BuildOptions): { rules: RedirectRule[]; queryRules: { query: string; path: string; destination: string }[]; skipped: SkipReason[] } {\n  const type = o.type ?? 301; if (!ALLOWED_TYPES.includes(type)) throw new RangeError('type must be 301, 302, 307 or 308');\n  const groupName = o.groupName ?? 'WordPress migration'; const enc = o.encoding ?? 'both'; const slashes = o.trailingSlashVariants ?? true;\n  const origins = o.origins ?? [src.site.link]; const statuses = o.statuses ?? ['publish'];\n  const rules: RedirectRule[] = []; const queryRules: { query: string; path: string; destination: string }[] = []; const skipped: SkipReason[] = [];\n  const add = (oldPath: string, dest: string, why: string) => {\n    if (normalizeForCompare(oldPath) === normalizeForCompare(dest)) { skipped.push({ path: oldPath, reason: `${why}: 旧 URL と新 URL が同じ` }); return; }\n    for (const s of variants(oldPath, enc, slashes)) rules.push({ source: s, destination: dest, type, enabled: true, groupName });\n  };\n  const byId = new Map(src.items.map((i) => [i.id, i]));\n  const target = (it: Item): string | null => o.targets[it.type]?.(it) ?? null;\n  for (const it of src.items) {\n    if (it.type === 'nav_menu_item' || it.type === 'wp_block' || it.type === 'revision' || it.type === 'customize_changeset') continue;\n    const label = `${it.type} #${it.id}`;\n    if (it.type === 'attachment') {\n      if ((o.attachments ?? 'parent') === 'skip') continue;\n      const parent = byId.get(it.parentId);\n      const dest = (o.attachments ?? 'parent') === 'media' ? (it.attachmentUrl ? o.mediaPath?.(it.attachmentUrl) ?? null : null) : parent && statuses.includes(parent.status) ? target(parent) : null;\n      const u = splitUrl(it.link, origins);\n      if (!dest || !u || u.query) { skipped.push({ path: it.link, reason: `${label}: 添付ページの移行先がない、または ?attachment_id= 形式` }); continue; }\n      add(u.path, dest, label);\n      continue;\n    }\n    if (!statuses.includes(it.status)) continue;\n    const dest = target(it);\n    if (dest === null) { skipped.push({ path: it.link, reason: `${label}: 移行先の URL が決まらない（targets に ${it.type} がない）` }); continue; }\n    const u = splitUrl(it.link, origins);\n    if (!u) { skipped.push({ path: it.link, reason: `${label}: 旧サイトのオリジンの URL ではない` }); continue; }\n    if (u.query) { queryRules.push({ query: u.query, path: u.path, destination: dest }); continue; }\n    add(u.path, dest, label);\n    // ?p=ID / ?page_id=ID（WordPress が必ず解決する短縮形）はクエリ付きなのでパスだけの規則にできない\n    queryRules.push({ query: it.type === 'page' ? `page_id=${it.id}` : `p=${it.id}`, path: '/', destination: dest });\n  }\n  // タクソノミーのアーカイブ（階層は親のスラッグを連ねたパス）\n  const bases = { category: 'category', post_tag: 'tag', ...(o.termBases ?? {}) };\n  const terms = src.terms ?? []; const termByKey = new Map(terms.map((t) => [`${t.taxonomy}:${t.slug}`, t]));\n  const chain = (t: TermLite, seen = new Set<string>()): string[] => { const p = t.parent && termByKey.get(`${t.taxonomy}:${t.parent}`); return p && !seen.has(p.slug) ? [...chain(p, seen.add(t.slug)), t.slug] : [t.slug]; };\n  for (const t of terms) {\n    const make = o.termTargets?.[t.taxonomy]; const base = bases[t.taxonomy as keyof typeof bases] ?? t.taxonomy;\n    if (!make) continue;\n    const dest = make(t.slug);\n    if (!dest) { skipped.push({ path: `/${base}/${t.slug}/`, reason: `${t.taxonomy}:${t.slug} の移行先がない` }); continue; }\n    add(`/${base}/${chain(t).map((x) => encodeURIComponent(safeDecode(x))).join('/')}/`, dest, `${t.taxonomy}:${t.slug}`); // WXR のスラッグは %エンコード済みのことがあるので、二重にエンコードしない\n  }\n  for (const a of src.authors ?? []) { const d = o.authorTarget?.(a.login); if (d) add(`/author/${encodeURIComponent(safeDecode(a.login))}/`, d, `author:${a.login}`); }\n  if (o.feedTarget) { for (const p of ['/feed/', '/rss/', '/feed/rss/', '/feed/rss2/', '/feed/atom/']) add(p, o.feedTarget, 'feed'); queryRules.push({ query: 'feed=rss2', path: '/', destination: o.feedTarget }); }\n  // アップロードのファイル（同じドメインのまま切り替えるとき、旧 /wp-content/uploads/... を新しいメディアへ）\n  if (o.mediaPath) for (const it of src.items) {\n    if (it.type !== 'attachment' || !it.attachmentUrl) continue;\n    const u = splitUrl(it.attachmentUrl, origins); const dest = o.mediaPath(it.attachmentUrl);\n    if (u && dest) add(u.path, dest, `upload #${it.id}`);\n  }\n  return { rules: dedupe(rules), queryRules, skipped };\n}\nfunction dedupe(rules: RedirectRule[]): RedirectRule[] { const seen = new Set<string>(); return rules.filter((r) => (seen.has(r.source) ? false : (seen.add(r.source), true))); }\n\n/** EmDash の規則の制約・重複・自己リダイレクト・連鎖・ループを調べる。問題の一覧（空なら問題なし）。 */\nexport type RuleIssue = { code: 'invalid_path' | 'invalid_type' | 'duplicate' | 'self' | 'chain' | 'loop'; source: string; message: string };\nexport function validateRules(rules: readonly RedirectRule[]): RuleIssue[] {\n  const issues: RuleIssue[] = [];\n  const badPath = (p: string) => !p.startsWith('/') || p.startsWith('//') || /\\.\\.(\\/|$)|\\/\\.\\.|[\\r\\n\\0]|\\\\/.test(p) || /^\\/\\s/.test(p);\n  const bySource = new Map<string, RedirectRule>();\n  for (const r of rules) {\n    if (badPath(r.source) || badPath(r.destination)) issues.push({ code: 'invalid_path', source: r.source, message: `パスが不正です: ${JSON.stringify(r.source).slice(0, 80)} → ${JSON.stringify(r.destination).slice(0, 80)}` });\n    if (!ALLOWED_TYPES.includes(r.type)) issues.push({ code: 'invalid_type', source: r.source, message: `type は 301/302/307/308 です: ${r.type}` });\n    if (r.source === r.destination) issues.push({ code: 'self', source: r.source, message: '自分自身へのリダイレクトです' });\n    const prev = bySource.get(r.source);\n    if (prev) issues.push({ code: 'duplicate', source: r.source, message: prev.destination === r.destination ? '同じ規則が重複しています' : `同じ source に別の移行先があります: ${prev.destination} / ${r.destination}` });\n    else bySource.set(r.source, r);\n  }\n  const key = (p: string) => normalizeForCompare(p);\n  const byKey = new Map([...bySource.values()].map((r) => [key(r.source), r]));\n  for (const r of bySource.values()) {\n    const seen = new Set<string>([key(r.source)]); let cur = r; let hops = 0;\n    for (;;) {\n      const next = byKey.get(key(cur.destination));\n      if (!next) break;\n      hops++;\n      if (seen.has(key(next.source))) { issues.push({ code: 'loop', source: r.source, message: `ループしています: ${r.source} → … → ${next.source}` }); break; }\n      seen.add(key(next.source)); cur = next;\n      if (hops > 20) break;\n    }\n    if (hops >= 1 && !issues.some((i) => i.source === r.source && i.code === 'loop')) issues.push({ code: 'chain', source: r.source, message: `連鎖しています（${hops + 1} 段）: ${r.source} → ${r.destination}` });\n  }\n  return issues;\n}\n\n/** 連鎖を最終の移行先にまとめる。ループしている規則は除く。 */\nexport function flattenChains(rules: readonly RedirectRule[]): RedirectRule[] {\n  const byKey = new Map(rules.map((r) => [normalizeForCompare(r.source), r]));\n  const out: RedirectRule[] = [];\n  for (const r of rules) {\n    let dest = r.destination; const seen = new Set<string>([normalizeForCompare(r.source)]); let loop = false;\n    for (let i = 0; i < 20; i++) { const k = normalizeForCompare(dest); const n = byKey.get(k); if (!n) break; if (seen.has(k)) { loop = true; break; } seen.add(k); dest = n.destination; }\n    if (!loop) out.push({ ...r, destination: dest });\n  }\n  return out;\n}\n\nexport const toSeedRedirects = (rules: readonly RedirectRule[]) => rules.map(({ source, destination, type, enabled, groupName }) => ({ source, destination, type, enabled, groupName }));\n/** Cloudflare の _redirects（source destination status）。: や * を含む source は特殊な意味になるので除く。 */\nexport function toCloudflareRedirects(rules: readonly RedirectRule[]): { text: string; skipped: SkipReason[] } {\n  const skipped: SkipReason[] = []; const lines: string[] = [];\n  for (const r of rules) {\n    if (/[:*\\s]/.test(r.source) || /\\s/.test(r.destination)) { skipped.push({ path: r.source, reason: ': * 空白を含む（_redirects では別の意味になる）' }); continue; }\n    lines.push(`${r.source} ${r.destination} ${r.type}`);\n  }\n  return { text: `${lines.join('\\n')}\\n`, skipped };\n}\nexport function toCsv(rules: readonly RedirectRule[]): string {\n  const q = (s: string) => (/[\",\\n]/.test(s) ? `\"${s.replace(/\"/g, '\"\"')}\"` : s);\n  return `source,destination,type,group\\n${rules.map((r) => [r.source, r.destination, r.type, r.groupName].map((x) => q(String(x))).join(',')).join('\\n')}\\n`;\n}\n\n/** 切り替え後の 404 ログから、救える候補を件数の多い順に。lookup は旧パス→新パスの規則、slugIndex はスラッグ→新パス（任意）。 */\nexport function suggestFrom404s(entries: readonly { path: string; count: number }[], rules: readonly RedirectRule[], slugIndex?: ReadonlyMap<string, string>): { path: string; count: number; destination: string | null; via: 'rule' | 'slug' | null }[] {\n  const byKey = new Map(rules.map((r) => [normalizeForCompare(r.source), r.destination]));\n  const slugs = new Map([...(slugIndex ?? [])].map(([s, d]) => [safeDecode(s).normalize('NFC').toLowerCase(), d]));\n  return entries.map((e) => {\n    const path = splitUrl(e.path)?.path ?? e.path; const key = normalizeForCompare(path);\n    const hit = byKey.get(key);\n    if (hit) return { path: e.path, count: e.count, destination: hit, via: 'rule' as const };\n    const last = key.split('/').filter(Boolean).pop();\n    const bySlug = last ? slugs.get(last) : undefined;\n    return bySlug ? { path: e.path, count: e.count, destination: bySlug, via: 'slug' as const } : { path: e.path, count: e.count, destination: null, via: null };\n  }).sort((a, b) => b.count - a.count);\n}\n\n/** 新しい URL のパターン（例 /posts/{slug}）にスラッグを入れる。スラッグは %エンコードを戻さず、そのまま使う。 */\nexport function urlFromPattern(pattern: string, slug: string): string {\n  if (!pattern.startsWith('/') || !pattern.includes('{slug}')) throw new RangeError('pattern must start with / and contain {slug}');\n  return pattern.replace('{slug}', slug);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { auditToMarkdown, auditWxr } from './wpMigrationAudit';\nimport { parseWxr } from './wxrParse';\n\nconst wxr = parseWxr(`<rss xmlns:wp=\"http://wordpress.org/export/1.2/\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\"><channel><title>日記</title><link>https://blog.example.com</link><wp:base_site_url>https://blog.example.com</wp:base_site_url>\n<item><title>x</title><link>https://blog.example.com/x/</link><wp:post_id>1</wp:post_id><wp:post_name>%e6%97%a5%e8%a8%98</wp:post_name><wp:status>private</wp:status><wp:post_type>post</wp:post_type>\n<content:encoded><![CDATA[[contact-form-7 id=5]<!-- wp:latest-posts {\"postsToShow\":3} /-->]]></content:encoded></item></channel></rss>`);\nconst audit = auditWxr(wxr);\nconsole.log(audit.risks.map((r) => `${r.level} ${r.code} ${r.count}`)); // high dynamic_blocks 1 / high status_downgrade 1 / high slug_encoded 1 / medium shortcodes_unhandled 1\nconsole.log(auditToMarkdown(audit).split('\\n').slice(0, 3).join('\\n'));\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T11:05:28.166Z",
+  "updatedAt": "2026-11-09T11:09:17.125Z",
+  "revision": 3,
+  "reuse": {
+    "status": "ready",
+    "purpose": "WXR から、投稿タイプ × ステータスの件数、ショートコード（展開できる/できない）、ページビルダー（Elementor・Divi・WPBakery・Beaver・SiteOrigin）、サーバー側で描画する動的ブロックとプラグインのブロック、カスタムフィールド（ACF・SEO プラグイン・その他）、独自タクソノミー、%エンコードや重複や空のスラッグ、日付の問題、取り込めないメディアのホスト、本文内の旧サイトへのリンク、パスワード保護・メニュー・コメントを洗い出し、移行先の取り込みの既知の挙動（公式ドキュメント・ソース）に照らした注意点を重大度・件数つきで返す。Markdown に出力できる。",
+    "useCases": [
+      "WordPress 移行前の監査（ショートコード・ページビルダー・動的ブロック・カスタムフィールド・スラッグ・メディア・内部リンクと、移行先で落ちる点の一覧）が必要な案件の実装で。",
+      "WXR から、投稿タイプ × ステータスの件数、ショートコード（展開できる/できない）、ページビルダー（Elementor・Divi・WPBakery・Beaver・SiteOrigin）、サーバー側で描画する動的ブロックとプラグインのブロック、カスタムフィールド（ACF・SEO プラグイン・その他）、独自タクソノミー、%エンコードや重複や空のスラッグ、日付の問題、取り込めないメディアのホスト、本文内の旧サイトへのリンク、パスワード保護・メニュー・コメントを洗い出し、移行先の取り込みの既知の挙動（公式ドキュメント・ソース）に照らした注意点を重大度・件数つきで返す。Markdown に出力できる。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "wpMigrationAudit",
+      "外部連携",
+      "移行調査",
+      "WordPress棚卸し",
+      "ページビルダー",
+      "Elementor",
+      "ACF",
+      "Yoast",
+      "動的ブロック",
+      "リスク一覧",
+      "WordPress移行",
+      "サイト診断",
+      "WordPress",
+      "移行",
+      "監査",
+      "EmDash",
+      "調査"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "wpMigrationAudit.ts",
+        "name": "Level",
+        "declaration": "export type Level = 'high' | 'medium' | 'low';"
+      },
+      {
+        "file": "wpMigrationAudit.ts",
+        "name": "Risk",
+        "declaration": "export type Risk = { level: Level; code: string; message: string; count: number };"
+      },
+      {
+        "file": "wpMigrationAudit.ts",
+        "name": "Audit",
+        "declaration": "export type Audit = {\n  site: { title: string; link: string; language: string };\n  counts: Record<string, Record<string, number>>;\n  shortcodes: { name: string; count: number; posts: number; handled: boolean }[];\n  builders: Record<'elementor' | 'divi' | 'wpbakery' | 'beaver' | 'siteorigin' | 'gutenberg' | 'classic', number>;\n  blocks: { dynamic: { name: string; count: number }[]; plugin: { name: string; count: number }[] };\n  meta: { key: string; count: number; kind: 'acf' | 'seo' | 'thumbnail' | 'builder' | 'custom'; sample: string }[];\n  taxonomies: { taxonomy: string; terms: number; custom: boolean }[];\n  slugs: { encoded: number; empty: number; duplicates: { type: string; slug: string; ids: number[] }[]; tooLong: number };\n  dates: { zeroGmt: number; missedSchedule: number };\n  media: { attachments: number; withoutUrl: number; hosts: Record<string, number>; privateHosts: string[] };\n  internalLinks: { total: number; shortForm: number; media: number };\n  other: { passwordProtected: number; menuItems: number; reusableBlocks: number; comments: { total: number; approved: number; spam: number }; authors: number; stickyPosts: number };\n  risks: Risk[];\n};"
+      },
+      {
+        "file": "wpMigrationAudit.ts",
+        "name": "auditWxr",
+        "declaration": "export function auditWxr(wxr: Wxr, o: { now?: Date } = {}): Audit;"
+      },
+      {
+        "file": "wpMigrationAudit.ts",
+        "name": "auditToMarkdown",
+        "declaration": "export function auditToMarkdown(a: Audit): string;"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "isSerialized",
+        "declaration": "export function isSerialized(s: string): boolean;"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "phpUnserialize",
+        "declaration": "export function phpUnserialize(input: string, limits: { maxDepth?: number; maxItems?: number } = {}): unknown;"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "WxrComment",
+        "declaration": "export type WxrComment = { id: number; author: string; email: string; url: string; dateGmt: string | null; content: string; approved: string; parentId: number; type: string; userId: number };"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "WxrTermRef",
+        "declaration": "export type WxrTermRef = { domain: string; slug: string; name: string };"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "WxrItem",
+        "declaration": "export type WxrItem = {\n  id: number; type: string; status: string; title: string; link: string; guid: string; slug: string;\n  dateGmt: string | null; /** サイトのタイムゾーンの 'YYYY-MM-DD HH:MM:SS'（0000-00-00 は null）。 */ localDate: string | null;\n  content: string; excerpt: string; parentId: number; menuOrder: number; author: string; sticky: boolean; hasPassword: boolean; commentStatus: string;\n  terms: WxrTermRef[]; meta: Record<string, unknown>; metaAll: [string, unknown][]; attachmentUrl: string | null; comments: WxrComment[];\n};"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "WxrTerm",
+        "declaration": "export type WxrTerm = { taxonomy: string; id: number; slug: string; name: string; parent: string; description: string };"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "Wxr",
+        "declaration": "export type Wxr = {\n  version: string; site: { title: string; link: string; description: string; baseSiteUrl: string; baseBlogUrl: string; language: string };\n  authors: { id: number; login: string; email: string; displayName: string }[]; terms: WxrTerm[]; items: WxrItem[]; warnings: string[];\n};"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "parseWxr",
+        "declaration": "export function parseWxr(xml: string): Wxr;"
+      },
+      {
+        "file": "wxrParse.ts",
+        "name": "rewriteWxrContent",
+        "declaration": "export function rewriteWxrContent(xml: string, replacements: ReadonlyMap<number, string>): { xml: string; replaced: number };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "Shortcode",
+        "declaration": "export type Shortcode = { name: string; attrs: Record<string, string>; positional: string[]; content: string | null; raw: string; index: number };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "parseAttrs",
+        "declaration": "export function parseAttrs(s: string): { attrs: Record<string, string>; positional: string[] };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "findShortcodes",
+        "declaration": "export function findShortcodes(text: string): Shortcode[];"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "ShortcodeHandler",
+        "declaration": "export type ShortcodeHandler = (sc: Shortcode, ctx: ShortcodeContext) => string | null;"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "ShortcodeContext",
+        "declaration": "export type ShortcodeContext = { /** WordPress の添付 ID から新しい（または旧の）画像 URL。 */ mediaUrl?: (id: number) => string | null };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "defaultHandlers",
+        "declaration": "export const defaultHandlers: Record<string, ShortcodeHandler>"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "expandShortcodes",
+        "declaration": "export function expandShortcodes(text: string, o: { handlers?: Record<string, ShortcodeHandler>; context?: ShortcodeContext } = {}): { text: string; replaced: Record<string, number>; unknown: Record<string, number>; left: Record<string, number> };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "LinkMap",
+        "declaration": "export type LinkMap = { byPath: Map<string, string>; byId: Map<number, string>; origins: string[] };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "buildLinkMap",
+        "declaration": "export function buildLinkMap(items: readonly { id: number; type: string; status: string; link: string }[], target: (item: { id: number; type: string }) => string | null, origins: readonly string[], statuses: readonly string[] = ['publish']): LinkMap;"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "LinkResult",
+        "declaration": "export type LinkResult = { to: string | null; kind: 'external' | 'media' | 'internal' | 'unresolved' };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "resolveLink",
+        "declaration": "export function resolveLink(href: string, map: LinkMap): LinkResult;"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "RewriteReport",
+        "declaration": "export type RewriteReport = { changed: number; media: number; unresolved: string[] };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "rewriteInternalLinks",
+        "declaration": "export function rewriteInternalLinks(html: string, map: LinkMap): { html: string; report: RewriteReport };"
+      },
+      {
+        "file": "wpContent.ts",
+        "name": "rewritePortableTextLinks",
+        "declaration": "export function rewritePortableTextLinks<T extends Json>(blocks: T, map: LinkMap): { blocks: T; report: RewriteReport };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "RedirectType",
+        "declaration": "export type RedirectType = 301 | 302 | 307 | 308;"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "RedirectRule",
+        "declaration": "export type RedirectRule = { source: string; destination: string; type: RedirectType; enabled: boolean; groupName: string };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "SkipReason",
+        "declaration": "export type SkipReason = { path: string; reason: string };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "safeDecode",
+        "declaration": "export const safeDecode"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "normalizeForCompare",
+        "declaration": "export const normalizeForCompare"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "splitUrl",
+        "declaration": "export function splitUrl(url: string, origins?: readonly string[]): { path: string; query: string } | null;"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "BuildOptions",
+        "declaration": "export type BuildOptions = {\n  /** 旧サイトのオリジン（例 https://example.com）。link がこのオリジンのものだけ扱う。省略は wxr.site.link。 */ origins?: readonly string[];\n  /** 投稿タイプごとの新しいパス。null を返すとその投稿は対象外。post / page は必須に近い。 */ targets: Record<string, (item: Item) => string | null>;\n  /** タクソノミーごとの新しいアーカイブのパス（スラッグから）。省略したタクソノミーは対象外。 */ termTargets?: Record<string, (slug: string) => string | null>;\n  /** アーカイブの旧パスの接頭辞（WordPress の設定）。既定は category / tag。 */ termBases?: Record<string, string>;\n  /** 投稿者アーカイブ（/author/ログイン名/）の新しいパス。 */ authorTarget?: (login: string) => string | null;\n  /** 添付ファイルのページの扱い: 親の投稿へ（parent、既定）・メディアの URL へ（media。mediaPath が必要）・対象外（skip）。 */ attachments?: 'parent' | 'media' | 'skip';\n  mediaPath?: (attachmentUrl: string) => string | null;\n  /** フィード（/feed/ など）の新しいパス。 */ feedTarget?: string;\n  type?: RedirectType; groupName?: string; encoding?: 'both' | 'encoded' | 'decoded';\n  /** 末尾スラッシュあり・なしの両方を source にする（既定 true）。 */ trailingSlashVariants?: boolean;\n  /** 公開として扱う status（既定 publish）。 */ statuses?: readonly string[];\n};"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "Item",
+        "declaration": "export type Item = { id: number; type: string; status: string; slug: string; link: string; parentId: number; attachmentUrl: string | null };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "TermLite",
+        "declaration": "export type TermLite = { taxonomy: string; id: number; slug: string; parent: string };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "Source",
+        "declaration": "export type Source = { items: readonly Item[]; terms?: readonly TermLite[]; authors?: readonly { login: string }[]; site: { link: string } };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "buildRedirects",
+        "declaration": "export function buildRedirects(src: Source, o: BuildOptions): { rules: RedirectRule[]; queryRules: { query: string; path: string; destination: string }[]; skipped: SkipReason[] };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "RuleIssue",
+        "declaration": "export type RuleIssue = { code: 'invalid_path' | 'invalid_type' | 'duplicate' | 'self' | 'chain' | 'loop'; source: string; message: string };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "validateRules",
+        "declaration": "export function validateRules(rules: readonly RedirectRule[]): RuleIssue[];"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "flattenChains",
+        "declaration": "export function flattenChains(rules: readonly RedirectRule[]): RedirectRule[];"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "toSeedRedirects",
+        "declaration": "export const toSeedRedirects"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "toCloudflareRedirects",
+        "declaration": "export function toCloudflareRedirects(rules: readonly RedirectRule[]): { text: string; skipped: SkipReason[] };"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "toCsv",
+        "declaration": "export function toCsv(rules: readonly RedirectRule[]): string;"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "suggestFrom404s",
+        "declaration": "export function suggestFrom404s(entries: readonly { path: string; count: number }[], rules: readonly RedirectRule[], slugIndex?: ReadonlyMap<string, string>): { path: string; count: number; destination: string | null; via: 'rule' | 'slug' | null }[];"
+      },
+      {
+        "file": "wpRedirects.ts",
+        "name": "urlFromPattern",
+        "declaration": "export function urlFromPattern(pattern: string, slug: string): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル wpMigrationAudit.ts、wxrParse.ts、wpContent.ts、wpRedirects.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "注意点の文言は移行先（EmDash）の取り込みの公開情報に基づく。実環境の挙動は変わりうるので、「可能性」とあるものは試験の取り込みで確認する。Gutenberg のブロックの判定はコメントの区切りのみ。SEO プラグイン・ページビルダーの網羅は主なものだけ。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/wpMigrationAudit.ts",
+    "commit": null,
+    "sha256": "706c37b0e104eff4676e58bbdb3788f032ad31fd816cc708e68ef86d5b3ee725",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "wpMigrationAudit.ts",
+      "path": "scripts/catalog/biz-library/wpMigrationAudit.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "wxrParse.ts",
+      "path": "scripts/catalog/biz-library/wxrParse.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "wpContent.ts",
+      "path": "scripts/catalog/biz-library/wpContent.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "wpRedirects.ts",
+      "path": "scripts/catalog/biz-library/wpRedirects.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

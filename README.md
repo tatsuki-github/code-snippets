@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全654件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全661件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -159,12 +159,24 @@ npm run catalog:check    # 正本との一致を確認
 | `examples/pii-vault` | 決済プラットフォーム個人情報保護基盤（GEECHS） | 項目の暗号化・閲覧記録・保存期間・開示/削除請求・匿名化バッチ | `retentionPolicy`（`fieldCrypto`・`piiMask` を再利用） |
 | `examples/theme-park-tickets` | テーマパーク向け基幹システム刷新（GEECHS） | 日別ランク料金・年齢区分・前売割引・定員・返金・年間パス | `dayPricing` |
 
+59本目の `examples/wp-to-emdash` は、「WordPress を EmDash に移行する案件」を想定したダミー案件です（CLI とテスト。EmDash への書き込みは含みません）。EmDash の公式の取り込み（WXR のアップロードと Gutenberg → Portable Text の変換）が担当しない、移行前の監査・旧 URL のリダイレクト・本文の前処理・取り込み後の補完・移行後の突き合わせを部品にしました。手順は [`examples/wp-to-emdash/docs/移行手順.md`](examples/wp-to-emdash/docs/移行手順.md)。
+
+| 部品 | 内容 |
+|---|---|
+| `wxrParse` | WXR の読み取り、PHP のシリアライズ値の展開、本文だけを差し替えた WXR の書き出し |
+| `wpMigrationAudit` | 移行前の監査（ショートコード・ページビルダー・動的ブロック・カスタムフィールド・スラッグ・メディア・内部リンク）と注意点の一覧 |
+| `wpRedirects` | 旧 URL のリダイレクト（日本語パス・検査・seed / `_redirects` / CSV・404 ログからの救済） |
+| `wpContent` | ショートコードの展開、本文内の旧サイトの内部リンクの書き換え（HTML / Portable Text） |
+| `wpSlugs` | %エンコードされた日本語スラッグのデコードと重複の解消 |
+| `wpEmdashPatch` | 取り込み後に `content_update` で当てる更新（カスタムフィールド・SEO・分類・byline） |
+| `inventoryDiff` | 移行元と移行先の突き合わせ、WordPress → EmDash のステータス対応 |
+
 ### 新しい案件の雛形を作る
 
 認証・RBAC・監査ログ・テスト基盤・部品の取得スクリプトつきの API 案件を、1 コマンドで作れます（先に `npm run build:mcp`）。`--need` はカタログのタイトルと突き合わせ、見つからなければ失敗します。
 
 ```sh
-node scripts/new-example.mjs my-project --roles admin,staff --need "部品のタイトルの先頭" --pii --install
+node scripts/new-example.mjs my-project --roles admin,staff --need "部品のタイトルの先頭" --pii --install   # CLI・変換ツールなら --tool（認証・DB・サーバーを作らない）
 cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得して配置
 ```
 
