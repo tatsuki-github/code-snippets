@@ -14,3 +14,11 @@ export async function createUser(req: Request) {
   return json(input, { status: 201 });
 }
 console.log(typeof createUser, HttpError.name);
+
+// 種類によって形が違う項目(設問など)は discriminated で kind ごとにスキーマを選ぶ。結果の型も kind で絞り込める
+const Question = v.discriminated('kind', {
+  single: v.object({ choices: v.array(v.string({ max: 200 }), { min: 2, max: 10 }), answer: v.string({ max: 200 }) }),
+  text: v.object({ answer: v.array(v.string({ max: 200 }), { min: 1, max: 10 }) }),
+});
+const q = parseOrThrow(Question, { kind: 'text', answer: ['危険予知'] });
+if (q.kind === 'text') console.log(q.answer);

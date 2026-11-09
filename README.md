@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全614件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全615件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -93,6 +93,8 @@ npm run catalog:check    # 正本との一致を確認
 `examples/price-quote` は、BizDev Tech の価格査定まわりの案件をもとにした17本目のダミー案件（外部価格フィードの差分・異常検知・承認、説明つきの査定と見積）です。実用検証で `feedDiff`（取り込みデータの差分と異常検知）を新規に追加し、`tableImport`（金額セルの `yenCell`）を改善しました。
 
 `examples/support-desk` は、サポート窓口系の案件の類型をもとにした18本目のダミー案件（営業時間で進む SLA、返信待ちでの時計停止、期限超過のエスカレーション）です。実用検証で `slaClock`（営業時間で進む SLA の時計）を新規に追加しました。
+
+`examples/training-lms` は、Findy Freelance の「製造業向けeラーニングプラットフォーム」をもとにした19本目のダミー案件（必須研修の割り当て・確認テスト・修了証の有効期限と更新）です。実用検証で `quizGrading`（出題と採点）を新規に追加し、`jpHolidays`（`addMonths`・`toJstDate`）と `validateInput`（`discriminated`）を改善しました。
 
 ## 品質について
 

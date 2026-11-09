@@ -16,6 +16,19 @@ export function addDays(s: DateStr, n: number): DateStr {
   const t = new Date(Date.UTC(y, m - 1, d + n));
   return fmt(t.getUTCFullYear(), t.getUTCMonth() + 1, t.getUTCDate());
 }
+/**
+ * n か月後（負数で前）の同じ日。その月に同じ日が無ければ月末にそろえる（1/31 の 1 か月後は 2/28、閏年は 2/29）。
+ * Date#setMonth は 1/31 + 1 か月を 3/3 にしてしまうため、資格・契約の有効期限の計算にはこちらを使う。
+ */
+export function addMonths(s: DateStr, n: number): DateStr {
+  if (!Number.isInteger(n)) throw new RangeError('n must be an integer');
+  const { y, m, d } = parse(s);
+  const first = new Date(Date.UTC(y, m - 1 + n, 1));
+  const ty = first.getUTCFullYear(), tm = first.getUTCMonth() + 1;
+  return fmt(ty, tm, Math.min(d, new Date(Date.UTC(ty, tm, 0)).getUTCDate()));
+}
+/** 時刻を日本時間の暦の日付（'YYYY-MM-DD'）にする。UTC の日付で判定すると、日本時間の 0〜9 時が前日になる。 */
+export const toJstDate = (t: Date): DateStr => new Date(t.getTime() + 9 * 3600_000).toISOString().slice(0, 10);
 /** その月の第 n 月曜日の日付（1..31）。 */
 function nthMonday(y: number, m: number, n: number): number {
   const first = 1 + ((8 - dow(y, m, 1)) % 7); // 最初の月曜（1日が月曜なら 1）

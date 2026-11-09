@@ -1,8 +1,8 @@
 # CRUD API 一式（ページング・並び替え・楽観ロック・認可フック）
 
 ID: 6c5a604d-1c9e-4ce3-b99a-c80ae9c69c9e
-Revision: 8
-Fingerprint: 5212ce8a0f37db3c3842102ff9f64dc7cd7716e5f47ab7368b5dff05ab0b83c8
+Revision: 9
+Fingerprint: 3d952fb050b0e99c23deaf611f63dc6effa1147eeb1bfeceae8de9dd97632779
 
 ## 用途
 1 リソース分の一覧・取得・作成・更新・削除 API を登録する。version による楽観ロック（409）、ページング、許可リスト方式のソート、認可フック付き。
@@ -58,7 +58,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/crudResource.ts",
     "commit": null,
-    "sha256": "46589471b285bb0d8b87a4cd9d6b065f9ce23c5767691744c1e6695863201e9f",
+    "sha256": "c54b4b335dbac2b527fefc06ef5e3fd364534d269be402bfaaf0d74d3eca971f",
     "modified": false
   },
   "provenance": [

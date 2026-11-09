@@ -76,6 +76,18 @@ export const v = {
       for (const k of keys) out[k] = value._parse((i as Record<string, unknown>)[k], p ? `${p}.${k}` : k, is) as T;
       return is.length > before ? undefined : out;
     }),
+  /**
+   * 種類によって形が違うオブジェクト（設問の kind: 'single' | 'multiple'、支払方法の type など）。key の値でスキーマを選ぶ。
+   * 各スキーマに key を書かなくても、結果には key の値が入る（型も種類ごとに絞り込める）。未知の種類は 422。
+   */
+  discriminated: <K extends string, M extends Record<string, Schema<object>>>(key: K, map: M) =>
+    make<{ [T in keyof M & string]: Infer<M[T]> & { [P in K]: T } }[keyof M & string]>((i, p, is) => {
+      if (typeof i !== 'object' || i === null || Array.isArray(i)) return fail(is, p, 'オブジェクトで指定してください');
+      const tag = (i as Record<string, unknown>)[key];
+      if (typeof tag !== 'string' || !Object.hasOwn(map, tag)) return fail(is, p ? `${p}.${key}` : key, `${Object.keys(map).join(' / ')} のいずれかを指定してください`);
+      const out = map[tag]!._parse(i, p, is);
+      return out === undefined ? undefined : ({ ...out, [key]: tag } as never);
+    }),
   array: <T>(item: Schema<T>, o: { min?: number; max?: number } = {}) =>
     make<T[]>((i, p, is) => {
       if (!Array.isArray(i)) return fail(is, p, '配列で指定してください');

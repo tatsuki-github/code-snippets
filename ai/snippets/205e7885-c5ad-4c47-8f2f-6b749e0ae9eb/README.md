@@ -1,8 +1,8 @@
 # 営業時間で進む SLA の時計（問い合わせの応答・解決期限）
 
 ID: 205e7885-c5ad-4c47-8f2f-6b749e0ae9eb
-Revision: 1
-Fingerprint: 35d36b3aa7dcd9fb8d9fbd4da9e2d40d56ec5d2207750d8341b2800f005174ba
+Revision: 2
+Fingerprint: 36414b3bc6ad95f76323d6a46d1909d01968ceaef25881bcc3e0732121ee69c3
 
 ## 用途
 日本時間の営業日・営業時間（昼休み・祝日を除く）だけ進む時計。期限の計算、経過した営業時間の計算、お客様の返信待ちなどで止める区間の除外を行う純粋関数。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/slaClock.ts",
     "commit": null,
-    "sha256": "2a88b9a7e2c972fc10c898eeac2fafb2d043018331ceafc494450f3bc415bece",
+    "sha256": "33d6e8e56b3575b839c7cd8e1698ba99ab57040daa57b83ab630d04430c3c716",
     "modified": false
   },
   "provenance": [

@@ -1,13 +1,13 @@
 # 日本の祝日判定・営業日計算
 
 ID: efdfb215-8108-46f5-88a6-dfcca0067acd
-Revision: 2
-Fingerprint: 5cf8ea079a19c8f67921ca706f0d6be615a551db3e60fd75d7684d4889523031
+Revision: 3
+Fingerprint: 39df813b5789015a4e4ea35fbb268307e4aa55beb564ad4291deba74a6af9014
 
 ## 用途
-2003〜2099 年の祝日（振替休日・国民の休日・特例）判定と営業日加減算、月末営業日補正。
+2003〜2099 年の祝日（振替休日・国民の休日・特例）判定と営業日加減算、月末営業日補正。月末にそろえる月の加算（有効期限・契約期間）と、時刻から日本時間の日付への変換つき。
 - 日本の祝日判定・営業日計算が必要な案件の実装で。
-- 2003〜2099 年の祝日（振替休日・国民の休日・特例）判定と営業日加減算、月末営業日補正。
+- 2003〜2099 年の祝日（振替休日・国民の休日・特例）判定と営業日加減算、月末営業日補正。月末にそろえる月の加算（有効期限・契約期間）と、時刻から日本時間の日付への変換つき。
 
 ## 適さない場面
 - 実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/jpHolidays.ts",
     "commit": null,
-    "sha256": "6f74165eff8d83dadf8c35d65195071be9e7ec3e71826ee08cac39f475095bcd",
+    "sha256": "d012fee3fd6c3af459bc670a2a9d35bbb25fa00ac8fe175c1299b9a408488b21",
     "modified": false
   },
   "provenance": [
