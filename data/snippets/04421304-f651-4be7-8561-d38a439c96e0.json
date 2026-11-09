@@ -1,0 +1,148 @@
+{
+  "schemaVersion": 2,
+  "id": "04421304-f651-4be7-8561-d38a439c96e0",
+  "title": "突合（台帳と決済会社・銀行明細の照合）と合算入金の組み合わせ探し",
+  "description": "自社の台帳と相手の明細を、キー（決済 ID など）で 1 対 1 に突合し、金額差（許容額つき）・片方だけ・同じキーの重複・同じ注文の件数の食い違い（二重請求の疑い）に分ける。キーが無いものは金額と日付で候補を探し、まとめて入金された金額に合う請求の組み合わせも求める純粋関数。\n前提・注意: 金額は整数（円）。手数料の扱い（総額で突合するか純額か）は呼び出し側で揃えて渡す。キーの重複は「どれを採るか」を決めず報告するだけ。fuzzy は金額と日付だけの推測なので、確定は人が確認する。組み合わせ探しは 24 件まで（先に取引先・期間で絞る）で、複数見つかったら ambiguous として人が選ぶ。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "突合",
+    "消込",
+    "照合",
+    "決済",
+    "入金",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "reconcile.ts",
+      "language": "typescript",
+      "code": "/**\n * 突合（自社の台帳と、決済会社・銀行・取引先の明細の照合）と、合算入金の組み合わせ探し。\n * - reconcile: キー（決済 ID・伝票番号）で 1 対 1 に突合し、金額の差（許容額つき）・片方にしかないもの・同じキーの重複を分けて返す。\n *   キーが無い／違うものは、金額と日付（±windowDays）で候補を探す（fuzzy）。同じ「グループ」（注文番号など）が両側にあって件数が違えば二重請求の疑いとして出す\n * - findCombination: 入金額に合う請求の組み合わせ（まとめて 1 回で振り込まれた消込）。件数が多いと組み合わせが爆発するので上限つき。複数あれば ambiguous\n * 金額は円などの整数（返金はマイナス）。日付は 'YYYY-MM-DD'。結果の並びは入力の順に左右されない。\n */\nexport type Rec = { id: string; /** 突合のキー（決済 ID など）。無ければ fuzzy でだけ探す */ key?: string; amount: number; date?: string; /** 注文番号など。同じグループの件数が両側で違うと二重請求の疑い */ group?: string };\nexport type Pair = { ours: Rec; theirs: Rec; diff: number; how: 'key' | 'fuzzy' };\nexport type GroupMismatch = { group: string; ours: number; theirs: number; oursAmount: number; theirsAmount: number };\nexport type ReconcileResult = {\n  matched: Pair[];\n  /** キーは一致したが金額が許容を超えて違う */\n  mismatched: Pair[];\n  onlyOurs: Rec[];\n  onlyTheirs: Rec[];\n  /** 同じキーが同じ側に 2 件以上 */\n  duplicates: { side: 'ours' | 'theirs'; key: string; records: Rec[]; /** 反対側にある同じキーの記録（あれば） */ others: Rec[] }[];\n  groupMismatches: GroupMismatch[];\n  totals: { ours: number; theirs: number; diff: number };\n};\n\nconst DAY = 86_400_000;\nfunction dayNum(s: string): number {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(s);\n  const t = m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : NaN;\n  if (!m || new Date(t).toISOString().slice(0, 10) !== s) throw new RangeError(`invalid date: ${s}`);\n  return t / DAY;\n}\nconst byId = (a: Rec, b: Rec) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);\nfunction check(rs: readonly Rec[], side: string): void {\n  const ids = new Set<string>();\n  for (const r of rs) {\n    if (!Number.isSafeInteger(r.amount)) throw new RangeError(`${side}: amount must be an integer: ${r.id}`);\n    if (ids.has(r.id)) throw new RangeError(`${side}: duplicate id: ${r.id}`);\n    ids.add(r.id);\n    if (r.date !== undefined) dayNum(r.date);\n  }\n}\n\nexport function reconcile(ours: readonly Rec[], theirs: readonly Rec[], o: { tolerance?: number; fuzzy?: boolean; windowDays?: number } = {}): ReconcileResult {\n  const tol = o.tolerance ?? 0;\n  if (!Number.isInteger(tol) || tol < 0) throw new RangeError('tolerance must be a non-negative integer');\n  check(ours, 'ours'); check(theirs, 'theirs');\n  const A = [...ours].sort(byId);\n  const B = [...theirs].sort(byId);\n  const res: ReconcileResult = { matched: [], mismatched: [], onlyOurs: [], onlyTheirs: [], duplicates: [], groupMismatches: [], totals: { ours: 0, theirs: 0, diff: 0 } };\n\n  // 同じキーが同じ側に複数 → 重複。突合の対象から外して報告する（どれを採るかを勝手に決めない）\n  const split = (rs: Rec[], side: 'ours' | 'theirs') => {\n    const map = new Map<string, Rec[]>();\n    for (const r of rs) if (r.key !== undefined) (map.get(r.key) ?? map.set(r.key, []).get(r.key)!).push(r);\n    const dupKeys = new Set<string>();\n    for (const [key, list] of map) if (list.length > 1) { dupKeys.add(key); res.duplicates.push({ side, key, records: list, others: [] }); }\n    return { map, dupKeys };\n  };\n  const sa = split(A, 'ours');\n  const sb = split(B, 'theirs');\n  res.duplicates.sort((x, y) => (x.key < y.key ? -1 : x.key > y.key ? 1 : x.side < y.side ? -1 : 1));\n\n  const usedA = new Set<string>();\n  const usedB = new Set<string>();\n  for (const a of A) {\n    if (a.key === undefined || sa.dupKeys.has(a.key)) continue;\n    const bs = sb.map.get(a.key);\n    if (!bs || sb.dupKeys.has(a.key)) continue;\n    const b = bs[0]!;\n    usedA.add(a.id); usedB.add(b.id);\n    const pair: Pair = { ours: a, theirs: b, diff: b.amount - a.amount, how: 'key' };\n    (Math.abs(pair.diff) <= tol ? res.matched : res.mismatched).push(pair);\n  }\n  // 重複したキーの記録は「未突合」とは別に報告済み。片方の側にしか無いキーの重複も同様\n  // 重複を報告した側と、反対側の同じキーの記録は「片方だけ」とは数えない（重複の報告に含める）\n  for (const d of res.duplicates) {\n    for (const r of d.records) (d.side === 'ours' ? usedA : usedB).add(r.id);\n    d.others = ((d.side === 'ours' ? sb : sa).map.get(d.key) ?? []);\n    for (const r of d.others) (d.side === 'ours' ? usedB : usedA).add(r.id);\n  }\n\n  if (o.fuzzy) {\n    const win = o.windowDays ?? 0;\n    if (!Number.isInteger(win) || win < 0) throw new RangeError('windowDays must be a non-negative integer');\n    for (const a of A) {\n      if (usedA.has(a.id) || a.key !== undefined && sb.map.has(a.key)) continue;\n      let best: Rec | null = null;\n      let bestGap = Infinity;\n      for (const b of B) {\n        if (usedB.has(b.id) || b.amount !== a.amount) continue;\n        // 日付が両方あれば窓の中だけ。片方にしか無ければ比べられないので組まない。どちらも無ければ金額だけで組む\n        if ((a.date === undefined) !== (b.date === undefined)) continue;\n        const gap = a.date && b.date ? Math.abs(dayNum(a.date) - dayNum(b.date)) : 0;\n        if (gap > win) continue;\n        if (gap < bestGap) { best = b; bestGap = gap; }\n      }\n      if (best) { usedA.add(a.id); usedB.add(best.id); res.matched.push({ ours: a, theirs: best, diff: 0, how: 'fuzzy' }); }\n    }\n  }\n  res.onlyOurs = A.filter((r) => !usedA.has(r.id));\n  res.onlyTheirs = B.filter((r) => !usedB.has(r.id));\n\n  const groups = new Map<string, { ours: number; theirs: number; oursAmount: number; theirsAmount: number }>();\n  for (const [rs, side] of [[A, 'ours'], [B, 'theirs']] as const) for (const r of rs) {\n    if (r.group === undefined) continue;\n    const g = groups.get(r.group) ?? { ours: 0, theirs: 0, oursAmount: 0, theirsAmount: 0 };\n    g[side]++; g[side === 'ours' ? 'oursAmount' : 'theirsAmount'] += r.amount;\n    groups.set(r.group, g);\n  }\n  // 片方にしか無い注文は「片方だけ」で報告済み。両方にあって件数が違うものを二重請求の疑いとして出す\n  for (const [group, g] of [...groups].sort((x, y) => (x[0] < y[0] ? -1 : 1))) if (g.ours > 0 && g.theirs > 0 && g.ours !== g.theirs) res.groupMismatches.push({ group, ...g });\n  const sum = (rs: Rec[]) => rs.reduce((s, r) => s + r.amount, 0);\n  res.totals = { ours: sum(A), theirs: sum(B), diff: sum(B) - sum(A) };\n  const order = (p: Pair, q: Pair) => byId(p.ours, q.ours);\n  res.matched.sort(order); res.mismatched.sort(order);\n  return res;\n}\n\n/**\n * 入金額 target になる請求の組み合わせ。正の整数のみ。items は 24 件まで（超えたら例外。先に日付・取引先で絞る）。\n * 見つけた組み合わせは最大 limit 件（既定 2）。2 件以上あれば ambiguous（人が選ぶ）。件数の少ない組み合わせを先に返す。\n */\nexport function findCombination(target: number, items: readonly { id: string; amount: number }[], o: { limit?: number } = {}): { combos: string[][]; ambiguous: boolean } {\n  if (!Number.isSafeInteger(target) || target <= 0) throw new RangeError('target must be a positive integer');\n  if (items.length > 24) throw new RangeError('too many items (max 24)');\n  const ids = new Set<string>();\n  for (const it of items) {\n    if (!Number.isSafeInteger(it.amount) || it.amount <= 0) throw new RangeError(`amount must be a positive integer: ${it.id}`);\n    if (ids.has(it.id)) throw new RangeError(`duplicate id: ${it.id}`);\n    ids.add(it.id);\n  }\n  const limit = o.limit ?? 2;\n  const sorted = [...items].sort((a, b) => b.amount - a.amount || byId(a as Rec, b as Rec));\n  const suffix: number[] = new Array(sorted.length + 1).fill(0);\n  for (let i = sorted.length - 1; i >= 0; i--) suffix[i] = suffix[i + 1]! + sorted[i]!.amount;\n  const found: string[][] = [];\n  const pick: string[] = [];\n  const dfs = (i: number, left: number) => {\n    if (left === 0) { found.push([...pick].sort()); return; }\n    if (i >= sorted.length || left < 0 || suffix[i]! < left) return;\n    pick.push(sorted[i]!.id);\n    dfs(i + 1, left - sorted[i]!.amount);\n    pick.pop();\n    dfs(i + 1, left);\n  };\n  dfs(0, target);\n  // limit を決めてから打ち切ると並びが入力順に左右されるので、全部集めてから並べる（24 件までなので現実的）\n  found.sort((x, y) => x.length - y.length || (x.join() < y.join() ? -1 : x.join() > y.join() ? 1 : 0));\n  const combos = found.slice(0, limit);\n  return { combos, ambiguous: found.length > 1 };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { findCombination, reconcile } from './reconcile';\n\nconst ours = [{ id: 'o1', key: 'ch_1', amount: 1000, group: 'ORD-1' }, { id: 'o2', key: 'ch_2', amount: 500, group: 'ORD-2' }];\nconst theirs = [{ id: 't1', key: 'ch_1', amount: 1000, group: 'ORD-1' }, { id: 't2', key: 'ch_2', amount: 450, group: 'ORD-2' }, { id: 't3', key: 'ch_9', amount: 1000, group: 'ORD-1' }];\nconst r = reconcile(ours, theirs);\nconsole.log(r.matched.length, r.mismatched[0]?.diff, r.onlyTheirs.map((x) => x.key), r.groupMismatches); // 1 -50 ['ch_9'] ORD-1 が決済側で 2 件\n\n// 3 件の請求がまとめて 1,800 円入金された\nconsole.log(findCombination(1800, [{ id: 'a', amount: 1000 }, { id: 'b', amount: 500 }, { id: 'c', amount: 300 }, { id: 'd', amount: 2000 }]));\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T02:07:16.047Z",
+  "updatedAt": "2026-11-09T02:09:00.924Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "自社の台帳と相手の明細を、キー（決済 ID など）で 1 対 1 に突合し、金額差（許容額つき）・片方だけ・同じキーの重複・同じ注文の件数の食い違い（二重請求の疑い）に分ける。キーが無いものは金額と日付で候補を探し、まとめて入金された金額に合う請求の組み合わせも求める純粋関数。",
+    "useCases": [
+      "突合（台帳と決済会社・銀行明細の照合）と合算入金の組み合わせ探しが必要な案件の実装で。",
+      "自社の台帳と相手の明細を、キー（決済 ID など）で 1 対 1 に突合し、金額差（許容額つき）・片方だけ・同じキーの重複・同じ注文の件数の食い違い（二重請求の疑い）に分ける。キーが無いものは金額と日付で候補を探し、まとめて入金された金額に合う請求の組み合わせも求める純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "reconcile",
+      "データ・API",
+      "突合",
+      "入金消込",
+      "消込",
+      "決済照合",
+      "精算",
+      "二重請求",
+      "銀行明細",
+      "PSP",
+      "合算入金",
+      "差異",
+      "照合",
+      "突合",
+      "消込",
+      "照合",
+      "決済",
+      "入金"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "reconcile.ts",
+        "name": "Rec",
+        "declaration": "export type Rec = { id: string; /** 突合のキー（決済 ID など）。無ければ fuzzy でだけ探す */ key?: string; amount: number; date?: string; /** 注文番号など。同じグループの件数が両側で違うと二重請求の疑い */ group?: string };"
+      },
+      {
+        "file": "reconcile.ts",
+        "name": "Pair",
+        "declaration": "export type Pair = { ours: Rec; theirs: Rec; diff: number; how: 'key' | 'fuzzy' };"
+      },
+      {
+        "file": "reconcile.ts",
+        "name": "GroupMismatch",
+        "declaration": "export type GroupMismatch = { group: string; ours: number; theirs: number; oursAmount: number; theirsAmount: number };"
+      },
+      {
+        "file": "reconcile.ts",
+        "name": "ReconcileResult",
+        "declaration": "export type ReconcileResult = {\n  matched: Pair[];\n  /** キーは一致したが金額が許容を超えて違う */\n  mismatched: Pair[];\n  onlyOurs: Rec[];\n  onlyTheirs: Rec[];\n  /** 同じキーが同じ側に 2 件以上 */\n  duplicates: { side: 'ours' | 'theirs'; key: string; records: Rec[]; /** 反対側にある同じキーの記録（あれば） */ others: Rec[] }[];\n  groupMismatches: GroupMismatch[];\n  totals: { ours: number; theirs: number; diff: number };\n};"
+      },
+      {
+        "file": "reconcile.ts",
+        "name": "reconcile",
+        "declaration": "export function reconcile(ours: readonly Rec[], theirs: readonly Rec[], o: { tolerance?: number; fuzzy?: boolean; windowDays?: number } = {}): ReconcileResult;"
+      },
+      {
+        "file": "reconcile.ts",
+        "name": "findCombination",
+        "declaration": "export function findCombination(target: number, items: readonly { id: string; amount: number }[], o: { limit?: number } = {}): { combos: string[][]; ambiguous: boolean };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル reconcile.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "金額は整数（円）。手数料の扱い（総額で突合するか純額か）は呼び出し側で揃えて渡す。キーの重複は「どれを採るか」を決めず報告するだけ。fuzzy は金額と日付だけの推測なので、確定は人が確認する。組み合わせ探しは 24 件まで（先に取引先・期間で絞る）で、複数見つかったら ambiguous として人が選ぶ。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/reconcile.ts",
+    "commit": null,
+    "sha256": "96941557610479ebf1f065c8a1fe5ea77fab201156161bdeb7d626606562d2b4",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "reconcile.ts",
+      "path": "scripts/catalog/biz-library/reconcile.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
