@@ -56,7 +56,7 @@ MCPクライアントの設定画面で、以下のstdioサーバーを追加し
 
 ## MCPを使わない参照
 
-`ai/catalog.json`にコードなしの索引、`ai/snippets/<id>/README.md`に導入ガイド、同じディレクトリに実装と使用例があります。AIにclone先の`ai/README.md`を読ませてください。
+`ai/catalog.json` の `guide` に導入ガイドのパスがあります。同じディレクトリに実装と使用例があります。AIにclone先の `ai/README.md` を読ませてください。生成と整合性確認には、このリポジトリの `data/snippets` を使用します。
 
 Web画面の「AI向け導入ガイドをコピー」からも同じガイドを取得できます。使用例・ソースは画面のコード表示、MCP、生成ファイルから取得します。
 

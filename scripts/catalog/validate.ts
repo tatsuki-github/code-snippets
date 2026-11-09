@@ -1,7 +1,8 @@
-import { CatalogStore } from '../../backend/src/catalog/store';
+import { join } from 'node:path';
+import { CatalogStore,projectRoot } from '../../backend/src/catalog/store';
 import { analyzeFiles } from '../../backend/src/catalog/analyze';
 import semver from 'semver';
-const snippets=await new CatalogStore().list();
+const snippets=await new CatalogStore(join(projectRoot,'data/snippets')).list();
 for(const s of snippets){
  for(const dep of s.reuse.dependencies)if(dep.range&&!semver.validRange(dep.range))throw Error(`${s.id}: invalid dependency range ${dep.name}`);
  for(const path of s.reuse.exampleFiles)if(!s.files.some(f=>f.name===path&&['example','preview'].includes(f.role)))throw Error(`${s.id}: exampleFiles must reference example/preview files`);

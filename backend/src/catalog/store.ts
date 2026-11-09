@@ -5,6 +5,7 @@ import { existsSync,readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { normalizeSnippet, type Snippet } from '../../../shared/snippet';
 import { analyzeFiles } from './analyze';
+const snippetId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function findRoot(){let dir=dirname(fileURLToPath(import.meta.url));for(;;){const p=join(dir,'package.json');if(existsSync(p)&&JSON.parse(readFileSync(p,'utf8')).name==='code-snippets')return dir;const parent=dirname(dir);if(parent===dir)throw Error('code-snippets root not found');dir=parent}}
 export const projectRoot=findRoot();
 export const dataDirectory=()=>resolve(process.env.SNIPPETS_DIR||join(projectRoot,'data/snippets'));
@@ -12,9 +13,20 @@ export class CatalogError extends Error {constructor(message:string,public statu
 export class CatalogStore{
  private queue:Promise<unknown>=Promise.resolve();
  constructor(readonly directory=dataDirectory()){}
- private path(id:string){if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))throw new CatalogError('IDの形式が不正です');return join(this.directory,id+'.json')}
+ private path(id:string){if(!snippetId.test(id))throw new CatalogError('IDの形式が不正です');return join(this.directory,id+'.json')}
  async get(id:string){try{return normalizeSnippet(JSON.parse(await readFile(this.path(id),'utf8')))}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')throw new CatalogError('スニペットがありません',404);throw e}}
- async list(){const files=await readdir(this.directory).catch(e=>{if(e.code==='ENOENT')return [];throw e});return Promise.all(files.filter(f=>/^[\da-f-]{36}\.json$/i.test(f)).sort().map(f=>this.get(f.slice(0,-5))))}
+ async list(){
+  const files=await readdir(this.directory).catch(e=>{if(e.code==='ENOENT')return [];throw e});
+  const ids=files.sort().filter(f=>f.endsWith('.json')).map(f=>f.slice(0,-5)).filter(id=>snippetId.test(id));
+  const snippets=await Promise.all(ids.map(async id=>{
+   try{return await this.get(id)}catch(e){
+    // A deletion can finish between reading the directory and opening the file.
+    if(e instanceof CatalogError&&e.status===404)return undefined;
+    throw e;
+   }
+  }));
+  return snippets.filter(s=>s!==undefined);
+ }
  private lock<T>(fn:()=>Promise<T>):Promise<T>{const job=this.queue.then(fn,fn);this.queue=job.catch(()=>{});return job}
  async write(s:Snippet){const target=this.path(s.id);await mkdir(this.directory,{recursive:true});const temp=target+'.'+randomUUID()+'.tmp';try{await writeFile(temp,JSON.stringify(s,null,2)+'\n');await rename(temp,target)}finally{await unlink(temp).catch(()=>{})}}
  async save(input:unknown,id?:string){return this.lock(async()=>{
