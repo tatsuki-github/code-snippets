@@ -203,6 +203,10 @@ cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得�
 
 72本目の [`examples/subtitle-converter`](examples/subtitle-converter) は、スマートTV向けプレーヤーの公開募集から外部字幕の同期を切り出したダミー案件です。SRT を WebVTT に変換し、ミリ秒単位で遅延・前倒しできる CLI を実装しました。変換処理は、字幕の重なりと複数行の本文を保持する `srtToWebVtt` としてカタログに追加しました。
 
+- 73本目の [`examples/gpx-preview`](examples/gpx-preview) は、GPSナビのGPX取り込みを題材に、GeoJSONと距離・累積上昇を出力するCLIです。新規の `gpxPreview` は `geo` と `xmlLite` を再利用し、トラックの途切れを保持します。検証で見つかった `xmlLite` の未定義の実体参照の扱いも修正しました。
+- 74本目の [`examples/event-ical`](examples/event-ical) は、イベントサービスのカレンダー書き出しを題材に、終日とUTCの予定をICSに変換するCLIです。新規の `eventIcal` はテキストのエスケープとUTF-8の行折り返しに対応します。
+- 75本目の [`examples/openapi-contract-check`](examples/openapi-contract-check) は、API連携の契約変更を題材に、操作や成功ステータスの削除、入力の必須化をチェックするCLIです。新規の `openapiCompatibility` の結果をJSONで出力し、終了コードでCIから判定できます。
+
 ## 品質について
 
 全スニペットのレビュー結果・修正内容・保証できない範囲は [docs/quality-review.md](docs/quality-review.md) を参照してください。`readiness: draft`（タグ `app-specific`）のスニペットは、元アプリ固有の要素を含むため、そのままでは他案件に流用できません。

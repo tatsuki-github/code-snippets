@@ -1,8 +1,8 @@
 # 日本のデジタルインボイス（Peppol の JP PINT・UBL 2.1）の作成・読み取り・規則の検査
 
 ID: 95794c3d-3daa-459c-a706-1f059fa82ce8
-Revision: 1
-Fingerprint: 1d37e56927685cd864bb710da1ae0cc838e74d92cb1acd740a93247899c36639
+Revision: 2
+Fingerprint: 5ec97697c8e51f25308b0d754886d0dedff6a1710afb8b8b730b272052e21652
 
 ## 用途
 請求書のデータから JP PINT の XML を作り（税率ごとに 1 回だけ端数処理、登録番号 T + 13 桁が必須）、受け取った XML を読んで公開の規則で検査する（仕様 ID・プロセス ID・種別 380・売り手の税 ID・期間の必須・税区分と税率・税額が切り捨て〜切り上げの範囲の整数・E/G/O の内訳・合計の整合）。違反は { rule, level, message } の一覧で返る。電子インボイスの送受信ゲートウェイ・請求書の取り込みの中核。
@@ -58,7 +58,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/jpPintInvoice.ts",
     "commit": null,
-    "sha256": "5742df062b56761902b97853ea6b4d2b19220ca48727fcba20a9b19339bf3927",
+    "sha256": "5cb2c4c2e094c7f8fea65a6a831d904abc411109bbe760bdf21ed9d481972848",
     "modified": false
   },
   "provenance": [

@@ -14,7 +14,7 @@ function decode(s: string, pos: number): string {
   if (/&(?!(?:#x[0-9a-fA-F]{1,6}|#\d{1,7}|[A-Za-z][A-Za-z0-9]*);)/.test(s)) throw new XmlError('& が実体参照になっていません', pos);
   return s.replace(/&(#x[0-9a-fA-F]{1,6}|#\d{1,7}|[A-Za-z][A-Za-z0-9]*);/g, (m, e: string) => {
     if (e[0] === '#') { const cp = e[1] === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1)); if (!(cp === 9 || cp === 10 || cp === 13 || (cp >= 32 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)))) throw new XmlError(`不正な文字参照 ${m}`, pos); return String.fromCodePoint(cp); }
-    if (!(e in ENT)) throw new XmlError(`未定義の実体参照 ${m}`, pos);
+    if (!Object.hasOwn(ENT, e)) throw new XmlError(`未定義の実体参照 ${m}`, pos);
     return ENT[e]!;
   });
 }

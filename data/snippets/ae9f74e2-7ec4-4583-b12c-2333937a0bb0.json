@@ -1,0 +1,120 @@
+{
+  "schemaVersion": 2,
+  "id": "ae9f74e2-7ec4-4583-b12c-2333937a0bb0",
+  "title": "OpenAPI 3.1 の契約変更チェック（操作・必須入力・成功ステータス）",
+  "description": "変更前後の OpenAPI JSON を比較し、操作やパラメーターの削除、必須入力の追加、2xx 成功ステータスの削除を検出する。パスレベルのパラメーターは操作ごとの上書きを反映する。\n前提・注意: 対象は OpenAPI 3.1 JSON の paths。パス項目・パラメーター・リクエストボディの $ref は事前に展開する。スキーマ、メディアタイプ、セキュリティ設定、レスポンス本文の比較、仕様全体の検証は対象外。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "OpenAPI",
+    "API契約",
+    "互換性",
+    "CI",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "openapiCompatibility.ts",
+      "language": "typescript",
+      "code": "/** 既存クライアントに影響する OpenAPI 3.1 の構造変更。detail はパラメーター名または成功ステータス。 */\nexport type OpenApiChange = {\n  operation: string;\n  code: 'operation-removed' | 'parameter-removed' | 'parameter-now-required' | 'body-now-required' | 'success-status-removed';\n  detail?: string;\n};\n\ntype JsonObject = Record<string, unknown>;\ntype Operation = { parameters: Map<string, boolean>; bodyRequired: boolean; success: Set<string> };\nconst METHODS = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'];\nconst LOCATIONS = new Set(['query', 'path', 'header', 'cookie']);\nconst RESERVED_HEADERS = new Set(['accept', 'content-type', 'authorization']);\n\nfunction object(value: unknown, where: string): JsonObject {\n  if (typeof value !== 'object' || value === null || Array.isArray(value)) {\n    throw new TypeError(`${where} にオブジェクトが必要です`);\n  }\n  return value as JsonObject;\n}\n\nfunction inline(value: unknown, where: string): JsonObject {\n  const result = object(value, where);\n  if (Object.hasOwn(result, '$ref')) throw new TypeError(`${where} の $ref を比較前に展開してください`);\n  return result;\n}\n\nfunction isRequired(value: unknown, where: string): boolean {\n  if (value !== undefined && typeof value !== 'boolean') throw new TypeError(`${where}.required は真偽値にしてください`);\n  return value === true;\n}\n\nfunction parameters(value: unknown, where: string): Map<string, boolean> {\n  const result = new Map<string, boolean>();\n  if (value === undefined) return result;\n  if (!Array.isArray(value)) throw new TypeError(`${where}.parameters に配列が必要です`);\n  for (const [i, item] of value.entries()) {\n    const path = `${where}.parameters[${i}]`;\n    const { name, in: location, required } = inline(item, path);\n    if (typeof name !== 'string' || !name || typeof location !== 'string' || !LOCATIONS.has(location)) {\n      throw new TypeError(`${path} の name または in が不正です`);\n    }\n    const canonicalName = location === 'header' ? name.toLowerCase() : name;\n    if (location === 'header' && RESERVED_HEADERS.has(canonicalName)) continue;\n    const key = `${location} ${canonicalName}`;\n    if (result.has(key)) throw new TypeError(`${path} の ${key} が重複しています`);\n    const mustSend = isRequired(required, path);\n    if (location === 'path' && !mustSend) throw new TypeError(`${path} のパスパラメーターは必須です`);\n    result.set(key, mustSend);\n  }\n  return result;\n}\n\nfunction readOperations(document: unknown, label: string): Map<string, Operation> {\n  const root = object(document, label);\n  if (typeof root.openapi !== 'string' || !/^3\\.1\\.\\d+$/.test(root.openapi)) {\n    throw new TypeError(`${label} は OpenAPI 3.1 の JSON にしてください`);\n  }\n  const paths = root.paths === undefined ? {} : object(root.paths, `${label}.paths`);\n  const result = new Map<string, Operation>();\n  for (const path of Object.keys(paths).filter((key) => key.startsWith('/')).sort()) {\n    const where = `${label}.paths[${path}]`;\n    const item = inline(paths[path], where);\n    const inherited = parameters(item.parameters, where);\n    for (const method of METHODS) {\n      if (!Object.hasOwn(item, method)) continue;\n      const operation = `${method.toUpperCase()} ${path}`;\n      const location = `${label} ${operation}`;\n      const spec = object(item[method], location);\n      const own = parameters(spec.parameters, location);\n      const body = spec.requestBody === undefined ? {} : inline(spec.requestBody, `${location}.requestBody`);\n      const responses = spec.responses === undefined ? {} : object(spec.responses, `${location}.responses`);\n      result.set(operation, {\n        parameters: new Map([...inherited, ...own]),\n        bodyRequired: isRequired(body.required, `${location}.requestBody`),\n        success: new Set(Object.keys(responses).filter((key) => /^2(?:\\d\\d|XX)$/.test(key))),\n      });\n    }\n  }\n  return result;\n}\n\n/** パス・メソッド、実効パラメーター、必須ボディ、明示された 2xx ステータスを比較する。スキーマは比較しない。 */\nexport function diffOpenApiCompatibility(before: unknown, after: unknown): OpenApiChange[] {\n  const previous = readOperations(before, 'before');\n  const current = readOperations(after, 'after');\n  const changes: OpenApiChange[] = [];\n  for (const [operation, oldSpec] of previous) {\n    const newSpec = current.get(operation);\n    if (!newSpec) {\n      changes.push({ operation, code: 'operation-removed' });\n      continue;\n    }\n    for (const key of oldSpec.parameters.keys()) {\n      if (!newSpec.parameters.has(key)) changes.push({ operation, code: 'parameter-removed', detail: key });\n    }\n    for (const [key, required] of newSpec.parameters) {\n      if (required && !oldSpec.parameters.get(key)) {\n        changes.push({ operation, code: 'parameter-now-required', detail: key });\n      }\n    }\n    if (newSpec.bodyRequired && !oldSpec.bodyRequired) changes.push({ operation, code: 'body-now-required' });\n    for (const status of oldSpec.success) {\n      if (!newSpec.success.has(status) && !newSpec.success.has('2XX')) {\n        changes.push({ operation, code: 'success-status-removed', detail: status });\n      }\n    }\n  }\n  return changes;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { diffOpenApiCompatibility } from './openapiCompatibility';\n\nconst before = { openapi: '3.1.1', paths: { '/orders': { get: { responses: { '200': { description: 'OK' } } } } } };\nconst after = { openapi: '3.1.1', paths: {} };\nconsole.log(diffOpenApiCompatibility(before, after)); // [{ operation: 'GET /orders', code: 'operation-removed' }]\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T23:50:38.802Z",
+  "updatedAt": "2026-11-09T23:50:38.802Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "変更前後の OpenAPI JSON を比較し、操作やパラメーターの削除、必須入力の追加、2xx 成功ステータスの削除を検出する。パスレベルのパラメーターは操作ごとの上書きを反映する。",
+    "useCases": [
+      "OpenAPI 3.1 の契約変更チェック（操作・必須入力・成功ステータス）が必要な案件の実装で。",
+      "変更前後の OpenAPI JSON を比較し、操作やパラメーターの削除、必須入力の追加、2xx 成功ステータスの削除を検出する。パスレベルのパラメーターは操作ごとの上書きを反映する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "openapiCompatibility",
+      "データ・API",
+      "Swagger",
+      "破壊的変更",
+      "API diff",
+      "breaking changes",
+      "APIバージョン管理",
+      "OpenAPI",
+      "API契約",
+      "互換性",
+      "CI"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "openapiCompatibility.ts",
+        "name": "OpenApiChange",
+        "declaration": "export type OpenApiChange = {\n  operation: string;\n  code: 'operation-removed' | 'parameter-removed' | 'parameter-now-required' | 'body-now-required' | 'success-status-removed';\n  detail?: string;\n};"
+      },
+      {
+        "file": "openapiCompatibility.ts",
+        "name": "diffOpenApiCompatibility",
+        "declaration": "export function diffOpenApiCompatibility(before: unknown, after: unknown): OpenApiChange[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル openapiCompatibility.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "対象は OpenAPI 3.1 JSON の paths。パス項目・パラメーター・リクエストボディの $ref は事前に展開する。スキーマ、メディアタイプ、セキュリティ設定、レスポンス本文の比較、仕様全体の検証は対象外。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/openapiCompatibility.ts",
+    "commit": null,
+    "sha256": "5407cbbe1db3de59956aef51e7854cf82f7a648bac556130ba0cb6fe94ecd3e2",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "openapiCompatibility.ts",
+      "path": "scripts/catalog/biz-library/openapiCompatibility.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

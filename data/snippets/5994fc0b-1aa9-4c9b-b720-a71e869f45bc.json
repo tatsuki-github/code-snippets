@@ -1,0 +1,248 @@
+{
+  "schemaVersion": 2,
+  "id": "5994fc0b-1aa9-4c9b-b720-a71e869f45bc",
+  "title": "GPX 1.1 の経路取り込みと GeoJSON プレビュー",
+  "description": "GPS のルートとトラックを区間別の GeoJSON に変換し、距離と累積上昇を求める。トラックが途切れた区間の間には線を引かず、標高が欠けた区間の累積上昇は null にする。\n前提・注意: GPX 1.1 の rte と trk が対象。ウェイポイント・時刻・拡張属性・完全な XSD 検証は対象外。日付変更線を横断する区間は拒否する。距離は球面上の近似で、累積上昇には GPS の標高ノイズが含まれる。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "GPX",
+    "GeoJSON",
+    "GPS",
+    "経路",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "gpxPreview.ts",
+      "language": "typescript",
+      "code": "import { distanceMeters, isValidLatLng } from './geo';\nimport { parseXml, type XmlNode } from './xmlLite';\n\ntype Position = [longitude: number, latitude: number];\ntype Point = { lat: number; lng: number; elevation?: number };\ntype Feature = {\n  type: 'Feature';\n  geometry: { type: 'Point'; coordinates: Position } | { type: 'LineString'; coordinates: Position[] };\n  properties: { name: string | null; source: 'track' | 'route'; distanceMeters: number; ascentMeters: number | null };\n};\nexport type GpxPreview = { type: 'FeatureCollection'; features: Feature[] };\n\nconst GPX_NS = 'http://www.topografix.com/GPX/1/1';\nconst elements = (node: XmlNode, name: string) => node.children.filter((child) => child.ns === GPX_NS && child.name === name);\n\nfunction decimal(value: string | undefined, field: string): number {\n  const text = value?.trim() ?? '';\n  const number = Number(text);\n  if (!/^[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)$/.test(text) || !Number.isFinite(number)) {\n    throw new SyntaxError(`GPX の ${field} に有限の十進数が必要です`);\n  }\n  return number;\n}\n\nfunction parsePoint(node: XmlNode): Point {\n  const lat = decimal(node.attrs.lat, 'lat');\n  const lng = decimal(node.attrs.lon, 'lon');\n  if (!isValidLatLng({ lat, lng }) || lng === 180) throw new RangeError('GPX の座標が範囲外です');\n  const elevation = elements(node, 'ele')[0];\n  return { lat, lng, elevation: elevation ? decimal(elevation.text, 'ele') : undefined };\n}\n\nfunction toFeature(nodes: XmlNode[], name: string | null, source: Feature['properties']['source']): Feature {\n  const points = nodes.map(parsePoint);\n  const coordinates = points.map((point): Position => [point.lng, point.lat]);\n  let distance = 0;\n  let ascent = 0;\n  let hasElevation = true;\n  for (let i = 1; i < points.length; i++) {\n    const prev = points[i - 1];\n    const next = points[i];\n    if (Math.abs(next.lng - prev.lng) > 180) throw new RangeError('日付変更線をまたぐ区間はプレビューできません');\n    distance += distanceMeters(prev, next);\n    if (prev.elevation === undefined || next.elevation === undefined) hasElevation = false;\n    else ascent += Math.max(0, next.elevation - prev.elevation);\n  }\n  if (!Number.isFinite(ascent)) throw new RangeError('GPX の累積上昇が数値範囲外です');\n  return {\n    type: 'Feature',\n    geometry: coordinates.length === 1\n      ? { type: 'Point', coordinates: coordinates[0] }\n      : { type: 'LineString', coordinates },\n    properties: { name, source, distanceMeters: distance, ascentMeters: hasElevation ? ascent : null },\n  };\n}\n\n/** GPX 1.1 の経路とトラックを、区間ごとの GeoJSON に変換する。測位が途切れた区間の間には線を引かない。 */\nexport function previewGpx(xml: string): GpxPreview {\n  const root = parseXml(xml);\n  if (root.name !== 'gpx' || root.ns !== GPX_NS || root.attrs.version !== '1.1') {\n    throw new SyntaxError('GPX 1.1 のルート要素が必要です');\n  }\n  const features: Feature[] = [];\n  for (const route of elements(root, 'rte')) {\n    const points = elements(route, 'rtept');\n    if (points.length > 0) features.push(toFeature(points, elements(route, 'name')[0]?.text ?? null, 'route'));\n  }\n  for (const track of elements(root, 'trk')) {\n    const name = elements(track, 'name')[0]?.text ?? null;\n    for (const segment of elements(track, 'trkseg')) {\n      const points = elements(segment, 'trkpt');\n      if (points.length > 0) features.push(toFeature(points, name, 'track'));\n    }\n  }\n  if (features.length === 0) throw new SyntaxError('GPX に経路点またはトラック点がありません');\n  return { type: 'FeatureCollection', features };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "xmlLite.ts",
+      "language": "typescript",
+      "code": "/**\n * 外部から受け取る XML（請求書・API の応答・エクスポート）を安全に読むための小さな XML パーサーと、書き出しの補助。依存なし。\n * - parseXml: 要素の木（名前空間の接頭辞は分けて持ち、name は接頭辞なしの名前、ns は解決した名前空間 URI）にする。\n *     DOCTYPE・ENTITY（XXE や entity 展開爆弾の入口）は拒否、定義済みの 5 つと数値参照だけ展開。サイズ・深さ・ノード数の上限つき。スタックで読むので深い入れ子でも再帰しない\n * - child / children / pick / textOf: 接頭辞を気にせずローカル名でたどる（'AccountingSupplierParty/Party/PartyName/Name' のようなパス）\n * - escapeXml / tag: 書き出し（属性と本文のエスケープ、制御文字の除去）\n * スキーマの検証（XSD）・XPath・名前空間の厳密な扱いはしない。形式が崩れた入力は XmlError。\n */\nexport type XmlNode = { name: string; prefix: string; ns: string; attrs: Record<string, string>; children: XmlNode[]; text: string };\nexport class XmlError extends Error { constructor(message: string, readonly pos: number) { super(`${message} (位置 ${pos})`); this.name = 'XmlError'; } }\n\nconst ENT: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\" };\nfunction decode(s: string, pos: number): string {\n  if (/&(?!(?:#x[0-9a-fA-F]{1,6}|#\\d{1,7}|[A-Za-z][A-Za-z0-9]*);)/.test(s)) throw new XmlError('& が実体参照になっていません', pos);\n  return s.replace(/&(#x[0-9a-fA-F]{1,6}|#\\d{1,7}|[A-Za-z][A-Za-z0-9]*);/g, (m, e: string) => {\n    if (e[0] === '#') { const cp = e[1] === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1)); if (!(cp === 9 || cp === 10 || cp === 13 || (cp >= 32 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)))) throw new XmlError(`不正な文字参照 ${m}`, pos); return String.fromCodePoint(cp); }\n    if (!Object.hasOwn(ENT, e)) throw new XmlError(`未定義の実体参照 ${m}`, pos);\n    return ENT[e]!;\n  });\n}\nconst NAME = /[A-Za-z_][\\w.\\-]*(?::[A-Za-z_][\\w.\\-]*)?/y;\n\nexport function parseXml(input: string, o: { maxBytes?: number; maxDepth?: number; maxNodes?: number } = {}): XmlNode {\n  const maxBytes = o.maxBytes ?? 5_000_000, maxDepth = o.maxDepth ?? 100, maxNodes = o.maxNodes ?? 200_000;\n  if (input.length > maxBytes) throw new XmlError('XML が大きすぎます', 0);\n  const s = input.charCodeAt(0) === 0xfeff ? input.slice(1) : input;\n  let i = 0, nodes = 0; let root: XmlNode | null = null;\n  const stack: { node: XmlNode; scope: Record<string, string>; text: string[] }[] = [];\n  const scopeOf = () => stack[stack.length - 1]?.scope ?? { xml: 'http://www.w3.org/XML/1998/namespace' };\n  while (i < s.length) {\n    if (s[i] !== '<') {\n      const j = s.indexOf('<', i); const end = j === -1 ? s.length : j; const t = s.slice(i, end);\n      if (stack.length) stack[stack.length - 1]!.text.push(decode(t, i)); else if (t.trim()) throw new XmlError('ルートの外に文字があります', i);\n      i = end; continue;\n    }\n    if (s.startsWith('<!--', i)) { const j = s.indexOf('-->', i + 4); if (j === -1) throw new XmlError('コメントが閉じていません', i); i = j + 3; continue; }\n    if (s.startsWith('<![CDATA[', i)) { const j = s.indexOf(']]>', i + 9); if (j === -1 || !stack.length) throw new XmlError('CDATA が不正です', i); stack[stack.length - 1]!.text.push(s.slice(i + 9, j)); i = j + 3; continue; }\n    if (s.startsWith('<?', i)) { const j = s.indexOf('?>', i + 2); if (j === -1) throw new XmlError('処理命令が閉じていません', i); i = j + 2; continue; }\n    if (s.startsWith('<!', i)) throw new XmlError('DOCTYPE・ENTITY は受け付けません', i);\n    if (s[i + 1] === '/') {\n      const j = s.indexOf('>', i); if (j === -1) throw new XmlError('終了タグが閉じていません', i);\n      const top = stack.pop(); const nm = s.slice(i + 2, j).trim();\n      if (!top || (top.node.prefix ? `${top.node.prefix}:${top.node.name}` : top.node.name) !== nm) throw new XmlError(`終了タグが対応していません: ${nm.slice(0, 40)}`, i);\n      top.node.text = top.text.join('').trim(); i = j + 1; continue;\n    }\n    // 開始タグ\n    if (++nodes > maxNodes) throw new XmlError('要素が多すぎます', i);\n    NAME.lastIndex = i + 1; const m = NAME.exec(s); if (!m) throw new XmlError('要素名が不正です', i);\n    const qn = m[0]; let p = NAME.lastIndex; const attrs: Record<string, string> = {};\n    for (;;) {\n      while (p < s.length && /\\s/.test(s[p]!)) p++;\n      if (s[p] === '>' || (s[p] === '/' && s[p + 1] === '>')) break;\n      NAME.lastIndex = p; const a = NAME.exec(s); if (!a) throw new XmlError('属性名が不正です', p);\n      p = NAME.lastIndex; while (/\\s/.test(s[p] ?? '')) p++;\n      if (s[p] !== '=') throw new XmlError('属性に = がありません', p); p++;\n      while (/\\s/.test(s[p] ?? '')) p++;\n      const q = s[p]; if (q !== '\"' && q !== \"'\") throw new XmlError('属性値が引用符で囲まれていません', p);\n      const e = s.indexOf(q, p + 1); if (e === -1) throw new XmlError('属性値が閉じていません', p);\n      if (a[0] in attrs) throw new XmlError(`属性が重複しています: ${a[0]}`, p);\n      attrs[a[0]] = decode(s.slice(p + 1, e), p); p = e + 1;\n    }\n    const selfClose = s[p] === '/'; const colon = qn.indexOf(':');\n    const prefix = colon === -1 ? '' : qn.slice(0, colon); const name = colon === -1 ? qn : qn.slice(colon + 1);\n    const scope = { ...scopeOf() };\n    for (const [k, val] of Object.entries(attrs)) { if (k === 'xmlns') scope[''] = val; else if (k.startsWith('xmlns:')) scope[k.slice(6)] = val; }\n    const node: XmlNode = { name, prefix, ns: scope[prefix] ?? '', attrs, children: [], text: '' };\n    if (stack.length) stack[stack.length - 1]!.node.children.push(node); else if (root) throw new XmlError('ルートが複数あります', i); else root = node;\n    i = p + (selfClose ? 2 : 1);\n    if (!selfClose) { if (stack.length >= maxDepth) throw new XmlError('入れ子が深すぎます', i); stack.push({ node, scope, text: [] }); }\n  }\n  if (stack.length) throw new XmlError('閉じていない要素があります', s.length);\n  if (!root) throw new XmlError('要素がありません', 0);\n  return root;\n}\n\nexport const children = (n: XmlNode | undefined, name: string): XmlNode[] => (n ? n.children.filter((c) => c.name === name) : []);\nexport const child = (n: XmlNode | undefined, name: string): XmlNode | undefined => n?.children.find((c) => c.name === name);\n/** 'A/B/C' のようにローカル名でたどり、最初に見つかった要素を返す。 */\nexport function pick(n: XmlNode | undefined, path: string): XmlNode | undefined { let cur = n; for (const part of path.split('/')) { cur = child(cur, part); if (!cur) return undefined; } return cur; }\nexport const textOf = (n: XmlNode | undefined, path: string): string | undefined => { const x = pick(n, path); return x ? x.text : undefined; };\n\nconst BAD = /[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f￾￿]/g; // XML 1.0 で使えない文字\nexport const escapeXml = (s: string): string => s.replace(BAD, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;').replace(/'/g, '&apos;');\n/** tag('cbc:ID', { schemeID: '0188' }, '123') / tag('cac:Party', {}, [子の文字列...])。undefined の子は無視。 */\nexport function tag(name: string, attrs: Record<string, string | undefined> = {}, content: string | readonly (string | undefined)[] = ''): string {\n  if (!/^[A-Za-z_][\\w.\\-]*(?::[A-Za-z_][\\w.\\-]*)?$/.test(name)) throw new RangeError(`invalid tag name: ${name}`);\n  const a = Object.entries(attrs).filter(([, v]) => v !== undefined).map(([k, v]) => ` ${k}=\"${escapeXml(v!)}\"`).join('');\n  const body = typeof content === 'string' ? escapeXml(content) : content.filter((x) => x !== undefined).join('');\n  return body === '' ? `<${name}${a}/>` : `<${name}${a}>${body}</${name}>`;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "geo.ts",
+      "language": "typescript",
+      "code": "/** 日本の住所・位置情報の基本部品: 都道府県コード（JIS X 0401）と住所の先頭分割、全国地方公共団体コード（検査数字）、住所の表記ゆれ正規化、2 点間距離・半径内判定・近傍検索。 */\nexport const PREFECTURES = [\n  '北海道', '青森県', '岩手県', '宮城県', '秋田県', '山形県', '福島県', '茨城県', '栃木県', '群馬県', '埼玉県', '千葉県', '東京都', '神奈川県', '新潟県', '富山県', '石川県', '福井県', '山梨県', '長野県', '岐阜県', '静岡県', '愛知県', '三重県',\n  '滋賀県', '京都府', '大阪府', '兵庫県', '奈良県', '和歌山県', '鳥取県', '島根県', '岡山県', '広島県', '山口県', '徳島県', '香川県', '愛媛県', '高知県', '福岡県', '佐賀県', '長崎県', '熊本県', '大分県', '宮崎県', '鹿児島県', '沖縄県',\n] as const;\n\n/** 都道府県コード 1〜47 → 名称。範囲外は null。 */\nexport const prefectureName = (code: number): string | null => (Number.isInteger(code) && code >= 1 && code <= 47 ? PREFECTURES[code - 1]! : null);\n/** 名称（「東京」「東京都」どちらも可）→ コード。曖昧（京都/東京の部分一致など）は完全一致を優先。無ければ null。 */\nexport function prefectureCode(name: string): number | null {\n  const s = name.normalize('NFKC').trim();\n  const i = PREFECTURES.findIndex((p) => p === s || (s.length >= 2 && p.slice(0, -1) === s)); // 「東京」→東京都、「京都」→京都府\n  return i >= 0 ? i + 1 : null;\n}\n\n/** 住所の先頭の都道府県を分ける。先頭が都道府県でなければ prefecture は null で address をそのまま返す。 */\nexport function splitPrefecture(address: string): { prefecture: (typeof PREFECTURES)[number] | null; rest: string } {\n  const s = address.normalize('NFKC').trim();\n  const p = PREFECTURES.find((x) => s.startsWith(x));\n  return p ? { prefecture: p, rest: s.slice(p.length).trim() } : { prefecture: null, rest: s };\n}\n\n/** 住所の表記ゆれ（全角英数・各種ハイフン・空白・「丁目/番/号」）を揃える。例: \"東京都千代田区１－２－３\" → \"東京都千代田区1-2-3\"。 */\nexport function normalizeAddress(address: string): string {\n  return address\n    .normalize('NFKC')\n    .replace(/[‐‑–—−─━]/g, '-') // 各種ダッシュをハイフンへ\n    .replace(/(?<=\\d)[ーｰ](?=\\d)/g, '-') // 数字に挟まれた長音はハイフン扱い（カタカナ語の「ー」は触らない）\n    .replace(/(\\d+)丁目(\\d+)番(?:地)?(\\d+)号/g, '$1-$2-$3')\n    .replace(/(\\d+)丁目(\\d+)番(?:地)?/g, '$1-$2')\n    .replace(/(\\d+)番地?(\\d+)号/g, '$1-$2')\n    .replace(/[\\s　]+/g, ' ')\n    .trim();\n}\n\n/** 全国地方公共団体コード 5 桁に検査数字を付けた 6 桁が正しいか。例: 131016（千代田区）。 */\nexport function isValidLocalGovCode(code: string): boolean {\n  if (!/^\\d{6}$/.test(code)) return false;\n  const w = [6, 5, 4, 3, 2];\n  const sum = w.reduce((a, x, i) => a + x * Number(code[i]), 0);\n  return Number(code[5]) === (11 - (sum % 11)) % 10;\n}\n/** 5 桁のコードへ検査数字を付けて 6 桁にする。 */\nexport function withLocalGovCheckDigit(code5: string): string {\n  if (!/^\\d{5}$/.test(code5)) throw new RangeError('code must be 5 digits');\n  const w = [6, 5, 4, 3, 2];\n  const sum = w.reduce((a, x, i) => a + x * Number(code5[i]), 0);\n  return code5 + String((11 - (sum % 11)) % 10);\n}\n\nexport type LatLng = { lat: number; lng: number };\nexport const isValidLatLng = (p: LatLng) => Number.isFinite(p.lat) && Number.isFinite(p.lng) && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180;\n\n/** 2 点間の大円距離（メートル、ハーサイン公式）。誤差は最大 0.5% 程度で、店舗検索・配送エリア判定には十分。経路距離ではない。 */\nexport function distanceMeters(a: LatLng, b: LatLng): number {\n  if (!isValidLatLng(a) || !isValidLatLng(b)) throw new RangeError('invalid coordinates');\n  const R = 6_371_008.8;\n  const rad = (d: number) => (d * Math.PI) / 180;\n  const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);\n  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;\n  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));\n}\nexport const withinRadius = (center: LatLng, p: LatLng, meters: number) => distanceMeters(center, p) <= meters;\n\n/** 近い順に limit 件（maxMeters 以内）。距離を付けて返す。数千件までの全件走査向け。 */\nexport function nearest<T extends LatLng>(origin: LatLng, items: readonly T[], o: { limit?: number; maxMeters?: number } = {}): (T & { distance: number })[] {\n  return items\n    .map((it) => ({ ...it, distance: distanceMeters(origin, it) }))\n    .filter((x) => x.distance <= (o.maxMeters ?? Infinity))\n    .sort((a, b) => a.distance - b.distance)\n    .slice(0, o.limit ?? 10);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { previewGpx } from './gpxPreview';\n\nconst xml = '<gpx xmlns=\"http://www.topografix.com/GPX/1/1\" version=\"1.1\" creator=\"example\">'\n  + '<rte><name>散策コース</name><rtept lat=\"32.8\" lon=\"130.7\"/><rtept lat=\"32.801\" lon=\"130.7\"/></rte></gpx>';\nconsole.log(previewGpx(xml).features[0]); // LineString、距離は約 111 m\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T23:50:38.802Z",
+  "updatedAt": "2026-11-09T23:50:38.802Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "GPS のルートとトラックを区間別の GeoJSON に変換し、距離と累積上昇を求める。トラックが途切れた区間の間には線を引かず、標高が欠けた区間の累積上昇は null にする。",
+    "useCases": [
+      "GPX 1.1 の経路取り込みと GeoJSON プレビューが必要な案件の実装で。",
+      "GPS のルートとトラックを区間別の GeoJSON に変換し、距離と累積上昇を求める。トラックが途切れた区間の間には線を引かず、標高が欠けた区間の累積上昇は null にする。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "gpxPreview",
+      "データ・API",
+      "ルートプレビュー",
+      "トラックログ",
+      "標高差",
+      "ナビゲーション",
+      "GPX",
+      "GeoJSON",
+      "GPS",
+      "経路"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "gpxPreview.ts",
+        "name": "GpxPreview",
+        "declaration": "export type GpxPreview = { type: 'FeatureCollection'; features: Feature[] };"
+      },
+      {
+        "file": "gpxPreview.ts",
+        "name": "previewGpx",
+        "declaration": "export function previewGpx(xml: string): GpxPreview;"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "XmlNode",
+        "declaration": "export type XmlNode = { name: string; prefix: string; ns: string; attrs: Record<string, string>; children: XmlNode[]; text: string };"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "XmlError",
+        "declaration": "export class XmlError"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "parseXml",
+        "declaration": "export function parseXml(input: string, o: { maxBytes?: number; maxDepth?: number; maxNodes?: number } = {}): XmlNode;"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "children",
+        "declaration": "export const children"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "child",
+        "declaration": "export const child"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "pick",
+        "declaration": "export function pick(n: XmlNode | undefined, path: string): XmlNode | undefined;"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "textOf",
+        "declaration": "export const textOf"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "escapeXml",
+        "declaration": "export const escapeXml"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "tag",
+        "declaration": "export function tag(name: string, attrs: Record<string, string | undefined> = {}, content: string | readonly (string | undefined)[] = ''): string;"
+      },
+      {
+        "file": "geo.ts",
+        "name": "PREFECTURES",
+        "declaration": "export const PREFECTURES"
+      },
+      {
+        "file": "geo.ts",
+        "name": "prefectureName",
+        "declaration": "export const prefectureName"
+      },
+      {
+        "file": "geo.ts",
+        "name": "prefectureCode",
+        "declaration": "export function prefectureCode(name: string): number | null;"
+      },
+      {
+        "file": "geo.ts",
+        "name": "splitPrefecture",
+        "declaration": "export function splitPrefecture(address: string): { prefecture: (typeof PREFECTURES)[number] | null; rest: string };"
+      },
+      {
+        "file": "geo.ts",
+        "name": "normalizeAddress",
+        "declaration": "export function normalizeAddress(address: string): string;"
+      },
+      {
+        "file": "geo.ts",
+        "name": "isValidLocalGovCode",
+        "declaration": "export function isValidLocalGovCode(code: string): boolean;"
+      },
+      {
+        "file": "geo.ts",
+        "name": "withLocalGovCheckDigit",
+        "declaration": "export function withLocalGovCheckDigit(code5: string): string;"
+      },
+      {
+        "file": "geo.ts",
+        "name": "LatLng",
+        "declaration": "export type LatLng = { lat: number; lng: number };"
+      },
+      {
+        "file": "geo.ts",
+        "name": "isValidLatLng",
+        "declaration": "export const isValidLatLng"
+      },
+      {
+        "file": "geo.ts",
+        "name": "distanceMeters",
+        "declaration": "export function distanceMeters(a: LatLng, b: LatLng): number;"
+      },
+      {
+        "file": "geo.ts",
+        "name": "withinRadius",
+        "declaration": "export const withinRadius"
+      },
+      {
+        "file": "geo.ts",
+        "name": "nearest",
+        "declaration": "export function nearest<T extends LatLng>(origin: LatLng, items: readonly T[], o: { limit?: number; maxMeters?: number } = {}): (T & { distance: number })[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル gpxPreview.ts、xmlLite.ts、geo.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "GPX 1.1 の rte と trk が対象。ウェイポイント・時刻・拡張属性・完全な XSD 検証は対象外。日付変更線を横断する区間は拒否する。距離は球面上の近似で、累積上昇には GPS の標高ノイズが含まれる。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/gpxPreview.ts",
+    "commit": null,
+    "sha256": "1613b506f6ef1b216125d308e33e8d6f3333a345894f725499417ba090a98b3a",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "gpxPreview.ts",
+      "path": "scripts/catalog/biz-library/gpxPreview.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "xmlLite.ts",
+      "path": "scripts/catalog/biz-library/xmlLite.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "geo.ts",
+      "path": "scripts/catalog/biz-library/geo.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

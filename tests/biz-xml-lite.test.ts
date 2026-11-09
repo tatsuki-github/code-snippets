@@ -15,6 +15,10 @@ describe('parseXml', () => {
   it('DOCTYPE・ENTITY・未定義の実体・裸の & は拒否', () => {
     for (const x of ['<!DOCTYPE a><a/>', '<!DOCTYPE a [<!ENTITY e "x">]><a>&e;</a>', '<a>&foo;</a>', '<a>a & b</a>', '<a>&#0;</a>', '<a>&#xD800;</a>']) expect(() => parseXml(x)).toThrow(XmlError);
   });
+  it('Object の継承プロパティを定義済みの実体として扱わない', () => {
+    expect(() => parseXml('<a>&constructor;</a>')).toThrow(XmlError);
+    expect(() => parseXml('<a x="&toString;"/>')).toThrow(XmlError);
+  });
   it('壊れた XML は XmlError', () => {
     for (const x of ['', '<a>', '<a></b>', '<a><b></a></b>', '<a x=1/>', '<a x="1" x="2"/>', '<a/><b/>', 'text<a/>', '<a x="1/>', '<1a/>', '<a><!-- x</a>']) expect(() => parseXml(x), x).toThrow(XmlError);
   });
