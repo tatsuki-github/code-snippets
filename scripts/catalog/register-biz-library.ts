@@ -15,6 +15,7 @@ type Spec = {
   tags: string[]; aliases: string[]; extra?: string[]; runtime?: 'node' | 'universal'; ext?: 'ts' | 'js'; tech?: string[]; env?: string; caution: string;
 };
 const SPECS: Spec[] = [
+  { name: 'srtToWebVtt', title: 'SRT 字幕の WebVTT 変換とタイミング補正', group: 'data', purpose: '番号付きの SRT 字幕を HTML の track 要素で使える WebVTT に変換する。ミリ秒単位で遅延・前倒しし、開始時刻順に整列する。重なりと複数行の本文を保持し、除外・切り詰めの件数を返す。', tags: ['字幕', 'SRT', 'WebVTT', '動画'], aliases: ['SubRip', 'VTT', 'captions', '字幕変換', 'タイムコード', '字幕同期', '字幕オフセット'], caution: '空行で区切られた、重複しない字幕番号と時刻行を持つプレーンテキスト SRT が対象。本文の装飾タグは文字として保持する。ファイルの文字コード変換、既存の WebVTT の編集、動画からの字幕抽出は呼び出し側で行う。' },
   // --- 認証・セキュリティ
   { name: 'jwt', title: 'JWT の署名と検証（HS256）', group: 'auth', purpose: 'HS256 の JWT を署名・検証する。alg 固定・有効期限・iss/aud 検証付き。', tags: ['jwt', 'token', 'hmac'], aliases: ['ログイントークン', 'アクセストークン', 'セッション'], caution: 'HS256 は署名と検証で同じ秘密鍵を使う。第三者へ検証を委ねる場合は RS256/ES256 を使うこと。秘密鍵は 32 バイト以上の乱数を環境変数で管理する。失効（ログアウト）は別途ブラックリスト／短い有効期限で対応する。' },
   { name: 'passwordHash', title: 'パスワードのハッシュ化と検証（scrypt）', group: 'auth', purpose: 'scrypt でパスワードをハッシュ化し、定数時間で検証する。再ハッシュ判定付き。', tags: ['password', 'scrypt', 'hash'], aliases: ['パスワード保存', 'ログイン認証'], runtime: 'node', caution: 'Node.js 標準の node:crypto が必要（Workers では使えない）。1 回あたり約 100ms の CPU を使うため、ログイン試行のレート制限と併用すること。' },

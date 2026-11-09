@@ -201,6 +201,8 @@ cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得�
 
 71本目の `examples/einvoice-gateway` は、2026年の求人（経理業務効率化の AI エージェント・SaaS バックエンドなどの TypeScript 案件）とデジタル庁の電子インボイスの動きを踏まえた、直近で需要が見込まれる類型（デジタルインボイス JP PINT の送受信ゲートウェイ）のダミー案件です（発行・規則の検査・送信状態・受信・登録番号の確認・保存。API とテストまで、Peppol のアクセスポイントとの実際の送受信は含みません）。新規の部品 `jpPintInvoice`（UBL の作成・読み取り・公開の規則 ID つきの検査）と `xmlLite`（DOCTYPE・ENTITY を拒否する安全な XML の読み取り）を追加しました。
 
+72本目の [`examples/subtitle-converter`](examples/subtitle-converter) は、スマートTV向けプレーヤーの公開募集から外部字幕の同期を切り出したダミー案件です。SRT を WebVTT に変換し、ミリ秒単位で遅延・前倒しできる CLI を実装しました。変換処理は、字幕の重なりと複数行の本文を保持する `srtToWebVtt` としてカタログに追加しました。
+
 ## 品質について
 
 全スニペットのレビュー結果・修正内容・保証できない範囲は [docs/quality-review.md](docs/quality-review.md) を参照してください。`readiness: draft`（タグ `app-specific`）のスニペットは、元アプリ固有の要素を含むため、そのままでは他案件に流用できません。
