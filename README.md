@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全629件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全639件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -118,6 +118,21 @@ npm run catalog:check    # 正本との一致を確認
 | `examples/pay-recon` | 大手エンタメサービス決済基盤のモダナイゼーション（The Forward） | 台帳と精算ファイルの突合、二重請求の検知、振込の消込 | `reconcile`（重複・グループの報告を整理） |
 | `examples/crew-roster` | 航空系運航・乗員管理システム保守開発支援（TechReach） | 乗員の勤務割の規則チェック（勤務間インターバル・連続勤務・乗務時間）、例外の記録 | `dutyRoster` |
 | `examples/shuro-wage` | 福祉事業会社向け 就労支援事業システム 開発支援（ZOOA） | 就労継続支援 B 型の工賃（利用日数の上限・按分・最低工賃・平均工賃月額） | `wageShare` |
+
+34〜43本目のダミー案件は、続けて The Forward・ZOOA・TechReach の案件一覧の題名をもとに、各案件で決まりが多い部分を API とテストまで作ったものです（実在の発注元とは無関係で、応募・連絡はしていません）。
+
+| 案件 | 元の題名（サイト） | 内容 | 追加・修正した部品 |
+|---|---|---|---|
+| `examples/card-installment` | 大手クレジットカード会社向け基幹システム更改支援（TechReach） | 分割払い・リボ払いの返済予定表、実質年率、締め日・支払日、遅れた入金の充当 | `amortization` |
+| `examples/auto-insurance` | Guidewire クラウド製品（損保向け）の日本市場向け機能開発（ZOOA） | 1 年契約の短期料率の解約返戻、ノンフリート等級の更新、満期の案内 | `insuranceRating` |
+| `examples/transit-timetable` | 交通情報サービスクラウド化対応（TechReach） | 25 時台の深夜便、平日/土曜/休日ダイヤ、臨時ダイヤ、次の発車と終電 | `timetable` |
+| `examples/telecom-plans` | 某通信会社向けAIチャットボット開発（TechReach） | データ超過・通話料・頭打ち、日割り、プランの提案 | `tieredPricing`（`per` の指定の説明を追加） |
+| `examples/ad-pacing` | 広告事業向けツール開発・技術選定支援（The Forward） | 日予算を超えない配信の判断、時間帯の曲線にそった消化、期間予算 | `budgetPacing`（`withinPace` を追加、確率の既定を見直し） |
+| `examples/freight-loading` | 物流業界向け自社プロダクト開発支援（TechReach） | 荷物の車両への振り分け、混載禁止、距離運賃 | `binPack` |
+| `examples/log-ingest` | オンプレ(kubernetes)のログをDatabricksへ蓄積（ZOOA） | 1 分窓の集計、遅れて届くイベント・再送の重複・補正 | `windowAgg` |
+| `examples/llm-qa-lab` | AI SaaS の品質保証・テスト自動化（The Forward） | LLM 出力の検査、信頼区間、基準との比較によるゲート | `testStats` |
+| `examples/product-catalog` | BtoB商品情報サイトの開発業務（ZOOA） | 版の管理・承認・公開日時の予約・必須項目の確認 | `contentVersions` |
+| `examples/interview-scheduler` | AIを活用したHR領域のフルスタック開発（The Forward） | 面接官と候補者の空き時間からの候補枠、仮押さえ | `meetingSlots` |
 
 ## 品質について
 
