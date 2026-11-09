@@ -1,0 +1,156 @@
+{
+  "schemaVersion": 2,
+  "id": "b6ae1c53-90f5-4cc9-b0ba-8993bdf907ef",
+  "title": "予算ペーシング（日予算を時間帯の曲線にそって使う・配信の確率・硬い上限・期間予算の日割り）",
+  "description": "日予算と時間帯ごとの配信量の重みから、いまの時刻までに使っているはずの額を求め、実績との比で使いすぎ／遅れ／順調を判定し、使いすぎなら配信の確率を絞る。日予算を超えない硬い上限と、期間全体の予算から今日使ってよい額の計算つきの純粋関数。\n前提・注意: 金額は最小単位の整数。時刻は日本時間の 1 日の始まりからの分で渡す。配信量の重みは過去の実績から呼び出し側で作る。乱数（配信の確率）は呼び出し側が渡す（リクエスト ID のハッシュなら再現できる）。確率で絞るだけでは需要が予算よりずっと多いとき期待を先行し続けるので、withinPace の硬い門を併用する。精算の遅延や無効トラフィックによる戻しは扱わない。硬い上限は配信の判断の時点の消化額で見るため、並行する配信が多いと少し超えることがある（呼び出し側で排他する）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "広告",
+    "予算",
+    "ペーシング",
+    "配信",
+    "API",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "budgetPacing.ts",
+      "language": "typescript",
+      "code": "/**\n * 広告・API の予算ペーシング（日予算を 1 日のうちにならして使う）。\n * - expectedSpend: 1 日の時間帯ごとの配信量の重み（朝は少なく夜は多い、など）から、いまの時刻までに使っているはずの額\n * - pacingStatus: 実際の消化と期待の比（1.0 が計画どおり）と、使いすぎ／遅れ／順調の判定\n * - serveProbability: 比に応じた配信の確率（使いすぎなら (1/比) の sharpness 乗で絞り、遅れていれば 1）。乱数は呼び出し側が渡す（リクエスト ID のハッシュなら再現できる）\n * - withinPace: 消化が期待 + 先行してよい額を超えない硬い門（確率だけでは需要が多いと先行し続ける）\n * - canSpend: 日予算を超えない硬い上限（1 回の費用で超えるなら配信しない）\n * - dailyAllowance: 期間全体の予算と残り日数から、今日使ってよい額（昨日までの使い残しは均等に回す。1 日の上限は平均の maxMultiple 倍）\n * 金額は最小単位の整数（円・銭など）。時刻は 1 日の始まりからの分（0〜1440）。純粋関数。\n */\nexport type Status = 'under' | 'on_track' | 'over';\n\n/** hourWeights は 24 個（0 時台〜23 時台）。省略は均等。重みの合計が 0 なら例外。 */\nexport function expectedSpend(dailyBudget: number, minutes: number, hourWeights?: readonly number[]): number {\n  if (!Number.isSafeInteger(dailyBudget) || dailyBudget < 0) throw new RangeError('dailyBudget must be a non-negative integer');\n  if (!(minutes >= 0 && minutes <= 1440)) throw new RangeError('minutes must be between 0 and 1440');\n  const w = hourWeights ?? Array.from({ length: 24 }, () => 1);\n  if (w.length !== 24 || w.some((x) => !(x >= 0) || !Number.isFinite(x))) throw new RangeError('hourWeights must be 24 non-negative numbers');\n  const total = w.reduce((s, x) => s + x, 0);\n  if (total === 0) throw new RangeError('hourWeights must not be all zero');\n  let acc = 0;\n  for (let h = 0; h < 24; h++) {\n    const from = h * 60;\n    if (minutes >= from + 60) acc += w[h]!;\n    else { if (minutes > from) acc += (w[h]! * (minutes - from)) / 60; break; }\n  }\n  return Math.floor((dailyBudget * acc) / total + 1e-9);\n}\n\n/** 実績 ÷ 期待。期待が 0 の時間（日の始まり）は、使っていなければ 1、使っていれば Infinity。 */\nexport function paceRatio(spent: number, expected: number): number {\n  if (!Number.isFinite(spent) || spent < 0 || !Number.isFinite(expected) || expected < 0) throw new RangeError('spent and expected must be non-negative');\n  return expected === 0 ? (spent === 0 ? 1 : Infinity) : spent / expected;\n}\nexport function pacingStatus(spent: number, expected: number, tolerance = 0.1): { ratio: number; status: Status } {\n  if (!(tolerance >= 0 && tolerance < 1)) throw new RangeError('tolerance must be in [0, 1)');\n  const ratio = paceRatio(spent, expected);\n  return { ratio, status: ratio > 1 + tolerance ? 'over' : ratio < 1 - tolerance ? 'under' : 'on_track' };\n}\n\n/**\n * 配信する確率（0〜1）。計画どおり以下なら 1、使いすぎなら (1 / 比) の sharpness 乗で絞る。\n * 比に反比例（sharpness 1）だと、需要が予算よりずっと多いとき期待を大きく先行して使い切る（需要が 10 倍なら朝のうちに全額）。\n * 既定の 4 は先行を小さく抑える（比 2 で 1/16）。大きいほど計画にぴったりだが、配信が間欠的になる。minRate 未満には絞らない。\n */\nexport function serveProbability(ratio: number, o: { minRate?: number; sharpness?: number } = {}): number {\n  const min = o.minRate ?? 0.05;\n  const k = o.sharpness ?? 4;\n  if (!(min >= 0 && min <= 1)) throw new RangeError('minRate must be in [0, 1]');\n  if (!(k >= 1 && k <= 16)) throw new RangeError('sharpness must be between 1 and 16');\n  if (Number.isNaN(ratio) || ratio < 0) throw new RangeError('ratio must be non-negative');\n  if (ratio <= 1) return 1;\n  return Math.max(min, ratio === Infinity ? 0 : (1 / ratio) ** k);\n}\n\n/**\n * 計画に対する硬い上限: 消化 + 今回の費用が、期待 + 先行してよい額（burst）以内なら配信してよい。\n * 確率で絞るだけでは、需要が予算よりずっと多いとき期待を先行し続ける。この門を併用すると、消化は期待 + burst を超えない。\n * burst は日予算の 1〜2% 程度（0 だと細かい配信が止まりやすい）。\n */\nexport function withinPace(spent: number, cost: number, expected: number, burst: number): boolean {\n  for (const [n, name] of [[spent, 'spent'], [cost, 'cost'], [expected, 'expected'], [burst, 'burst']] as const) if (!Number.isFinite(n) || n < 0) throw new RangeError(`${name} must be a non-negative number`);\n  return spent + cost <= expected + burst;\n}\n\n/** 日予算を超えない硬い上限。cost を足して dailyBudget を超えるなら false。overdeliveryPct で少しの超過（精算の誤差）を許す。 */\nexport function canSpend(spentToday: number, cost: number, dailyBudget: number, o: { overdeliveryPct?: number } = {}): boolean {\n  for (const [n, name] of [[spentToday, 'spentToday'], [cost, 'cost'], [dailyBudget, 'dailyBudget']] as const) if (!Number.isSafeInteger(n) || n < 0) throw new RangeError(`${name} must be a non-negative integer`);\n  const pct = o.overdeliveryPct ?? 0;\n  if (!(pct >= 0 && pct <= 100)) throw new RangeError('overdeliveryPct must be between 0 and 100');\n  return spentToday + cost <= Math.floor((dailyBudget * (100 + pct)) / 100);\n}\n\n/** 期間全体の予算から今日使ってよい額。残りの予算を残り日数（今日を含む）で均等に。上限は平均（総額 ÷ 全日数）の maxMultiple 倍。 */\nexport function dailyAllowance(o: { totalBudget: number; spentTotal: number; daysLeft: number; totalDays: number; maxMultiple?: number }): number {\n  const { totalBudget, spentTotal, daysLeft, totalDays } = o;\n  for (const [n, name] of [[totalBudget, 'totalBudget'], [spentTotal, 'spentTotal']] as const) if (!Number.isSafeInteger(n) || n < 0) throw new RangeError(`${name} must be a non-negative integer`);\n  if (!Number.isInteger(daysLeft) || daysLeft < 1 || !Number.isInteger(totalDays) || totalDays < daysLeft) throw new RangeError('daysLeft must be between 1 and totalDays');\n  const remaining = Math.max(0, totalBudget - spentTotal);\n  const even = Math.floor(remaining / daysLeft);\n  const cap = Math.floor(((totalBudget / totalDays) * (o.maxMultiple ?? 1.25)) + 1e-9);\n  return Math.min(even, cap, remaining);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { canSpend, expectedSpend, pacingStatus, serveProbability } from './budgetPacing';\n\n// 日予算 100,000 円。夜(19〜22 時)に配信が集中する曲線\nconst weights = Array.from({ length: 24 }, (_, h) => (h >= 19 && h <= 22 ? 5 : h < 7 ? 0.2 : 1));\nconst expected = expectedSpend(100000, 12 * 60, weights); // 正午までに使っているはずの額\nconst { ratio, status } = pacingStatus(30000, expected);\nconsole.log(expected, ratio.toFixed(2), status, serveProbability(ratio)); // 使いすぎなら配信の確率を絞る\nconsole.log(canSpend(99900, 200, 100000)); // false: 日予算を超える配信はしない\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T02:33:32.785Z",
+  "updatedAt": "2026-11-09T02:37:00.541Z",
+  "revision": 4,
+  "reuse": {
+    "status": "ready",
+    "purpose": "日予算と時間帯ごとの配信量の重みから、いまの時刻までに使っているはずの額を求め、実績との比で使いすぎ／遅れ／順調を判定し、使いすぎなら配信の確率を絞る。日予算を超えない硬い上限と、期間全体の予算から今日使ってよい額の計算つきの純粋関数。",
+    "useCases": [
+      "予算ペーシング（日予算を時間帯の曲線にそって使う・配信の確率・硬い上限・期間予算の日割り）が必要な案件の実装で。",
+      "日予算と時間帯ごとの配信量の重みから、いまの時刻までに使っているはずの額を求め、実績との比で使いすぎ／遅れ／順調を判定し、使いすぎなら配信の確率を絞る。日予算を超えない硬い上限と、期間全体の予算から今日使ってよい額の計算つきの純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "budgetPacing",
+      "データ・API",
+      "広告配信",
+      "予算消化",
+      "ペーシング",
+      "日予算",
+      "配信制御",
+      "予算超過",
+      "入札",
+      "キャンペーン",
+      "インプレッション",
+      "広告",
+      "予算",
+      "ペーシング",
+      "配信",
+      "API"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "budgetPacing.ts",
+        "name": "Status",
+        "declaration": "export type Status = 'under' | 'on_track' | 'over';"
+      },
+      {
+        "file": "budgetPacing.ts",
+        "name": "expectedSpend",
+        "declaration": "export function expectedSpend(dailyBudget: number, minutes: number, hourWeights?: readonly number[]): number;"
+      },
+      {
+        "file": "budgetPacing.ts",
+        "name": "paceRatio",
+        "declaration": "export function paceRatio(spent: number, expected: number): number;"
+      },
+      {
+        "file": "budgetPacing.ts",
+        "name": "pacingStatus",
+        "declaration": "export function pacingStatus(spent: number, expected: number, tolerance = 0.1): { ratio: number; status: Status };"
+      },
+      {
+        "file": "budgetPacing.ts",
+        "name": "serveProbability",
+        "declaration": "export function serveProbability(ratio: number, o: { minRate?: number; sharpness?: number } = {}): number;"
+      },
+      {
+        "file": "budgetPacing.ts",
+        "name": "withinPace",
+        "declaration": "export function withinPace(spent: number, cost: number, expected: number, burst: number): boolean;"
+      },
+      {
+        "file": "budgetPacing.ts",
+        "name": "canSpend",
+        "declaration": "export function canSpend(spentToday: number, cost: number, dailyBudget: number, o: { overdeliveryPct?: number } = {}): boolean;"
+      },
+      {
+        "file": "budgetPacing.ts",
+        "name": "dailyAllowance",
+        "declaration": "export function dailyAllowance(o: { totalBudget: number; spentTotal: number; daysLeft: number; totalDays: number; maxMultiple?: number }): number;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル budgetPacing.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "金額は最小単位の整数。時刻は日本時間の 1 日の始まりからの分で渡す。配信量の重みは過去の実績から呼び出し側で作る。乱数（配信の確率）は呼び出し側が渡す（リクエスト ID のハッシュなら再現できる）。確率で絞るだけでは需要が予算よりずっと多いとき期待を先行し続けるので、withinPace の硬い門を併用する。精算の遅延や無効トラフィックによる戻しは扱わない。硬い上限は配信の判断の時点の消化額で見るため、並行する配信が多いと少し超えることがある（呼び出し側で排他する）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/budgetPacing.ts",
+    "commit": null,
+    "sha256": "1966fe95cf43a7f6d31d9005115ef416ba8f56d96a013b360cc41f7d148da046",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "budgetPacing.ts",
+      "path": "scripts/catalog/biz-library/budgetPacing.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
