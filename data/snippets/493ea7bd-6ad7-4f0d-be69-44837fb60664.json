@@ -1,0 +1,159 @@
+{
+  "schemaVersion": 2,
+  "id": "493ea7bd-6ad7-4f0d-be69-44837fb60664",
+  "title": "滞納の遅延損害金と入金の充当（管理費・会費・家賃・債権。民法の法定充当）",
+  "description": "期限の翌日から入金日までの遅延損害金（年率・365日固定または暦の年ごと・猶予日数・端数処理を整数で計算）と、入金を古い債務から 費用→損害金→元本 の順に充当する純粋関数。持ち越した損害金を二重に数えない。\n前提・注意: 金額は円の整数、日付は日本時間の暦の日付。民法の法定利率は 3%（3 年ごとに見直し）で、契約・規約の定めがあればそれを渡す。損害金に損害金は付けない。充当の順は民法 488〜489 条の標準（指定充当・相殺・時効にかかった債務は呼び出し側で除く）。部分入金のあとは after と feeFrom を保存して次回に渡すこと。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "滞納",
+    "延滞",
+    "遅延損害金",
+    "充当",
+    "管理費",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "arrears.ts",
+      "language": "typescript",
+      "code": "/**\n * 滞納の遅延損害金と、入金の充当（管理費・会費・家賃・債権の回収）。\n * - lateFee: 元本 × 年率 × 遅れた日数 ÷ 年の日数。年の日数は 365 固定か、暦の年ごと（閏年は 366）。整数の演算で、端数は最後に 1 回だけ処理\n * - lateDays: 支払期限の翌日から入金日まで（期限当日の入金は 0 日）。猶予日数を超えた分だけを数える\n * - applyPayment: 民法 488〜489 条の法定充当。弁済期の古い債務から、1 つの債務の中では 費用 → 遅延損害金 → 元本 の順に充てる\n * 金額は円の整数。日付は 'YYYY-MM-DD'（日本時間の暦の日付）。損害金に損害金は付けない（複利にしない）。\n */\nexport type Rounding = 'floor' | 'round' | 'ceil';\nexport type LateFeeOptions = {\n  /** 年率（0.03 = 3%）。民法の法定利率は 3%（3 年ごとに見直し）。契約・規約の定めがあればそちら */\n  annualRate: number;\n  /** 年の日数。365 固定、または暦の年ごと（閏年は 366）。既定は 365 */\n  basis?: 365 | 'actual';\n  /** 猶予日数。期限から数えてこの日数までは損害金を取らない（超えたら期限の翌日から数える）。既定 0 */\n  graceDays?: number;\n  /** 端数。既定は切り捨て */\n  rounding?: Rounding;\n};\n\nconst DAY = 86_400_000;\nfunction dayNum(s: string): number {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(s);\n  const t = m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : NaN;\n  if (!m || new Date(t).toISOString().slice(0, 10) !== s) throw new RangeError(`invalid date: ${s}`);\n  return t / DAY;\n}\nconst dateOf = (n: number) => new Date(n * DAY).toISOString().slice(0, 10);\nconst isLeap = (y: number) => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;\nconst assertYen = (n: number, what: string) => { if (!Number.isSafeInteger(n) || n < 0) throw new RangeError(`${what} must be a non-negative integer`); };\n\nfunction roundDiv(num: bigint, den: bigint, mode: Rounding): bigint {\n  const q = num / den;\n  const r = num % den;\n  if (r === 0n) return q;\n  if (mode === 'floor') return q;\n  if (mode === 'ceil') return q + 1n;\n  return r * 2n >= den ? q + 1n : q;\n}\n\n/** 遅れた日数。支払期限の翌日から入金日まで（当日は 0）。猶予日数以内なら 0、超えたら期限の翌日から全部を数える。 */\nexport function lateDays(dueOn: string, paidOn: string, graceDays = 0): number {\n  if (!Number.isInteger(graceDays) || graceDays < 0) throw new RangeError('graceDays must be a non-negative integer');\n  const d = dayNum(paidOn) - dayNum(dueOn);\n  return d > graceDays ? d : 0;\n}\n\n/** 遅延損害金。元本 × 年率 × 日数 ÷ 年の日数（整数の演算。年をまたぐと 'actual' は年ごとに 365/366 で割る）。 */\nexport function lateFee(principal: number, dueOn: string, paidOn: string, o: LateFeeOptions): number {\n  assertYen(principal, 'principal');\n  if (!(o.annualRate >= 0) || !Number.isFinite(o.annualRate) || o.annualRate > 10) throw new RangeError('annualRate must be between 0 and 10');\n  const days = lateDays(dueOn, paidOn, o.graceDays ?? 0);\n  if (days === 0 || principal === 0) return 0;\n  const ppm = BigInt(Math.round(o.annualRate * 1_000_000));\n  const P = BigInt(principal);\n  const mode = o.rounding ?? 'floor';\n  if ((o.basis ?? 365) === 365) return Number(roundDiv(P * ppm * BigInt(days), 1_000_000n * 365n, mode));\n  // 暦の年ごとに日数を分け、365 と 366 の最小公倍数(133590)にそろえて 1 回で丸める\n  const L = 133_590n;\n  const start = dayNum(dueOn) + 1; // 期限の翌日が 1 日目\n  const end = dayNum(paidOn); // 入金日を含む\n  let num = 0n;\n  let cursor = start;\n  while (cursor <= end) {\n    const y = Number(dateOf(cursor).slice(0, 4));\n    const yearEnd = dayNum(`${y}-12-31`);\n    const seg = Math.min(end, yearEnd) - cursor + 1;\n    num += P * ppm * BigInt(seg) * (L / BigInt(isLeap(y) ? 366 : 365));\n    cursor += seg;\n  }\n  return Number(roundDiv(num, 1_000_000n * L, mode));\n}\n\nexport type Debt = {\n  id: string;\n  dueOn: string;\n  /** 残っている元本 */\n  principal: number;\n  /** 残っている費用（督促の郵送費など）。損害金・元本より先に充てる */\n  costs?: number;\n  /** 前回までに計算して、まだ払われていない損害金（持ち越し） */\n  unpaidFee?: number;\n  /** 損害金を計算済みの日。省略なら期限まで */\n  feeFrom?: string;\n};\n/** 基準日までに発生している損害金（持ち越し分 + 前回計算した日の翌日から基準日まで）。猶予日数は期限からの計算にだけ使う。 */\nexport function accruedFee(d: Debt, asOn: string, o: LateFeeOptions): number {\n  const from = d.feeFrom && dayNum(d.feeFrom) > dayNum(d.dueOn) ? d.feeFrom : d.dueOn;\n  const fresh = from === d.dueOn ? lateFee(d.principal, d.dueOn, asOn, o) : lateFee(d.principal, from, asOn, { ...o, graceDays: 0 });\n  return (d.unpaidFee ?? 0) + fresh;\n}\nexport type Settlement = {\n  id: string;\n  paidCosts: number;\n  paidFee: number;\n  paidPrincipal: number;\n  /** 入金日までに発生した損害金の合計（持ち越し含む） */\n  feeAccrued: number;\n  /** この入金のあとの残り */\n  after: { principal: number; costs: number; unpaidFee: number };\n};\n\n/**\n * 入金を充当する。弁済期の古い順（同じなら id 順）に、債務ごとに 費用 → 損害金 → 元本。\n * 期限前の債務にも充当する（損害金は 0）。請求済みの月が残ったまま「前払い」になるのを防ぐため。\n * 余った金額は overpaid に返す（前払いとして扱うかは呼び出し側）。\n */\nexport function applyPayment(debts: readonly Debt[], payment: { amount: number; paidOn: string }, o: LateFeeOptions): { settlements: Settlement[]; applied: number; overpaid: number } {\n  assertYen(payment.amount, 'amount');\n  dayNum(payment.paidOn);\n  const ids = new Set<string>();\n  for (const d of debts) {\n    if (ids.has(d.id)) throw new RangeError(`duplicate debt id: ${d.id}`);\n    ids.add(d.id);\n    assertYen(d.principal, 'principal');\n    assertYen(d.costs ?? 0, 'costs');\n    assertYen(d.unpaidFee ?? 0, 'unpaidFee');\n  }\n  let left = payment.amount;\n  const settlements: Settlement[] = [];\n  const sorted = [...debts].sort((a, b) => dayNum(a.dueOn) - dayNum(b.dueOn) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));\n  for (const d of sorted) {\n    const feeAccrued = accruedFee(d, payment.paidOn, o);\n    let costs = d.costs ?? 0;\n    const paidCosts = Math.min(left, costs); left -= paidCosts; costs -= paidCosts;\n    const paidFee = Math.min(left, feeAccrued); left -= paidFee;\n    const paidPrincipal = Math.min(left, d.principal); left -= paidPrincipal;\n    settlements.push({ id: d.id, paidCosts, paidFee, paidPrincipal, feeAccrued, after: { principal: d.principal - paidPrincipal, costs, unpaidFee: feeAccrued - paidFee } });\n  }\n  return { settlements, applied: payment.amount - left, overpaid: left };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { applyPayment, lateDays, lateFee } from './arrears';\n\n// 管理費 30,000 円が 10/31 期限。11/30 に入金 → 30 日遅れ、年 3% で 73 円\nconsole.log(lateDays('2026-10-31', '2026-11-30')); // 30\nconsole.log(lateFee(30000, '2026-10-31', '2026-11-30', { annualRate: 0.03 })); // 73\n\n// 2 か月分が溜まっている。25,000 円の入金は、古い月の損害金 → 元本の順に充てる\nconst r = applyPayment(\n  [{ id: '2026-09', dueOn: '2026-09-30', principal: 20000 }, { id: '2026-10', dueOn: '2026-10-31', principal: 20000 }],\n  { amount: 25000, paidOn: '2026-11-10' },\n  { annualRate: 0.03 },\n);\nconsole.log(r.settlements[0]); // 9 月分: 損害金 + 元本\nconsole.log(r.overpaid); // 0\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T01:45:29.487Z",
+  "updatedAt": "2026-11-09T01:48:06.102Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "期限の翌日から入金日までの遅延損害金（年率・365日固定または暦の年ごと・猶予日数・端数処理を整数で計算）と、入金を古い債務から 費用→損害金→元本 の順に充当する純粋関数。持ち越した損害金を二重に数えない。",
+    "useCases": [
+      "滞納の遅延損害金と入金の充当（管理費・会費・家賃・債権。民法の法定充当）が必要な案件の実装で。",
+      "期限の翌日から入金日までの遅延損害金（年率・365日固定または暦の年ごと・猶予日数・端数処理を整数で計算）と、入金を古い債務から 費用→損害金→元本 の順に充当する純粋関数。持ち越した損害金を二重に数えない。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "arrears",
+      "データ・API",
+      "滞納",
+      "延滞金",
+      "遅延損害金",
+      "延滞利息",
+      "入金充当",
+      "法定充当",
+      "督促",
+      "管理費",
+      "修繕積立金",
+      "会費",
+      "家賃",
+      "債権回収",
+      "滞納",
+      "延滞",
+      "遅延損害金",
+      "充当",
+      "管理費"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "arrears.ts",
+        "name": "Rounding",
+        "declaration": "export type Rounding = 'floor' | 'round' | 'ceil';"
+      },
+      {
+        "file": "arrears.ts",
+        "name": "LateFeeOptions",
+        "declaration": "export type LateFeeOptions = {\n  /** 年率（0.03 = 3%）。民法の法定利率は 3%（3 年ごとに見直し）。契約・規約の定めがあればそちら */\n  annualRate: number;\n  /** 年の日数。365 固定、または暦の年ごと（閏年は 366）。既定は 365 */\n  basis?: 365 | 'actual';\n  /** 猶予日数。期限から数えてこの日数までは損害金を取らない（超えたら期限の翌日から数える）。既定 0 */\n  graceDays?: number;\n  /** 端数。既定は切り捨て */\n  rounding?: Rounding;\n};"
+      },
+      {
+        "file": "arrears.ts",
+        "name": "lateDays",
+        "declaration": "export function lateDays(dueOn: string, paidOn: string, graceDays = 0): number;"
+      },
+      {
+        "file": "arrears.ts",
+        "name": "lateFee",
+        "declaration": "export function lateFee(principal: number, dueOn: string, paidOn: string, o: LateFeeOptions): number;"
+      },
+      {
+        "file": "arrears.ts",
+        "name": "Debt",
+        "declaration": "export type Debt = {\n  id: string;\n  dueOn: string;\n  /** 残っている元本 */\n  principal: number;\n  /** 残っている費用（督促の郵送費など）。損害金・元本より先に充てる */\n  costs?: number;\n  /** 前回までに計算して、まだ払われていない損害金（持ち越し） */\n  unpaidFee?: number;\n  /** 損害金を計算済みの日。省略なら期限まで */\n  feeFrom?: string;\n};"
+      },
+      {
+        "file": "arrears.ts",
+        "name": "accruedFee",
+        "declaration": "export function accruedFee(d: Debt, asOn: string, o: LateFeeOptions): number;"
+      },
+      {
+        "file": "arrears.ts",
+        "name": "Settlement",
+        "declaration": "export type Settlement = {\n  id: string;\n  paidCosts: number;\n  paidFee: number;\n  paidPrincipal: number;\n  /** 入金日までに発生した損害金の合計（持ち越し含む） */\n  feeAccrued: number;\n  /** この入金のあとの残り */\n  after: { principal: number; costs: number; unpaidFee: number };\n};"
+      },
+      {
+        "file": "arrears.ts",
+        "name": "applyPayment",
+        "declaration": "export function applyPayment(debts: readonly Debt[], payment: { amount: number; paidOn: string }, o: LateFeeOptions): { settlements: Settlement[]; applied: number; overpaid: number };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル arrears.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "金額は円の整数、日付は日本時間の暦の日付。民法の法定利率は 3%（3 年ごとに見直し）で、契約・規約の定めがあればそれを渡す。損害金に損害金は付けない。充当の順は民法 488〜489 条の標準（指定充当・相殺・時効にかかった債務は呼び出し側で除く）。部分入金のあとは after と feeFrom を保存して次回に渡すこと。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/arrears.ts",
+    "commit": null,
+    "sha256": "909e74b8f33ce9ea9b769285c7338577f54c83ec6c919c90831dc6895a9a0fa8",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "arrears.ts",
+      "path": "scripts/catalog/biz-library/arrears.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
