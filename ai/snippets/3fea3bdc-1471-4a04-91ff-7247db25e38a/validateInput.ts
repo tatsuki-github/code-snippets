@@ -50,6 +50,17 @@ export const v = {
       if (o.max !== undefined && s > o.max) return fail(is, p, `${o.max} 以前の日付を指定してください`);
       return s;
     }),
+  /**
+   * 時差つきの日時（'2026-11-09T10:00:00+09:00' / '...Z'）。UTC の ISO 文字列（toISOString の形）にそろえて返す。
+   * Date.parse は 2026-02-30 を 3/2 に繰り越し、時差のない文字列をサーバーのタイムゾーンで解釈するため、暦・時刻・時差を自前で検査する。
+   */
+  dateTime: () =>
+    make<string>((i, p, is) => {
+      const m = typeof i === 'string' ? /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(\.\d{1,3})?)?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(i) : null;
+      const t = m ? new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))) : null;
+      if (!m || !t || t.getUTCFullYear() !== Number(m[1]) || t.getUTCMonth() !== Number(m[2]) - 1 || t.getUTCDate() !== Number(m[3])) return fail(is, p, '日時は時差つきの ISO 8601 形式(例: 2026-11-09T10:00:00+09:00)で指定してください');
+      return new Date(i as string).toISOString();
+    }),
   boolean: (o: { coerce?: boolean } = {}) =>
     make<boolean>((i, p, is) => {
       if (typeof i === 'boolean') return i;

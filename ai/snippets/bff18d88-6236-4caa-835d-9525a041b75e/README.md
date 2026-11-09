@@ -1,13 +1,13 @@
 # 入力検証（型推論つきスキーマ・422 エラー）
 
 ID: bff18d88-6236-4caa-835d-9525a041b75e
-Revision: 8
-Fingerprint: abfb5b8a892e753caa09b59f66baa8fb08f54b54d9e8d69c677d8d84e44dbeaf
+Revision: 9
+Fingerprint: aaaa7ed13a8fe1f767100590835a81b24e71deaf4f1b6b985f2dcc53a4b47a9e
 
 ## 用途
-JSON ボディ／クエリを型付きで検証し、未定義キーを捨てる（マスアサインメント対策）。項目別のエラーを 422 で返す。種類によって形が違う項目（discriminated）と、実在する日付（date）にも対応。
+JSON ボディ／クエリを型付きで検証し、未定義キーを捨てる（マスアサインメント対策）。項目別のエラーを 422 で返す。種類によって形が違う項目（discriminated）と、実在する日付（date）・時差つきの日時（dateTime）にも対応。
 - 入力検証（型推論つきスキーマ・422 エラー）が必要な案件の立ち上げで。
-- JSON ボディ／クエリを型付きで検証し、未定義キーを捨てる（マスアサインメント対策）。項目別のエラーを 422 で返す。種類によって形が違う項目（discriminated）と、実在する日付（date）にも対応。
+- JSON ボディ／クエリを型付きで検証し、未定義キーを捨てる（マスアサインメント対策）。項目別のエラーを 422 で返す。種類によって形が違う項目（discriminated）と、実在する日付（date）・時差つきの日時（dateTime）にも対応。
 
 ## 適さない場面
 - 内容を確認せずそのまま本番へ適用すること
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/validateInput.ts",
     "commit": null,
-    "sha256": "45e0a8678c4c40124f3e78849e85e1aa8e16d857a84695cc8ff7648373f8be2d",
+    "sha256": "1e6dfc78906b6c52a1c6db1dedd558ae58038efdaccb27afddb590dc050cf1b8",
     "modified": false
   },
   "provenance": [

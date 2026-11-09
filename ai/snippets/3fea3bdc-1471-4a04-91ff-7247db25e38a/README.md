@@ -1,8 +1,8 @@
 # SQLite 用の UserStore（認証 API とロール付与・テナント所属を同一トランザクションで）
 
 ID: 3fea3bdc-1471-4a04-91ff-7247db25e38a
-Revision: 8
-Fingerprint: c545c2101e61217fef0b4342032aa79faf3ab3f46ad5c36f2624c9c9fea30f00
+Revision: 9
+Fingerprint: f3af68bc4e0d6179cb264d1ff2c57226be01270c30065b7b673719af15b14592
 
 ## 用途
 authApi の UserStore を rbac_schema.sql に対して実装する。作成とロール付与を 1 トランザクションにし、onCreate で案件固有の追加処理（テナント所属など）も同じトランザクションに入れる。
@@ -63,7 +63,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/scaffold-library/sqliteUserStore.ts",
     "commit": null,
-    "sha256": "251a625a5ec455a0990c2af16e680d1dbd9be8000db335b78a97ef5b43b6bd83",
+    "sha256": "664c3a1a474857dbea34d7f33f492d4095cc9ca185713dabbdd56f2f391bd127",
     "modified": false
   },
   "provenance": [

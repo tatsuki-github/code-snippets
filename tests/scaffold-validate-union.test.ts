@@ -31,3 +31,14 @@ describe('validateInput: date', () => {
     expect(parse(v.object({ d: v.date().optional() }), {})).toEqual({ ok: true, value: {} });
   });
 });
+
+describe('validateInput: dateTime', () => {
+  it('時差つきの日時だけ通し、UTC の ISO 文字列にそろえる', () => {
+    expect(parse(v.dateTime(), '2026-11-09T10:00:00+09:00')).toEqual({ ok: true, value: '2026-11-09T01:00:00.000Z' });
+    expect(parse(v.dateTime(), '2026-11-09T10:00Z')).toEqual({ ok: true, value: '2026-11-09T10:00:00.000Z' });
+    expect(parse(v.dateTime(), '2028-02-29T23:59:59.5-05:00')).toEqual({ ok: true, value: '2028-03-01T04:59:59.500Z' });
+  });
+  it('Date.parse が繰り越す日付(2/30)・24 時・時差なし(サーバーの時刻で解釈される)は不可', () => {
+    for (const bad of ['2026-02-30T10:00:00+09:00', '2026-11-09T24:00:00Z', '2026-11-09T10:00:00', '2026-11-09', '2026-11-09T10:00:00+9:00', 1794186000000]) expect(parse(v.dateTime(), bad).ok).toBe(false);
+  });
+});

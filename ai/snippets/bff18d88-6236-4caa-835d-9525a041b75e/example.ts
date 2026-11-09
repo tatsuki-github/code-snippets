@@ -22,4 +22,5 @@ const Question = v.discriminated('kind', {
 });
 const q = parseOrThrow(Question, { kind: 'text', answer: ['危険予知'] });
 console.log(parseOrThrow(v.object({ startOn: v.date({ min: '2026-01-01' }) }), { startOn: '2026-11-10' })); // 2026-02-30 などの実在しない日付は 422
+console.log(parseOrThrow(v.object({ at: v.dateTime() }), { at: '2026-11-09T10:00:00+09:00' })); // { at: '2026-11-09T01:00:00.000Z' }。時差なしは 422
 if (q.kind === 'text') console.log(q.answer);

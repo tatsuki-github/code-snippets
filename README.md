@@ -43,7 +43,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-全616件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
+全617件に環境・依存・使用例・導入手順を付けています（うちスキャン抽出の多言語・汎用ユーティリティを含む）。[AI向け利用手順](docs/ai/README.md)にMCPの接続設定・ツール・検証方法を記載しています。MCPは読み取り専用で、Web画面の起動は不要です。ファイル参照だけなら [AI向け索引](ai/README.md) から利用できます。スキャン結果の一覧は [スキャン抽出パーツ](docs/scanned-snippets.md) を参照してください。
 
 ```sh
 npm run build            # WebとMCPをビルド
@@ -97,6 +97,8 @@ npm run catalog:check    # 正本との一致を確認
 `examples/training-lms` は、Findy Freelance の「製造業向けeラーニングプラットフォーム」をもとにした19本目のダミー案件（必須研修の割り当て・確認テスト・修了証の有効期限と更新）です。実用検証で `quizGrading`（出題と採点）を新規に追加し、`jpHolidays`（`addMonths`・`toJstDate`）と `validateInput`（`discriminated`）を改善しました。
 
 `examples/parking-contract` は、ITプロパートナーズの「基幹プロダクト開発（モビリティ×不動産Tech）」をもとにした20本目のダミー案件（月極駐車場の区画の空き・契約の状態・日割り・解約予告と返金・管理会社への送金明細）です。実用検証で `proration`（月額の日割りと解約予告）を新規に追加し、`validateInput`（実在する日付の `date`）を改善しました。
+
+`examples/mall-app` は、HiPro Tech の「大手ショッピングモール運営のアプリ構築・バックエンド開発」をもとにした21本目のダミー案件（駐車料金とお買い上げの無料時間・レシートの二重利用防止・精算の再送対策・先着クーポン）です。実用検証で `parkingFee`（時間貸し駐車場の料金）を新規に追加し、`validateInput`（時差つき日時の `dateTime`）を改善しました。
 
 ## 品質について
 
