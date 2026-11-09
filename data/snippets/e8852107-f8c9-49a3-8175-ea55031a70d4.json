@@ -1,0 +1,158 @@
+{
+  "schemaVersion": 2,
+  "id": "e8852107-f8c9-49a3-8175-ea55031a70d4",
+  "title": "従量課金の料金計算（段階料金・全量料金・課金単位・基本料に含まれる量・頭打ち・プラン比較）",
+  "description": "使用量から、段階ごとの単価（超過分だけ高くなる段階料金／到達した段階の単価を全量にかける全量料金）、課金単位（30 秒ごと・1MB 単位などへの切り上げ）、基本料に含まれる使用量、月額の上限（頭打ち）を整数の分数で計算し、過去の使用量で最も安いプランを選ぶ純粋関数。\n前提・注意: 単価は「per 単位あたり price 円」の整数の組で持ち（30 秒ごと 22 円は price: 22, per: 30。per を忘れると 1 秒 22 円になる）、段階を分数のまま足して最後に 1 回だけ端数処理する。税・割引・日割り・無料枠の繰り越しは含めない（日割りは proration と組み合わせる）。料金の表示義務や約款の端数処理（段階ごとに丸めるなど）が異なる場合は利用先に合わせる。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "従量課金",
+    "料金プラン",
+    "通信",
+    "段階料金",
+    "課金",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "tieredPricing.ts",
+      "language": "typescript",
+      "code": "/**\n * 従量課金の料金計算（通信・電気・ガス・クラウド・API 課金）。段階料金・全量料金・課金単位・基本料に含まれる使用量・月額の上限（頭打ち）・プランの比較。\n * - tieredCharge: graduated = 使用量を段階ごとに分けて、それぞれの単価をかける（超過分だけ高くなる）。volume = 到達した段階の単価を使用量の全部にかける\n * - 課金単位 block: 使用量を block の倍数に切り上げてから計算する（通話は 30 秒ごとに 22 円、データは 1MB 単位など）\n * - 単価は「per 単位あたり price 円」の整数の組（0.5 円/単位は price: 1, per: 2、30 秒ごと 22 円は block: 30 と price: 22, per: 30。per を忘れると 1 秒 22 円になる）。段階を足し合わせた分数のまま最後に 1 回だけ端数処理するので、段階ごとに丸めて足すのとは 1 円ずれる\n * - planCharge: 基本料 + 含まれる使用量を超えた分の従量料金。上限（cap）があれば頭打ち。recommendPlan: 過去の使用量でどのプランが最も安いか\n * 金額は円の整数、使用量は整数（秒・MB・kWh など）。税は含めない。\n */\nexport type Rounding = 'floor' | 'round' | 'ceil';\nexport type Tier = { /** この段階の上限（含む）。最後の段階は null */ upTo: number | null; price: number; /** 何単位あたりの price か（既定 1） */ per?: number };\nexport type Plan = { id: string; base: number; /** 基本料に含まれる使用量 */ includedUsage?: number; tiers: readonly Tier[]; mode?: 'graduated' | 'volume'; block?: number; /** 月額の上限（頭打ち） */ cap?: number; rounding?: Rounding };\n\nfunction checkTiers(tiers: readonly Tier[]): void {\n  if (tiers.length === 0) throw new RangeError('tiers must not be empty');\n  let prev = 0;\n  tiers.forEach((t, i) => {\n    const last = i === tiers.length - 1;\n    if (last ? t.upTo !== null : t.upTo === null) throw new RangeError(last ? 'the last tier must have upTo: null' : 'only the last tier can have upTo: null');\n    if (t.upTo !== null && (!Number.isSafeInteger(t.upTo) || t.upTo <= prev)) throw new RangeError('tier upTo must be increasing positive integers');\n    if (!Number.isSafeInteger(t.price) || t.price < 0) throw new RangeError('tier price must be a non-negative integer');\n    if (!Number.isSafeInteger(t.per ?? 1) || (t.per ?? 1) < 1) throw new RangeError('tier per must be a positive integer');\n    if (t.upTo !== null) prev = t.upTo;\n  });\n}\nconst gcd = (a: bigint, b: bigint): bigint => (b === 0n ? a : gcd(b, a % b));\nfunction roundFrac(num: bigint, den: bigint, mode: Rounding): number {\n  const q = num / den; const r = num % den;\n  if (r === 0n || mode === 'floor') return Number(q);\n  if (mode === 'ceil') return Number(q + 1n);\n  return Number(r * 2n >= den ? q + 1n : q);\n}\n\nexport type Charge = { charge: number; billedUsage: number; breakdown: { upTo: number | null; qty: number; price: number; per: number }[] };\nexport function tieredCharge(usage: number, tiers: readonly Tier[], o: { mode?: 'graduated' | 'volume'; block?: number; rounding?: Rounding } = {}): Charge {\n  if (!Number.isSafeInteger(usage) || usage < 0) throw new RangeError('usage must be a non-negative integer');\n  const block = o.block ?? 1;\n  if (!Number.isSafeInteger(block) || block < 1) throw new RangeError('block must be a positive integer');\n  checkTiers(tiers);\n  const billed = Math.ceil(usage / block) * block;\n  const breakdown: Charge['breakdown'] = [];\n  let num = 0n; let den = 1n;\n  const add = (qty: number, t: Tier) => {\n    const per = BigInt(t.per ?? 1);\n    num = num * per + BigInt(qty) * BigInt(t.price) * den; // num/den + qty*price/per\n    den *= per;\n    const g = gcd(num < 0n ? -num : num, den); if (g > 1n) { num /= g; den /= g; }\n  };\n  if ((o.mode ?? 'graduated') === 'volume') {\n    const t = tiers.find((x) => x.upTo === null || billed <= x.upTo)!;\n    add(billed, t);\n    breakdown.push({ upTo: t.upTo, qty: billed, price: t.price, per: t.per ?? 1 });\n  } else {\n    let prev = 0;\n    for (const t of tiers) {\n      const top = t.upTo === null ? billed : Math.min(billed, t.upTo);\n      const qty = Math.max(0, top - prev);\n      if (qty > 0) { add(qty, t); breakdown.push({ upTo: t.upTo, qty, price: t.price, per: t.per ?? 1 }); }\n      if (t.upTo !== null) prev = t.upTo;\n    }\n  }\n  return { charge: roundFrac(num, den, o.rounding ?? 'floor'), billedUsage: billed, breakdown };\n}\n\nexport type PlanCharge = { base: number; included: number; overUsage: number; overage: number; total: number; capped: boolean };\nexport function planCharge(usage: number, plan: Plan): PlanCharge {\n  if (!Number.isSafeInteger(plan.base) || plan.base < 0) throw new RangeError('plan.base must be a non-negative integer');\n  const included = plan.includedUsage ?? 0;\n  if (!Number.isSafeInteger(included) || included < 0) throw new RangeError('includedUsage must be a non-negative integer');\n  if (plan.cap !== undefined && (!Number.isSafeInteger(plan.cap) || plan.cap < plan.base)) throw new RangeError('cap must be an integer not less than base');\n  if (!Number.isSafeInteger(usage) || usage < 0) throw new RangeError('usage must be a non-negative integer');\n  const overUsage = Math.max(0, usage - included);\n  const overage = overUsage === 0 ? 0 : tieredCharge(overUsage, plan.tiers, { mode: plan.mode, block: plan.block, rounding: plan.rounding }).charge;\n  const uncapped = plan.base + overage;\n  const capped = plan.cap !== undefined && uncapped > plan.cap;\n  return { base: plan.base, included, overUsage, overage, total: capped ? plan.cap! : uncapped, capped };\n}\n\n/** 過去の月ごとの使用量でプールのプランを比べる。安い順（同額なら基本料の安いもの、次に id）。 */\nexport function recommendPlan(monthlyUsage: readonly number[], plans: readonly Plan[]): { id: string; total: number; perMonth: number; months: number }[] {\n  if (monthlyUsage.length === 0) throw new RangeError('monthlyUsage must not be empty');\n  if (plans.length === 0) throw new RangeError('plans must not be empty');\n  return plans\n    .map((p) => { const total = monthlyUsage.reduce((s, u) => s + planCharge(u, p).total, 0); return { id: p.id, total, perMonth: Math.floor(total / monthlyUsage.length), months: monthlyUsage.length, base: p.base }; })\n    .sort((a, b) => a.total - b.total || a.base - b.base || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))\n    .map(({ base: _b, ...r }) => r);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { planCharge, recommendPlan, tieredCharge, type Plan } from './tieredPricing';\n\n// 通話料: 30 秒ごとに 22 円(61 秒は 90 秒 = 3 単位)\nconsole.log(tieredCharge(61, [{ upTo: null, price: 22 }], { block: 30 }).charge / 22); // 3 単位 → 66 円\n\nconst small: Plan = { id: 'small', base: 1000, includedUsage: 3000, tiers: [{ upTo: null, price: 1, per: 2 }], cap: 3000 }; // 3GB 込み、超過は 0.5 円/MB、3000 円で頭打ち\nconst large: Plan = { id: 'large', base: 2800, includedUsage: 20000, tiers: [{ upTo: null, price: 1 }] };\nconsole.log(planCharge(5000, small).total, planCharge(100000, small).capped); // 2000 true\nconsole.log(recommendPlan([2000, 4000, 9000], [small, large]).map((r) => `${r.id}:${r.total}`));\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T02:30:26.832Z",
+  "updatedAt": "2026-11-09T02:32:29.039Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "使用量から、段階ごとの単価（超過分だけ高くなる段階料金／到達した段階の単価を全量にかける全量料金）、課金単位（30 秒ごと・1MB 単位などへの切り上げ）、基本料に含まれる使用量、月額の上限（頭打ち）を整数の分数で計算し、過去の使用量で最も安いプランを選ぶ純粋関数。",
+    "useCases": [
+      "従量課金の料金計算（段階料金・全量料金・課金単位・基本料に含まれる量・頭打ち・プラン比較）が必要な案件の実装で。",
+      "使用量から、段階ごとの単価（超過分だけ高くなる段階料金／到達した段階の単価を全量にかける全量料金）、課金単位（30 秒ごと・1MB 単位などへの切り上げ）、基本料に含まれる使用量、月額の上限（頭打ち）を整数の分数で計算し、過去の使用量で最も安いプランを選ぶ純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "tieredPricing",
+      "データ・API",
+      "従量課金",
+      "段階料金",
+      "料金プラン",
+      "通信料金",
+      "データ通信",
+      "通話料",
+      "電気料金",
+      "API課金",
+      "頭打ち",
+      "プラン比較",
+      "課金単位",
+      "従量課金",
+      "料金プラン",
+      "通信",
+      "段階料金",
+      "課金"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "tieredPricing.ts",
+        "name": "Rounding",
+        "declaration": "export type Rounding = 'floor' | 'round' | 'ceil';"
+      },
+      {
+        "file": "tieredPricing.ts",
+        "name": "Tier",
+        "declaration": "export type Tier = { /** この段階の上限（含む）。最後の段階は null */ upTo: number | null; price: number; /** 何単位あたりの price か（既定 1） */ per?: number };"
+      },
+      {
+        "file": "tieredPricing.ts",
+        "name": "Plan",
+        "declaration": "export type Plan = { id: string; base: number; /** 基本料に含まれる使用量 */ includedUsage?: number; tiers: readonly Tier[]; mode?: 'graduated' | 'volume'; block?: number; /** 月額の上限（頭打ち） */ cap?: number; rounding?: Rounding };"
+      },
+      {
+        "file": "tieredPricing.ts",
+        "name": "Charge",
+        "declaration": "export type Charge = { charge: number; billedUsage: number; breakdown: { upTo: number | null; qty: number; price: number; per: number }[] };"
+      },
+      {
+        "file": "tieredPricing.ts",
+        "name": "tieredCharge",
+        "declaration": "export function tieredCharge(usage: number, tiers: readonly Tier[], o: { mode?: 'graduated' | 'volume'; block?: number; rounding?: Rounding } = {}): Charge;"
+      },
+      {
+        "file": "tieredPricing.ts",
+        "name": "PlanCharge",
+        "declaration": "export type PlanCharge = { base: number; included: number; overUsage: number; overage: number; total: number; capped: boolean };"
+      },
+      {
+        "file": "tieredPricing.ts",
+        "name": "planCharge",
+        "declaration": "export function planCharge(usage: number, plan: Plan): PlanCharge;"
+      },
+      {
+        "file": "tieredPricing.ts",
+        "name": "recommendPlan",
+        "declaration": "export function recommendPlan(monthlyUsage: readonly number[], plans: readonly Plan[]): { id: string; total: number; perMonth: number; months: number }[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル tieredPricing.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "単価は「per 単位あたり price 円」の整数の組で持ち（30 秒ごと 22 円は price: 22, per: 30。per を忘れると 1 秒 22 円になる）、段階を分数のまま足して最後に 1 回だけ端数処理する。税・割引・日割り・無料枠の繰り越しは含めない（日割りは proration と組み合わせる）。料金の表示義務や約款の端数処理（段階ごとに丸めるなど）が異なる場合は利用先に合わせる。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/tieredPricing.ts",
+    "commit": null,
+    "sha256": "ea6fe625de1638fafcd08a67472e5110421a4de6ec2d1abd343bf2eddc4c8d4a",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "tieredPricing.ts",
+      "path": "scripts/catalog/biz-library/tieredPricing.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
