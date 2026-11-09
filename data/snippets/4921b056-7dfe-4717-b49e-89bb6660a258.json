@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 2,
+  "id": "4921b056-7dfe-4717-b49e-89bb6660a258",
+  "title": "イベントの時間窓集計（ログ・メトリクスの取り込み。ウォーターマーク・遅れ・重複）",
+  "description": "イベント時刻で固定長の窓に集計し、遅れの許容からウォーターマークを進めて窓を確定する。確定済みの窓に届いた遅れすぎのイベントは別に返し、同じ id の重複は 1 回だけ数える。状態は JSON で保存してバッチをまたいで引き継げる純粋関数。\n前提・注意: 到着順で late の判定が変わる（バッチの区切りが違っても到着順が同じなら結果は同じ）。重複の判定は未確定の窓の中だけ（確定した窓のイベントは late になるので、再処理側でも id で冪等にすること）。窓は固定幅（スライディング・セッション窓は含まない）。窓の境界を日本時間の日・時にするときは offsetMs に +9 時間を渡す。時刻は ISO 8601（タイムゾーン付き）のみ。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "ログ",
+    "ストリーム",
+    "集計",
+    "ウォーターマーク",
+    "取り込み",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "windowAgg.ts",
+      "language": "typescript",
+      "code": "/**\n * イベントの時間窓集計（ログ・メトリクスの取り込み）。イベント時刻で固定長の窓（タンブリング）に集計し、遅れて届いた分と重複を扱う。\n * - ウォーターマーク = これまでに見たイベント時刻の最大 − 許容する遅れ(lateness)。窓の終わりがウォーターマーク以下になったら、その窓を確定して出す\n * - 確定済みの窓に属するイベントは late（遅れすぎ）として別に返す。捨てずに、後で補正（再処理）できる\n * - 同じ id のイベントは 1 回だけ数える（at-least-once の配送や再送で重複する）。重複の判定は未確定の窓の中だけ（確定した窓のイベントは late になる）\n * - 状態（process の結果の state）は JSON にして保存でき、バッチをまたいで引き継げる。到着順に処理する（到着順で late の判定が変わる）\n * 窓は UTC のエポックからの固定幅（windowMs）で切る。日本時間の日・時で切るなら offsetMs に +9 時間を渡す。時刻は ISO 8601（タイムゾーン付き）。\n */\nexport type Event = { id: string; at: string; key: string; value: number };\nexport type Acc = { key: string; start: number; end: number; count: number; sum: number; min: number; max: number; ids: string[] };\nexport type State = { watermark: number | null; open: Record<string, Acc> };\nexport type Closed = Omit<Acc, 'ids'>;\nexport type Options = { windowMs: number; latenessMs: number; offsetMs?: number };\nexport type Result = { state: State; closed: Closed[]; late: Event[]; duplicates: Event[]; invalid: { event: Event; reason: string }[] };\n\nexport const emptyState = (): State => ({ watermark: null, open: {} });\n\nfunction checkOptions(o: Options): void {\n  if (!Number.isSafeInteger(o.windowMs) || o.windowMs < 1) throw new RangeError('windowMs must be a positive integer');\n  if (!Number.isSafeInteger(o.latenessMs) || o.latenessMs < 0) throw new RangeError('latenessMs must be a non-negative integer');\n  if (o.offsetMs !== undefined && !Number.isSafeInteger(o.offsetMs)) throw new RangeError('offsetMs must be an integer');\n}\n/** t を含む窓の開始（エポック ms）。 */\nexport function windowStart(t: number, o: Pick<Options, 'windowMs' | 'offsetMs'>): number {\n  const off = o.offsetMs ?? 0;\n  return Math.floor((t + off) / o.windowMs) * o.windowMs - off;\n}\nconst toMs = (s: string) => (/(?:Z|[+-]\\d{2}:?\\d{2})$/.test(s) ? Date.parse(s) : NaN);\nconst toClosed = ({ ids: _ids, ...rest }: Acc): Closed => rest;\nconst order = (a: Closed, b: Closed) => a.start - b.start || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);\n\n/** イベントを到着順に処理する。state は書き換えず、新しい state を返す。 */\nexport function process(state: State, events: readonly Event[], o: Options): Result {\n  checkOptions(o);\n  const open: Record<string, Acc> = {};\n  for (const [k, v] of Object.entries(state.open)) open[k] = { ...v, ids: [...v.ids] };\n  let watermark = state.watermark;\n  const closed: Closed[] = []; const late: Event[] = []; const duplicates: Event[] = []; const invalid: Result['invalid'] = [];\n  const closeUpTo = () => {\n    if (watermark === null) return;\n    for (const [k, a] of Object.entries(open)) if (a.end <= watermark) { closed.push(toClosed(a)); delete open[k]; }\n  };\n  for (const e of events) {\n    const t = toMs(e.at);\n    if (Number.isNaN(t)) { invalid.push({ event: e, reason: 'at must be ISO 8601 with a time zone' }); continue; }\n    if (!Number.isFinite(e.value)) { invalid.push({ event: e, reason: 'value must be a finite number' }); continue; }\n    const start = windowStart(t, o);\n    const end = start + o.windowMs;\n    if (watermark !== null && end <= watermark) { late.push(e); continue; } // 窓はすでに確定した\n    const slot = `${e.key}\\u0000${start}`;\n    const acc = open[slot];\n    if (acc?.ids.includes(e.id)) { duplicates.push(e); }\n    else if (acc) { acc.count++; acc.sum += e.value; acc.min = Math.min(acc.min, e.value); acc.max = Math.max(acc.max, e.value); acc.ids.push(e.id); }\n    else open[slot] = { key: e.key, start, end, count: 1, sum: e.value, min: e.value, max: e.value, ids: [e.id] };\n    // ウォーターマークはイベント時刻の最大から遅れの許容を引いた値（受理したイベントだけで進める）\n    const w = t - o.latenessMs;\n    if (watermark === null || w > watermark) { watermark = w; closeUpTo(); }\n  }\n  closed.sort(order);\n  return { state: { watermark, open }, closed, late, duplicates, invalid };\n}\n\n/** ストリームの終わり: 未確定の窓をすべて確定する。 */\nexport function flush(state: State): { state: State; closed: Closed[] } {\n  const closed = Object.values(state.open).map(toClosed).sort(order);\n  return { state: { watermark: state.watermark, open: {} }, closed };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { emptyState, flush, process } from './windowAgg';\n\nconst o = { windowMs: 60_000, latenessMs: 30_000 }; // 1 分窓、30 秒までの遅れを許す\nconst ev = (id: string, at: string, value = 1) => ({ id, at: `2026-11-09T10:${at}Z`, key: 'error', value });\nlet r = process(emptyState(), [ev('a', '00:10'), ev('b', '00:50'), ev('b', '00:50'), ev('c', '01:05')], o);\nconsole.log(r.closed.length, r.duplicates.length); // 0 1: まだ 10:00 台の窓は確定しない\nr = process(r.state, [ev('d', '01:40'), ev('late', '00:20')], o); // 01:40 で 10:00 の窓が確定。00:20 は遅れすぎ\nconsole.log(r.closed.map((c) => `${new Date(c.start).toISOString()} n=${c.count}`), r.late.map((e) => e.id)); // 10:00 窓 n=2、late\nconsole.log(flush(r.state).closed.length); // 終わりに残りを確定\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T02:40:45.096Z",
+  "updatedAt": "2026-11-09T02:40:45.096Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "イベント時刻で固定長の窓に集計し、遅れの許容からウォーターマークを進めて窓を確定する。確定済みの窓に届いた遅れすぎのイベントは別に返し、同じ id の重複は 1 回だけ数える。状態は JSON で保存してバッチをまたいで引き継げる純粋関数。",
+    "useCases": [
+      "イベントの時間窓集計（ログ・メトリクスの取り込み。ウォーターマーク・遅れ・重複）が必要な案件の実装で。",
+      "イベント時刻で固定長の窓に集計し、遅れの許容からウォーターマークを進めて窓を確定する。確定済みの窓に届いた遅れすぎのイベントは別に返し、同じ id の重複は 1 回だけ数える。状態は JSON で保存してバッチをまたいで引き継げる純粋関数。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "windowAgg",
+      "データ・API",
+      "ログ取り込み",
+      "ストリーム処理",
+      "時間窓",
+      "タンブリングウィンドウ",
+      "ウォーターマーク",
+      "遅延データ",
+      "重複排除",
+      "メトリクス",
+      "ETL",
+      "Databricks",
+      "ログ",
+      "ストリーム",
+      "集計",
+      "ウォーターマーク",
+      "取り込み"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "windowAgg.ts",
+        "name": "Event",
+        "declaration": "export type Event = { id: string; at: string; key: string; value: number };"
+      },
+      {
+        "file": "windowAgg.ts",
+        "name": "Acc",
+        "declaration": "export type Acc = { key: string; start: number; end: number; count: number; sum: number; min: number; max: number; ids: string[] };"
+      },
+      {
+        "file": "windowAgg.ts",
+        "name": "State",
+        "declaration": "export type State = { watermark: number | null; open: Record<string, Acc> };"
+      },
+      {
+        "file": "windowAgg.ts",
+        "name": "Closed",
+        "declaration": "export type Closed = Omit<Acc, 'ids'>;"
+      },
+      {
+        "file": "windowAgg.ts",
+        "name": "Options",
+        "declaration": "export type Options = { windowMs: number; latenessMs: number; offsetMs?: number };"
+      },
+      {
+        "file": "windowAgg.ts",
+        "name": "Result",
+        "declaration": "export type Result = { state: State; closed: Closed[]; late: Event[]; duplicates: Event[]; invalid: { event: Event; reason: string }[] };"
+      },
+      {
+        "file": "windowAgg.ts",
+        "name": "emptyState",
+        "declaration": "export const emptyState"
+      },
+      {
+        "file": "windowAgg.ts",
+        "name": "windowStart",
+        "declaration": "export function windowStart(t: number, o: Pick<Options, 'windowMs' | 'offsetMs'>): number;"
+      },
+      {
+        "file": "windowAgg.ts",
+        "name": "process",
+        "declaration": "export function process(state: State, events: readonly Event[], o: Options): Result;"
+      },
+      {
+        "file": "windowAgg.ts",
+        "name": "flush",
+        "declaration": "export function flush(state: State): { state: State; closed: Closed[] };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル windowAgg.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "到着順で late の判定が変わる（バッチの区切りが違っても到着順が同じなら結果は同じ）。重複の判定は未確定の窓の中だけ（確定した窓のイベントは late になるので、再処理側でも id で冪等にすること）。窓は固定幅（スライディング・セッション窓は含まない）。窓の境界を日本時間の日・時にするときは offsetMs に +9 時間を渡す。時刻は ISO 8601（タイムゾーン付き）のみ。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/windowAgg.ts",
+    "commit": null,
+    "sha256": "971a0bb1926760386ce74ab4808cd06477732a0a8cccb262250c973c332cec5b",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "windowAgg.ts",
+      "path": "scripts/catalog/biz-library/windowAgg.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
