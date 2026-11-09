@@ -1,0 +1,294 @@
+{
+  "schemaVersion": 2,
+  "id": "95794c3d-3daa-459c-a706-1f059fa82ce8",
+  "title": "日本のデジタルインボイス（Peppol の JP PINT・UBL 2.1）の作成・読み取り・規則の検査",
+  "description": "請求書のデータから JP PINT の XML を作り（税率ごとに 1 回だけ端数処理、登録番号 T + 13 桁が必須）、受け取った XML を読んで公開の規則で検査する（仕様 ID・プロセス ID・種別 380・売り手の税 ID・期間の必須・税区分と税率・税額が切り捨て〜切り上げの範囲の整数・E/G/O の内訳・合計の整合）。違反は { rule, level, message } の一覧で返る。電子インボイスの送受信ゲートウェイ・請求書の取り込みの中核。\n前提・注意: 規則は docs.peppol.eu の JP PINT（2026-05-18 版）の公開内容のうちよく落ちるものの一部で、完全な Schematron の代わりにならない（本番の前に公式の検証ツールで確認する）。個々の規則の flag（fatal / warning）は ALIGNED-IBRP-051-JP 以外は未確認で、すべて fatal として扱い、CHECK- で始まる規則は独自の警告。軽減税率は S + 8% として扱う（要確認）。Peppol での送受信（アクセスポイント）・請求書の署名・訂正請求（381）は対象外。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "金額・決済",
+    "デジタルインボイス",
+    "Peppol",
+    "JP PINT",
+    "UBL",
+    "請求書",
+    "XML",
+    "電子インボイス",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "jpPintInvoice.ts",
+      "language": "typescript",
+      "code": "/**\n * 日本のデジタルインボイス（Peppol の JP PINT、UBL 2.1 の Invoice）の作成・読み取り・検証。電子インボイスの送受信ゲートウェイや請求書の取り込みの中核。\n * - buildInvoice: 請求書のデータから JP PINT の XML を作る。税率ごとの課税対象額・税額・合計は computeTotals で計算（税額は税率ごとに 1 回だけ端数処理）。売り手の登録番号（T + 13 桁）が必須\n * - parseInvoice: 受け取った XML を請求書のデータにする（宣言された合計・税内訳も declared に保持。DOCTYPE・ENTITY は拒否）\n * - validateInvoice: 公開されている規則のうち、よく落ちるものを検査して { rule, level, message } の一覧にする\n *     仕様 ID・プロセス ID・種別 380・売り手の税 ID（T + 13 桁）・税スキーム VAT・円・期間（請求期間か明細の期間が必須）・各明細の税区分と税率\n *     税額の規則（課税対象額 × 税率 ÷ 100 の切り捨て〜切り上げの範囲の整数。S 以外は 0）・E/G/O の内訳の数・合計の整合（明細の合計・税抜・税合計・税込・支払額）\n * - computeTotals: 合計・税率別の内訳の計算だけ（画面のプレビュー用）\n * 規則は docs.peppol.eu の JP PINT（2026-05-18 版）の公開内容に基づく一部。完全な Schematron の代わりにはならない。送信は Peppol のアクセスポイント経由（ここでは扱わない）。\n */\nimport { child, children, parseXml, pick, tag, textOf, type XmlNode } from './xmlLite';\nimport { parseInvoiceNumber } from './invoiceNumber';\n\nexport const SPEC_ID = 'urn:peppol:pint:billing-1@jp-1';\nexport const PROCESS_ID = 'urn:peppol:bis:billing';\nconst NS = { inv: 'urn:oasis:names:specification:ubl:schema:xsd:Invoice-2', cac: 'urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2', cbc: 'urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2' };\n\nexport type TaxCategory = 'S' | 'Z' | 'E' | 'G' | 'O';\nexport type Party = { name: string; /** 電子アドレス: 0188 = 法人番号、0221 = 適格請求書発行事業者の登録番号。 */ endpoint?: { scheme: string; id: string }; /** 登録番号（T + 13 桁）。 */ taxId?: string; street?: string; city?: string; postalCode?: string; country?: string };\nexport type Line = { id: string; name: string; quantity: number; /** UN/ECE Rec.20 の単位コード（C62 = 個、MON = 月、HUR = 時間 など）。 */ unit: string; /** 税抜の単価。 */ unitPrice: number; category: TaxCategory; /** 税率（%）。S・Z・E・G は必須（E・G・Z は 0）、O は付けない。 */ rate?: number; /** 読み取った明細の金額（作るときは省略すると数量 × 単価）。 */ netAmount?: number; period?: { start: string; end: string } };\nexport type Adjustment = { charge: boolean; amount: number; reason?: string; category: TaxCategory; rate?: number };\nexport type Declared = { taxTotal?: number; subtotals: { taxable?: number; tax?: number; category?: string; rate?: number; scheme?: string }[]; lineExtension?: number; allowanceTotal?: number; chargeTotal?: number; taxExclusive?: number; taxInclusive?: number; prepaid?: number; rounding?: number; payable?: number; taxTotalCurrencies: string[]; currencyIds: string[] };\nexport type Invoice = {\n  specId?: string; processId?: string; number: string; issueDate: string; dueDate?: string; typeCode?: string; currency: string; taxCurrency?: string; period?: { start: string; end: string };\n  buyerReference?: string; note?: string; seller: Party; buyer: Party; lines: Line[]; adjustments?: Adjustment[]; prepaid?: number; rounding?: number;\n  payment?: { code: string; accountId?: string; accountName?: string; bankId?: string }; declared?: Declared;\n};\nexport type Rounding = 'floor' | 'round' | 'ceil';\nexport type Issue = { rule: string; level: 'fatal' | 'warning'; message: string };\n\nconst R = (x: number, m: Rounding) => (m === 'floor' ? Math.floor(x + 1e-9) : m === 'ceil' ? Math.ceil(x - 1e-9) : Math.round(x + 1e-9 * Math.sign(x)));\nconst r2 = (x: number) => Math.round(x * 100) / 100;\nconst amt = (n: number) => (Number.isInteger(n) ? String(n) : r2(n).toFixed(2));\nconst REAL = (s: string) => /^\\d{4}-\\d{2}-\\d{2}$/.test(s) && new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) === s;\n\nexport type Totals = { nets: number[]; groups: { category: TaxCategory; rate?: number; taxable: number; tax: number }[]; lineExtension: number; allowanceTotal: number; chargeTotal: number; taxExclusive: number; taxTotal: number; taxInclusive: number; prepaid: number; rounding: number; payable: number };\n/** 合計と税率ごとの内訳。税額は S のとき「課税対象額 × 税率 ÷ 100」を税率ごとに 1 回だけ端数処理する（既定は四捨五入。floor / ceil も可）。 */\nexport function computeTotals(inv: Pick<Invoice, 'lines' | 'adjustments' | 'prepaid' | 'rounding'>, o: { taxRounding?: Rounding; lineRounding?: Rounding } = {}): Totals {\n  const tr = o.taxRounding ?? 'round', lr = o.lineRounding ?? 'round';\n  const nets = inv.lines.map((l) => { if (!Number.isFinite(l.quantity) || !Number.isFinite(l.unitPrice)) throw new RangeError(`invalid line ${l.id}`); return l.netAmount ?? R(l.quantity * l.unitPrice, lr); });\n  const g = new Map<string, { category: TaxCategory; rate?: number; taxable: number }>();\n  const add = (category: TaxCategory, rate: number | undefined, v: number) => { const k = `${category}|${rate ?? ''}`; const e = g.get(k) ?? { category, ...(rate === undefined ? {} : { rate }), taxable: 0 }; e.taxable += v; g.set(k, e); };\n  inv.lines.forEach((l, i) => add(l.category, l.rate, nets[i]!));\n  let allow = 0, charge = 0;\n  for (const a of inv.adjustments ?? []) { if (!(a.amount >= 0)) throw new RangeError('adjustment amount must be non-negative'); if (a.charge) { charge += a.amount; add(a.category, a.rate, a.amount); } else { allow += a.amount; add(a.category, a.rate, -a.amount); } }\n  const groups = [...g.values()].map((x) => ({ ...x, taxable: r2(x.taxable), tax: x.category === 'S' && x.rate ? R((x.taxable * x.rate) / 100, tr) : 0 }));\n  const lineExtension = r2(nets.reduce((s, x) => s + x, 0)); const taxExclusive = r2(lineExtension - allow + charge);\n  const taxTotal = groups.reduce((s, x) => s + x.tax, 0); const taxInclusive = r2(taxExclusive + taxTotal);\n  const prepaid = inv.prepaid ?? 0, rounding = inv.rounding ?? 0;\n  return { nets, groups, lineExtension, allowanceTotal: r2(allow), chargeTotal: r2(charge), taxExclusive, taxTotal, taxInclusive, prepaid, rounding, payable: r2(taxInclusive - prepaid + rounding) };\n}\n\nfunction party(p: Party, withTax: boolean): string {\n  return tag('cac:Party', {}, [\n    p.endpoint ? tag('cbc:EndpointID', { schemeID: p.endpoint.scheme }, p.endpoint.id) : undefined,\n    tag('cac:PartyName', {}, [tag('cbc:Name', {}, p.name)]),\n    p.street || p.city || p.postalCode || p.country ? tag('cac:PostalAddress', {}, [p.street ? tag('cbc:StreetName', {}, p.street) : undefined, p.city ? tag('cbc:CityName', {}, p.city) : undefined, p.postalCode ? tag('cbc:PostalZone', {}, p.postalCode) : undefined, tag('cac:Country', {}, [tag('cbc:IdentificationCode', {}, p.country ?? 'JP')])]) : undefined,\n    withTax && p.taxId ? tag('cac:PartyTaxScheme', {}, [tag('cbc:CompanyID', {}, p.taxId), tag('cac:TaxScheme', {}, [tag('cbc:ID', {}, 'VAT')])]) : undefined,\n    tag('cac:PartyLegalEntity', {}, [tag('cbc:RegistrationName', {}, p.name)]),\n  ]);\n}\nconst taxCat = (tagName: string, c: TaxCategory, rate: number | undefined) => tag(tagName, {}, [tag('cbc:ID', {}, c), rate === undefined ? undefined : tag('cbc:Percent', {}, String(rate)), tag('cac:TaxScheme', {}, [tag('cbc:ID', {}, 'VAT')])]);\n\nexport function buildInvoice(inv: Invoice, o: { taxRounding?: Rounding; lineRounding?: Rounding } = {}): { xml: string; totals: Totals } {\n  if (inv.currency !== 'JPY') throw new RangeError('currency must be JPY');\n  if (!inv.number || !REAL(inv.issueDate) || (inv.dueDate && !REAL(inv.dueDate))) throw new RangeError('invalid number or date');\n  if (inv.lines.length === 0) throw new RangeError('at least one line is required');\n  const seller = inv.seller.taxId ? parseInvoiceNumber(inv.seller.taxId) : { valid: false as const };\n  if (!seller.valid) throw new RangeError('seller.taxId must be T + 13 digits');\n  for (const l of inv.lines) {\n    if (l.category === 'O' ? l.rate !== undefined : l.rate === undefined) throw new RangeError(`line ${l.id}: rate is required except for category O (and must be absent for O)`);\n    if ((l.category === 'E' || l.category === 'G' || l.category === 'Z') && l.rate !== 0) throw new RangeError(`line ${l.id}: rate must be 0 for ${l.category}`);\n  }\n  const t = computeTotals(inv, o); const period = inv.period ?? { start: inv.issueDate, end: inv.issueDate };\n  const cur = { currencyID: 'JPY' };\n  const xml = '<?xml version=\"1.0\" encoding=\"UTF-8\"?>\\n' + tag('Invoice', { xmlns: NS.inv, 'xmlns:cac': NS.cac, 'xmlns:cbc': NS.cbc }, [\n    tag('cbc:CustomizationID', {}, inv.specId ?? SPEC_ID), tag('cbc:ProfileID', {}, inv.processId ?? PROCESS_ID), tag('cbc:ID', {}, inv.number), tag('cbc:IssueDate', {}, inv.issueDate),\n    inv.dueDate ? tag('cbc:DueDate', {}, inv.dueDate) : undefined, tag('cbc:InvoiceTypeCode', {}, '380'), inv.note ? tag('cbc:Note', {}, inv.note) : undefined, tag('cbc:DocumentCurrencyCode', {}, 'JPY'),\n    inv.buyerReference ? tag('cbc:BuyerReference', {}, inv.buyerReference) : undefined,\n    tag('cac:InvoicePeriod', {}, [tag('cbc:StartDate', {}, period.start), tag('cbc:EndDate', {}, period.end)]),\n    tag('cac:AccountingSupplierParty', {}, [party(inv.seller, true)]), tag('cac:AccountingCustomerParty', {}, [party(inv.buyer, true)]),\n    inv.payment ? tag('cac:PaymentMeans', {}, [tag('cbc:PaymentMeansCode', {}, inv.payment.code), inv.payment.accountId ? tag('cac:PayeeFinancialAccount', {}, [tag('cbc:ID', {}, inv.payment.accountId), inv.payment.accountName ? tag('cbc:Name', {}, inv.payment.accountName) : undefined, inv.payment.bankId ? tag('cac:FinancialInstitutionBranch', {}, [tag('cbc:ID', {}, inv.payment.bankId)]) : undefined]) : undefined]) : undefined,\n    ...(inv.adjustments ?? []).map((a) => tag('cac:AllowanceCharge', {}, [tag('cbc:ChargeIndicator', {}, String(a.charge)), a.reason ? tag('cbc:AllowanceChargeReason', {}, a.reason) : undefined, tag('cbc:Amount', cur, amt(a.amount)), taxCat('cac:TaxCategory', a.category, a.rate)])),\n    tag('cac:TaxTotal', {}, [tag('cbc:TaxAmount', cur, amt(t.taxTotal)), ...t.groups.map((g) => tag('cac:TaxSubtotal', {}, [tag('cbc:TaxableAmount', cur, amt(g.taxable)), tag('cbc:TaxAmount', cur, amt(g.tax)), taxCat('cac:TaxCategory', g.category, g.rate)]))]),\n    tag('cac:LegalMonetaryTotal', {}, [tag('cbc:LineExtensionAmount', cur, amt(t.lineExtension)), tag('cbc:TaxExclusiveAmount', cur, amt(t.taxExclusive)), tag('cbc:TaxInclusiveAmount', cur, amt(t.taxInclusive)),\n      t.allowanceTotal ? tag('cbc:AllowanceTotalAmount', cur, amt(t.allowanceTotal)) : undefined, t.chargeTotal ? tag('cbc:ChargeTotalAmount', cur, amt(t.chargeTotal)) : undefined, t.prepaid ? tag('cbc:PrepaidAmount', cur, amt(t.prepaid)) : undefined, t.rounding ? tag('cbc:PayableRoundingAmount', cur, amt(t.rounding)) : undefined, tag('cbc:PayableAmount', cur, amt(t.payable))]),\n    ...inv.lines.map((l, i) => tag('cac:InvoiceLine', {}, [tag('cbc:ID', {}, l.id), tag('cbc:InvoicedQuantity', { unitCode: l.unit }, String(l.quantity)), tag('cbc:LineExtensionAmount', cur, amt(t.nets[i]!)),\n      l.period ? tag('cac:InvoicePeriod', {}, [tag('cbc:StartDate', {}, l.period.start), tag('cbc:EndDate', {}, l.period.end)]) : undefined,\n      tag('cac:Item', {}, [tag('cbc:Name', {}, l.name), taxCat('cac:ClassifiedTaxCategory', l.category, l.rate)]), tag('cac:Price', {}, [tag('cbc:PriceAmount', cur, String(l.unitPrice))])])),\n  ]);\n  return { xml, totals: t };\n}\n\nconst num = (s: string | undefined): number | undefined => (s === undefined || s.trim() === '' ? undefined : Number.isFinite(Number(s)) ? Number(s) : NaN);\nfunction partyOf(p: XmlNode | undefined): Party {\n  const ep = pick(p, 'EndpointID');\n  const tax = children(p, 'PartyTaxScheme').find((x) => (textOf(x, 'TaxScheme/ID') ?? 'VAT') === 'VAT') ?? child(p, 'PartyTaxScheme');\n  return { name: textOf(p, 'PartyLegalEntity/RegistrationName') ?? textOf(p, 'PartyName/Name') ?? '', ...(ep ? { endpoint: { scheme: ep.attrs.schemeID ?? '', id: ep.text } } : {}), ...(tax ? { taxId: textOf(tax, 'CompanyID') ?? '' } : {}),\n    street: textOf(p, 'PostalAddress/StreetName'), city: textOf(p, 'PostalAddress/CityName'), postalCode: textOf(p, 'PostalAddress/PostalZone'), country: textOf(p, 'PostalAddress/Country/IdentificationCode') };\n}\n/** XML を請求書のデータにする。形式が壊れていれば XmlError、UBL の Invoice でなければ RangeError。 */\nexport function parseInvoice(xml: string): Invoice {\n  const root = parseXml(xml);\n  if (root.name !== 'Invoice' || root.ns !== NS.inv) throw new RangeError('UBL 2.1 の Invoice ではありません');\n  const ids: string[] = []; const walk = (n: XmlNode) => { if (n.attrs.currencyID) ids.push(n.attrs.currencyID); n.children.forEach(walk); }; walk(root);\n  const taxTotals = children(root, 'TaxTotal'); const main = taxTotals[0];\n  const money = (path: string) => num(textOf(pick(root, 'LegalMonetaryTotal'), path));\n  const lines: Line[] = children(root, 'InvoiceLine').map((l) => {\n    const cat = pick(l, 'Item/ClassifiedTaxCategory'); const per = pick(l, 'InvoicePeriod');\n    return { id: textOf(l, 'ID') ?? '', name: textOf(l, 'Item/Name') ?? '', quantity: num(textOf(l, 'InvoicedQuantity')) ?? NaN, unit: pick(l, 'InvoicedQuantity')?.attrs.unitCode ?? '', unitPrice: num(textOf(l, 'Price/PriceAmount')) ?? NaN,\n      category: (textOf(cat, 'ID') ?? '') as TaxCategory, ...(num(textOf(cat, 'Percent')) === undefined ? {} : { rate: num(textOf(cat, 'Percent')) }), netAmount: num(textOf(l, 'LineExtensionAmount')),\n      ...(per ? { period: { start: textOf(per, 'StartDate') ?? '', end: textOf(per, 'EndDate') ?? '' } } : {}) };\n  });\n  const adjustments: Adjustment[] = children(root, 'AllowanceCharge').map((a) => ({ charge: textOf(a, 'ChargeIndicator') === 'true', amount: num(textOf(a, 'Amount')) ?? NaN, reason: textOf(a, 'AllowanceChargeReason'), category: (textOf(a, 'TaxCategory/ID') ?? '') as TaxCategory, ...(num(textOf(a, 'TaxCategory/Percent')) === undefined ? {} : { rate: num(textOf(a, 'TaxCategory/Percent')) }) }));\n  const per = child(root, 'InvoicePeriod'); const pm = child(root, 'PaymentMeans');\n  return {\n    specId: textOf(root, 'CustomizationID'), processId: textOf(root, 'ProfileID'), number: textOf(root, 'ID') ?? '', issueDate: textOf(root, 'IssueDate') ?? '', dueDate: textOf(root, 'DueDate'), typeCode: textOf(root, 'InvoiceTypeCode'),\n    currency: textOf(root, 'DocumentCurrencyCode') ?? '', taxCurrency: textOf(root, 'TaxCurrencyCode'), ...(per ? { period: { start: textOf(per, 'StartDate') ?? '', end: textOf(per, 'EndDate') ?? '' } } : {}), buyerReference: textOf(root, 'BuyerReference'), note: textOf(root, 'Note'),\n    seller: partyOf(pick(root, 'AccountingSupplierParty/Party')), buyer: partyOf(pick(root, 'AccountingCustomerParty/Party')), lines, adjustments,\n    ...(pm ? { payment: { code: textOf(pm, 'PaymentMeansCode') ?? '', accountId: textOf(pm, 'PayeeFinancialAccount/ID'), accountName: textOf(pm, 'PayeeFinancialAccount/Name'), bankId: textOf(pm, 'PayeeFinancialAccount/FinancialInstitutionBranch/ID') } } : {}),\n    declared: {\n      taxTotal: num(textOf(main, 'TaxAmount')), taxTotalCurrencies: taxTotals.map((t) => pick(t, 'TaxAmount')?.attrs.currencyID ?? ''), currencyIds: ids,\n      subtotals: children(main, 'TaxSubtotal').map((s) => ({ taxable: num(textOf(s, 'TaxableAmount')), tax: num(textOf(s, 'TaxAmount')), category: textOf(s, 'TaxCategory/ID'), rate: num(textOf(s, 'TaxCategory/Percent')), scheme: textOf(s, 'TaxCategory/TaxScheme/ID') })),\n      lineExtension: money('LineExtensionAmount'), allowanceTotal: money('AllowanceTotalAmount'), chargeTotal: money('ChargeTotalAmount'), taxExclusive: money('TaxExclusiveAmount'), taxInclusive: money('TaxInclusiveAmount'), prepaid: money('PrepaidAmount'), rounding: money('PayableRoundingAmount'), payable: money('PayableAmount'),\n    },\n  };\n}\n\nconst eq = (a: number | undefined, b: number) => a !== undefined && Math.abs(a - b) < 0.005;\nconst dec = (n: number | undefined) => n !== undefined && Math.abs(n * 100 - Math.round(n * 100)) > 1e-6;\n/** 規則の検査。入力は parseInvoice の結果（declared が無ければ、金額は computeTotals で作った値を宣言とみなして合計の検査をしない）。 */\nexport function validateInvoice(inv: Invoice): Issue[] {\n  const out: Issue[] = []; const bad = (rule: string, message: string, level: Issue['level'] = 'fatal') => out.push({ rule, level, message });\n  const d = inv.declared;\n  if (!inv.specId?.startsWith(SPEC_ID) && !inv.specId?.startsWith('urn:fdc:peppol:jp:billing:3.0')) bad('ALIGNED-IBRP-001-JP', `仕様 ID が JP PINT ではありません: ${inv.specId ?? '(なし)'}`);\n  if (!inv.processId?.startsWith(PROCESS_ID) && !inv.processId?.startsWith('urn:fdc:peppol.eu:2017:poacc:billing:01:1.0')) bad('ALIGNED-IBRP-002-JP', `プロセス ID が不正です: ${inv.processId ?? '(なし)'}`);\n  if (!inv.number) bad('IBR-002', '請求書番号がありません');\n  if (!REAL(inv.issueDate)) bad('IBR-003', '発行日が実在の日付ではありません');\n  if (inv.typeCode !== '380') bad('ALIGNED-IBRP-CL-02-JP', `種別コードは 380 のみです: ${inv.typeCode ?? '(なし)'}`);\n  if (inv.currency !== 'JPY') bad('IBR-126', `通貨は JPY です: ${inv.currency || '(なし)'}`);\n  if (inv.taxCurrency && inv.taxCurrency !== 'JPY') bad('ALIGNED-IBR-JP-05', '税の会計通貨は JPY です');\n  if (!inv.seller.name) bad('IBR-006', '売り手の名称がありません');\n  if (!inv.buyer.name) bad('IBR-007', '買い手の名称がありません');\n  // 売り手の税 ID\n  const T = inv.seller.taxId;\n  if (!T) bad('ALIGNED-IBR-JP-04', '売り手の税 ID（登録番号）がありません');\n  else {\n    const ref = inv.period?.start || inv.lines.map((l) => l.period?.start).filter(Boolean).sort()[0] || inv.issueDate;\n    const pt = parseInvoiceNumber(T);\n    if (ref >= '2023-10-01' && !pt.valid) bad('ALIGNED-IBR-JP-01', `期間が 2023-10-01 以後の請求書は、売り手の税 ID が T + 13 桁です: ${T.slice(0, 20)}`);\n  }\n  if (inv.seller.endpoint) {\n    const { scheme, id } = inv.seller.endpoint;\n    if (scheme !== '0188' && scheme !== '0221') bad('CHECK-EAS', `電子アドレスのスキームは 0188（法人番号）か 0221（登録番号）が想定です: ${scheme}`, 'warning');\n    else if (scheme === '0188' && !/^\\d{13}$/.test(id)) bad('CHECK-EAS', '0188 の ID は法人番号 13 桁です', 'warning');\n    else if (scheme === '0221' && !/^T\\d{13}$/.test(id)) bad('CHECK-EAS', '0221 の ID は T + 13 桁です', 'warning');\n  }\n  if (!(inv.period?.start && inv.period.end) && !inv.lines.some((l) => l.period)) bad('ALIGNED-IBRP-052', '請求期間（InvoicePeriod）か明細の期間が必要です');\n  if (inv.period && (!REAL(inv.period.start) || !REAL(inv.period.end) || inv.period.start > inv.period.end)) bad('IBR-029', '請求期間の日付が不正です（開始が終了より後、または実在しない日付）');\n  if (inv.dueDate && REAL(inv.issueDate) && inv.dueDate < inv.issueDate) bad('CHECK-DUE', '支払期日が発行日より前です', 'warning');\n  if (inv.lines.length === 0) bad('IBR-016', '明細が 1 行もありません');\n  // 明細\n  const ids = new Set<string>();\n  for (const l of inv.lines) {\n    const at = `明細 ${l.id || '(ID なし)'}`;\n    if (!l.id) bad('IBR-021', `${at}: 明細 ID がありません`); else if (ids.has(l.id)) bad('CHECK-LINE-ID', `${at}: 明細 ID が重複しています`, 'warning'); else ids.add(l.id);\n    if (!Number.isFinite(l.quantity)) bad('IBR-022', `${at}: 数量が数値ではありません`);\n    if (!l.unit) bad('IBR-023', `${at}: 単位コードがありません`);\n    if (l.netAmount === undefined || !Number.isFinite(l.netAmount)) bad('IBR-024', `${at}: 明細の金額がありません`);\n    if (!l.name) bad('IBR-025', `${at}: 品名がありません`);\n    if (!Number.isFinite(l.unitPrice)) bad('IBR-026', `${at}: 単価がありません`);\n    if (!['S', 'Z', 'E', 'G', 'O'].includes(l.category)) bad('ALIGNED-IBRP-CL-01-JP', `${at}: 税区分は S・Z・E・G・O です: ${l.category || '(なし)'}`);\n    else if (l.category === 'O') { if (l.rate !== undefined) bad('ALIGNED-IBRP-O-05', `${at}: 課税対象外（O）に税率は付けません`); }\n    else if (l.rate === undefined || !Number.isFinite(l.rate)) bad('ALIGNED-IBRP-050-JP', `${at}: 税率がありません`);\n    else if ((l.category === 'E' || l.category === 'G') && l.rate !== 0) bad(l.category === 'E' ? 'ALIGNED-IBRP-E-05' : 'ALIGNED-IBRP-G-05', `${at}: ${l.category} の税率は 0 です`);\n    else if (l.category === 'S' && l.rate === 0) bad('CHECK-S-ZERO', `${at}: S（標準）に税率 0 は付けられません（Z を使う）`, 'warning');\n  }\n  if (!d) return out;\n  // 通貨・小数\n  if (d.currencyIds.some((c) => c !== inv.currency) && !d.currencyIds.every((c) => c === inv.currency || c === inv.taxCurrency)) bad('IBR-126', '金額の通貨が請求書の通貨と一致しません');\n  if (d.taxTotalCurrencies.filter((c) => c === inv.currency).length > 1) bad('ALIGNED-IBRP-053-JP', '請求書の税合計（文書の通貨）は 1 つだけです');\n  if (!d.taxTotal && d.taxTotal !== 0) bad('IBR-CO-14', '税合計（TaxTotal/TaxAmount）がありません');\n  for (const [k, id] of [['lineExtension', 'IBR-012'], ['taxExclusive', 'IBR-013'], ['taxInclusive', 'IBR-014'], ['payable', 'IBR-015']] as const) if (d[k] === undefined) bad(id, `合計欄がありません: ${k}`);\n  if (dec(d.payable)) bad('IBR-091', '支払額の小数は 2 桁までです'); if (dec(d.taxExclusive)) bad('IBR-123', '税抜合計の小数は 2 桁までです'); if (dec(d.taxTotal)) bad('IBR-124', '税合計の小数は 2 桁までです'); if (dec(d.taxInclusive)) bad('IBR-125', '税込合計の小数は 2 桁までです');\n  // 税の内訳\n  const cats = new Set<string>();\n  for (const s of d.subtotals) {\n    const at = `税内訳 ${s.category ?? '?'}${s.rate === undefined ? '' : ` ${s.rate}%`}`;\n    if (s.taxable === undefined) bad('ALIGNED-IBRP-045', `${at}: 課税対象額がありません`); if (s.tax === undefined) bad('ALIGNED-IBRP-046', `${at}: 税額がありません`); if (!s.category) bad('ALIGNED-IBRP-047', `${at}: 税区分がありません`);\n    if (s.scheme !== undefined && s.scheme !== 'VAT') bad('ALIGNED-IBR-JP-03', `${at}: 税スキームは VAT です: ${s.scheme}`);\n    if (s.scheme === undefined) bad('ALIGNED-IBR-JP-03', `${at}: 税スキーム（VAT）がありません`);\n    if (s.tax !== undefined && !Number.isInteger(s.tax)) bad('ALIGNED-IBR-JP-06', `${at}: 円の税額は整数です（${s.tax}）`);\n    if (s.category && s.tax !== undefined && s.taxable !== undefined) {\n      cats.add(s.category);\n      if (s.category === 'O') { if (s.tax !== 0) bad('ALIGNED-IBRP-O-09', `${at}: 課税対象外の税額は 0 です`); }\n      else if (s.rate === undefined) bad('ALIGNED-IBRP-048', `${at}: 税率がありません`);\n      else if (s.category === 'E' && s.tax !== 0) bad('ALIGNED-IBRP-E-09', `${at}: 非課税の税額は 0 です`);\n      else if (s.category === 'G' && s.tax !== 0) bad('ALIGNED-IBRP-G-09', `${at}: 輸出の税額は 0 です`);\n      else if (Math.round(s.rate) === 0 ? s.tax !== 0 : (() => { const x = (s.taxable * s.rate) / 100; return s.tax < Math.floor(x + 1e-9) || s.tax > Math.ceil(x - 1e-9); })()) bad('ALIGNED-IBRP-051-JP', `${at}: 税額 ${s.tax} は 課税対象額 ${s.taxable} × ${s.rate}% の切り捨て〜切り上げの範囲外です`);\n    }\n  }\n  for (const [c, id] of [['E', 'ALIGNED-IBRP-E-01'], ['G', 'ALIGNED-IBRP-G-01'], ['O', 'ALIGNED-IBRP-O-01']] as const) {\n    const used = inv.lines.some((l) => l.category === c) || (inv.adjustments ?? []).some((a) => a.category === c);\n    const n = d.subtotals.filter((s) => s.category === c).length;\n    if (used && n !== 1) bad(id, `${c} の明細があるときは、税区分 ${c} の内訳がちょうど 1 つ必要です（${n} 個）`);\n  }\n  // 内訳の課税対象額 = 同じ区分・税率の明細と調整の合計（EN 16931 の規則に相当。公式の JP の一覧には無いので警告）\n  if (inv.lines.every((l) => l.netAmount !== undefined && Number.isFinite(l.netAmount))) {\n    const t = computeTotals({ lines: inv.lines, adjustments: (inv.adjustments ?? []).filter((a) => Number.isFinite(a.amount)) });\n    for (const g of t.groups) { const s = d.subtotals.find((x) => x.category === g.category && (x.rate ?? undefined) === g.rate); if (!s) bad('CHECK-BREAKDOWN', `区分 ${g.category}${g.rate === undefined ? '' : ` ${g.rate}%`} の明細があるのに、税内訳がありません`, 'warning'); else if (!eq(s.taxable, g.taxable)) bad('CHECK-BREAKDOWN', `区分 ${g.category}${g.rate === undefined ? '' : ` ${g.rate}%`} の課税対象額 ${s.taxable} が明細の合計 ${g.taxable} と違います`, 'warning'); }\n  }\n  // 合計\n  const netSum = r2(inv.lines.reduce((s, l) => s + (l.netAmount ?? 0), 0));\n  const allow = r2((inv.adjustments ?? []).filter((a) => !a.charge).reduce((s, a) => s + (a.amount || 0), 0)), charge = r2((inv.adjustments ?? []).filter((a) => a.charge).reduce((s, a) => s + (a.amount || 0), 0));\n  if (d.lineExtension !== undefined && !eq(d.lineExtension, netSum)) bad('IBR-CO-10', `明細の合計 ${d.lineExtension} が各明細の合計 ${netSum} と違います`);\n  if (!eq(d.allowanceTotal ?? 0, allow)) bad('IBR-CO-11', `値引きの合計 ${d.allowanceTotal ?? 0} が各値引きの合計 ${allow} と違います`);\n  if (!eq(d.chargeTotal ?? 0, charge)) bad('IBR-CO-12', `追加料金の合計 ${d.chargeTotal ?? 0} が各追加料金の合計 ${charge} と違います`);\n  if (d.taxExclusive !== undefined && d.lineExtension !== undefined && !eq(d.taxExclusive, r2(d.lineExtension - (d.allowanceTotal ?? 0) + (d.chargeTotal ?? 0)))) bad('IBR-CO-13', '税抜合計が 明細の合計 − 値引き + 追加料金 と合いません');\n  const subTax = d.subtotals.reduce((s, x) => s + (x.tax ?? 0), 0);\n  if (d.taxTotal !== undefined && !eq(d.taxTotal, subTax)) bad('IBR-CO-14', `税合計 ${d.taxTotal} が内訳の税額の合計 ${subTax} と違います`);\n  if (d.taxInclusive !== undefined && d.taxExclusive !== undefined && !eq(d.taxInclusive, r2(d.taxExclusive + (d.taxTotal ?? 0)))) bad('IBR-CO-15', '税込合計が 税抜合計 + 税合計 と合いません');\n  if (d.payable !== undefined && d.taxInclusive !== undefined && !eq(d.payable, r2(d.taxInclusive - (d.prepaid ?? 0) + (d.rounding ?? 0)))) bad('IBR-CO-16', '支払額が 税込合計 − 支払済み + 丸め と合いません');\n  return out;\n}\nexport const isValid = (issues: readonly Issue[]) => !issues.some((i) => i.level === 'fatal');\n",
+      "role": "implementation"
+    },
+    {
+      "name": "xmlLite.ts",
+      "language": "typescript",
+      "code": "/**\n * 外部から受け取る XML（請求書・API の応答・エクスポート）を安全に読むための小さな XML パーサーと、書き出しの補助。依存なし。\n * - parseXml: 要素の木（名前空間の接頭辞は分けて持ち、name は接頭辞なしの名前、ns は解決した名前空間 URI）にする。\n *     DOCTYPE・ENTITY（XXE や entity 展開爆弾の入口）は拒否、定義済みの 5 つと数値参照だけ展開。サイズ・深さ・ノード数の上限つき。スタックで読むので深い入れ子でも再帰しない\n * - child / children / pick / textOf: 接頭辞を気にせずローカル名でたどる（'AccountingSupplierParty/Party/PartyName/Name' のようなパス）\n * - escapeXml / tag: 書き出し（属性と本文のエスケープ、制御文字の除去）\n * スキーマの検証（XSD）・XPath・名前空間の厳密な扱いはしない。形式が崩れた入力は XmlError。\n */\nexport type XmlNode = { name: string; prefix: string; ns: string; attrs: Record<string, string>; children: XmlNode[]; text: string };\nexport class XmlError extends Error { constructor(message: string, readonly pos: number) { super(`${message} (位置 ${pos})`); this.name = 'XmlError'; } }\n\nconst ENT: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\" };\nfunction decode(s: string, pos: number): string {\n  if (/&(?!(?:#x[0-9a-fA-F]{1,6}|#\\d{1,7}|[A-Za-z][A-Za-z0-9]*);)/.test(s)) throw new XmlError('& が実体参照になっていません', pos);\n  return s.replace(/&(#x[0-9a-fA-F]{1,6}|#\\d{1,7}|[A-Za-z][A-Za-z0-9]*);/g, (m, e: string) => {\n    if (e[0] === '#') { const cp = e[1] === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1)); if (!(cp === 9 || cp === 10 || cp === 13 || (cp >= 32 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)))) throw new XmlError(`不正な文字参照 ${m}`, pos); return String.fromCodePoint(cp); }\n    if (!(e in ENT)) throw new XmlError(`未定義の実体参照 ${m}`, pos);\n    return ENT[e]!;\n  });\n}\nconst NAME = /[A-Za-z_][\\w.\\-]*(?::[A-Za-z_][\\w.\\-]*)?/y;\n\nexport function parseXml(input: string, o: { maxBytes?: number; maxDepth?: number; maxNodes?: number } = {}): XmlNode {\n  const maxBytes = o.maxBytes ?? 5_000_000, maxDepth = o.maxDepth ?? 100, maxNodes = o.maxNodes ?? 200_000;\n  if (input.length > maxBytes) throw new XmlError('XML が大きすぎます', 0);\n  const s = input.charCodeAt(0) === 0xfeff ? input.slice(1) : input;\n  let i = 0, nodes = 0; let root: XmlNode | null = null;\n  const stack: { node: XmlNode; scope: Record<string, string>; text: string[] }[] = [];\n  const scopeOf = () => stack[stack.length - 1]?.scope ?? { xml: 'http://www.w3.org/XML/1998/namespace' };\n  while (i < s.length) {\n    if (s[i] !== '<') {\n      const j = s.indexOf('<', i); const end = j === -1 ? s.length : j; const t = s.slice(i, end);\n      if (stack.length) stack[stack.length - 1]!.text.push(decode(t, i)); else if (t.trim()) throw new XmlError('ルートの外に文字があります', i);\n      i = end; continue;\n    }\n    if (s.startsWith('<!--', i)) { const j = s.indexOf('-->', i + 4); if (j === -1) throw new XmlError('コメントが閉じていません', i); i = j + 3; continue; }\n    if (s.startsWith('<![CDATA[', i)) { const j = s.indexOf(']]>', i + 9); if (j === -1 || !stack.length) throw new XmlError('CDATA が不正です', i); stack[stack.length - 1]!.text.push(s.slice(i + 9, j)); i = j + 3; continue; }\n    if (s.startsWith('<?', i)) { const j = s.indexOf('?>', i + 2); if (j === -1) throw new XmlError('処理命令が閉じていません', i); i = j + 2; continue; }\n    if (s.startsWith('<!', i)) throw new XmlError('DOCTYPE・ENTITY は受け付けません', i);\n    if (s[i + 1] === '/') {\n      const j = s.indexOf('>', i); if (j === -1) throw new XmlError('終了タグが閉じていません', i);\n      const top = stack.pop(); const nm = s.slice(i + 2, j).trim();\n      if (!top || (top.node.prefix ? `${top.node.prefix}:${top.node.name}` : top.node.name) !== nm) throw new XmlError(`終了タグが対応していません: ${nm.slice(0, 40)}`, i);\n      top.node.text = top.text.join('').trim(); i = j + 1; continue;\n    }\n    // 開始タグ\n    if (++nodes > maxNodes) throw new XmlError('要素が多すぎます', i);\n    NAME.lastIndex = i + 1; const m = NAME.exec(s); if (!m) throw new XmlError('要素名が不正です', i);\n    const qn = m[0]; let p = NAME.lastIndex; const attrs: Record<string, string> = {};\n    for (;;) {\n      while (p < s.length && /\\s/.test(s[p]!)) p++;\n      if (s[p] === '>' || (s[p] === '/' && s[p + 1] === '>')) break;\n      NAME.lastIndex = p; const a = NAME.exec(s); if (!a) throw new XmlError('属性名が不正です', p);\n      p = NAME.lastIndex; while (/\\s/.test(s[p] ?? '')) p++;\n      if (s[p] !== '=') throw new XmlError('属性に = がありません', p); p++;\n      while (/\\s/.test(s[p] ?? '')) p++;\n      const q = s[p]; if (q !== '\"' && q !== \"'\") throw new XmlError('属性値が引用符で囲まれていません', p);\n      const e = s.indexOf(q, p + 1); if (e === -1) throw new XmlError('属性値が閉じていません', p);\n      if (a[0] in attrs) throw new XmlError(`属性が重複しています: ${a[0]}`, p);\n      attrs[a[0]] = decode(s.slice(p + 1, e), p); p = e + 1;\n    }\n    const selfClose = s[p] === '/'; const colon = qn.indexOf(':');\n    const prefix = colon === -1 ? '' : qn.slice(0, colon); const name = colon === -1 ? qn : qn.slice(colon + 1);\n    const scope = { ...scopeOf() };\n    for (const [k, val] of Object.entries(attrs)) { if (k === 'xmlns') scope[''] = val; else if (k.startsWith('xmlns:')) scope[k.slice(6)] = val; }\n    const node: XmlNode = { name, prefix, ns: scope[prefix] ?? '', attrs, children: [], text: '' };\n    if (stack.length) stack[stack.length - 1]!.node.children.push(node); else if (root) throw new XmlError('ルートが複数あります', i); else root = node;\n    i = p + (selfClose ? 2 : 1);\n    if (!selfClose) { if (stack.length >= maxDepth) throw new XmlError('入れ子が深すぎます', i); stack.push({ node, scope, text: [] }); }\n  }\n  if (stack.length) throw new XmlError('閉じていない要素があります', s.length);\n  if (!root) throw new XmlError('要素がありません', 0);\n  return root;\n}\n\nexport const children = (n: XmlNode | undefined, name: string): XmlNode[] => (n ? n.children.filter((c) => c.name === name) : []);\nexport const child = (n: XmlNode | undefined, name: string): XmlNode | undefined => n?.children.find((c) => c.name === name);\n/** 'A/B/C' のようにローカル名でたどり、最初に見つかった要素を返す。 */\nexport function pick(n: XmlNode | undefined, path: string): XmlNode | undefined { let cur = n; for (const part of path.split('/')) { cur = child(cur, part); if (!cur) return undefined; } return cur; }\nexport const textOf = (n: XmlNode | undefined, path: string): string | undefined => { const x = pick(n, path); return x ? x.text : undefined; };\n\nconst BAD = /[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f￾￿]/g; // XML 1.0 で使えない文字\nexport const escapeXml = (s: string): string => s.replace(BAD, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;').replace(/'/g, '&apos;');\n/** tag('cbc:ID', { schemeID: '0188' }, '123') / tag('cac:Party', {}, [子の文字列...])。undefined の子は無視。 */\nexport function tag(name: string, attrs: Record<string, string | undefined> = {}, content: string | readonly (string | undefined)[] = ''): string {\n  if (!/^[A-Za-z_][\\w.\\-]*(?::[A-Za-z_][\\w.\\-]*)?$/.test(name)) throw new RangeError(`invalid tag name: ${name}`);\n  const a = Object.entries(attrs).filter(([, v]) => v !== undefined).map(([k, v]) => ` ${k}=\"${escapeXml(v!)}\"`).join('');\n  const body = typeof content === 'string' ? escapeXml(content) : content.filter((x) => x !== undefined).join('');\n  return body === '' ? `<${name}${a}/>` : `<${name}${a}>${body}</${name}>`;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "invoiceNumber.ts",
+      "language": "typescript",
+      "code": "/** 法人番号・適格請求書発行事業者の登録番号（T + 13桁）の形式検証。法人はチェックデジットまで検証する。 */\nconst toAscii = (s: string) => s.normalize('NFKC').replace(/[‐‑‒–—―ー－\\-\\s]/g, '');\n\n/** 法人番号（13桁）のチェックデジットを検証する。先頭 1 桁がチェックデジット。 */\nexport function isValidCorporateNumber(input: string): boolean {\n  const n = toAscii(input);\n  if (!/^\\d{13}$/.test(n)) return false;\n  const digits = n.slice(1).split('').reverse().map(Number); // 右から 1..12 桁目\n  const sum = digits.reduce((acc, d, i) => acc + d * (i % 2 === 0 ? 1 : 2), 0);\n  return 9 - (sum % 9) === Number(n[0]);\n}\n\nexport type InvoiceNumberResult =\n  | { valid: false; reason: 'format' }\n  | { valid: true; normalized: string; digits: string; kind: 'corporation' | 'other' };\n\n/**\n * \"T1234567890123\" 形式を検証して正規化する（全角・ハイフン・空白を許容）。\n * 13桁が法人番号の場合のみチェックデジットを検証する。個人事業主の番号は法人番号ではないため形式のみ確認する。\n * 実在確認（登録されているか）は国税庁の公表サイト／Web-API で行うこと。\n */\nexport function parseInvoiceNumber(input: string): InvoiceNumberResult {\n  const s = toAscii(input).toUpperCase();\n  const m = /^T(\\d{13})$/.exec(s);\n  if (!m) return { valid: false, reason: 'format' };\n  const digits = m[1]!;\n  // チェックデジットが合えば法人番号として扱う。不一致でも個人事業主の番号の可能性があるため無効にはせず kind を 'other' にする。\n  if (isValidCorporateNumber(digits)) return { valid: true, normalized: `T${digits}`, digits, kind: 'corporation' };\n  return { valid: true, normalized: `T${digits}`, digits, kind: 'other' };\n}\n\n/** 入力欄の正規化: 全角・ハイフン・空白を除いて法人番号 13 桁を返す。検査用数字が合わなければ null。 */\nexport function parseCorporateNumber(input: string): string | null {\n  const n = toAscii(input);\n  return isValidCorporateNumber(n) ? n : null;\n}\n/** 表示用に 4-4-5 桁で区切る（例: 7000-0120-50002）。13 桁でなければそのまま返す。 */\nexport const formatCorporateNumber = (n: string) => (/^\\d{13}$/.test(n) ? `${n.slice(0, 4)}-${n.slice(4, 8)}-${n.slice(8)}` : n);\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { buildInvoice, isValid, parseInvoice, validateInvoice, type Invoice } from './jpPintInvoice';\n\nconst inv: Invoice = {\n  number: 'INV-2026-0001', issueDate: '2026-11-09', dueDate: '2026-12-25', currency: 'JPY', period: { start: '2026-10-01', end: '2026-10-31' },\n  seller: { name: '株式会社サンプル', endpoint: { scheme: '0221', id: 'T7000012050002' }, taxId: 'T7000012050002', postalCode: '100-0001', street: '千代田 1-1', city: '千代田区', country: 'JP' },\n  buyer: { name: '買い手商事株式会社', country: 'JP' },\n  lines: [\n    { id: '1', name: '保守作業', quantity: 10, unit: 'HUR', unitPrice: 8000, category: 'S', rate: 10 },\n    { id: '2', name: '弁当', quantity: 20, unit: 'C62', unitPrice: 500, category: 'S', rate: 8 }, // 軽減税率\n  ],\n};\nconst { xml, totals } = buildInvoice(inv); // 税率ごとに 1 回だけ端数処理\nconsole.log(totals.taxTotal, totals.payable); // 8800 98800（80000×10% + 10000×8% = 8000 + 800）\nconsole.log(validateInvoice(parseInvoice(xml))); // []（規則の違反なし）\nconsole.log(isValid(validateInvoice(parseInvoice(xml.replace('<cbc:TaxAmount currencyID=\"JPY\">8000<', '<cbc:TaxAmount currencyID=\"JPY\">7000<')))) ); // false（税額が範囲外）\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-09T13:21:26.825Z",
+  "updatedAt": "2026-11-09T13:21:26.825Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "請求書のデータから JP PINT の XML を作り（税率ごとに 1 回だけ端数処理、登録番号 T + 13 桁が必須）、受け取った XML を読んで公開の規則で検査する（仕様 ID・プロセス ID・種別 380・売り手の税 ID・期間の必須・税区分と税率・税額が切り捨て〜切り上げの範囲の整数・E/G/O の内訳・合計の整合）。違反は { rule, level, message } の一覧で返る。電子インボイスの送受信ゲートウェイ・請求書の取り込みの中核。",
+    "useCases": [
+      "日本のデジタルインボイス（Peppol の JP PINT・UBL 2.1）の作成・読み取り・規則の検査が必要な案件の実装で。",
+      "請求書のデータから JP PINT の XML を作り（税率ごとに 1 回だけ端数処理、登録番号 T + 13 桁が必須）、受け取った XML を読んで公開の規則で検査する（仕様 ID・プロセス ID・種別 380・売り手の税 ID・期間の必須・税区分と税率・税額が切り捨て〜切り上げの範囲の整数・E/G/O の内訳・合計の整合）。違反は { rule, level, message } の一覧で返る。電子インボイスの送受信ゲートウェイ・請求書の取り込みの中核。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "jpPintInvoice",
+      "金額・決済",
+      "電子インボイス",
+      "Peppol",
+      "JP PINT",
+      "デジタル庁",
+      "UBL Invoice",
+      "適格請求書",
+      "電子請求書",
+      "請求書XML",
+      "ALIGNED-IBRP",
+      "デジタルインボイス",
+      "Peppol",
+      "JP PINT",
+      "UBL",
+      "請求書",
+      "XML",
+      "電子インボイス"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "SPEC_ID",
+        "declaration": "export const SPEC_ID"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "PROCESS_ID",
+        "declaration": "export const PROCESS_ID"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "TaxCategory",
+        "declaration": "export type TaxCategory = 'S' | 'Z' | 'E' | 'G' | 'O';"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "Party",
+        "declaration": "export type Party = { name: string; /** 電子アドレス: 0188 = 法人番号、0221 = 適格請求書発行事業者の登録番号。 */ endpoint?: { scheme: string; id: string }; /** 登録番号（T + 13 桁）。 */ taxId?: string; street?: string; city?: string; postalCode?: string; country?: string };"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "Line",
+        "declaration": "export type Line = { id: string; name: string; quantity: number; /** UN/ECE Rec.20 の単位コード（C62 = 個、MON = 月、HUR = 時間 など）。 */ unit: string; /** 税抜の単価。 */ unitPrice: number; category: TaxCategory; /** 税率（%）。S・Z・E・G は必須（E・G・Z は 0）、O は付けない。 */ rate?: number; /** 読み取った明細の金額（作るときは省略すると数量 × 単価）。 */ netAmount?: number; period?: { start: string; end: string } };"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "Adjustment",
+        "declaration": "export type Adjustment = { charge: boolean; amount: number; reason?: string; category: TaxCategory; rate?: number };"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "Declared",
+        "declaration": "export type Declared = { taxTotal?: number; subtotals: { taxable?: number; tax?: number; category?: string; rate?: number; scheme?: string }[]; lineExtension?: number; allowanceTotal?: number; chargeTotal?: number; taxExclusive?: number; taxInclusive?: number; prepaid?: number; rounding?: number; payable?: number; taxTotalCurrencies: string[]; currencyIds: string[] };"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "Invoice",
+        "declaration": "export type Invoice = {\n  specId?: string; processId?: string; number: string; issueDate: string; dueDate?: string; typeCode?: string; currency: string; taxCurrency?: string; period?: { start: string; end: string };\n  buyerReference?: string; note?: string; seller: Party; buyer: Party; lines: Line[]; adjustments?: Adjustment[]; prepaid?: number; rounding?: number;\n  payment?: { code: string; accountId?: string; accountName?: string; bankId?: string }; declared?: Declared;\n};"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "Rounding",
+        "declaration": "export type Rounding = 'floor' | 'round' | 'ceil';"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "Issue",
+        "declaration": "export type Issue = { rule: string; level: 'fatal' | 'warning'; message: string };"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "Totals",
+        "declaration": "export type Totals = { nets: number[]; groups: { category: TaxCategory; rate?: number; taxable: number; tax: number }[]; lineExtension: number; allowanceTotal: number; chargeTotal: number; taxExclusive: number; taxTotal: number; taxInclusive: number; prepaid: number; rounding: number; payable: number };"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "computeTotals",
+        "declaration": "export function computeTotals(inv: Pick<Invoice, 'lines' | 'adjustments' | 'prepaid' | 'rounding'>, o: { taxRounding?: Rounding; lineRounding?: Rounding } = {}): Totals;"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "buildInvoice",
+        "declaration": "export function buildInvoice(inv: Invoice, o: { taxRounding?: Rounding; lineRounding?: Rounding } = {}): { xml: string; totals: Totals };"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "parseInvoice",
+        "declaration": "export function parseInvoice(xml: string): Invoice;"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "validateInvoice",
+        "declaration": "export function validateInvoice(inv: Invoice): Issue[];"
+      },
+      {
+        "file": "jpPintInvoice.ts",
+        "name": "isValid",
+        "declaration": "export const isValid"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "XmlNode",
+        "declaration": "export type XmlNode = { name: string; prefix: string; ns: string; attrs: Record<string, string>; children: XmlNode[]; text: string };"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "XmlError",
+        "declaration": "export class XmlError"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "parseXml",
+        "declaration": "export function parseXml(input: string, o: { maxBytes?: number; maxDepth?: number; maxNodes?: number } = {}): XmlNode;"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "children",
+        "declaration": "export const children"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "child",
+        "declaration": "export const child"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "pick",
+        "declaration": "export function pick(n: XmlNode | undefined, path: string): XmlNode | undefined;"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "textOf",
+        "declaration": "export const textOf"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "escapeXml",
+        "declaration": "export const escapeXml"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "tag",
+        "declaration": "export function tag(name: string, attrs: Record<string, string | undefined> = {}, content: string | readonly (string | undefined)[] = ''): string;"
+      },
+      {
+        "file": "invoiceNumber.ts",
+        "name": "isValidCorporateNumber",
+        "declaration": "export function isValidCorporateNumber(input: string): boolean;"
+      },
+      {
+        "file": "invoiceNumber.ts",
+        "name": "InvoiceNumberResult",
+        "declaration": "export type InvoiceNumberResult =\n  | { valid: false; reason: 'format' }\n  | { valid: true; normalized: string; digits: string; kind: 'corporation' | 'other' };"
+      },
+      {
+        "file": "invoiceNumber.ts",
+        "name": "parseInvoiceNumber",
+        "declaration": "export function parseInvoiceNumber(input: string): InvoiceNumberResult;"
+      },
+      {
+        "file": "invoiceNumber.ts",
+        "name": "parseCorporateNumber",
+        "declaration": "export function parseCorporateNumber(input: string): string | null;"
+      },
+      {
+        "file": "invoiceNumber.ts",
+        "name": "formatCorporateNumber",
+        "declaration": "export const formatCorporateNumber"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル jpPintInvoice.ts、xmlLite.ts、invoiceNumber.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "規則は docs.peppol.eu の JP PINT（2026-05-18 版）の公開内容のうちよく落ちるものの一部で、完全な Schematron の代わりにならない（本番の前に公式の検証ツールで確認する）。個々の規則の flag（fatal / warning）は ALIGNED-IBRP-051-JP 以外は未確認で、すべて fatal として扱い、CHECK- で始まる規則は独自の警告。軽減税率は S + 8% として扱う（要確認）。Peppol での送受信（アクセスポイント）・請求書の署名・訂正請求（381）は対象外。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/jpPintInvoice.ts",
+    "commit": null,
+    "sha256": "5742df062b56761902b97853ea6b4d2b19220ca48727fcba20a9b19339bf3927",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "jpPintInvoice.ts",
+      "path": "scripts/catalog/biz-library/jpPintInvoice.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "xmlLite.ts",
+      "path": "scripts/catalog/biz-library/xmlLite.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "invoiceNumber.ts",
+      "path": "scripts/catalog/biz-library/invoiceNumber.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { sqliteUserStore } from './lib/sqliteUserStore';
+
+export type Role = 'sales' | 'accounting' | 'ap' | 'admin';
+export const userStore = (db: DatabaseSync) => sqliteUserStore(db, { defaultRole: 'admin', rolePriority: ['sales', 'accounting', 'ap', 'admin'] });
