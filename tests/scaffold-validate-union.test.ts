@@ -21,3 +21,13 @@ describe('validateInput: discriminated', () => {
     expect(parse(v.array(Q), [{ kind: 'single', answer: 1 }])).toMatchObject({ ok: false, issues: [{ path: '[0].answer' }] });
   });
 });
+
+describe('validateInput: date', () => {
+  it('実在する YYYY-MM-DD だけ通す(閏年を含む)。min / max', () => {
+    expect(parse(v.date(), '2028-02-29')).toEqual({ ok: true, value: '2028-02-29' });
+    for (const bad of ['2026-02-29', '2026-02-30', '2026-13-01', '2026-1-01', '2026-11-01T00:00', 20261101, '']) expect(parse(v.date(), bad).ok).toBe(false);
+    expect(parse(v.date({ min: '2026-11-01' }), '2026-10-31').ok).toBe(false);
+    expect(parse(v.date({ max: '2026-11-01' }), '2026-11-01').ok).toBe(true);
+    expect(parse(v.object({ d: v.date().optional() }), {})).toEqual({ ok: true, value: {} });
+  });
+});

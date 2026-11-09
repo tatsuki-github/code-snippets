@@ -82,6 +82,11 @@ describe('受験と採点', () => {
     expect((await w.c.admin.put(`/api/courses/${id}/questions`, { questions: changed })).body.course.version).toBe(2);
     expect((await w.c.l1.post(`/api/attempts/${s.attemptId}/submit`, { answers: RIGHT })).body.earned).toBe(6);
   });
+  it('受講期限は実在する日付だけ(2026-02-30 は 422)', async () => {
+    const w = await world();
+    const id = await w.course();
+    expect((await w.c.mgr.post('/api/assignments', { courseId: id, userIds: [w.userId('l1@x.example.com')], dueOn: '2027-02-30' })).status).toBe(422);
+  });
   it('割り当てられていない講座は受験できない', async () => {
     const w = await world();
     const r = await w.c.admin.post('/api/courses', { title: '別', passPercent: 80, timeLimitMin: 10, maxAttempts: 1, validMonths: 12, questions: QUESTIONS });

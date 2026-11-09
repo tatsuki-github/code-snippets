@@ -39,6 +39,17 @@ export const v = {
       if (o.max !== undefined && n > o.max) return fail(is, p, `${o.max}以下で指定してください`);
       return n;
     }),
+  /** 暦の日付 'YYYY-MM-DD'（実在する日だけ。2026-02-30 は不可）。min / max も同じ形式で、文字列の比較で範囲を検査する。 */
+  date: (o: { min?: string; max?: string } = {}) =>
+    make<string>((i, p, is) => {
+      const m = typeof i === 'string' ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(i) : null;
+      const t = m ? new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))) : null;
+      if (!m || !t || t.getUTCFullYear() !== Number(m[1]) || t.getUTCMonth() !== Number(m[2]) - 1 || t.getUTCDate() !== Number(m[3])) return fail(is, p, '日付は YYYY-MM-DD 形式の実在する日で指定してください');
+      const s = i as string;
+      if (o.min !== undefined && s < o.min) return fail(is, p, `${o.min} 以降の日付を指定してください`);
+      if (o.max !== undefined && s > o.max) return fail(is, p, `${o.max} 以前の日付を指定してください`);
+      return s;
+    }),
   boolean: (o: { coerce?: boolean } = {}) =>
     make<boolean>((i, p, is) => {
       if (typeof i === 'boolean') return i;

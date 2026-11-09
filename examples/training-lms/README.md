@@ -10,7 +10,7 @@ Findy Freelance の「製造業向けeラーニングプラットフォーム」
 
 ```bash
 npm ci
-npm test         # 11 件
+npm test         # 12 件
 npm run build && JWT_SECRET=$(openssl rand -hex 24) ADMIN_EMAIL=admin@example.com ADMIN_PASSWORD='長いパスワード' node dist/server.js
 ```
 

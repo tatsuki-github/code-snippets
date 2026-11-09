@@ -64,7 +64,7 @@ export function buildApp(cfg: AppConfig) {
   });
   R.post('/api/courses', async (c) => json({ course: svc.createCourse(actor(c), parseOrThrow(Course, await readJson(c.req))) }, { status: 201 }));
   R.put('/api/courses/:id/questions', async (c) => json({ course: svc.updateQuestions(actor(c), uuid(c), parseOrThrow(v.object({ questions: Questions }), await readJson(c.req)).questions) }));
-  R.post('/api/assignments', async (c) => json(svc.assign(actor(c), parseOrThrow(v.object({ courseId: v.string({ max: 36 }), userIds: v.array(v.number({ int: true, min: 1 }), { min: 1, max: 500 }), dueOn: v.string({ pattern: /^\d{4}-\d{2}-\d{2}$/ }) }), await readJson(c.req))), { status: 201 }));
+  R.post('/api/assignments', async (c) => json(svc.assign(actor(c), parseOrThrow(v.object({ courseId: v.string({ max: 36 }), userIds: v.array(v.number({ int: true, min: 1 }), { min: 1, max: 500 }), dueOn: v.date() }), await readJson(c.req))), { status: 201 }));
   R.post('/api/courses/:id/attempts', (c) => json(svc.start(actor(c), uuid(c)), { status: 201 }));
   R.get('/api/attempts/:id', (c) => json(svc.getAttempt(actor(c), uuid(c))));
   R.post('/api/attempts/:id/submit', async (c) => json(svc.submit(actor(c), uuid(c), parseOrThrow(v.object({ answers: Answers }), await readJson(c.req)).answers as Record<string, string | string[]>)));

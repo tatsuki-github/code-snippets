@@ -21,4 +21,5 @@ const Question = v.discriminated('kind', {
   text: v.object({ answer: v.array(v.string({ max: 200 }), { min: 1, max: 10 }) }),
 });
 const q = parseOrThrow(Question, { kind: 'text', answer: ['危険予知'] });
+console.log(parseOrThrow(v.object({ startOn: v.date({ min: '2026-01-01' }) }), { startOn: '2026-11-10' })); // 2026-02-30 などの実在しない日付は 422
 if (q.kind === 'text') console.log(q.answer);
