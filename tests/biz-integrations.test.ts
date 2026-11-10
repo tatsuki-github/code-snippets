@@ -55,7 +55,10 @@ describe('lineBot', () => {
     const emoji = '😀'.repeat(6000);
     const e = splitLineText(emoji);
     expect(e.map((p) => p.text).join('')).toBe(emoji);
-    expect(e.every((p) => [...p.text].length <= 5000)).toBe(true);
+    expect(e.every((p) => p.text.length <= 5000)).toBe(true);
+    expect(splitLineText('abc😀def', 4).map((p) => p.text)).toEqual(['abc', '😀de', 'f']);
+    expect(() => splitLineText('x', 0)).toThrow(RangeError);
+    expect(() => splitLineText('😀', 1)).toThrow(RangeError);
     const noBreak = 'あ'.repeat(12000);
     expect(splitLineText(noBreak).map((p) => p.text).join('')).toBe(noBreak);
   });

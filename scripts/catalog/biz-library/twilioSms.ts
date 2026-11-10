@@ -54,7 +54,7 @@ export async function sendSms(to: string, body: string, o: SendSmsOptions): Prom
 
 /** Webhook（ステータスコールバック等）の署名検証。url は Twilio に登録した完全な URL、params は POST フォームの全項目。X-Twilio-Signature ヘッダーと比較する。 */
 export async function verifyTwilioSignature(url: string, params: Record<string, string>, signature: string | null | undefined, authToken: string): Promise<boolean> {
-  if (!signature) return false;
+  if (!signature || !authToken) return false;
   const data = url + Object.keys(params).sort().map((k) => k + params[k]).join('');
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(authToken), { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
   const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(data)));

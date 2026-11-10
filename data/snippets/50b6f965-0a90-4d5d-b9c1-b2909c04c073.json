@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "id": "50b6f965-0a90-4d5d-b9c1-b2909c04c073",
   "title": "kintone REST API（全件取得・一括登録/更新）",
-  "description": "カーソルによる全件取得（途中失敗でも削除）、100 件ずつの一括登録/更新、{field:{value}} と単純オブジェクトの相互変換。\n前提・注意: API トークンはアプリ単位で最小権限にする。一括登録は 100 件ごとのトランザクションで、途中のバッチ失敗時は前のバッチが登録済みになる。実際の kintone への接続は未検証。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "description": "カーソルによる全件取得、100 件ずつの一括登録/更新、revision 付き単件更新、{field:{value}} と単純オブジェクトの相互変換。\n前提・注意: API トークンはアプリ単位で最小権限にする。一括登録は 100 件ごとのトランザクションで、途中のバッチ失敗時は前のバッチが登録済みになる。実際の kintone への接続は未検証。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
   "technologies": [
     "TypeScript"
   ],
@@ -19,7 +19,7 @@
     {
       "name": "kintoneApi.ts",
       "language": "typescript",
-      "code": "/** kintone REST API クライアント。カーソルによる全件取得（途中失敗でもカーソルを削除）・100 件ずつの一括登録/更新・`{field:{value}}` と単純なオブジェクトの相互変換。 */\ntype Fetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;\n\nexport class KintoneError extends Error {\n  constructor(public readonly status: number, public readonly code: string | undefined, message: string) {\n    super(message);\n    this.name = 'KintoneError';\n  }\n}\nexport type KintoneOptions = {\n  subdomain: string; // https://{subdomain}.cybozu.com の {subdomain}\n  /** アプリごとの API トークン（複数ある場合はカンマ区切りで最大 9 個）。 */\n  apiToken?: string;\n  /** パスワード認証（管理者権限が広いため API トークンを推奨）。 */\n  basic?: { user: string; password: string };\n  guestSpaceId?: number;\n  domain?: 'cybozu.com' | 'kintone.com' | 'cybozu-dev.com';\n  fetchImpl?: Fetch;\n};\nexport type KintoneRecord = Record<string, { value: unknown }>;\n\nfunction request(o: KintoneOptions) {\n  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(o.subdomain)) throw new RangeError('invalid subdomain');\n  if (!o.apiToken && !o.basic) throw new RangeError('apiToken or basic is required');\n  const base = `https://${o.subdomain}.${o.domain ?? 'cybozu.com'}/k${o.guestSpaceId ? `/guest/${Math.trunc(o.guestSpaceId)}` : ''}/v1`;\n  const headers: Record<string, string> = { 'Content-Type': 'application/json' };\n  if (o.apiToken) headers['X-Cybozu-API-Token'] = o.apiToken;\n  else headers['X-Cybozu-Authorization'] = btoa(unescape(encodeURIComponent(`${o.basic!.user}:${o.basic!.password}`)));\n  return async <T>(method: string, path: string, body?: unknown, query = ''): Promise<T> => {\n    const res = await (o.fetchImpl ?? (fetch as unknown as Fetch))(`${base}/${path}.json${query}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });\n    const text = await res.text();\n    if (!res.ok) {\n      let code: string | undefined, message = text.slice(0, 200);\n      try {\n        const j = JSON.parse(text) as { code?: string; message?: string };\n        code = j.code;\n        message = j.message ?? message;\n      } catch { /* JSON 以外のエラー本文 */ }\n      throw new KintoneError(res.status, code, `kintone API failed: HTTP ${res.status} ${code ?? ''} ${message}`);\n    }\n    return (text ? JSON.parse(text) : {}) as T;\n  };\n}\n\n/** `{ title: { value: 'a' } }` → `{ title: 'a' }`（システムフィールド $id 等も同様）。 */\nexport const flattenRecord = (r: KintoneRecord): Record<string, unknown> => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v.value]));\n/** `{ title: 'a' }` → `{ title: { value: 'a' } }`。undefined は送らない。 */\nexport const toKintoneRecord = (o: Record<string, unknown>): KintoneRecord => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined).map(([k, v]) => [k, { value: v }]));\n\n/** 条件に合う全件を取得する（カーソル API。offset の 10,000 件制限なし）。query は kintone のクエリ構文（order by は可、limit/offset は不可）。 */\nexport async function fetchAllRecords(o: KintoneOptions, app: number, opts: { query?: string; fields?: string[]; size?: number } = {}): Promise<KintoneRecord[]> {\n  if (/\\b(limit|offset)\\b/i.test(opts.query ?? '')) throw new RangeError('query must not contain limit/offset (cursor is used)');\n  const call = request(o);\n  const cursor = await call<{ id: string; totalCount: string }>('POST', 'records/cursor', { app, query: opts.query ?? '', fields: opts.fields, size: Math.min(500, opts.size ?? 500) });\n  const out: KintoneRecord[] = [];\n  try {\n    for (;;) {\n      const page = await call<{ records: KintoneRecord[]; next: boolean }>('GET', 'records/cursor', undefined, `?id=${encodeURIComponent(cursor.id)}`);\n      out.push(...page.records);\n      if (!page.next) return out;\n    }\n  } catch (e) {\n    await call('DELETE', 'records/cursor', { id: cursor.id }).catch(() => undefined); // 取得途中の失敗でカーソルを残さない（上限 10 個）\n    throw e;\n  }\n}\n\n/** 100 件ずつに分けて登録する。途中で失敗した場合、それ以前のバッチは登録済み（トランザクションは 1 バッチ内のみ）。登録された id を返す。 */\nexport async function addRecords(o: KintoneOptions, app: number, records: KintoneRecord[]): Promise<string[]> {\n  const call = request(o);\n  const ids: string[] = [];\n  for (let i = 0; i < records.length; i += 100) ids.push(...(await call<{ ids: string[] }>('POST', 'records', { app, records: records.slice(i, i + 100) })).ids);\n  return ids;\n}\n/** 100 件ずつに分けて更新する（id 指定）。 */\nexport async function updateRecords(o: KintoneOptions, app: number, updates: { id: number | string; record: KintoneRecord; revision?: number }[]): Promise<void> {\n  const call = request(o);\n  for (let i = 0; i < updates.length; i += 100) await call('PUT', 'records', { app, records: updates.slice(i, i + 100) });\n}\n",
+      "code": "/** kintone REST API クライアント。カーソルによる全件取得（途中失敗でもカーソルを削除）・100 件ずつの一括登録/更新・`{field:{value}}` と単純なオブジェクトの相互変換。 */\ntype Fetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;\n\nexport class KintoneError extends Error {\n  constructor(public readonly status: number, public readonly code: string | undefined, message: string) {\n    super(message);\n    this.name = 'KintoneError';\n  }\n}\nexport type KintoneOptions = {\n  subdomain: string; // https://{subdomain}.cybozu.com の {subdomain}\n  /** アプリごとの API トークン（複数ある場合はカンマ区切りで最大 9 個）。 */\n  apiToken?: string;\n  /** パスワード認証（管理者権限が広いため API トークンを推奨）。 */\n  basic?: { user: string; password: string };\n  guestSpaceId?: number;\n  domain?: 'cybozu.com' | 'kintone.com' | 'cybozu-dev.com';\n  fetchImpl?: Fetch;\n};\nexport type KintoneRecord = Record<string, { value: unknown }>;\n\nfunction request(o: KintoneOptions) {\n  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(o.subdomain)) throw new RangeError('invalid subdomain');\n  if (!o.apiToken && !o.basic) throw new RangeError('apiToken or basic is required');\n  const base = `https://${o.subdomain}.${o.domain ?? 'cybozu.com'}/k${o.guestSpaceId ? `/guest/${Math.trunc(o.guestSpaceId)}` : ''}/v1`;\n  const headers: Record<string, string> = { 'Content-Type': 'application/json' };\n  if (o.apiToken) headers['X-Cybozu-API-Token'] = o.apiToken;\n  else headers['X-Cybozu-Authorization'] = btoa(unescape(encodeURIComponent(`${o.basic!.user}:${o.basic!.password}`)));\n  return async <T>(method: string, path: string, body?: unknown, query = ''): Promise<T> => {\n    const res = await (o.fetchImpl ?? (fetch as unknown as Fetch))(`${base}/${path}.json${query}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });\n    const text = await res.text();\n    if (!res.ok) {\n      let code: string | undefined, message = text.slice(0, 200);\n      try {\n        const j = JSON.parse(text) as { code?: string; message?: string };\n        code = j.code;\n        message = j.message ?? message;\n      } catch { /* JSON 以外のエラー本文 */ }\n      throw new KintoneError(res.status, code, `kintone API failed: HTTP ${res.status} ${code ?? ''} ${message}`);\n    }\n    return (text ? JSON.parse(text) : {}) as T;\n  };\n}\n\n/** `{ title: { value: 'a' } }` → `{ title: 'a' }`（システムフィールド $id 等も同様）。 */\nexport const flattenRecord = (r: KintoneRecord): Record<string, unknown> => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v.value]));\n/** `{ title: 'a' }` → `{ title: { value: 'a' } }`。undefined は送らない。 */\nexport const toKintoneRecord = (o: Record<string, unknown>): KintoneRecord => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined).map(([k, v]) => [k, { value: v }]));\n\n/** $revision を含む 1 レコードを取得する。 */\nexport async function getKintoneRecord(o: KintoneOptions, app: number, id: number): Promise<KintoneRecord> {\n  const query = new URLSearchParams({ app: String(app), id: String(id) });\n  return (await request(o)<{ record: KintoneRecord }>('GET', 'record', undefined, `?${query}`)).record;\n}\n\n/** revision の照合を必須にして 1 レコードを更新する。-1 による検査の無効化は拒否する。 */\nexport async function updateKintoneRecordAtRevision(o: KintoneOptions, app: number, id: number, revision: string, record: KintoneRecord): Promise<string> {\n  if (!/^\\d+$/.test(revision)) throw new RangeError('a valid revision is required');\n  const result = await request(o)<{ revision: string }>('PUT', 'record', { app, id, revision, record });\n  if (typeof result.revision !== 'string' || !/^\\d+$/.test(result.revision)) throw new TypeError('invalid kintone revision response');\n  return result.revision;\n}\n\n/** 条件に合う全件を取得する（カーソル API。offset の 10,000 件制限なし）。query は kintone のクエリ構文（order by は可、limit/offset は不可）。 */\nexport async function fetchAllRecords(o: KintoneOptions, app: number, opts: { query?: string; fields?: string[]; size?: number } = {}): Promise<KintoneRecord[]> {\n  if (/\\b(limit|offset)\\b/i.test(opts.query ?? '')) throw new RangeError('query must not contain limit/offset (cursor is used)');\n  const call = request(o);\n  const cursor = await call<{ id: string; totalCount: string }>('POST', 'records/cursor', { app, query: opts.query ?? '', fields: opts.fields, size: Math.min(500, opts.size ?? 500) });\n  const out: KintoneRecord[] = [];\n  try {\n    for (;;) {\n      const page = await call<{ records: KintoneRecord[]; next: boolean }>('GET', 'records/cursor', undefined, `?id=${encodeURIComponent(cursor.id)}`);\n      out.push(...page.records);\n      if (!page.next) return out;\n    }\n  } catch (e) {\n    await call('DELETE', 'records/cursor', { id: cursor.id }).catch(() => undefined); // 取得途中の失敗でカーソルを残さない（上限 10 個）\n    throw e;\n  }\n}\n\n/** 100 件ずつに分けて登録する。途中で失敗した場合、それ以前のバッチは登録済み（トランザクションは 1 バッチ内のみ）。登録された id を返す。 */\nexport async function addRecords(o: KintoneOptions, app: number, records: KintoneRecord[]): Promise<string[]> {\n  const call = request(o);\n  const ids: string[] = [];\n  for (let i = 0; i < records.length; i += 100) ids.push(...(await call<{ ids: string[] }>('POST', 'records', { app, records: records.slice(i, i + 100) })).ids);\n  return ids;\n}\n/** 100 件ずつに分けて更新する（id 指定）。 */\nexport async function updateRecords(o: KintoneOptions, app: number, updates: { id: number | string; record: KintoneRecord; revision?: number }[]): Promise<void> {\n  const call = request(o);\n  for (let i = 0; i < updates.length; i += 100) await call('PUT', 'records', { app, records: updates.slice(i, i + 100) });\n}\n",
       "role": "implementation"
     },
     {
@@ -31,14 +31,14 @@
   ],
   "favorite": false,
   "createdAt": "2026-11-08T01:04:35.161Z",
-  "updatedAt": "2026-11-08T01:04:35.161Z",
-  "revision": 1,
+  "updatedAt": "2026-11-10T00:22:58.284Z",
+  "revision": 3,
   "reuse": {
     "status": "ready",
-    "purpose": "カーソルによる全件取得（途中失敗でも削除）、100 件ずつの一括登録/更新、{field:{value}} と単純オブジェクトの相互変換。",
+    "purpose": "カーソルによる全件取得、100 件ずつの一括登録/更新、revision 付き単件更新、{field:{value}} と単純オブジェクトの相互変換。",
     "useCases": [
       "kintone REST API（全件取得・一括登録/更新）が必要な案件の実装で。",
-      "カーソルによる全件取得（途中失敗でも削除）、100 件ずつの一括登録/更新、{field:{value}} と単純オブジェクトの相互変換。"
+      "カーソルによる全件取得、100 件ずつの一括登録/更新、revision 付き単件更新、{field:{value}} と単純オブジェクトの相互変換。"
     ],
     "notFor": [
       "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
@@ -89,6 +89,16 @@
       },
       {
         "file": "kintoneApi.ts",
+        "name": "getKintoneRecord",
+        "declaration": "export async function getKintoneRecord(o: KintoneOptions, app: number, id: number): Promise<KintoneRecord>;"
+      },
+      {
+        "file": "kintoneApi.ts",
+        "name": "updateKintoneRecordAtRevision",
+        "declaration": "export async function updateKintoneRecordAtRevision(o: KintoneOptions, app: number, id: number, revision: string, record: KintoneRecord): Promise<string>;"
+      },
+      {
+        "file": "kintoneApi.ts",
         "name": "fetchAllRecords",
         "declaration": "export async function fetchAllRecords(o: KintoneOptions, app: number, opts: { query?: string; fields?: string[]; size?: number } = {}): Promise<KintoneRecord[]>;"
       },
@@ -133,7 +143,7 @@
   "source": {
     "path": "scripts/catalog/biz-library/kintoneApi.ts",
     "commit": null,
-    "sha256": "f8cca25abe1ce301d364d366e93fba7ae970b5c8f9a62cafc0d287d791b46519",
+    "sha256": "a8e728c25cec4cda82baf35a9aaff8550aa418235f61ee696729b3b5097ef3ec",
     "modified": false
   },
   "provenance": [
@@ -143,16 +153,5 @@
       "commit": null,
       "note": "本リポジトリで作成。"
     }
-  ],
-  "verification": {
-    "fingerprint": "4f9d2da0b030412f7e0c40795f176ef4dcc1b7da0b93abfda3ca50ca615954c5",
-    "checkedAt": "2026-11-09T09:06:07.184Z",
-    "checks": [
-      {
-        "kind": "typecheck",
-        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
-        "command": "npm run check:snippets"
-      }
-    ]
-  }
+  ]
 }

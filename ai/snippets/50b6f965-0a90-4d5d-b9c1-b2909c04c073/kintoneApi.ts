@@ -47,6 +47,20 @@ export const flattenRecord = (r: KintoneRecord): Record<string, unknown> => Obje
 /** `{ title: 'a' }` → `{ title: { value: 'a' } }`。undefined は送らない。 */
 export const toKintoneRecord = (o: Record<string, unknown>): KintoneRecord => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined).map(([k, v]) => [k, { value: v }]));
 
+/** $revision を含む 1 レコードを取得する。 */
+export async function getKintoneRecord(o: KintoneOptions, app: number, id: number): Promise<KintoneRecord> {
+  const query = new URLSearchParams({ app: String(app), id: String(id) });
+  return (await request(o)<{ record: KintoneRecord }>('GET', 'record', undefined, `?${query}`)).record;
+}
+
+/** revision の照合を必須にして 1 レコードを更新する。-1 による検査の無効化は拒否する。 */
+export async function updateKintoneRecordAtRevision(o: KintoneOptions, app: number, id: number, revision: string, record: KintoneRecord): Promise<string> {
+  if (!/^\d+$/.test(revision)) throw new RangeError('a valid revision is required');
+  const result = await request(o)<{ revision: string }>('PUT', 'record', { app, id, revision, record });
+  if (typeof result.revision !== 'string' || !/^\d+$/.test(result.revision)) throw new TypeError('invalid kintone revision response');
+  return result.revision;
+}
+
 /** 条件に合う全件を取得する（カーソル API。offset の 10,000 件制限なし）。query は kintone のクエリ構文（order by は可、limit/offset は不可）。 */
 export async function fetchAllRecords(o: KintoneOptions, app: number, opts: { query?: string; fields?: string[]; size?: number } = {}): Promise<KintoneRecord[]> {
   if (/\b(limit|offset)\b/i.test(opts.query ?? '')) throw new RangeError('query must not contain limit/offset (cursor is used)');

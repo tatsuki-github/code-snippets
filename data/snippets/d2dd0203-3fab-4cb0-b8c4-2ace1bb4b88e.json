@@ -1,0 +1,173 @@
+{
+  "schemaVersion": 2,
+  "id": "d2dd0203-3fab-4cb0-b8c4-2ace1bb4b88e",
+  "title": "LINE プッシュ通知の Retry Key つき再試行",
+  "description": "永続化済みの同一 UUID と本文で LINE プッシュを再試行する。24 時間の有効期間を守り、409 の受理済みリクエスト ID を区別する。\n前提・注意: 初回送信前に宛先・本文・キー・初回時刻を保存する。プラットフォームの受理を返す。相手への到達確認、送信キューの永続化、複数ジョブのレート制御は対象外。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "LINE",
+    "通知",
+    "再試行",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "linePushRetry.ts",
+      "language": "typescript",
+      "code": "import { LineApiError, pushText, splitLineText, type LineFetch } from './lineBot';\n\nexport type LineRetryJob = { to: string; text: string; retryKey: string; firstAttemptAt: number };\nexport type LinePushAcceptance = { status: 'accepted'; attempts: number }\n  | { status: 'already-accepted'; attempts: number; acceptedRequestId: string };\n\n/** 同一の永続化済みジョブを、LINE の Retry Key が有効な期間内に最大 3 回送る。 */\nexport async function sendLinePushWithRetry(job: LineRetryJob, token: string, o: {\n  fetchImpl?: LineFetch; now?: () => number; sleep?: (ms: number) => Promise<void>;\n} = {}): Promise<LinePushAcceptance> {\n  const { to, text, retryKey, firstAttemptAt } = job;\n  if (!/^[\\da-f]{8}-(?:[\\da-f]{4}-){3}[\\da-f]{12}$/i.test(retryKey) || !Number.isSafeInteger(firstAttemptAt)) {\n    throw new TypeError('a persisted retry key and firstAttemptAt are required');\n  }\n  if (typeof to !== 'string' || !to || !token || typeof text !== 'string' || !text || text.length > 25_000 || splitLineText(text).length > 5) {\n    throw new RangeError('recipient, token and up to five LINE text messages are required');\n  }\n  const now = o.now ?? Date.now;\n  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));\n  const f: LineFetch = o.fetchImpl ?? ((url, init) => fetch(url, {\n    ...init, redirect: 'error', signal: AbortSignal.timeout(10_000),\n  }));\n  for (let attempts = 1; ; attempts++) {\n    const age = now() - firstAttemptAt;\n    if (!Number.isFinite(age) || age < 0 || age >= 86_400_000) throw new RangeError('LINE retry window has expired or is invalid');\n    try {\n      await pushText(to, text, token, { f, retryKey });\n      return { status: 'accepted', attempts };\n    } catch (error) {\n      if (error instanceof LineApiError && error.status === 409 && error.acceptedRequestId) {\n        return { status: 'already-accepted', attempts, acceptedRequestId: error.acceptedRequestId };\n      }\n      const transient = error instanceof LineApiError ? error.status >= 500 && error.status <= 599\n        : error instanceof TypeError || (error instanceof Error && error.name === 'TimeoutError');\n      if (!transient || attempts === 3) throw error;\n      await sleep(100 * 2 ** (attempts - 1));\n    }\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "lineBot.ts",
+      "language": "typescript",
+      "code": "/** LINE Messaging API の最小クライアント: Webhook イベントの取り出し、返信/プッシュ、5000 文字・5 件制限に合わせた分割。署名検証は webhookSignature.ts の verifyLineSignature を使う。 */\nexport type LineTextMessage = { type: 'text'; text: string };\nexport type LineEvent = { type: string; replyToken?: string; source?: { type: string; userId?: string; groupId?: string }; message?: { type: string; id: string; text?: string }; timestamp?: number; webhookEventId?: string; deliveryContext?: { isRedelivery: boolean } };\n\n/** テキストメッセージのイベントだけを返す（再送・重複は除外しない）。再送は deliveryContext.isRedelivery で判別し、webhookEventId で冪等化すること。 */\nexport function textEvents(body: { events?: LineEvent[] }): (LineEvent & { replyToken: string; message: { type: 'text'; id: string; text: string } })[] {\n  return (body.events ?? []).filter((e): e is LineEvent & { replyToken: string; message: { type: 'text'; id: string; text: string } } => e.type === 'message' && e.message?.type === 'text' && typeof e.message.text === 'string' && !!e.replyToken);\n}\n\n/** 長文を 5000 文字以内へ、改行→文末→強制の順で分割する（1 回の送信は最大 5 メッセージ）。 */\nexport function splitLineText(text: string, maxChars = 5000): LineTextMessage[] {\n  if (!Number.isSafeInteger(maxChars) || maxChars < 1) throw new RangeError('maxChars must be a positive integer');\n  const out: LineTextMessage[] = [];\n  let start = 0;\n  while (start < text.length) {\n    if (text.length - start <= maxChars) {\n      out.push({ type: 'text', text: text.slice(start) });\n      break;\n    }\n    let end = start + maxChars;\n    if (/[\\uD800-\\uDBFF]/.test(text[end - 1]) && /[\\uDC00-\\uDFFF]/.test(text[end])) end--;\n    if (end === start) throw new RangeError('maxChars is too small for a UTF-16 surrogate pair');\n    const window = text.slice(start, end);\n    let cut = window.lastIndexOf('\\n');\n    if (cut < maxChars / 2) cut = Math.max(window.lastIndexOf('。'), window.lastIndexOf('！'), window.lastIndexOf('？')) + 1;\n    if (cut < maxChars / 2) cut = window.length;\n    const part = window.slice(0, cut);\n    out.push({ type: 'text', text: part.trimEnd() || part });\n    start += cut;\n    while (text[start] === '\\n') start++;\n  }\n  return out;\n}\n\nexport type LineFetch = (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{\n  ok: boolean; status: number; headers?: Pick<Headers, 'get'>; text(): Promise<string>;\n}>;\nexport class LineApiError extends Error {\n  constructor(public readonly status: number, message: string, public readonly acceptedRequestId?: string) {\n    super(message);\n    this.name = 'LineApiError';\n  }\n}\nasync function post(path: string, body: unknown, token: string, f?: LineFetch, retryKey?: string) {\n  const headers: Record<string, string> = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };\n  if (retryKey) headers['X-Line-Retry-Key'] = retryKey; // push の再試行で二重送信しないための UUID\n  const res = await (f ?? fetch)(`https://api.line.me${path}`, { method: 'POST', headers, body: JSON.stringify(body) });\n  if (!res.ok) {\n    const accepted = res.status === 409 ? res.headers?.get('x-line-accepted-request-id') : null;\n    const detail = accepted ? '' : (await res.text()).slice(0, 200);\n    throw new LineApiError(res.status, `LINE API ${path} failed: HTTP ${res.status} ${detail}`, accepted ?? undefined);\n  }\n}\n/** replyToken は 1 回限り・有効期間が短い。受信後すぐに返信する。 */\nexport const replyText = (replyToken: string, text: string, token: string, f?: LineFetch) => post('/v2/bot/message/reply', { replyToken, messages: splitLineText(text).slice(0, 5) }, token, f);\nexport const pushText = (to: string, text: string, token: string, o: { f?: LineFetch; retryKey?: string } = {}) => post('/v2/bot/message/push', { to, messages: splitLineText(text).slice(0, 5) }, token, o.f, o.retryKey);\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { sendLinePushWithRetry } from './linePushRetry';\n\nconst firstAttemptAt = Date.now();\nconsole.log(await sendLinePushWithRetry({\n  to: 'demo-user', text: '通知', retryKey: '123e4567-e89b-12d3-a456-426614174000', firstAttemptAt,\n}, 'demo-token', { fetchImpl: async () => new Response('{}', { status: 200 }) }));\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T00:21:12.002Z",
+  "updatedAt": "2026-11-10T00:21:12.002Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "永続化済みの同一 UUID と本文で LINE プッシュを再試行する。24 時間の有効期間を守り、409 の受理済みリクエスト ID を区別する。",
+    "useCases": [
+      "LINE プッシュ通知の Retry Key つき再試行が必要な案件の実装で。",
+      "永続化済みの同一 UUID と本文で LINE プッシュを再試行する。24 時間の有効期間を守り、409 の受理済みリクエスト ID を区別する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "linePushRetry",
+      "外部連携",
+      "Messaging API",
+      "X-Line-Retry-Key",
+      "二重送信防止",
+      "LINE",
+      "通知",
+      "再試行"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "linePushRetry.ts",
+        "name": "LineRetryJob",
+        "declaration": "export type LineRetryJob = { to: string; text: string; retryKey: string; firstAttemptAt: number };"
+      },
+      {
+        "file": "linePushRetry.ts",
+        "name": "LinePushAcceptance",
+        "declaration": "export type LinePushAcceptance = { status: 'accepted'; attempts: number }\n  | { status: 'already-accepted'; attempts: number; acceptedRequestId: string };"
+      },
+      {
+        "file": "linePushRetry.ts",
+        "name": "sendLinePushWithRetry",
+        "declaration": "export async function sendLinePushWithRetry(job: LineRetryJob, token: string, o: {\n  fetchImpl?: LineFetch; now?: () => number; sleep?: (ms: number) => Promise<void>;\n} = {}): Promise<LinePushAcceptance>;"
+      },
+      {
+        "file": "lineBot.ts",
+        "name": "LineTextMessage",
+        "declaration": "export type LineTextMessage = { type: 'text'; text: string };"
+      },
+      {
+        "file": "lineBot.ts",
+        "name": "LineEvent",
+        "declaration": "export type LineEvent = { type: string; replyToken?: string; source?: { type: string; userId?: string; groupId?: string }; message?: { type: string; id: string; text?: string }; timestamp?: number; webhookEventId?: string; deliveryContext?: { isRedelivery: boolean } };"
+      },
+      {
+        "file": "lineBot.ts",
+        "name": "textEvents",
+        "declaration": "export function textEvents(body: { events?: LineEvent[] }): (LineEvent & { replyToken: string; message: { type: 'text'; id: string; text: string } })[];"
+      },
+      {
+        "file": "lineBot.ts",
+        "name": "splitLineText",
+        "declaration": "export function splitLineText(text: string, maxChars = 5000): LineTextMessage[];"
+      },
+      {
+        "file": "lineBot.ts",
+        "name": "LineFetch",
+        "declaration": "export type LineFetch = (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{\n  ok: boolean; status: number; headers?: Pick<Headers, 'get'>; text(): Promise<string>;\n}>;"
+      },
+      {
+        "file": "lineBot.ts",
+        "name": "LineApiError",
+        "declaration": "export class LineApiError"
+      },
+      {
+        "file": "lineBot.ts",
+        "name": "replyText",
+        "declaration": "export const replyText"
+      },
+      {
+        "file": "lineBot.ts",
+        "name": "pushText",
+        "declaration": "export const pushText"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル linePushRetry.ts、lineBot.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "初回送信前に宛先・本文・キー・初回時刻を保存する。プラットフォームの受理を返す。相手への到達確認、送信キューの永続化、複数ジョブのレート制御は対象外。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/linePushRetry.ts",
+    "commit": null,
+    "sha256": "09b91825a9e50570e3637dc0847af6bf0be21096fee72a3adb1f487b5fec9f32",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "linePushRetry.ts",
+      "path": "scripts/catalog/biz-library/linePushRetry.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "lineBot.ts",
+      "path": "scripts/catalog/biz-library/lineBot.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

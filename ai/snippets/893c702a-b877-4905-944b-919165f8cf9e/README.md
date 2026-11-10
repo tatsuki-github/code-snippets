@@ -1,8 +1,8 @@
 # Twilio SMS 送信（E.164 変換・分割数見積もり・署名検証）
 
 ID: 893c702a-b877-4905-944b-919165f8cf9e
-Revision: 1
-Fingerprint: 07e90b014977503d7b0b76d77380defcaff5624ba2079cd4a611a77ade913e11
+Revision: 2
+Fingerprint: c930e314115f41335fe6fe6333f31bfc16bcc9ce97c2e5b334ef06ce2791263e
 
 ## 用途
 日本の電話番号の E.164 化、日本語(UCS-2)の分割数見積もり、上限つき SMS 送信、ステータスコールバックの署名検証。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/twilioSms.ts",
     "commit": null,
-    "sha256": "13a1d8514fade3a2bdac90fb5bf68ac7a1c9a283e9744e51384c088a3ccddb56",
+    "sha256": "25129fb4d83286a1862ab141ccccf658412c30074aa320b088ad1a591ea958a1",
     "modified": false
   },
   "provenance": [

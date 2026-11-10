@@ -1,13 +1,13 @@
 # LINE Bot（Webhook・返信・分割送信）
 
 ID: dfa6caeb-2b50-46b0-bc29-6b231c02d67c
-Revision: 2
-Fingerprint: 39f25259c89c70dd44d8f681331a7889ca5732556b597e89d26b84b72fa60c7f
+Revision: 4
+Fingerprint: e2201549a1f4864696262528b0aa564dbbc284e18ea3f55d4ee9902b09f95273
 
 ## 用途
-LINE Messaging API の Webhook 受信イベント抽出、返信/プッシュ、5000 文字・5 件制限に合わせた分割。
+LINE Messaging API の Webhook 受信イベント抽出、返信/プッシュ、UTF-16 の 5000 コード単位・5 件制限に合わせた分割。
 - LINE Bot（Webhook・返信・分割送信）が必要な案件の実装で。
-- LINE Messaging API の Webhook 受信イベント抽出、返信/プッシュ、5000 文字・5 件制限に合わせた分割。
+- LINE Messaging API の Webhook 受信イベント抽出、返信/プッシュ、UTF-16 の 5000 コード単位・5 件制限に合わせた分割。
 
 ## 適さない場面
 - 実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え
@@ -49,15 +49,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/lineBot.ts",
     "commit": null,
-    "sha256": "be45e233051d20992683c1898979c0bef4a2be08744710fee4b4607e7efc76ff",
+    "sha256": "6d9ffd4257df352bcdbf712f16363c391c72bba209a1a38fe6e67583c3ac8162",
     "modified": false
   },
   "provenance": [

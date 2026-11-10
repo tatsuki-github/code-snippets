@@ -1,0 +1,153 @@
+{
+  "schemaVersion": 2,
+  "id": "a7703100-ba4b-4b3c-b504-db23a6013659",
+  "title": "Slack Slash Command の署名・時刻・ワークスペース検証",
+  "description": "生フォームの署名と時刻を検証し、許可したアプリ・ワークスペース・コマンドの入力を抽出する。\n前提・注意: HTTP 本文上限、3 秒以内の応答、ユーザーごとの業務権限と書き込み操作の冪等化は利用先で実装する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "Slack",
+    "Slash Command",
+    "Webhook",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "slackCommand.ts",
+      "language": "typescript",
+      "code": "import { verifySlackSignature } from './webhookSignature';\n\nexport type SlackCommand = { teamId: string; userId: string; channelId: string; command: string; text: string };\n\n/** 署名・時刻・インストール先・アプリを検証してから、Slash Command のフォームを取り出す。 */\nexport async function readSlackCommand(rawBody: Uint8Array, headers: Headers, o: {\n  signingSecret: string; teamId: string; appId: string; command: string; now?: number;\n}): Promise<SlackCommand> {\n  const signature = headers.get('x-slack-signature');\n  const timestamp = headers.get('x-slack-request-timestamp');\n  if (!await verifySlackSignature(rawBody, { signature, timestamp }, o.signingSecret, 300, o.now)) {\n    throw new Error('invalid Slack signature or timestamp');\n  }\n  if (headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/x-www-form-urlencoded') {\n    throw new TypeError('invalid Slack content type');\n  }\n  const form = new URLSearchParams(new TextDecoder('utf-8', { fatal: true }).decode(rawBody));\n  const single = (key: string, allowEmpty = false): string => {\n    const values = form.getAll(key);\n    if (values.length !== 1 || (!allowEmpty && !values[0])) throw new TypeError(`invalid Slack field: ${key}`);\n    return values[0];\n  };\n  const teamId = single('team_id');\n  const command = single('command');\n  if (teamId !== o.teamId || command !== o.command || single('api_app_id') !== o.appId) {\n    throw new Error('unexpected Slack team, command or app');\n  }\n  return { teamId, command, userId: single('user_id'), channelId: single('channel_id'), text: single('text', true) };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "webhookSignature.ts",
+      "language": "typescript",
+      "code": "/** Webhook 署名検証（Stripe / Slack / LINE / 汎用 HMAC）。パース・デコード前の生ボディで検証する。 */\nexport type WebhookBody = string | Uint8Array;\nconst enc = new TextEncoder();\nasync function hmac(secret: string, data: WebhookBody): Promise<Uint8Array> {\n  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);\n  const bytes = typeof data === 'string' ? enc.encode(data) : new Uint8Array(data);\n  return new Uint8Array(await crypto.subtle.sign('HMAC', key, bytes));\n}\nfunction prefixed(prefix: string, body: WebhookBody): WebhookBody {\n  if (typeof body === 'string') return prefix + body;\n  const head = enc.encode(prefix);\n  const bytes = new Uint8Array(head.length + body.length);\n  bytes.set(head);\n  bytes.set(body, head.length);\n  return bytes;\n}\nfunction recent(timestamp: string, toleranceSec: number, now: number): boolean {\n  const seconds = Number(timestamp);\n  return /^\\d+$/.test(timestamp) && Number.isSafeInteger(seconds) && Number.isFinite(now)\n    && Number.isFinite(toleranceSec) && toleranceSec >= 0 && Math.abs(now / 1000 - seconds) <= toleranceSec;\n}\nconst toHex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');\nconst toB64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));\nfunction safeEqual(a: string, b: string): boolean {\n  let diff = a.length ^ b.length;\n  const len = Math.max(a.length, b.length);\n  for (let i = 0; i < len; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);\n  return diff === 0;\n}\n\n/** 汎用: HMAC-SHA256 の hex または base64 署名を検証する。 */\nexport async function verifyHmacSha256(rawBody: WebhookBody, secret: string, signature: string | null | undefined, encoding: 'hex' | 'base64' = 'hex'): Promise<boolean> {\n  if (!signature || !secret) return false;\n  const mac = await hmac(secret, rawBody);\n  return safeEqual(encoding === 'hex' ? toHex(mac) : toB64(mac), signature.trim());\n}\n\n/** Stripe: \"t=タイムスタンプ,v1=署名[,v1=...]\"。署名対象は `${t}.${body}`。再送攻撃防止にタイムスタンプ許容差を確認する。 */\nexport async function verifyStripeSignature(rawBody: WebhookBody, header: string | null | undefined, secret: string, toleranceSec = 300, now = Date.now()): Promise<boolean> {\n  if (!header || !secret) return false;\n  let t = '';\n  const sigs: string[] = [];\n  for (const part of header.split(',')) {\n    const [k, v] = part.split('=');\n    if (k?.trim() === 't' && v) t = v.trim();\n    if (k?.trim() === 'v1' && v) sigs.push(v.trim());\n  }\n  if (sigs.length === 0 || !recent(t, toleranceSec, now)) return false;\n  const expected = toHex(await hmac(secret, prefixed(`${t}.`, rawBody)));\n  return sigs.some((s) => safeEqual(expected, s));\n}\n\n/** Slack: X-Slack-Signature (\"v0=hex\") と X-Slack-Request-Timestamp。署名対象は `v0:${ts}:${body}`。 */\nexport async function verifySlackSignature(rawBody: WebhookBody, headers: { signature: string | null | undefined; timestamp: string | null | undefined }, signingSecret: string, toleranceSec = 300, now = Date.now()): Promise<boolean> {\n  const { signature, timestamp } = headers;\n  if (!signature || !signingSecret || !timestamp || !recent(timestamp, toleranceSec, now)) return false;\n  return safeEqual(`v0=${toHex(await hmac(signingSecret, prefixed(`v0:${timestamp}:`, rawBody)))}`, signature);\n}\n\n/** LINE: x-line-signature は ボディの HMAC-SHA256 を Base64 にしたもの（チャネルシークレットが鍵）。 */\nexport const verifyLineSignature = (rawBody: WebhookBody, signature: string | null | undefined, channelSecret: string) => verifyHmacSha256(rawBody, channelSecret, signature, 'base64');\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { readSlackCommand } from './slackCommand';\n\nconsole.log(await readSlackCommand(new Uint8Array(), new Headers(), {\n  signingSecret: 'configured-secret', teamId: 'T001', appId: 'A001', command: '/leave',\n}).catch((error: Error) => error.message)); // invalid Slack signature or timestamp\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T00:21:12.002Z",
+  "updatedAt": "2026-11-10T00:21:12.002Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "生フォームの署名と時刻を検証し、許可したアプリ・ワークスペース・コマンドの入力を抽出する。",
+    "useCases": [
+      "Slack Slash Command の署名・時刻・ワークスペース検証が必要な案件の実装で。",
+      "生フォームの署名と時刻を検証し、許可したアプリ・ワークスペース・コマンドの入力を抽出する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "slackCommand",
+      "外部連携",
+      "スラッシュコマンド",
+      "Slack署名",
+      "api_app_id",
+      "Slack",
+      "Slash Command",
+      "Webhook"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "slackCommand.ts",
+        "name": "SlackCommand",
+        "declaration": "export type SlackCommand = { teamId: string; userId: string; channelId: string; command: string; text: string };"
+      },
+      {
+        "file": "slackCommand.ts",
+        "name": "readSlackCommand",
+        "declaration": "export async function readSlackCommand(rawBody: Uint8Array, headers: Headers, o: {\n  signingSecret: string; teamId: string; appId: string; command: string; now?: number;\n}): Promise<SlackCommand>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "WebhookBody",
+        "declaration": "export type WebhookBody = string | Uint8Array;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyHmacSha256",
+        "declaration": "export async function verifyHmacSha256(rawBody: WebhookBody, secret: string, signature: string | null | undefined, encoding: 'hex' | 'base64' = 'hex'): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyStripeSignature",
+        "declaration": "export async function verifyStripeSignature(rawBody: WebhookBody, header: string | null | undefined, secret: string, toleranceSec = 300, now = Date.now()): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifySlackSignature",
+        "declaration": "export async function verifySlackSignature(rawBody: WebhookBody, headers: { signature: string | null | undefined; timestamp: string | null | undefined }, signingSecret: string, toleranceSec = 300, now = Date.now()): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyLineSignature",
+        "declaration": "export const verifyLineSignature"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル slackCommand.ts、webhookSignature.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "HTTP 本文上限、3 秒以内の応答、ユーザーごとの業務権限と書き込み操作の冪等化は利用先で実装する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/slackCommand.ts",
+    "commit": null,
+    "sha256": "5f5b653e1de889f913247c18da5a56bf71b91ecb8c5f9466a8a4f07af24327de",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "slackCommand.ts",
+      "path": "scripts/catalog/biz-library/slackCommand.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "webhookSignature.ts",
+      "path": "scripts/catalog/biz-library/webhookSignature.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

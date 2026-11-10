@@ -1,0 +1,153 @@
+{
+  "schemaVersion": 2,
+  "id": "708fb76c-ef49-4ac1-a67c-39794203a6d1",
+  "title": "LINE WORKS Bot の署名付きテキストコールバック",
+  "description": "Bot ID と HMAC を検証し、設定済みドメインのテキストイベントを取り出す。\n前提・注意: メッセージ受信部分のみ。HTTP 本文上限、応答、業務処理、送信 API の OAuth 認証は利用先で扱う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "LINE WORKS",
+    "Bot",
+    "Webhook",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "lineWorksCallback.ts",
+      "language": "typescript",
+      "code": "import { verifyHmacSha256 } from './webhookSignature';\n\nexport type WorksTextMessage = { domainId: number; userId: string; channelId?: string; issuedTime: string; text: string };\n\n/** LINE WORKS の Bot Secret で検証し、設定済みの Bot とドメインからのテキストだけ取り出す。 */\nexport async function readWorksTextMessage(rawBody: Uint8Array, headers: Headers, o: {\n  botId: string; botSecret: string; domainId: number;\n}): Promise<WorksTextMessage | null> {\n  if (!o.botId || headers.get('x-works-botid') !== o.botId\n    || !await verifyHmacSha256(rawBody, o.botSecret, headers.get('x-works-signature'), 'base64')) {\n    throw new Error('invalid LINE WORKS bot or signature');\n  }\n  const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBody));\n  if (typeof body?.type !== 'string' || body.source?.domainId !== o.domainId || !Number.isSafeInteger(o.domainId) || o.domainId <= 0) {\n    throw new TypeError('invalid LINE WORKS domain or event');\n  }\n  if (body.type !== 'message' || body.content?.type !== 'text') return null;\n  const { userId, channelId } = body.source;\n  if (typeof userId !== 'string' || !userId || (channelId !== undefined && (typeof channelId !== 'string' || !channelId))\n    || typeof body.content.text !== 'string' || typeof body.issuedTime !== 'string' || !Number.isFinite(Date.parse(body.issuedTime))) {\n    throw new TypeError('invalid LINE WORKS text message');\n  }\n  return { domainId: o.domainId, userId, channelId, issuedTime: body.issuedTime, text: body.content.text };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "webhookSignature.ts",
+      "language": "typescript",
+      "code": "/** Webhook 署名検証（Stripe / Slack / LINE / 汎用 HMAC）。パース・デコード前の生ボディで検証する。 */\nexport type WebhookBody = string | Uint8Array;\nconst enc = new TextEncoder();\nasync function hmac(secret: string, data: WebhookBody): Promise<Uint8Array> {\n  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);\n  const bytes = typeof data === 'string' ? enc.encode(data) : new Uint8Array(data);\n  return new Uint8Array(await crypto.subtle.sign('HMAC', key, bytes));\n}\nfunction prefixed(prefix: string, body: WebhookBody): WebhookBody {\n  if (typeof body === 'string') return prefix + body;\n  const head = enc.encode(prefix);\n  const bytes = new Uint8Array(head.length + body.length);\n  bytes.set(head);\n  bytes.set(body, head.length);\n  return bytes;\n}\nfunction recent(timestamp: string, toleranceSec: number, now: number): boolean {\n  const seconds = Number(timestamp);\n  return /^\\d+$/.test(timestamp) && Number.isSafeInteger(seconds) && Number.isFinite(now)\n    && Number.isFinite(toleranceSec) && toleranceSec >= 0 && Math.abs(now / 1000 - seconds) <= toleranceSec;\n}\nconst toHex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');\nconst toB64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));\nfunction safeEqual(a: string, b: string): boolean {\n  let diff = a.length ^ b.length;\n  const len = Math.max(a.length, b.length);\n  for (let i = 0; i < len; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);\n  return diff === 0;\n}\n\n/** 汎用: HMAC-SHA256 の hex または base64 署名を検証する。 */\nexport async function verifyHmacSha256(rawBody: WebhookBody, secret: string, signature: string | null | undefined, encoding: 'hex' | 'base64' = 'hex'): Promise<boolean> {\n  if (!signature || !secret) return false;\n  const mac = await hmac(secret, rawBody);\n  return safeEqual(encoding === 'hex' ? toHex(mac) : toB64(mac), signature.trim());\n}\n\n/** Stripe: \"t=タイムスタンプ,v1=署名[,v1=...]\"。署名対象は `${t}.${body}`。再送攻撃防止にタイムスタンプ許容差を確認する。 */\nexport async function verifyStripeSignature(rawBody: WebhookBody, header: string | null | undefined, secret: string, toleranceSec = 300, now = Date.now()): Promise<boolean> {\n  if (!header || !secret) return false;\n  let t = '';\n  const sigs: string[] = [];\n  for (const part of header.split(',')) {\n    const [k, v] = part.split('=');\n    if (k?.trim() === 't' && v) t = v.trim();\n    if (k?.trim() === 'v1' && v) sigs.push(v.trim());\n  }\n  if (sigs.length === 0 || !recent(t, toleranceSec, now)) return false;\n  const expected = toHex(await hmac(secret, prefixed(`${t}.`, rawBody)));\n  return sigs.some((s) => safeEqual(expected, s));\n}\n\n/** Slack: X-Slack-Signature (\"v0=hex\") と X-Slack-Request-Timestamp。署名対象は `v0:${ts}:${body}`。 */\nexport async function verifySlackSignature(rawBody: WebhookBody, headers: { signature: string | null | undefined; timestamp: string | null | undefined }, signingSecret: string, toleranceSec = 300, now = Date.now()): Promise<boolean> {\n  const { signature, timestamp } = headers;\n  if (!signature || !signingSecret || !timestamp || !recent(timestamp, toleranceSec, now)) return false;\n  return safeEqual(`v0=${toHex(await hmac(signingSecret, prefixed(`v0:${timestamp}:`, rawBody)))}`, signature);\n}\n\n/** LINE: x-line-signature は ボディの HMAC-SHA256 を Base64 にしたもの（チャネルシークレットが鍵）。 */\nexport const verifyLineSignature = (rawBody: WebhookBody, signature: string | null | undefined, channelSecret: string) => verifyHmacSha256(rawBody, channelSecret, signature, 'base64');\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { readWorksTextMessage } from './lineWorksCallback';\n\nconsole.log(await readWorksTextMessage(new Uint8Array(), new Headers(), {\n  botId: '123', botSecret: 'configured-secret', domainId: 100,\n}).catch((error: Error) => error.message)); // invalid LINE WORKS bot or signature\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T00:21:12.002Z",
+  "updatedAt": "2026-11-10T00:21:12.002Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Bot ID と HMAC を検証し、設定済みドメインのテキストイベントを取り出す。",
+    "useCases": [
+      "LINE WORKS Bot の署名付きテキストコールバックが必要な案件の実装で。",
+      "Bot ID と HMAC を検証し、設定済みドメインのテキストイベントを取り出す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "lineWorksCallback",
+      "外部連携",
+      "WORKS API",
+      "X-WORKS-Signature",
+      "コールバック",
+      "LINE WORKS",
+      "Bot",
+      "Webhook"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "lineWorksCallback.ts",
+        "name": "WorksTextMessage",
+        "declaration": "export type WorksTextMessage = { domainId: number; userId: string; channelId?: string; issuedTime: string; text: string };"
+      },
+      {
+        "file": "lineWorksCallback.ts",
+        "name": "readWorksTextMessage",
+        "declaration": "export async function readWorksTextMessage(rawBody: Uint8Array, headers: Headers, o: {\n  botId: string; botSecret: string; domainId: number;\n}): Promise<WorksTextMessage | null>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "WebhookBody",
+        "declaration": "export type WebhookBody = string | Uint8Array;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyHmacSha256",
+        "declaration": "export async function verifyHmacSha256(rawBody: WebhookBody, secret: string, signature: string | null | undefined, encoding: 'hex' | 'base64' = 'hex'): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyStripeSignature",
+        "declaration": "export async function verifyStripeSignature(rawBody: WebhookBody, header: string | null | undefined, secret: string, toleranceSec = 300, now = Date.now()): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifySlackSignature",
+        "declaration": "export async function verifySlackSignature(rawBody: WebhookBody, headers: { signature: string | null | undefined; timestamp: string | null | undefined }, signingSecret: string, toleranceSec = 300, now = Date.now()): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyLineSignature",
+        "declaration": "export const verifyLineSignature"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル lineWorksCallback.ts、webhookSignature.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "メッセージ受信部分のみ。HTTP 本文上限、応答、業務処理、送信 API の OAuth 認証は利用先で扱う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/lineWorksCallback.ts",
+    "commit": null,
+    "sha256": "3624468754c47fb3f1b51f0fd946a3fa068d8710849432e830b1d22ad3da0fe6",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "lineWorksCallback.ts",
+      "path": "scripts/catalog/biz-library/lineWorksCallback.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "webhookSignature.ts",
+      "path": "scripts/catalog/biz-library/webhookSignature.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

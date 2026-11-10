@@ -1,0 +1,178 @@
+{
+  "schemaVersion": 2,
+  "id": "b802b165-1598-459f-bccb-5478ad945bde",
+  "title": "kintone の revision つき差分同期と更新競合検知",
+  "description": "取得済み revision で変更のある文字列フィールドだけを更新し、他の更新との競合を別結果として返す。\n前提・注意: 文字列値のフィールドに限定する。対象アプリとフィールドは利用先で許可リスト化し、競合時は再読込して業務側で判断する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "kintone",
+    "外部連携",
+    "楽観ロック",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "kintoneRevisionSync.ts",
+      "language": "typescript",
+      "code": "import { getKintoneRecord, KintoneError, toKintoneRecord, updateKintoneRecordAtRevision, type KintoneOptions } from './kintoneApi';\n\nexport type KintoneFieldSync = { status: 'unchanged' | 'updated' | 'conflict'; revision: string };\n\n/** API で取得した revision を使い、変更のある文字列フィールドだけを更新する。競合時は上書きしない。 */\nexport async function syncKintoneStringFields(client: KintoneOptions, app: number, id: number, desired: Record<string, string>): Promise<KintoneFieldSync> {\n  if (![app, id].every((n) => Number.isSafeInteger(n) && n > 0)) throw new RangeError('invalid kintone app or record ID');\n  if (!desired || typeof desired !== 'object' || Array.isArray(desired)) throw new TypeError('invalid kintone field map');\n  const fields = Object.entries(desired);\n  if (fields.some(([key, value]) => !key || key.startsWith('$') || typeof value !== 'string')) throw new TypeError('invalid kintone field update');\n  const record = await getKintoneRecord(client, app, id);\n  const revision = record?.$revision?.value;\n  if (typeof revision !== 'string' || !/^\\d+$/.test(revision)) throw new TypeError('invalid kintone record revision');\n  const changed = fields.filter(([key, value]) => {\n    if (!Object.hasOwn(record, key) || typeof record[key]?.value !== 'string') throw new TypeError(`missing or non-string kintone field: ${key}`);\n    return record[key].value !== value;\n  });\n  if (changed.length === 0) return { status: 'unchanged', revision };\n  try {\n    const next = await updateKintoneRecordAtRevision(client, app, id, revision, toKintoneRecord(Object.fromEntries(changed)));\n    return { status: 'updated', revision: next };\n  } catch (error) {\n    if (error instanceof KintoneError && error.code === 'GAIA_CO02') return { status: 'conflict', revision };\n    throw error;\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "kintoneApi.ts",
+      "language": "typescript",
+      "code": "/** kintone REST API クライアント。カーソルによる全件取得（途中失敗でもカーソルを削除）・100 件ずつの一括登録/更新・`{field:{value}}` と単純なオブジェクトの相互変換。 */\ntype Fetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;\n\nexport class KintoneError extends Error {\n  constructor(public readonly status: number, public readonly code: string | undefined, message: string) {\n    super(message);\n    this.name = 'KintoneError';\n  }\n}\nexport type KintoneOptions = {\n  subdomain: string; // https://{subdomain}.cybozu.com の {subdomain}\n  /** アプリごとの API トークン（複数ある場合はカンマ区切りで最大 9 個）。 */\n  apiToken?: string;\n  /** パスワード認証（管理者権限が広いため API トークンを推奨）。 */\n  basic?: { user: string; password: string };\n  guestSpaceId?: number;\n  domain?: 'cybozu.com' | 'kintone.com' | 'cybozu-dev.com';\n  fetchImpl?: Fetch;\n};\nexport type KintoneRecord = Record<string, { value: unknown }>;\n\nfunction request(o: KintoneOptions) {\n  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(o.subdomain)) throw new RangeError('invalid subdomain');\n  if (!o.apiToken && !o.basic) throw new RangeError('apiToken or basic is required');\n  const base = `https://${o.subdomain}.${o.domain ?? 'cybozu.com'}/k${o.guestSpaceId ? `/guest/${Math.trunc(o.guestSpaceId)}` : ''}/v1`;\n  const headers: Record<string, string> = { 'Content-Type': 'application/json' };\n  if (o.apiToken) headers['X-Cybozu-API-Token'] = o.apiToken;\n  else headers['X-Cybozu-Authorization'] = btoa(unescape(encodeURIComponent(`${o.basic!.user}:${o.basic!.password}`)));\n  return async <T>(method: string, path: string, body?: unknown, query = ''): Promise<T> => {\n    const res = await (o.fetchImpl ?? (fetch as unknown as Fetch))(`${base}/${path}.json${query}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });\n    const text = await res.text();\n    if (!res.ok) {\n      let code: string | undefined, message = text.slice(0, 200);\n      try {\n        const j = JSON.parse(text) as { code?: string; message?: string };\n        code = j.code;\n        message = j.message ?? message;\n      } catch { /* JSON 以外のエラー本文 */ }\n      throw new KintoneError(res.status, code, `kintone API failed: HTTP ${res.status} ${code ?? ''} ${message}`);\n    }\n    return (text ? JSON.parse(text) : {}) as T;\n  };\n}\n\n/** `{ title: { value: 'a' } }` → `{ title: 'a' }`（システムフィールド $id 等も同様）。 */\nexport const flattenRecord = (r: KintoneRecord): Record<string, unknown> => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, v.value]));\n/** `{ title: 'a' }` → `{ title: { value: 'a' } }`。undefined は送らない。 */\nexport const toKintoneRecord = (o: Record<string, unknown>): KintoneRecord => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined).map(([k, v]) => [k, { value: v }]));\n\n/** $revision を含む 1 レコードを取得する。 */\nexport async function getKintoneRecord(o: KintoneOptions, app: number, id: number): Promise<KintoneRecord> {\n  const query = new URLSearchParams({ app: String(app), id: String(id) });\n  return (await request(o)<{ record: KintoneRecord }>('GET', 'record', undefined, `?${query}`)).record;\n}\n\n/** revision の照合を必須にして 1 レコードを更新する。-1 による検査の無効化は拒否する。 */\nexport async function updateKintoneRecordAtRevision(o: KintoneOptions, app: number, id: number, revision: string, record: KintoneRecord): Promise<string> {\n  if (!/^\\d+$/.test(revision)) throw new RangeError('a valid revision is required');\n  const result = await request(o)<{ revision: string }>('PUT', 'record', { app, id, revision, record });\n  if (typeof result.revision !== 'string' || !/^\\d+$/.test(result.revision)) throw new TypeError('invalid kintone revision response');\n  return result.revision;\n}\n\n/** 条件に合う全件を取得する（カーソル API。offset の 10,000 件制限なし）。query は kintone のクエリ構文（order by は可、limit/offset は不可）。 */\nexport async function fetchAllRecords(o: KintoneOptions, app: number, opts: { query?: string; fields?: string[]; size?: number } = {}): Promise<KintoneRecord[]> {\n  if (/\\b(limit|offset)\\b/i.test(opts.query ?? '')) throw new RangeError('query must not contain limit/offset (cursor is used)');\n  const call = request(o);\n  const cursor = await call<{ id: string; totalCount: string }>('POST', 'records/cursor', { app, query: opts.query ?? '', fields: opts.fields, size: Math.min(500, opts.size ?? 500) });\n  const out: KintoneRecord[] = [];\n  try {\n    for (;;) {\n      const page = await call<{ records: KintoneRecord[]; next: boolean }>('GET', 'records/cursor', undefined, `?id=${encodeURIComponent(cursor.id)}`);\n      out.push(...page.records);\n      if (!page.next) return out;\n    }\n  } catch (e) {\n    await call('DELETE', 'records/cursor', { id: cursor.id }).catch(() => undefined); // 取得途中の失敗でカーソルを残さない（上限 10 個）\n    throw e;\n  }\n}\n\n/** 100 件ずつに分けて登録する。途中で失敗した場合、それ以前のバッチは登録済み（トランザクションは 1 バッチ内のみ）。登録された id を返す。 */\nexport async function addRecords(o: KintoneOptions, app: number, records: KintoneRecord[]): Promise<string[]> {\n  const call = request(o);\n  const ids: string[] = [];\n  for (let i = 0; i < records.length; i += 100) ids.push(...(await call<{ ids: string[] }>('POST', 'records', { app, records: records.slice(i, i + 100) })).ids);\n  return ids;\n}\n/** 100 件ずつに分けて更新する（id 指定）。 */\nexport async function updateRecords(o: KintoneOptions, app: number, updates: { id: number | string; record: KintoneRecord; revision?: number }[]): Promise<void> {\n  const call = request(o);\n  for (let i = 0; i < updates.length; i += 100) await call('PUT', 'records', { app, records: updates.slice(i, i + 100) });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { syncKintoneStringFields } from './kintoneRevisionSync';\n\nconst result = await syncKintoneStringFields({\n  subdomain: 'demo', apiToken: 'demo-token',\n  fetchImpl: async () => Response.json({ record: { $revision: { value: '7' }, Stage: { value: 'Won' } } }),\n}, 1, 10, { Stage: 'Won' });\nconsole.log(result); // unchanged, revision 7\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T00:21:12.002Z",
+  "updatedAt": "2026-11-10T00:21:12.002Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "取得済み revision で変更のある文字列フィールドだけを更新し、他の更新との競合を別結果として返す。",
+    "useCases": [
+      "kintone の revision つき差分同期と更新競合検知が必要な案件の実装で。",
+      "取得済み revision で変更のある文字列フィールドだけを更新し、他の更新との競合を別結果として返す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "kintoneRevisionSync",
+      "外部連携",
+      "revision",
+      "GAIA_CO02",
+      "差分更新",
+      "kintone",
+      "外部連携",
+      "楽観ロック"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "kintoneRevisionSync.ts",
+        "name": "KintoneFieldSync",
+        "declaration": "export type KintoneFieldSync = { status: 'unchanged' | 'updated' | 'conflict'; revision: string };"
+      },
+      {
+        "file": "kintoneRevisionSync.ts",
+        "name": "syncKintoneStringFields",
+        "declaration": "export async function syncKintoneStringFields(client: KintoneOptions, app: number, id: number, desired: Record<string, string>): Promise<KintoneFieldSync>;"
+      },
+      {
+        "file": "kintoneApi.ts",
+        "name": "KintoneError",
+        "declaration": "export class KintoneError"
+      },
+      {
+        "file": "kintoneApi.ts",
+        "name": "KintoneOptions",
+        "declaration": "export type KintoneOptions = {\n  subdomain: string; // https://{subdomain}.cybozu.com の {subdomain}\n  /** アプリごとの API トークン（複数ある場合はカンマ区切りで最大 9 個）。 */\n  apiToken?: string;\n  /** パスワード認証（管理者権限が広いため API トークンを推奨）。 */\n  basic?: { user: string; password: string };\n  guestSpaceId?: number;\n  domain?: 'cybozu.com' | 'kintone.com' | 'cybozu-dev.com';\n  fetchImpl?: Fetch;\n};"
+      },
+      {
+        "file": "kintoneApi.ts",
+        "name": "KintoneRecord",
+        "declaration": "export type KintoneRecord = Record<string, { value: unknown }>;"
+      },
+      {
+        "file": "kintoneApi.ts",
+        "name": "flattenRecord",
+        "declaration": "export const flattenRecord"
+      },
+      {
+        "file": "kintoneApi.ts",
+        "name": "toKintoneRecord",
+        "declaration": "export const toKintoneRecord"
+      },
+      {
+        "file": "kintoneApi.ts",
+        "name": "getKintoneRecord",
+        "declaration": "export async function getKintoneRecord(o: KintoneOptions, app: number, id: number): Promise<KintoneRecord>;"
+      },
+      {
+        "file": "kintoneApi.ts",
+        "name": "updateKintoneRecordAtRevision",
+        "declaration": "export async function updateKintoneRecordAtRevision(o: KintoneOptions, app: number, id: number, revision: string, record: KintoneRecord): Promise<string>;"
+      },
+      {
+        "file": "kintoneApi.ts",
+        "name": "fetchAllRecords",
+        "declaration": "export async function fetchAllRecords(o: KintoneOptions, app: number, opts: { query?: string; fields?: string[]; size?: number } = {}): Promise<KintoneRecord[]>;"
+      },
+      {
+        "file": "kintoneApi.ts",
+        "name": "addRecords",
+        "declaration": "export async function addRecords(o: KintoneOptions, app: number, records: KintoneRecord[]): Promise<string[]>;"
+      },
+      {
+        "file": "kintoneApi.ts",
+        "name": "updateRecords",
+        "declaration": "export async function updateRecords(o: KintoneOptions, app: number, updates: { id: number | string; record: KintoneRecord; revision?: number }[]): Promise<void>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル kintoneRevisionSync.ts、kintoneApi.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "文字列値のフィールドに限定する。対象アプリとフィールドは利用先で許可リスト化し、競合時は再読込して業務側で判断する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/kintoneRevisionSync.ts",
+    "commit": null,
+    "sha256": "a6a335465fdff7a2a9f832da55dbe334cdb3aae1687a72ac2c31b90fd813f45c",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "kintoneRevisionSync.ts",
+      "path": "scripts/catalog/biz-library/kintoneRevisionSync.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "kintoneApi.ts",
+      "path": "scripts/catalog/biz-library/kintoneApi.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

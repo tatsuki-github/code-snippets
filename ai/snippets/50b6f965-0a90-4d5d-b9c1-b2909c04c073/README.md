@@ -1,13 +1,13 @@
 # kintone REST API（全件取得・一括登録/更新）
 
 ID: 50b6f965-0a90-4d5d-b9c1-b2909c04c073
-Revision: 1
-Fingerprint: 4f9d2da0b030412f7e0c40795f176ef4dcc1b7da0b93abfda3ca50ca615954c5
+Revision: 3
+Fingerprint: 7c0dd76b2e03c76f6caaf4e74b11c3eb6194fa67f1a31a3361eddc5cc4190528
 
 ## 用途
-カーソルによる全件取得（途中失敗でも削除）、100 件ずつの一括登録/更新、{field:{value}} と単純オブジェクトの相互変換。
+カーソルによる全件取得、100 件ずつの一括登録/更新、revision 付き単件更新、{field:{value}} と単純オブジェクトの相互変換。
 - kintone REST API（全件取得・一括登録/更新）が必要な案件の実装で。
-- カーソルによる全件取得（途中失敗でも削除）、100 件ずつの一括登録/更新、{field:{value}} と単純オブジェクトの相互変換。
+- カーソルによる全件取得、100 件ずつの一括登録/更新、revision 付き単件更新、{field:{value}} と単純オブジェクトの相互変換。
 
 ## 適さない場面
 - 実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/kintoneApi.ts",
     "commit": null,
-    "sha256": "f8cca25abe1ce301d364d366e93fba7ae970b5c8f9a62cafc0d287d791b46519",
+    "sha256": "a8e728c25cec4cda82baf35a9aaff8550aa418235f61ee696729b3b5097ef3ec",
     "modified": false
   },
   "provenance": [

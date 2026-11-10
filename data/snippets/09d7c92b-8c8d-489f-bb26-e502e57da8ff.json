@@ -1,0 +1,168 @@
+{
+  "schemaVersion": 2,
+  "id": "09d7c92b-8c8d-489f-bb26-e502e57da8ff",
+  "title": "Twilio SMS ステータスコールバックの検証と状態更新判定",
+  "description": "設定済みの公開 URL とフォームから署名を検証し、同じ SID の途中状態の逆戻りや終端状態の競合を判定する。\n前提・注意: 送信 SMS のフォームのみ。重複するフォーム項目名は拒否する。SID ごとの状態更新を原子的に保存し、終端競合は Twilio API で照合する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "Twilio",
+    "SMS",
+    "Webhook",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "twilioSmsStatus.ts",
+      "language": "typescript",
+      "code": "import { verifyTwilioSignature } from './twilioSms';\n\nconst PHASE = { scheduled: 0, accepted: 0, queued: 1, sending: 2, sent: 3, canceled: 4, failed: 4, undelivered: 4, delivered: 4 };\nexport type SmsStatus = keyof typeof PHASE;\nexport type SmsStatusUpdate = { messageSid: string; status: SmsStatus; errorCode?: string };\n\n/** 署名対象は設定済みの完全 URL と全フォーム項目。重複する項目名は拒否する。 */\nexport async function readTwilioSmsStatus(formBody: string, signature: string | null, o: {\n  publicUrl: string; authToken: string; accountSid: string;\n}): Promise<SmsStatusUpdate> {\n  const form = new URLSearchParams(formBody);\n  const params = Object.fromEntries(form);\n  if ([...form].length !== Object.keys(params).length) throw new TypeError('duplicate Twilio form field');\n  if (!await verifyTwilioSignature(o.publicUrl, params, signature, o.authToken)) throw new Error('invalid Twilio signature');\n  const { AccountSid, MessageSid, MessageStatus, ErrorCode } = params;\n  if (!/^AC[\\da-f]{32}$/i.test(AccountSid) || AccountSid !== o.accountSid || !/^SM[\\da-f]{32}$/i.test(MessageSid)\n    || !Object.hasOwn(PHASE, MessageStatus) || (ErrorCode && !/^\\d+$/.test(ErrorCode))) {\n    throw new TypeError('unexpected Twilio account, message or status');\n  }\n  return { messageSid: MessageSid, status: MessageStatus as SmsStatus, errorCode: ErrorCode || undefined };\n}\n\n/** 同じ SID の状態を比較する。遅れて届く途中状態は無視し、異なる終端状態は競合として扱う。 */\nexport function decideTwilioSmsStatus(previous: SmsStatus | undefined, received: SmsStatus): 'apply' | 'ignore' | 'conflict' {\n  if (!Object.hasOwn(PHASE, received) || (previous !== undefined && !Object.hasOwn(PHASE, previous))) {\n    throw new TypeError('invalid Twilio status');\n  }\n  if (previous === undefined || PHASE[received] > PHASE[previous]) return 'apply';\n  return previous !== received && PHASE[previous] === 4 && PHASE[received] === 4 ? 'conflict' : 'ignore';\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "twilioSms.ts",
+      "language": "typescript",
+      "code": "/** Twilio SMS 送信（SDK なし）。日本の携帯番号の E.164 正規化、日本語の分割数（UCS-2）見積もり、ステータスコールバックの署名検証。 */\ntype Fetch = (url: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;\n\nexport class TwilioError extends Error {\n  constructor(public readonly status: number, public readonly code: number | undefined, message: string) {\n    super(message);\n    this.name = 'TwilioError';\n  }\n}\n\n/** 日本の電話番号を E.164（+81...）へ。090-1234-5678 / 09012345678 / +819012345678 を受け付ける。不正なら null。 */\nexport function toE164Jp(input: string): string | null {\n  const s = input.normalize('NFKC').replace(/[\\s\\-().]/g, '');\n  const m = /^\\+81(\\d{9,10})$/.exec(s) ?? /^0(\\d{9,10})$/.exec(s);\n  if (!m) return null;\n  const n = m[1]!;\n  return /^(?:[789]0\\d{8}|[1-9]\\d{8,9})$/.test(n) ? `+81${n}` : null;\n}\n\n/** 本文の分割数の見積もり。GSM-7 のみなら 160/153 文字、日本語など UCS-2 なら 70/67 文字で 1 通あたりの上限が変わる（費用は分割数に比例）。 */\nexport function estimateSegments(body: string): { encoding: 'GSM-7' | 'UCS-2'; length: number; segments: number } {\n  const gsm = /^[A-Za-z0-9 \\r\\n@£$¥!\"#%&'()*+,\\-./:;<=>?_]*$/.test(body);\n  const length = [...body].length;\n  const [single, multi] = gsm ? [160, 153] : [70, 67];\n  return { encoding: gsm ? 'GSM-7' : 'UCS-2', length, segments: length === 0 ? 0 : length <= single ? 1 : Math.ceil(length / multi) };\n}\n\nexport type SendSmsOptions = { accountSid: string; authToken: string; from?: string; messagingServiceSid?: string; statusCallback?: string; fetchImpl?: Fetch; maxSegments?: number };\n/** SMS を送る。宛先は E.164 のみ。maxSegments（既定 3）を超える本文は送らない（想定外の高額請求の防止）。 */\nexport async function sendSms(to: string, body: string, o: SendSmsOptions): Promise<{ sid: string; segments: number }> {\n  if (!/^AC[0-9a-f]{32}$/i.test(o.accountSid)) throw new RangeError('invalid accountSid');\n  if (!/^\\+[1-9]\\d{7,14}$/.test(to)) throw new RangeError('to must be E.164 (e.g. +819012345678)');\n  if (!o.from && !o.messagingServiceSid) throw new RangeError('from or messagingServiceSid is required');\n  const est = estimateSegments(body);\n  if (est.segments === 0) throw new RangeError('body must not be empty');\n  if (est.segments > (o.maxSegments ?? 3)) throw new RangeError(`body too long: ${est.segments} segments`);\n  const form = new URLSearchParams({ To: to, Body: body });\n  if (o.messagingServiceSid) form.set('MessagingServiceSid', o.messagingServiceSid);\n  else form.set('From', o.from!);\n  if (o.statusCallback) form.set('StatusCallback', o.statusCallback);\n  const res = await (o.fetchImpl ?? (fetch as unknown as Fetch))(`https://api.twilio.com/2010-04-01/Accounts/${o.accountSid}/Messages.json`, {\n    method: 'POST',\n    headers: { Authorization: `Basic ${btoa(`${o.accountSid}:${o.authToken}`)}`, 'Content-Type': 'application/x-www-form-urlencoded' },\n    body: form.toString(),\n  });\n  const text = await res.text();\n  if (!res.ok) {\n    let code: number | undefined;\n    try { code = (JSON.parse(text) as { code?: number }).code; } catch { /* 非 JSON */ }\n    throw new TwilioError(res.status, code, `Twilio API failed: HTTP ${res.status} ${text.slice(0, 200)}`);\n  }\n  return { sid: (JSON.parse(text) as { sid: string }).sid, segments: est.segments };\n}\n\n/** Webhook（ステータスコールバック等）の署名検証。url は Twilio に登録した完全な URL、params は POST フォームの全項目。X-Twilio-Signature ヘッダーと比較する。 */\nexport async function verifyTwilioSignature(url: string, params: Record<string, string>, signature: string | null | undefined, authToken: string): Promise<boolean> {\n  if (!signature || !authToken) return false;\n  const data = url + Object.keys(params).sort().map((k) => k + params[k]).join('');\n  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(authToken), { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);\n  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(data)));\n  let expected = '';\n  for (const b of mac) expected += String.fromCharCode(b);\n  expected = btoa(expected);\n  if (expected.length !== signature.length) return false;\n  let diff = 0;\n  for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ signature.charCodeAt(i);\n  return diff === 0;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { readTwilioSmsStatus, decideTwilioSmsStatus } from './twilioSmsStatus';\n\nconsole.log(decideTwilioSmsStatus('delivered', 'sent')); // ignore\nconsole.log(decideTwilioSmsStatus('delivered', 'undelivered')); // conflict\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T00:21:12.002Z",
+  "updatedAt": "2026-11-10T00:21:12.002Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "設定済みの公開 URL とフォームから署名を検証し、同じ SID の途中状態の逆戻りや終端状態の競合を判定する。",
+    "useCases": [
+      "Twilio SMS ステータスコールバックの検証と状態更新判定が必要な案件の実装で。",
+      "設定済みの公開 URL とフォームから署名を検証し、同じ SID の途中状態の逆戻りや終端状態の競合を判定する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "twilioSmsStatus",
+      "外部連携",
+      "MessageStatus",
+      "ステータスコールバック",
+      "配信結果",
+      "Twilio",
+      "SMS",
+      "Webhook"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "twilioSmsStatus.ts",
+        "name": "SmsStatus",
+        "declaration": "export type SmsStatus = keyof typeof PHASE;"
+      },
+      {
+        "file": "twilioSmsStatus.ts",
+        "name": "SmsStatusUpdate",
+        "declaration": "export type SmsStatusUpdate = { messageSid: string; status: SmsStatus; errorCode?: string };"
+      },
+      {
+        "file": "twilioSmsStatus.ts",
+        "name": "readTwilioSmsStatus",
+        "declaration": "export async function readTwilioSmsStatus(formBody: string, signature: string | null, o: {\n  publicUrl: string; authToken: string; accountSid: string;\n}): Promise<SmsStatusUpdate>;"
+      },
+      {
+        "file": "twilioSmsStatus.ts",
+        "name": "decideTwilioSmsStatus",
+        "declaration": "export function decideTwilioSmsStatus(previous: SmsStatus | undefined, received: SmsStatus): 'apply' | 'ignore' | 'conflict';"
+      },
+      {
+        "file": "twilioSms.ts",
+        "name": "TwilioError",
+        "declaration": "export class TwilioError"
+      },
+      {
+        "file": "twilioSms.ts",
+        "name": "toE164Jp",
+        "declaration": "export function toE164Jp(input: string): string | null;"
+      },
+      {
+        "file": "twilioSms.ts",
+        "name": "estimateSegments",
+        "declaration": "export function estimateSegments(body: string): { encoding: 'GSM-7' | 'UCS-2'; length: number; segments: number };"
+      },
+      {
+        "file": "twilioSms.ts",
+        "name": "SendSmsOptions",
+        "declaration": "export type SendSmsOptions = { accountSid: string; authToken: string; from?: string; messagingServiceSid?: string; statusCallback?: string; fetchImpl?: Fetch; maxSegments?: number };"
+      },
+      {
+        "file": "twilioSms.ts",
+        "name": "sendSms",
+        "declaration": "export async function sendSms(to: string, body: string, o: SendSmsOptions): Promise<{ sid: string; segments: number }>;"
+      },
+      {
+        "file": "twilioSms.ts",
+        "name": "verifyTwilioSignature",
+        "declaration": "export async function verifyTwilioSignature(url: string, params: Record<string, string>, signature: string | null | undefined, authToken: string): Promise<boolean>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル twilioSmsStatus.ts、twilioSms.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "送信 SMS のフォームのみ。重複するフォーム項目名は拒否する。SID ごとの状態更新を原子的に保存し、終端競合は Twilio API で照合する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/twilioSmsStatus.ts",
+    "commit": null,
+    "sha256": "00ac49a892c1bc25f388a825cf61856f39ffb267dcf5cb25a9c0c2c9de72610f",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "twilioSmsStatus.ts",
+      "path": "scripts/catalog/biz-library/twilioSmsStatus.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "twilioSms.ts",
+      "path": "scripts/catalog/biz-library/twilioSms.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

@@ -222,6 +222,21 @@ cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得�
 
 サイトマップ・DMARC・RSSで再利用した `xmlLite` は、入力サイズの上限をUTF-8の実バイト数で判定するよう修正しました。
 
+86〜95本目は、LINE系4件を中心にした外部サービス連携のダミー案件です。各例はローカルの署名付き入力・模擬APIで動きます。
+
+- [`line-webhook-inbox`](examples/line-webhook-inbox) はLINE Webhookを署名検証し、SQLiteの一意制約で再送を重複排除します。
+- [`line-reminder-retry`](examples/line-reminder-retry) はLINEのリマインダー送信を同じRetry Keyと本文で再試行します。
+- [`line-menu-tabs`](examples/line-menu-tabs) はLINEリッチメニューのタブ切替とエイリアス作成・更新のリクエストを生成します。
+- [`line-works-task-intake`](examples/line-works-task-intake) はLINE WORKSのBotコールバックから署名済みのタスク受付テキストを抽出します。
+- [`slack-leave-command`](examples/slack-leave-command) はSlack Slash Commandの署名・時刻・アプリを確認してロール別に応答します。
+- [`discord-role-command`](examples/discord-role-command) はDiscord Botの署名済みPINGとチャット入力コマンドの入口を実装します。
+- [`shopify-order-inbox`](examples/shopify-order-inbox) はShopifyの注文Webhookを署名検証し、配送IDで重複排除します。
+- [`calendar-booking-sync`](examples/calendar-booking-sync) はGoogle Calendarを差分同期し、410とページングから再同期します。
+- [`twilio-delivery-status`](examples/twilio-delivery-status) はTwilio SMSの配信コールバックを検証し、順序逆転と終端競合を判定します。
+- [`kintone-sales-sync`](examples/kintone-sales-sync) はkintoneの営業データをrevision付きで差分更新し、競合を検知します。
+
+既存の `webhookSignature` は生バイト列に対応し、`lineBot` はLINEの仕様どおりUTF-16単位でテキストを分割します。`kintoneApi` にはリビジョンを必須とする単件更新を追加しました。
+
 ## 品質について
 
 全スニペットのレビュー結果・修正内容・保証できない範囲は [docs/quality-review.md](docs/quality-review.md) を参照してください。`readiness: draft`（タグ `app-specific`）のスニペットは、元アプリ固有の要素を含むため、そのままでは他案件に流用できません。

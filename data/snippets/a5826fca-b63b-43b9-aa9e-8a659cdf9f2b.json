@@ -1,0 +1,160 @@
+{
+  "schemaVersion": 2,
+  "id": "a5826fca-b63b-43b9-aa9e-8a659cdf9f2b",
+  "title": "LINE Webhook の署名検証と再送 Inbox 取り込み",
+  "description": "生バイト列の署名と destination を検証し、webhookEventId を使って永続ストアで重複排除できる形で受信する。\n前提・注意: ストアは宛先とイベント ID に一意制約を付けて原子的に保存し、保存成功後に HTTP 成功応答を返す。業務処理、取り消しイベントの反映、本文サイズの制限は利用先で行う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "LINE",
+    "Webhook",
+    "再送",
+    "冪等性",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "lineWebhookInbox.ts",
+      "language": "typescript",
+      "code": "import { verifyLineSignature } from './webhookSignature';\n\nexport type LineInboxEvent = Record<string, unknown> & { webhookEventId: string; type: string; timestamp: number };\nexport type LineInboxStore = {\n  /** 1 トランザクションで保存し、(destination, webhookEventId) を一意制約にする。戻り値は新規保存件数。 */\n  putMany(destination: string, events: readonly LineInboxEvent[]): Promise<number>;\n};\n\n/** LINE の受信バイト列を検証し、再送を含むイベントを Inbox に渡す。空イベントも有効。 */\nexport async function ingestLineWebhook(rawBody: Uint8Array, signature: string | null, o: {\n  channelSecret: string; destination: string; store: LineInboxStore;\n}): Promise<{ accepted: number; duplicate: number }> {\n  if (!await verifyLineSignature(rawBody, signature, o.channelSecret)) throw new Error('invalid LINE signature');\n  const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBody));\n  if (!o.destination || body?.destination !== o.destination || !Array.isArray(body.events)) {\n    throw new TypeError('invalid LINE destination or events');\n  }\n  const events: LineInboxEvent[] = body.events.map((event: LineInboxEvent) => {\n    if (typeof event?.webhookEventId !== 'string' || !event.webhookEventId || typeof event.type !== 'string'\n      || !event.type || !Number.isSafeInteger(event.timestamp) || event.timestamp < 0) {\n      throw new TypeError('invalid LINE event');\n    }\n    return event;\n  });\n  if (events.length === 0) return { accepted: 0, duplicate: 0 };\n  const accepted = await o.store.putMany(o.destination, events);\n  if (!Number.isSafeInteger(accepted) || accepted < 0 || accepted > events.length) throw new Error('invalid LINE inbox count');\n  return { accepted, duplicate: events.length - accepted };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "webhookSignature.ts",
+      "language": "typescript",
+      "code": "/** Webhook 署名検証（Stripe / Slack / LINE / 汎用 HMAC）。パース・デコード前の生ボディで検証する。 */\nexport type WebhookBody = string | Uint8Array;\nconst enc = new TextEncoder();\nasync function hmac(secret: string, data: WebhookBody): Promise<Uint8Array> {\n  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);\n  const bytes = typeof data === 'string' ? enc.encode(data) : new Uint8Array(data);\n  return new Uint8Array(await crypto.subtle.sign('HMAC', key, bytes));\n}\nfunction prefixed(prefix: string, body: WebhookBody): WebhookBody {\n  if (typeof body === 'string') return prefix + body;\n  const head = enc.encode(prefix);\n  const bytes = new Uint8Array(head.length + body.length);\n  bytes.set(head);\n  bytes.set(body, head.length);\n  return bytes;\n}\nfunction recent(timestamp: string, toleranceSec: number, now: number): boolean {\n  const seconds = Number(timestamp);\n  return /^\\d+$/.test(timestamp) && Number.isSafeInteger(seconds) && Number.isFinite(now)\n    && Number.isFinite(toleranceSec) && toleranceSec >= 0 && Math.abs(now / 1000 - seconds) <= toleranceSec;\n}\nconst toHex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');\nconst toB64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));\nfunction safeEqual(a: string, b: string): boolean {\n  let diff = a.length ^ b.length;\n  const len = Math.max(a.length, b.length);\n  for (let i = 0; i < len; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);\n  return diff === 0;\n}\n\n/** 汎用: HMAC-SHA256 の hex または base64 署名を検証する。 */\nexport async function verifyHmacSha256(rawBody: WebhookBody, secret: string, signature: string | null | undefined, encoding: 'hex' | 'base64' = 'hex'): Promise<boolean> {\n  if (!signature || !secret) return false;\n  const mac = await hmac(secret, rawBody);\n  return safeEqual(encoding === 'hex' ? toHex(mac) : toB64(mac), signature.trim());\n}\n\n/** Stripe: \"t=タイムスタンプ,v1=署名[,v1=...]\"。署名対象は `${t}.${body}`。再送攻撃防止にタイムスタンプ許容差を確認する。 */\nexport async function verifyStripeSignature(rawBody: WebhookBody, header: string | null | undefined, secret: string, toleranceSec = 300, now = Date.now()): Promise<boolean> {\n  if (!header || !secret) return false;\n  let t = '';\n  const sigs: string[] = [];\n  for (const part of header.split(',')) {\n    const [k, v] = part.split('=');\n    if (k?.trim() === 't' && v) t = v.trim();\n    if (k?.trim() === 'v1' && v) sigs.push(v.trim());\n  }\n  if (sigs.length === 0 || !recent(t, toleranceSec, now)) return false;\n  const expected = toHex(await hmac(secret, prefixed(`${t}.`, rawBody)));\n  return sigs.some((s) => safeEqual(expected, s));\n}\n\n/** Slack: X-Slack-Signature (\"v0=hex\") と X-Slack-Request-Timestamp。署名対象は `v0:${ts}:${body}`。 */\nexport async function verifySlackSignature(rawBody: WebhookBody, headers: { signature: string | null | undefined; timestamp: string | null | undefined }, signingSecret: string, toleranceSec = 300, now = Date.now()): Promise<boolean> {\n  const { signature, timestamp } = headers;\n  if (!signature || !signingSecret || !timestamp || !recent(timestamp, toleranceSec, now)) return false;\n  return safeEqual(`v0=${toHex(await hmac(signingSecret, prefixed(`v0:${timestamp}:`, rawBody)))}`, signature);\n}\n\n/** LINE: x-line-signature は ボディの HMAC-SHA256 を Base64 にしたもの（チャネルシークレットが鍵）。 */\nexport const verifyLineSignature = (rawBody: WebhookBody, signature: string | null | undefined, channelSecret: string) => verifyHmacSha256(rawBody, channelSecret, signature, 'base64');\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { ingestLineWebhook } from './lineWebhookInbox';\n\nconst raw = new TextEncoder().encode('{\"destination\":\"demo\",\"events\":[]}');\nconsole.log(await ingestLineWebhook(raw, null, {\n  channelSecret: 'configured-secret', destination: 'demo',\n  store: { putMany: async () => { throw new Error('wire an atomic inbox store'); } },\n}).catch((error: Error) => error.message)); // invalid LINE signature\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T00:21:12.002Z",
+  "updatedAt": "2026-11-10T00:21:12.002Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "生バイト列の署名と destination を検証し、webhookEventId を使って永続ストアで重複排除できる形で受信する。",
+    "useCases": [
+      "LINE Webhook の署名検証と再送 Inbox 取り込みが必要な案件の実装で。",
+      "生バイト列の署名と destination を検証し、webhookEventId を使って永続ストアで重複排除できる形で受信する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "lineWebhookInbox",
+      "外部連携",
+      "Messaging API",
+      "LINE Bot",
+      "webhookEventId",
+      "LINE",
+      "Webhook",
+      "再送",
+      "冪等性"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "lineWebhookInbox.ts",
+        "name": "LineInboxEvent",
+        "declaration": "export type LineInboxEvent = Record<string, unknown> & { webhookEventId: string; type: string; timestamp: number };"
+      },
+      {
+        "file": "lineWebhookInbox.ts",
+        "name": "LineInboxStore",
+        "declaration": "export type LineInboxStore = {\n  /** 1 トランザクションで保存し、(destination, webhookEventId) を一意制約にする。戻り値は新規保存件数。 */\n  putMany(destination: string, events: readonly LineInboxEvent[]): Promise<number>;\n};"
+      },
+      {
+        "file": "lineWebhookInbox.ts",
+        "name": "ingestLineWebhook",
+        "declaration": "export async function ingestLineWebhook(rawBody: Uint8Array, signature: string | null, o: {\n  channelSecret: string; destination: string; store: LineInboxStore;\n}): Promise<{ accepted: number; duplicate: number }>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "WebhookBody",
+        "declaration": "export type WebhookBody = string | Uint8Array;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyHmacSha256",
+        "declaration": "export async function verifyHmacSha256(rawBody: WebhookBody, secret: string, signature: string | null | undefined, encoding: 'hex' | 'base64' = 'hex'): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyStripeSignature",
+        "declaration": "export async function verifyStripeSignature(rawBody: WebhookBody, header: string | null | undefined, secret: string, toleranceSec = 300, now = Date.now()): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifySlackSignature",
+        "declaration": "export async function verifySlackSignature(rawBody: WebhookBody, headers: { signature: string | null | undefined; timestamp: string | null | undefined }, signingSecret: string, toleranceSec = 300, now = Date.now()): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyLineSignature",
+        "declaration": "export const verifyLineSignature"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル lineWebhookInbox.ts、webhookSignature.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "ストアは宛先とイベント ID に一意制約を付けて原子的に保存し、保存成功後に HTTP 成功応答を返す。業務処理、取り消しイベントの反映、本文サイズの制限は利用先で行う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/lineWebhookInbox.ts",
+    "commit": null,
+    "sha256": "9268f8fee5d8f1c7ee6c012f62da34315ed4a2e9e8b3079cfa2bc67ff7106a7d",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "lineWebhookInbox.ts",
+      "path": "scripts/catalog/biz-library/lineWebhookInbox.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "webhookSignature.ts",
+      "path": "scripts/catalog/biz-library/webhookSignature.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
