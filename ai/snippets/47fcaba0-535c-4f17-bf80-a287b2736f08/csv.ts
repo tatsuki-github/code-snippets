@@ -1,5 +1,12 @@
 /** CSV の読み書き（RFC 4180 準拠）。BOM・改行(CRLF/LF/CR)・引用符内の改行/カンマ・"" エスケープに対応。 */
-export type ParseOptions = { delimiter?: string; header?: boolean; skipEmptyLines?: boolean; maxRows?: number };
+export type ParseOptions = {
+  delimiter?: string;
+  header?: boolean;
+  skipEmptyLines?: boolean;
+  maxRows?: number;
+  /** strict は不正な引用符を拒否し、literal は TSV 等で引用符を文字として扱う。 */
+  quotes?: 'relaxed' | 'strict' | 'literal';
+};
 
 export function parseCsv(text: string, options: ParseOptions = {}): string[][] {
   const delim = options.delimiter ?? ',';
@@ -9,11 +16,13 @@ export function parseCsv(text: string, options: ParseOptions = {}): string[][] {
   let row: string[] = [];
   let field = '';
   let quoted = false;
+  let closedQuote = false;
   let fieldStarted = false; // 引用符つきの空フィールド("")を空行と区別するため
   const endField = () => {
     row.push(field);
     field = '';
     fieldStarted = false;
+    closedQuote = false;
   };
   const endRow = () => {
     const quotedEmpty = fieldStarted; // "" だけの行は空行ではなく、空文字の 1 列として残す
@@ -28,9 +37,12 @@ export function parseCsv(text: string, options: ParseOptions = {}): string[][] {
     if (quoted) {
       if (c === '"') {
         if (src[i + 1] === '"') (field += '"'), i++;
-        else quoted = false;
+        else {
+          quoted = false;
+          closedQuote = true;
+        }
       } else field += c;
-    } else if (c === '"' && !fieldStarted) {
+    } else if (c === '"' && !fieldStarted && options.quotes !== 'literal') {
       quoted = true;
       fieldStarted = true;
     } else if (c === delim) endField();
@@ -38,6 +50,7 @@ export function parseCsv(text: string, options: ParseOptions = {}): string[][] {
       if (c === '\r' && src[i + 1] === '\n') i++;
       endRow();
     } else {
+      if (options.quotes === 'strict' && (closedQuote || c === '"')) throw new SyntaxError('invalid quoted field');
       field += c;
       fieldStarted = true;
     }

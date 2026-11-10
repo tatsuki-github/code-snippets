@@ -1,8 +1,8 @@
 # Slack Slash Command の署名・時刻・ワークスペース検証
 
 ID: a7703100-ba4b-4b3c-b504-db23a6013659
-Revision: 1
-Fingerprint: 372879652985919ee5032404603eda56ff3473761cbeb12213309cd627fefcb1
+Revision: 3
+Fingerprint: 7010b500c61c48f1fab8fa14fa3b78cf92a65f9807198e5d91f9c9d30eae39a3
 
 ## 用途
 生フォームの署名と時刻を検証し、許可したアプリ・ワークスペース・コマンドの入力を抽出する。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/slackCommand.ts",
     "commit": null,
-    "sha256": "5f5b653e1de889f913247c18da5a56bf71b91ecb8c5f9466a8a4f07af24327de",
+    "sha256": "556c02b345dd537453d996d546d5a06507d213459bacc41a634b4cdc612311f1",
     "modified": false
   },
   "provenance": [

@@ -1,8 +1,8 @@
 # GitHub PR Webhook の署名検証とレビュー受付フィルター
 
 ID: d796c337-85e6-484c-98a4-e2c16499929c
-Revision: 1
-Fingerprint: 2113630c1fae2185024d9fb638c88442d6f8499bb48641282d86966464d04276
+Revision: 3
+Fingerprint: 076a04f655640fae9c4d6e0365d4f5cd4141e697f7213d4a601568e2ef480b5e
 
 ## 用途
 署名、リポジトリ、対象ブランチを確認し、同一リポジトリの非ドラフト PR からレビュー対象の SHA と配送 ID を取り出す。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/githubPrWebhook.ts",
     "commit": null,
-    "sha256": "160495389ea68fbdf80f278311f105623bb6343352fa6797933c81c6a099cb8e",
+    "sha256": "537d19988897632c995ef6095347dd3ef607e0ec26fc8fc97319f921bb74550f",
     "modified": false
   },
   "provenance": [

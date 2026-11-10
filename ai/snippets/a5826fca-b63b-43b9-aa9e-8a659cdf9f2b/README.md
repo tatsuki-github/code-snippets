@@ -1,8 +1,8 @@
 # LINE Webhook の署名検証と再送 Inbox 取り込み
 
 ID: a5826fca-b63b-43b9-aa9e-8a659cdf9f2b
-Revision: 1
-Fingerprint: 230fc9869984d7afbb6608c87a281cb5d3f5544034b888b2a6666f07c4fe3893
+Revision: 3
+Fingerprint: ca31a169ac08ca3f545d987427cac1e67dfb3807c70a2847751a198e20d9cc4a
 
 ## 用途
 生バイト列の署名と destination を検証し、webhookEventId を使って永続ストアで重複排除できる形で受信する。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/lineWebhookInbox.ts",
     "commit": null,
-    "sha256": "9268f8fee5d8f1c7ee6c012f62da34315ed4a2e9e8b3079cfa2bc67ff7106a7d",
+    "sha256": "c6a767c01375bd477880be0c5769be5ed27cf2075b166faca6f4e183191f286e",
     "modified": false
   },
   "provenance": [

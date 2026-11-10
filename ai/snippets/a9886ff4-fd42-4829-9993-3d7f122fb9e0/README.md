@@ -1,8 +1,8 @@
 # Webhook 署名検証（Stripe・Slack・LINE・汎用 HMAC）
 
 ID: a9886ff4-fd42-4829-9993-3d7f122fb9e0
-Revision: 3
-Fingerprint: f400dbadfac533b460a5cd39bbd140f4fe8f43c4cd738c8d91819f2fe3511383
+Revision: 5
+Fingerprint: 38f2ba127bb98f8a17b0bee212ad01610edab2242b18e3748b142ee65c857a07
 
 ## 用途
 Stripe / Slack / LINE / 汎用 HMAC の Webhook 署名を生バイト列または元の文字列から検証する。Stripe と Slack はタイムスタンプも検査する。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/webhookSignature.ts",
     "commit": null,
-    "sha256": "f2901a9cc5c41ffb2f9f55cf7ec8233d6065b3b08980b30ce7e450ec92a47ee7",
+    "sha256": "dec0230363eb3ce5bb868c06571cee86513cae9a4e7f87c8ff4914b788599796",
     "modified": false
   },
   "provenance": [

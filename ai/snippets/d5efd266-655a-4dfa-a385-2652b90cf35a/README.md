@@ -1,8 +1,8 @@
 # Shopify 注文作成 Webhook の署名検証と配送 ID 抽出
 
 ID: d5efd266-655a-4dfa-a385-2652b90cf35a
-Revision: 1
-Fingerprint: 6a03848b5800fb2e6198c5f00f97bd38ddbe103281ea2e2a5201ab428437cc93
+Revision: 3
+Fingerprint: 585de1811c733d370f1d6e15403274d615362bd7e56d7264b42b97c9c39c2800
 
 ## 用途
 orders/create の署名、ショップ、トピックを確認し、注文 GID と Webhook ID を返す。Event ID は別の相関キーとして保持する。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/shopifyOrderWebhook.ts",
     "commit": null,
-    "sha256": "479f41050ee0783ccde3f4b71c28e9c88d6ec24e6b9af0791ffe41a1ca3e70e8",
+    "sha256": "721d13e098c89831e94884b91ce7c513aaab886576f68518fe9e2950acca9bd4",
     "modified": false
   },
   "provenance": [

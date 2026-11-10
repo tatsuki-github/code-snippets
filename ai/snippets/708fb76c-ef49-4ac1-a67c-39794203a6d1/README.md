@@ -1,8 +1,8 @@
 # LINE WORKS Bot の署名付きテキストコールバック
 
 ID: 708fb76c-ef49-4ac1-a67c-39794203a6d1
-Revision: 1
-Fingerprint: de68c23a7ab52842c702833957f84b021238256e4ffa0ef748fc49ec24cb4c37
+Revision: 3
+Fingerprint: bc21fd096817cef82d50b380b5957dcc423c950ec46c4f06ccca9fed534332ba
 
 ## 用途
 Bot ID と HMAC を検証し、設定済みドメインのテキストイベントを取り出す。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/lineWorksCallback.ts",
     "commit": null,
-    "sha256": "3624468754c47fb3f1b51f0fd946a3fa068d8710849432e830b1d22ad3da0fe6",
+    "sha256": "46dc6a3c5cb9dd16494d0120d67dc7d40efb3df221d00d0114b46e5f61ae4138",
     "modified": false
   },
   "provenance": [

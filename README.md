@@ -265,6 +265,49 @@ cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得�
 
 既存の `nodeServer` は、受信側の読み取り速度に合わせて応答をストリーミングし、転送中のエラーで接続を終了するよう改善しました。
 
+109〜138本目は、公開募集から切り出した以下の30件です。各READMEに募集元、公式仕様、実行手順とサンプルで確認できる動作を載せています。
+
+### Webhookの認証と受信
+
+- [`hubspot-crm-hook`](examples/hubspot-crm-hook) は、HubSpotから届くCRM通知を、生のURI・本文・ミリ秒タイムスタンプで検証します。
+- [`zoom-webhook-challenge`](examples/zoom-webhook-challenge) は、Zoomの署名付きWebhookを受け付け、URL検証イベントにチャレンジ応答を生成します。
+- [`gitlab-push-deploy`](examples/gitlab-push-deploy) は、GitLabのPush通知から、指定プロジェクトとブランチに対応するデプロイ候補SHAを取り出します。
+- [`woocommerce-order-hook`](examples/woocommerce-order-hook) は、WooCommerceの注文Webhookを検証し、再取得する注文IDを取り出します。
+- [`telegram-text-intake`](examples/telegram-text-intake) は、Telegram BotのWebhookから、認証済みテキストと重複排除用のupdate_idを取り出します。
+- [`paddle-billing-hook`](examples/paddle-billing-hook) は、Paddle Billingの署名ヘッダーを検証し、課金イベントIDを取り出します。
+- [`resend-svix-delivery`](examples/resend-svix-delivery) は、Resendなどが配送するSvix形式のWebhookを、生本文、ID、時刻、Base64の秘密鍵で検証します。
+- [`square-payment-hook`](examples/square-payment-hook) は、Squareの決済Webhookを、登録済みの通知URLとパース前の本文で検証します。
+- [`dropbox-change-trigger`](examples/dropbox-change-trigger) は、Dropboxの署名付き通知から、変更の差分取得が必要なアカウントを重複なく取り出します。
+- [`mailchimp-audience-intake`](examples/mailchimp-audience-intake) は、Mailchimpのフォーム形式の購読通知から、登録済みリストの変更を抽出します。
+
+### 外部API同期・ストリーム・監視
+
+- [`ndjson-stream-import`](examples/ndjson-stream-import) は、分割されたUTF-8のJSON Linesを、行のバイト上限を守って逐次読み込みます。
+- [`shopify-catalog-bulk-import`](examples/shopify-catalog-bulk-import) は、ShopifyのBulk Operation出力を読み、商品ごとにバリエーションをまとめて取り込みます。
+- [`onedrive-drive-delta`](examples/onedrive-drive-delta) は、OneDriveとSharePointのdeltaを最後まで読み、更新・削除と次回のチェックポイントをまとめます。
+- [`search-console-page-export`](examples/search-console-page-export) は、Search ConsoleのSearch Analyticsを行オフセットで取得し、APIから得られる行をまとめます。
+- [`app-store-sales-units`](examples/app-store-sales-units) は、App Store ConnectのSales and Trendsレポートから、SKUと国ごとの正負のUnitsを集計します。
+- [`ga4-consent-purchase`](examples/ga4-consent-purchase) は、購入明細の整数金額からGA4 purchaseを作り、計測同意がある場合にだけ送信候補を返します。
+- [`s3-document-event-order`](examples/s3-document-event-order) は、S3オブジェクト通知のURLエンコードされたキーを復元し、同一キー内の通知順序を比較します。
+- [`pubsub-push-ingest`](examples/pubsub-push-ingest) は、認証済みPub/Sub Pushのラップを検証し、メッセージIDと生バイトを取り出します。
+- [`cloudevents-inbox-routing`](examples/cloudevents-inbox-routing) は、CloudEventsの構造化JSONから、許可された送信元と種類のイベントをルーティングします。
+- [`prometheus-queue-exporter`](examples/prometheus-queue-exporter) は、監視用の数値をPrometheusテキスト形式へ変換し、ラベルの改行や引用符をエスケープします。
+
+### 監視・HTTP・業務データ
+
+- [`grafana-alert-triage`](examples/grafana-alert-triage) は、Grafanaのアラート通知から、発報・解消の処理キーと通知に含まれなかった件数を取り出します。
+- [`settings-json-merge-patch`](examples/settings-json-merge-patch) は、RFC 7396に従い、設定の部分更新でオブジェクトをマージし、nullによる削除と配列の置換を扱います。
+- [`json-pointer-field-map`](examples/json-pointer-field-map) は、RFC 6901のJSON Pointerで、連携データから設定済みのフィールドを安全に取り出します。
+- [`junit-ci-report`](examples/junit-ci-report) は、複数のJUnit XMLを読み、実際のtestcaseから成功・失敗・エラー・スキップを集計します。
+- [`accept-language-routing`](examples/accept-language-routing) は、対応する言語からAccept-Languageに合う候補を選び、q=0の除外を適用します。
+- [`calendly-reschedule-link`](examples/calendly-reschedule-link) は、Calendlyの署名検証済みWebhookから、予約・取消・再予約に必要な招待者IDと関連URIを取り出します。
+- [`quickbooks-batch-outcomes`](examples/quickbooks-batch-outcomes) は、QuickBooks Onlineのバッチ応答を、送信時のbIdで照合して成功・Fault・結果不明に分けます。
+- [`http-etag-revalidation`](examples/http-etag-revalidation) は、GET・HEADの再検証で、ETagのリストを弱い比較で照合して304を判断します。
+- [`sheets-raw-form-append`](examples/sheets-raw-form-append) は、フォームの値を数式にせずGoogle Sheetsに追記するリクエストを作ります。
+- [`stripe-payout-balance-check`](examples/stripe-payout-balance-check) は、Stripeの自動入金額と、その入金に割り当てられた残高取引の純額を照合します。
+
+複数の案件で共用する `webhookSignature` は、生バイトを保持したまま署名対象の前後に情報を追加でき、バイナリ鍵も扱えるようにしました。`csv` には引用符の厳密検査と、TSVで引用符を文字として保持するモードを追加しました。新規案件のMCP取得では、カタログIDで取得先を固定し、タイトル・版・配置先の衝突を検査してから書き込みます。
+
 ## 品質について
 
 全スニペットのレビュー結果・修正内容・保証できない範囲は [docs/quality-review.md](docs/quality-review.md) を参照してください。`readiness: draft`（タグ `app-specific`）のスニペットは、元アプリ固有の要素を含むため、そのままでは他案件に流用できません。

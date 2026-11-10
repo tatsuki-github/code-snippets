@@ -1,8 +1,8 @@
 # Excel / CSV 一括取り込みの下ごしらえ（文字コード判定・見出しゆれ・日付・先頭0・行エラー集約）
 
 ID: 47fcaba0-535c-4f17-bf80-a287b2736f08
-Revision: 6
-Fingerprint: 0a9c2acf4086c4cb516fff6eb7fd4e8f7556fcb528e7f99fb5359ebeecba4f77
+Revision: 7
+Fingerprint: a5d915c9c48008afe63c333e441efa6423544248bf16b1002a7818746f0ec864
 
 ## 用途
 アップロードされた xlsx / CSV を見出し付きの行にし、見出しの別名、和暦を含む日付、Excel で先頭の 0 が落ちた番号の補正、金額（¥・円・カンマ・△の負数）の整数化、行ごとのエラー・警告の集約を行う。「1 行でもエラーなら全件登録しない」運用の部品。
@@ -51,15 +51,15 @@ Runtime: node; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/tableImport.ts",
     "commit": null,
-    "sha256": "f8bf40afa56a3d8c9660a7c642d355221f70523487afffa0768ff5eaace4da2f",
+    "sha256": "34fdebbb31e4fb483bc034b9268019df11144e7daafa71af80c65667bf24fb24",
     "modified": false
   },
   "provenance": [

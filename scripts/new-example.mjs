@@ -28,17 +28,33 @@ if (existsSync(out)) { console.error(`${out} は既にあります`); process.ex
 const BASE = ['認証 API（登録・ログイン', 'API ミドルウェア集', 'Node.js で fetch ハンドラー', '環境変数の検証', 'API テストキット', '入力検証（型推論つきスキーマ', 'SQLite（node:sqlite）の接続', 'SQLite 用の UserStore', 'ユーザー・ロール・権限・セッションのスキーマ', '監査ログ（トリガー', '見積書テンプレート', '納品前セキュリティチェックリスト', 'プロジェクト README テンプレート', '日本の祝日判定・営業日計算'];
 const dests = { 'ユーザー・ロール・権限・セッションのスキーマ': 'db', '監査ログ（トリガー': 'db', '見積書テンプレート': 'docs/templates', '納品前セキュリティチェックリスト': 'docs/templates', 'プロジェクト README テンプレート': 'docs/templates' };
 if (pii) needs.push('個人情報の項目暗号化');
-const list = [...(tool ? [] : BASE.map((q) => [q, dests[q] ?? 'src/lib'])), ...needs.map((n) => { const m = /^(.*):([\w./-]+)$/.exec(n); return m ? [m[1], m[2]] : [n, 'src/lib']; })];
+const extra = needs.map((need) => {
+  const match = /^(.*):([\w./-]+)$/.exec(need ?? '');
+  const query = match ? match[1] : need;
+  const dest = match ? match[2] : 'src/lib';
+  if (!query?.trim() || dest.split('/').some((part) => !part || part === '.' || part === '..')) {
+    throw new Error('無効な --need です');
+  }
+  return [query, dest];
+});
+const list = [...(tool ? [] : BASE.map((q) => [q, dests[q] ?? 'src/lib'])), ...extra];
 
-// 検索語は ai/catalog.json のタイトルと突き合わせて解決する(前方一致を優先、無ければ部分一致。0 件・複数件ならエラーにして、別の部品を黙って取らない)
+// カタログのタイトルを完全一致・前方一致・部分一致の順に探す。
 const cat = JSON.parse(readFileSync(join(repo, 'ai/catalog.json'), 'utf8'));
-const titles = (cat.snippets ?? cat.items ?? cat).map((x) => x.title);
+const entries = cat.snippets ?? cat.items ?? cat;
 let bad = false;
 for (const row of list) {
   const [q] = row;
-  const starts = titles.filter((t) => t.startsWith(q)); const hits = starts.length ? starts : titles.filter((t) => t.includes(q));
-  if (hits.length === 1) row[0] = hits[0];
-  else { bad = true; console.error(`${hits.length === 0 ? '見つかりません' : '複数あります'}: ${q}${hits.length ? '\n  ' + hits.slice(0, 5).join('\n  ') : ''}`); }
+  const exact = entries.filter(({ title }) => title === q);
+  const starts = entries.filter(({ title }) => title.startsWith(q));
+  const hits = exact.length ? exact : starts.length ? starts : entries.filter(({ title }) => title.includes(q));
+  if (hits.length === 1) {
+    row[0] = hits[0].title;
+    row[2] = hits[0].id;
+  } else {
+    bad = true;
+    console.error(`${hits.length === 0 ? '見つかりません' : '複数あります'}: ${q}${hits.length ? '\n  ' + hits.slice(0, 5).map(({ title }) => title).join('\n  ') : ''}`);
+  }
 }
 if (bad) process.exit(1);
 
@@ -66,7 +82,7 @@ if (tool) {
 
 // 部品の取得スクリプト(daily-reports と同じ。NEEDS だけ案件ごと)
 const fetchSrc = readFileSync(join(repo, 'examples/daily-reports/scripts/fetch-snippets.mjs'), 'utf8')
-  .replace(/const NEEDS = \[[\s\S]*?\n\];/, `const NEEDS = [\n${list.map(([q, d]) => `  [${JSON.stringify(q)}, '${d}'],`).join('\n')}\n];`)
+  .replace(/const NEEDS = \[[\s\S]*?\n\];/, `const NEEDS = [\n${list.map((row) => `  ${JSON.stringify(row)},`).join('\n')}\n];`)
   .replaceAll('daily-reports-setup', `${name}-setup`);
 writeFileSync(join(out, 'scripts/fetch-snippets.mjs'), fetchSrc);
 if (!tool) writeFileSync(join(out, 'db/app_schema.sql'), `-- ${name}。rbac_schema.sql、audit_log.sql を先に適用する。\n-- 予約済みの表名(使えない): audit_log, app_context, users, roles, permissions, role_permissions, user_roles, sessions(ログインのセッション)。予約・充電の「セッション」などは別名にする\nINSERT INTO roles (name) VALUES ${roles.map((r) => `('${r}')`).join(', ')};\n`);

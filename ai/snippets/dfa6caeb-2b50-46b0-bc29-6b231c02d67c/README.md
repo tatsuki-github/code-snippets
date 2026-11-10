@@ -1,8 +1,8 @@
 # LINE Bot（Webhook・返信・分割送信）
 
 ID: dfa6caeb-2b50-46b0-bc29-6b231c02d67c
-Revision: 4
-Fingerprint: e2201549a1f4864696262528b0aa564dbbc284e18ea3f55d4ee9902b09f95273
+Revision: 6
+Fingerprint: 2d642674f3b8bc51901f7254716f14ccadbccdb41d5b0458482960f23a474c95
 
 ## 用途
 LINE Messaging API の Webhook 受信イベント抽出、返信/プッシュ、UTF-16 の 5000 コード単位・5 件制限に合わせた分割。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/lineBot.ts",
     "commit": null,
-    "sha256": "6d9ffd4257df352bcdbf712f16363c391c72bba209a1a38fe6e67583c3ac8162",
+    "sha256": "2c4923a8e20b4bbd784ec85bbdabe86c6924fd19370c24aab60065eee82e815d",
     "modified": false
   },
   "provenance": [

@@ -1,8 +1,8 @@
 # Salesforce Bulk API 2.0 の外部 ID 一括 upsert
 
 ID: 85ed82cc-e94b-4d06-a616-524f51e5d6c5
-Revision: 1
-Fingerprint: de56ca590475c6a0242514e3bfe182832fd55b01aee82de18b2b508f78389a89
+Revision: 2
+Fingerprint: 82a2b9bae48d682a9f9fa5bd2fc7258a357e9b17b1c82d27951d99e393b92eb4
 
 ## 用途
 外部 ID の空・重複を検査し、CSV を生成して Bulk API 2.0 の job 作成・アップロード・UploadComplete を行う。途中失敗では取得済みの job ID を返せる。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/salesforceBulkUpsert.ts",
     "commit": null,
-    "sha256": "084f0ca478aaaa0be851f4810dd7b059d986bcfb985a92fc6e8aa364c7952ade",
+    "sha256": "a58a446d11d1a8aadec47b42a45167920ef11c5fee08e7ff61d00d523a7e338b",
     "modified": false
   },
   "provenance": [
