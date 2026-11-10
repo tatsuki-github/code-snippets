@@ -1,4 +1,5 @@
 import { McpServer } from '@modelcontextprotocol/server';
+import semver from 'semver';
 import { z } from 'zod';
 import { CatalogService } from '../backend/src/catalog/service';
 import { CatalogError, CatalogStore } from '../backend/src/catalog/store';
@@ -8,7 +9,9 @@ const runtime = z.enum(['browser', 'node']);
 const target = z.object({
   runtime: runtime.optional(),
   framework: z.enum(['vite', 'nextjs', 'express']).optional(),
-  packages: z.record(z.string(), z.string()).optional(),
+  packages: z.record(z.string(), z.string()).optional().describe('利用先パッケージの依存一覧と宣言バージョン範囲。'),
+  packageVersions: z.record(z.string(), z.string().refine(version => semver.valid(version) !== null, 'SemVerの実バージョンを指定してください'))
+    .optional().describe('利用先パッケージのロックファイル等で解決された依存の実バージョン。判明した項目はpackagesの範囲より優先して照合する。'),
 });
 const id = z.string().uuid();
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
@@ -66,7 +69,7 @@ export function createServer(directory?: string) {
   ));
 
   server.registerTool('get_integration_bundle', {
-    description: '最大10件の導入条件・依存競合・配置・検証項目・利用記録テンプレートを取得。format:compact はガイド全文を省略し、manifestに条件と検証情報を返す。',
+    description: '最大10件の導入条件・依存競合・配置・検証項目・利用記録テンプレートを取得。conflictsでは同じ依存の全要件を照合する。target.packageVersionsで利用先の実バージョンも確認できる。format:compact はガイド全文を省略する。',
     inputSchema: z.object({
       ids: z.array(id).min(1).max(10),
       target: target.optional(),
@@ -91,7 +94,7 @@ export function createServer(directory?: string) {
           '以下の案件を対象リポジトリに実装してください。',
           '1. リポジトリの指示・既存実装・テストを読み、入出力と受け入れ条件を決める。',
           '2. 必要な機能ごとにsearch_snippetsで検索し、readiness、言語、実行環境、用途を確認する。',
-          '3. 採用候補をget_integration_bundle（format:compact）で照合する。依存、配置の衝突、制約、未確認の条件を確認する。',
+          '3. 採用候補をまとめてget_integration_bundle（format:compact）で照合する。利用先の依存一覧をtarget.packages、ロックファイル等で確認できた実バージョンをtarget.packageVersionsに渡す。競合・配置・制約・未確認の条件を確認する。',
           '4. manifestのfingerprintを使い、get_snippet_filesで実装と使用例を取得する。相対importを保ち、既存構成に合わせて実装する。',
           '5. 実際の入口から正常系、境界値、失敗時を検証する。使用した部品、調整点、実行したテストと未確認事項を記録する。',
           '',

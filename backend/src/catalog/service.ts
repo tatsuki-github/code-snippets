@@ -4,19 +4,38 @@ import type { Snippet } from '../../../shared/snippet';
 import { fingerprint,verificationState } from './analyze';
 import { CatalogStore,CatalogError } from './store';
 import { placementPlan } from './placement';
-export type Target={runtime?:'browser'|'node';framework?:'vite'|'nextjs'|'express';packages?:Record<string,string>};
+import { rangesHaveCommonVersion } from './versions';
+export type Target={runtime?:'browser'|'node';framework?:'vite'|'nextjs'|'express';packages?:Record<string,string>;packageVersions?:Record<string,string>};
+
+function packageEntry(inventory: Record<string, string> | undefined, name: string) {
+ return inventory && Object.hasOwn(inventory, name) ? inventory[name] : undefined;
+}
+
 export function compatibility(s:Snippet,target:Target={}){
  const issues:string[]=[];
  if(s.reuse.status==='draft')issues.push('draft: 案件固有の前提を確認し、再利用に必要な変更を行ってください');
  if(target.runtime&&s.reuse.runtime!=='universal'&&s.reuse.runtime!==target.runtime)issues.push(s.reuse.runtime==='unknown'?'実行環境が未確認':`${s.reuse.runtime}専用の実装です`);
  if(target.framework==='nextjs'&&s.reuse.ssr!=='compatible')issues.push(s.reuse.ssr==='client-only'?"Next.jsでは'use client'境界内で使用してください":'SSR互換性は未確認です');
  for(const dep of s.reuse.dependencies){
-  if(dep.kind==='builtin'||target.packages===undefined)continue;
-  const version=Object.hasOwn(target.packages,dep.name)?target.packages[dep.name]:undefined;
-  if(version===undefined){issues.push(`${dep.name}: 対象の依存一覧にありません。追加または既存構成での提供方法を確認してください`);continue;}
-  if(!dep.range||!semver.validRange(version)||!semver.validRange(dep.range))issues.push(`${dep.name}のバージョン互換性は未確認です`);
-  else if(!semver.intersects(version,dep.range))issues.push(`${dep.name}: 要求${dep.range}と対象${version}が不一致`);
-  else if(!semver.subset(version,dep.range))issues.push(`${dep.name}: 対象${version}の一部は要求${dep.range}の範囲外です。ロックファイルの実バージョンを確認してください`);
+  if(dep.kind==='builtin')continue;
+  const declared = packageEntry(target.packages, dep.name);
+  const resolved = packageEntry(target.packageVersions, dep.name);
+  if (declared === undefined && resolved === undefined) {
+   if (target.packages) issues.push(`${dep.name}: 対象の依存一覧にありません。追加または既存構成での提供方法を確認してください`);
+   continue;
+  }
+  if (resolved !== undefined && declared !== undefined && semver.validRange(declared) && !semver.satisfies(resolved, declared)) {
+   issues.push(`${dep.name}: 実バージョン${resolved}が利用先の宣言${declared}と不一致`);
+  }
+  if (dep.range === null) {
+   issues.push(`${dep.name}のバージョン互換性は未確認です`);
+  } else if (resolved !== undefined) {
+   if (!semver.satisfies(resolved, dep.range)) issues.push(`${dep.name}: 要求${dep.range}と実バージョン${resolved}が不一致`);
+  } else if (declared !== undefined) {
+   if (!semver.validRange(declared)) issues.push(`${dep.name}のバージョン互換性は未確認です`);
+   else if (!rangesHaveCommonVersion([declared, dep.range])) issues.push(`${dep.name}: 要求${dep.range}と対象${declared}が不一致`);
+   else if (!semver.subset(declared, dep.range)) issues.push(`${dep.name}: 対象${declared}の一部は要求${dep.range}の範囲外です。ロックファイルの実バージョンを確認してください`);
+  }
  }
  return {status:issues.length?'review-required':'no-known-conflict',issues,notice:'条件の照合であり、対象アプリでの動作保証ではありません'};
 }
@@ -64,17 +83,24 @@ export class CatalogService{
   const dependencies = snippets.flatMap(s => s.reuse.dependencies.map(dep => ({ ...dep, snippetId: s.id })));
   const groups = new Map<string, { range: string; id: string }[]>();
   for (const dep of dependencies) {
-   if (!dep.range || dep.kind === 'builtin') continue;
+   if (dep.range === null || dep.kind === 'builtin') continue;
    const entries = groups.get(dep.name) ?? [];
    entries.push({ range: dep.range, id: dep.snippetId });
    groups.set(dep.name, entries);
   }
   const conflicts: string[] = [];
   for (const [name, deps] of groups) {
-   for (const [index, first] of deps.entries()) for (const second of deps.slice(index + 1)) {
-    if (!semver.intersects(first.range, second.range)) {
-     conflicts.push(`${name}: ${first.range} (${first.id}) / ${second.range} (${second.id})`);
-    }
+   if (deps.length < 2) continue;
+   const ranges = [...new Set(deps.map(dep => dep.range))];
+   const requirements = deps.map(dep => `${dep.range || '*'} (${dep.id})`).join(' / ');
+   if (!rangesHaveCommonVersion(ranges)) {
+    conflicts.push(`${name}: 全要件を満たすバージョンがありません (${requirements})`);
+    continue;
+   }
+   const declared = packageEntry(target.packages, name);
+   if (packageEntry(target.packageVersions, name) === undefined && declared !== undefined &&
+    semver.validRange(declared) && !rangesHaveCommonVersion([...ranges, declared])) {
+    conflicts.push(`${name}: 対象${declared}に全要件を満たすバージョンがありません (${requirements})`);
    }
   }
   const manifest = snippets.map(snippet => {

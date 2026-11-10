@@ -9,6 +9,7 @@ import { normalizeSnippet } from '../shared/snippet';
 import { CatalogStore } from '../backend/src/catalog/store';
 import { CatalogService, compatibility, guide, search } from '../backend/src/catalog/service';
 import { placementPlan } from '../backend/src/catalog/placement';
+import { rangesHaveCommonVersion } from '../backend/src/catalog/versions';
 
 const sample=()=>normalizeSnippet({
  id:'550e8400-e29b-41d4-a716-446655440000',title:'helper',description:'helper',
@@ -107,6 +108,16 @@ describe('cross-project reuse',()=>{
   expect(compatibility(s,{packages:{react:'19.0.0'}}).issues.join()).toContain('不一致');
   expect(compatibility(s,{packages:{react:'18.3.1'}}).status).toBe('no-known-conflict');
   expect(compatibility(s,{packages:{react:'workspace:*'}}).issues.join()).toContain('未確認');
+ });
+ it.each([
+  [['>1.2.3', '<1.2.4'], false],
+  [['>1.2.3', '<1.2.4-rc.1'], false],
+  [['>1.2.4-rc.1', '<1.2.4-rc.2'], true],
+  [['*', '<1.0.0-alpha'], true],
+  [['*', '<0.0.0-alpha'], false],
+  [['^1.2.3', '1.4 - 2.0', '~1.5'], true],
+ ])('finds a common SemVer version in %j', (ranges, expected) => {
+  expect(rangesHaveCommonVersion(ranges)).toBe(expected);
  });
  it('separates different bodies and case-insensitive filename collisions',()=>{
   const a=sample(),b=sample();b.id='550e8400-e29b-41d4-a716-446655440001';

@@ -6,6 +6,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { build } from 'esbuild';
+import { CatalogStore } from '../backend/src/catalog/store';
+import { defaultReuse, normalizeSnippet } from '../shared/snippet';
 
 beforeAll(async () => {
   await build({
@@ -113,6 +115,59 @@ it('discovers the implementation prompt and runs pinned source obtained over std
       expect(argv).toEqual(expect.arrayContaining(['--network=none', '--read-only', '--user=65532:65532']));
       expect(argv.at(-1)).toBe('hello; world');
     });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15000);
+
+it('checks the full dependency set and resolved package versions over stdio', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'snippets-mcp-dependencies-'));
+  try {
+    const store = new CatalogStore(dir);
+    const ranges = ['^18 || ^19', '^19 || ^20', '^18 || ^20'];
+    const ids = await Promise.all(ranges.map(async (range, index) => {
+      const snippet = normalizeSnippet({
+        id: `550e8400-e29b-41d4-a716-44665544000${index}`,
+        title: `React helper ${index}`, description: '', technologies: [], category: 'Utilities', tags: [],
+        favorite: false, createdAt: '', updatedAt: '', revision: 1,
+        files: [
+          { name: 'helper.ts', language: 'typescript', code: 'export const value = 1;' },
+          { name: 'example.ts', language: 'typescript', role: 'example', code: '' },
+        ],
+        reuse: {
+          ...defaultReuse('React helper'), status: 'ready', runtime: 'universal',
+          useCases: ['React component'], steps: ['Import the helper'], checks: ['Render the component'],
+          exampleFiles: ['example.ts'], dependencies: [{ name: 'react', range, kind: 'peer', notes: '' }],
+        },
+      });
+      await store.write(snippet);
+      return snippet.id;
+    }));
+
+    await withClient(async client => {
+      const call = async (name: string, args: Record<string, unknown>) => result(await client.callTool({ name, arguments: args }));
+      const bundle = (ids: string[], target?: object) => call('get_integration_bundle', { ids, target, format: 'compact' });
+      const pair = ids.slice(0, 2);
+      expect((await bundle(pair)).conflicts).toEqual([]);
+      expect((await bundle(ids)).conflicts).toEqual([expect.stringContaining('全要件を満たすバージョンがありません')]);
+      const packages = { react: '^18 || ^20' };
+      expect((await bundle(pair, { packages })).conflicts).toEqual([expect.stringContaining('対象^18 || ^20')]);
+      const resolved = await bundle(pair, { packageVersions: { react: '19.2.7' } });
+      expect(resolved.conflicts).toEqual([]);
+      expect(resolved.compatibility).toEqual(pair.map(id => expect.objectContaining({ id, status: 'no-known-conflict', issues: [] })));
+      expect((await bundle(pair, { packages, packageVersions: { react: '19.2.7' } })).compatibility[0].issues)
+        .toEqual([expect.stringContaining('利用先の宣言')]);
+
+      const [candidate] = await call('search_snippets', {
+        query: 'React helper 0', readiness: 'ready', target: { packageVersions: { react: '20.0.0' } },
+      });
+      expect(candidate.id).toBe(ids[0]);
+      expect(candidate.compatibility.issues).toEqual([expect.stringContaining('実バージョン20.0.0が不一致')]);
+      const invalid = await client.callTool({
+        name: 'get_integration_bundle', arguments: { ids: pair, target: { packageVersions: { react: '^19' } } },
+      });
+      expect(invalid.isError).toBe(true);
+    }, dir);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

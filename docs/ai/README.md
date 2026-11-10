@@ -38,12 +38,14 @@ MCPのプロンプトに対応するクライアントでは、`implement_with_s
 
 `target`の例は`{"runtime":"browser","framework":"nextjs","packages":{"react":"19.2.7","tailwindcss":"3.4.19"}}`です。frameworkはvite／nextjs／express、runtimeはbrowser／nodeです。互換バージョンが不明な依存は「未確認」と返します。「no-known-conflict」は動作保証ではありません。
 
-`packages` を渡す場合は、利用先の dependencies / devDependencies / peerDependencies を合わせた一覧を渡してください。未記載の runtime / peer / style 依存は不足として通知します（builtin はインストール対象外）。一覧を渡さない場合はパッケージの照合を行いません。バージョン範囲の一部だけが一致するときは、ロックファイルに記録された実バージョンを確認します。Node.js 自体の必要バージョンは各スニペットの `reuse.requirements` を利用先の実行環境と照合してください。
+`packages` には、スニペットを配置するパッケージの dependencies / devDependencies / peerDependencies を合わせた一覧を渡します。未記載の runtime / peer / style 依存は不足として通知します（builtin はインストール対象外）。`packageVersions` には、同じパッケージで使われる依存の実バージョンを、ロックファイルなどから確認できた分だけ渡します。たとえば `packages: {"react":"^18 || ^19"}` と `packageVersions: {"react":"19.2.7"}` を渡すと、React 19.2.7 で照合します。宣言された範囲から外れている実バージョンも通知します。`packages` を省略した場合、不足の判定は省きます。Node.js 自体の必要バージョンは各スニペットの `reuse.requirements` を利用先の実行環境と照合してください。
+
+`conflicts` は、複数のスニペットを同じパッケージに導入する前提で、同じ依存に対する既知の要件を全件まとめて照合します。どの2件でも条件が重なっていても、全件を満たすバージョンが存在しなければ競合です。利用先の宣言範囲や実バージョンも合わせて確認し、`compatibility` に出る各スニペットの指摘と一緒に判断します。
 
 ## 別案件へ導入する最短の手順
 
 1. 利用先の指示・既存実装・依存を読み、入出力と受け入れ条件を決めます。`search_snippets({"query":"非rootのコンテナでPythonを実行したい","readiness":"ready","language":"typescript","runtime":"node"})` のように候補を探します。
-2. 選んだIDと利用先の環境を `get_integration_bundle` に渡します。まず `format: "compact"` で `manifest` の用途・制約、`compatibility`、`conflicts` を確認します。`placement.collisions` は、同じディレクトリにまとめると衝突するファイル名の一覧です。大文字小文字だけの違いも含みます。
+2. 同じパッケージに組み込む候補のIDをまとめ、利用先の環境と依存情報を `get_integration_bundle` に渡します。まず `format: "compact"` で `manifest` の用途・制約、`compatibility`、`conflicts` を確認します。`placement.collisions` は、同じディレクトリにまとめると衝突するファイル名の一覧です。大文字小文字だけの違いも含みます。
 3. `get_snippet_files` に `manifest` のIDと `fingerprint` を渡します。取得した実装は `placement.files[].stagingPath` を参考に、相対importを保って配置します。`example`、`preview`、`test` は役割を確認して使います。取得前に内容が更新された場合は導入情報を取り直します。
 4. 利用先の構成に合わせ、設定やSQLの最終配置を決めます。`invariants` と `checks` に沿って、正常系、境界値、失敗時を利用先の入口から確認します。検証済みの記録があっても、新しい利用先での確認は必要です。
 5. 実際の配置先・調整点・実行した検証を `usageTemplate` の雛形に記録します。
