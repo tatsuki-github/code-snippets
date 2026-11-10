@@ -1,0 +1,143 @@
+{
+  "schemaVersion": 2,
+  "id": "81fa1c69-092a-4422-9bc4-4d9df03ed47e",
+  "title": "AIチャットSSEの再開カーソル・欠番・未完了検出",
+  "description": "切断したチャットのSSEを確定済みイベント番号から再開し、欠番や途中終了を検出します。\n前提・注意: 同じ生成IDのイベント列だけを渡します。再開カーソルは検証済みイベントの保存と一緒に進めます。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 各案件のCLIテストで架空データの正常系と異常系を確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "AIチャット",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "chatSseReplay.ts",
+      "language": "typescript",
+      "code": "import { readSse } from './sse';\n\nexport async function replayChatSse(stream: ReadableStream<Uint8Array>, checkpoint: number) {\n  if (!Number.isSafeInteger(checkpoint) || checkpoint < 0) throw new RangeError('Invalid chat cursor');\n  let cursor = checkpoint, complete = false;\n  let chars = 0;\n  const fragments: string[] = [];\n  for await (const event of readSse(stream, { maxEventChars: 16_384, dispatchOnEof: false })) {\n    if (event.event === 'error') throw new Error('Chat stream reported an error');\n    if (event.event !== 'delta' && event.event !== 'done') continue;\n    const seq = Number(event.id);\n    if (!/^[1-9]\\d*$/.test(event.id ?? '') || !Number.isSafeInteger(seq)) throw new SyntaxError('Invalid chat event ID');\n    if (seq <= checkpoint) continue;\n    if (seq !== cursor + 1 || complete) throw new SyntaxError('Chat stream gap or duplicate');\n    if (event.event === 'delta') {\n      const body = JSON.parse(event.data) as { text?: unknown } | null;\n      if (typeof body?.text !== 'string') throw new SyntaxError('Invalid chat delta');\n      chars += body.text.length;\n      if (fragments.length >= 2048 || chars > 100_000) throw new RangeError('Chat fragment limit exceeded');\n      fragments.push(body.text);\n    } else complete = true;\n    cursor = seq;\n  }\n  return { cursor, text: fragments.join(''), complete };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "sse.ts",
+      "language": "typescript",
+      "code": "/** Server-Sent Events のパーサー。チャンク境界・CRLF・複数行 data・コメント行に対応。LLM のストリーミング応答や SSE API の読み取りに使う。 */\nexport type SseMessage = { event: string; data: string; id?: string };\nexport type SseReadOptions = { maxEventChars?: number; dispatchOnEof?: boolean };\n\n/** 1 回の入力文字列を逐次パースするための状態保持パーサー。 */\nexport function createSseParser(onMessage: (m: SseMessage) => void, {\n  maxEventChars, dispatchOnEof = true,\n}: SseReadOptions = {}) {\n  if (maxEventChars !== undefined && (!Number.isSafeInteger(maxEventChars) || maxEventChars < 1)) {\n    throw new RangeError('invalid SSE event limit');\n  }\n  const limit = maxEventChars ?? Infinity;\n  let buffer = '';\n  let event = '';\n  let data: string[] = [];\n  let dataChars = 0;\n  let id: string | undefined;\n  const dispatch = () => {\n    if (data.length > 0) onMessage({ event: event || 'message', data: data.join('\\n'), id });\n    event = '';\n    data = [];\n    dataChars = 0;\n  };\n  const processLine = (line: string) => {\n    if (line.length > limit) throw new RangeError('SSE line exceeds character limit');\n    if (line === '') return dispatch();\n    if (line.startsWith(':')) return;\n    const i = line.indexOf(':');\n    const field = i < 0 ? line : line.slice(0, i);\n    let value = i < 0 ? '' : line.slice(i + 1);\n    if (value.startsWith(' ')) value = value.slice(1);\n    if (field === 'event') event = value;\n    else if (field === 'data') {\n      dataChars += value.length + (data.length ? 1 : 0);\n      if (dataChars > limit) throw new RangeError('SSE event exceeds character limit');\n      data.push(value);\n    } else if (field === 'id' && !value.includes('\\0')) id = value;\n  };\n  return {\n    push(chunk: string) {\n      buffer += chunk;\n      // 末尾の \\r は、次のチャンクの先頭 \\n と対（CRLF）かもしれないので保留する\n      const hold = buffer.endsWith('\\r') ? '\\r' : '';\n      if (hold) buffer = buffer.slice(0, -1);\n      const lines = buffer.split(/\\r\\n|\\n|\\r/);\n      buffer = (lines.pop() ?? '') + hold; // 末尾の未完結行も次のチャンクへ持ち越す\n      lines.forEach(processLine);\n      if (buffer.length - hold.length > limit) throw new RangeError('SSE line exceeds character limit');\n    },\n    end() {\n      const hadLineEnd = buffer.endsWith('\\r');\n      if (hadLineEnd) buffer = buffer.slice(0, -1);\n      // 終端の CR が空行を完結させる場合は、厳密モードでもイベント境界になる。\n      if (hadLineEnd && buffer === '') dispatch();\n      if (!dispatchOnEof) {\n        buffer = '';\n        event = '';\n        data = [];\n        dataChars = 0;\n        return;\n      }\n      if (buffer) processLine(buffer);\n      buffer = '';\n      dispatch();\n    },\n  };\n}\n\n/** fetch の response.body (ReadableStream) を SSE メッセージの非同期イテレーターにする。 */\nexport async function* readSse(stream: ReadableStream<Uint8Array>, options: SseReadOptions = {}): AsyncGenerator<SseMessage> {\n  const decoder = new TextDecoder();\n  const queue: SseMessage[] = [];\n  const parser = createSseParser((m) => queue.push(m), options);\n  const reader = stream.getReader();\n  let finished = false;\n  try {\n    for (;;) {\n      const { done, value } = await reader.read();\n      if (done) {\n        finished = true;\n        break;\n      }\n      parser.push(decoder.decode(value, { stream: true }));\n      yield* queue;\n      queue.length = 0;\n    }\n    parser.push(decoder.decode());\n    parser.end();\n    yield* queue;\n  } finally {\n    if (!finished) await reader.cancel().catch(() => undefined); // 途中で break / 例外になったら接続も閉じる\n    reader.releaseLock();\n  }\n}\n\n/**\n * サーバー側: メッセージの非同期イテレーターを SSE のレスポンスにする（fetch 形式のハンドラーからそのまま返せる）。\n * クライアントが切断したら cancel でイテレーターの return() を呼ぶので、上流（LLM への通信など）も止められる。\n * 途中でエラーになったら、内部の詳細を含めない error イベントを送って閉じる。\n */\nexport function sseResponse(events: AsyncIterable<SseMessage>, o: {\n  onError?: (e: unknown) => void; onCancel?: () => void; errorMessage?: string; headers?: Record<string, string>;\n} = {}): Response {\n  const enc = new TextEncoder();\n  const it = events[Symbol.asyncIterator]();\n  let cancelled = false;\n  const fmt = (m: SseMessage) => `${m.id ? `id: ${m.id.replace(/[\\r\\n]/g, '')}\\n` : ''}event: ${m.event.replace(/[\\r\\n]/g, '')}\\n${m.data.split(/\\r\\n|\\r|\\n/).map((l) => `data: ${l}`).join('\\n')}\\n\\n`;\n  const stream = new ReadableStream<Uint8Array>({\n    async pull(ctrl) {\n      try {\n        const r = await it.next();\n        if (cancelled) return;\n        if (r.done) ctrl.close();\n        else ctrl.enqueue(enc.encode(fmt(r.value)));\n      } catch (e) {\n        if (cancelled) return;\n        o.onError?.(e);\n        ctrl.enqueue(enc.encode(fmt({ event: 'error', data: JSON.stringify({ code: 'stream_error', message: o.errorMessage ?? 'エラーが発生したため中断しました' }) })));\n        ctrl.close();\n      }\n    },\n    async cancel() {\n      cancelled = true;\n      try { o.onCancel?.(); }\n      finally { await it.return?.(undefined); }\n    },\n  });\n  return new Response(stream, { headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', 'x-accel-buffering': 'no', ...o.headers } });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { replayChatSse } from './chatSseReplay';\n\nexport function run(s: { wire: string; checkpoint: number }) {\n  const bytes = new TextEncoder().encode(s.wire);\n  return replayChatSse(new ReadableStream({ start(c) {\n    c.enqueue(bytes.subarray(0, 11));\n    c.enqueue(bytes.subarray(11));\n    c.close();\n  } }), s.checkpoint);\n}\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T09:55:28.629Z",
+  "updatedAt": "2026-11-10T09:58:42.611Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "切断したチャットのSSEを確定済みイベント番号から再開し、欠番や途中終了を検出します。",
+    "useCases": [
+      "AIチャットSSEの再開カーソル・欠番・未完了検出が必要な案件の実装で。",
+      "切断したチャットのSSEを確定済みイベント番号から再開し、欠番や途中終了を検出します。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "chatSseReplay",
+      "生成AI",
+      "chat-sse-cursor-replay",
+      "AIチャット",
+      "AIチャット"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "chatSseReplay.ts",
+        "name": "replayChatSse",
+        "declaration": "export async function replayChatSse(stream: ReadableStream<Uint8Array>, checkpoint: number);"
+      },
+      {
+        "file": "sse.ts",
+        "name": "SseMessage",
+        "declaration": "export type SseMessage = { event: string; data: string; id?: string };"
+      },
+      {
+        "file": "sse.ts",
+        "name": "SseReadOptions",
+        "declaration": "export type SseReadOptions = { maxEventChars?: number; dispatchOnEof?: boolean };"
+      },
+      {
+        "file": "sse.ts",
+        "name": "createSseParser",
+        "declaration": "export function createSseParser(onMessage: (m: SseMessage) => void, {\n  maxEventChars, dispatchOnEof = true,\n}: SseReadOptions = {});"
+      },
+      {
+        "file": "sse.ts",
+        "name": "readSse",
+        "declaration": "export async function* readSse(stream: ReadableStream<Uint8Array>, options: SseReadOptions = {}): AsyncGenerator<SseMessage>;"
+      },
+      {
+        "file": "sse.ts",
+        "name": "sseResponse",
+        "declaration": "export function sseResponse(events: AsyncIterable<SseMessage>, o: {\n  onError?: (e: unknown) => void; onCancel?: () => void; errorMessage?: string; headers?: Record<string, string>;\n} = {}): Response;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル chatSseReplay.ts、sse.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "同じ生成IDのイベント列だけを渡します。再開カーソルは検証済みイベントの保存と一緒に進めます。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/chatSseReplay.ts",
+    "commit": null,
+    "sha256": "8bd8fec446339167b343f65138c33064cc4d9bf49366bc9f627914c8dc4c764f",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "chatSseReplay.ts",
+      "path": "scripts/catalog/biz-library/chatSseReplay.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "sse.ts",
+      "path": "scripts/catalog/biz-library/sse.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

@@ -28,18 +28,25 @@ const RULES: { kind: PiiKind; re: RegExp; ok?: (m: string) => boolean }[] = [
 ];
 
 export type MaskResult = { text: string; entries: { placeholder: string; original: string; kind: PiiKind }[]; restore: (s: string) => string };
-export function maskPii(input: string, kinds: readonly PiiKind[] = ['EMAIL', 'PHONE', 'CARD', 'MYNUMBER']): MaskResult {
+export function maskPii(
+  input: string, kinds: readonly PiiKind[] = ['EMAIL', 'PHONE', 'CARD', 'MYNUMBER'],
+  { namespace }: { namespace?: string } = {},
+): MaskResult {
   const entries: MaskResult['entries'] = [];
   const seen = new Map<string, string>();
   const counters: Record<string, number> = {};
   let text = input.normalize('NFKC');
+  if (namespace !== undefined && (!/^[A-Za-z0-9]{8,32}$/.test(namespace) || text.includes(`[${namespace}:`))) {
+    throw new TypeError('Invalid or reserved mask namespace');
+  }
+  const prefix = namespace ? namespace + ':' : '';
   for (const rule of RULES) {
     if (!kinds.includes(rule.kind)) continue;
     text = text.replace(rule.re, (m) => {
       if (rule.ok && !rule.ok(m)) return m;
       const known = seen.get(`${rule.kind}:${m}`);
       if (known) return known;
-      const placeholder = `[${rule.kind}_${(counters[rule.kind] = (counters[rule.kind] ?? 0) + 1)}]`;
+      const placeholder = `[${prefix}${rule.kind}_${(counters[rule.kind] = (counters[rule.kind] ?? 0) + 1)}]`;
       seen.set(`${rule.kind}:${m}`, placeholder);
       entries.push({ placeholder, original: m, kind: rule.kind });
       return placeholder;

@@ -1,8 +1,8 @@
 # 日本語の全文検索（文字 2-gram + BM25）
 
 ID: 67504b5a-d319-4498-b1cd-b8ef846209a2
-Revision: 3
-Fingerprint: 2b3d23bf3f43250bb2679fe19693b826edfb74c76addbf827753e2af803038fc
+Revision: 4
+Fingerprint: 2af6cb908b5429c96192a428b06d87f706af31fa2527fe89fbcf4c7d3e6fb71b
 
 ## 用途
 形態素解析器や埋め込み API なしで、社内マニュアル・FAQ を日本語で検索する。語の途中の一致や言い換え（返金の手順 → 返金手続き）も拾い、RAG の資料取得に使える。
@@ -49,15 +49,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/textSearch.ts",
     "commit": null,
-    "sha256": "d9a34856ca8642456298b0b9f90e2f6b31338d3ec9b80025714e1f3a63077fee",
+    "sha256": "6dd4548c9a196aadcfa32bc3bbd900ae1ae6e472e01e0832bc189d00c4406ccf",
     "modified": false
   },
   "provenance": [

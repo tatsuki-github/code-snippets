@@ -1,8 +1,8 @@
 # 改ざん検知つき追記型ログ（ハッシュチェーン・外部アンカー）
 
 ID: 7d7e590e-d6e5-4819-a505-bbe94e57c422
-Revision: 4
-Fingerprint: 3b8692666dfa1646e70c8b49845483f4898e472f51d8e63082d98bdb8102c475
+Revision: 5
+Fingerprint: f9ee2f36762f30be3b9afca050d22da378a97b72e9a552c674f2ba0a692176e9
 
 ## 用途
 各行のハッシュに直前の行のハッシュを含め、書き換え・削除・差し込みを検証で検出する追記型ログ（SQLite）。更新・削除禁止と連番の飛び検査のトリガー SQL 付き。外部保管のアンカー（seq とハッシュ）で、末尾の切り詰めや全行の作り直しも検出する。
@@ -50,15 +50,15 @@ Runtime: node; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/hashChain.ts",
     "commit": null,
-    "sha256": "6ae060670459cadcb736b622c37338958959236c76ddd22b320b21fca0c5231d",
+    "sha256": "d9c18bbf70b9b91a48033f6137f136caf75085f4653a9f549230a0f2c7673901",
     "modified": false
   },
   "provenance": [

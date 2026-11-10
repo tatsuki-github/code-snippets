@@ -28,7 +28,15 @@ export function canonicalize(value: unknown): string {
         if (!Array.isArray(x) && proto !== Object.prototype && proto !== null) throw new CanonicalJsonError(`unsupported object (${(x as object).constructor?.name ?? 'unknown'})`, path);
         seen.add(x);
         try {
-          if (Array.isArray(x)) return `[${x.map((e, i) => walk(e, `${path}[${i}]`)).join(',')}]`;
+          if (Array.isArray(x)) {
+            const items: string[] = [];
+            for (let i = 0; i < x.length; i++) {
+              const itemPath = `${path}[${i}]`;
+              if (!Object.hasOwn(x, i)) throw new CanonicalJsonError('sparse array item', itemPath);
+              items.push(walk(x[i], itemPath));
+            }
+            return `[${items.join(',')}]`;
+          }
           const keys = Object.keys(x).sort(); // 既定の sort は UTF-16 コード単位順
           return `{${keys.map((k) => `${JSON.stringify(assertWellFormed(k, path))}:${walk((x as Record<string, unknown>)[k], `${path}.${k}`)}`).join(',')}}`;
         } finally { seen.delete(x); }

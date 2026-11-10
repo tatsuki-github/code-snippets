@@ -1,0 +1,185 @@
+{
+  "schemaVersion": 2,
+  "id": "12a97889-bfc0-4c27-8665-74a86894b4ec",
+  "title": "品質評価用チャットログの仮名化と連絡先マスク",
+  "description": "同じ評価エクスポート内だけで発言者を関連付け、別テナントのログと連絡先を除きます。\n前提・注意: エクスポートごとに異なる秘密鍵を使います。仮名化したログにも機密記述が残り得るため保管権限を管理します。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 各案件のCLIテストで架空データの正常系と異常系を確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "AIプライバシー",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "chatExportPseudonyms.ts",
+      "language": "typescript",
+      "code": "import { maskPii } from './piiMask';\nimport { signWebhookHmac } from './webhookSignature';\n\ntype Log = { tenant: string; participant: string; role: 'user' | 'assistant'; text: string };\n\nexport async function pseudonymizeChatExport(rows: readonly Log[], tenant: string, exportKey: string) {\n  if (!tenant || !exportKey || rows.length > 10_000) throw new TypeError('Invalid chat export configuration');\n  const out = [];\n  const aliases = new Map<string, string>();\n  for (const row of rows) {\n    if (row.tenant !== tenant) continue;\n    if (!row.participant || !['user', 'assistant'].includes(row.role) || typeof row.text !== 'string' || row.text.length > 16_000) {\n      throw new TypeError('Invalid chat export row');\n    }\n    let participant = aliases.get(row.participant);\n    if (!participant) {\n      participant = await signWebhookHmac(JSON.stringify(['chat-export/v1', tenant, row.participant]), exportKey);\n      aliases.set(row.participant, participant);\n    }\n    out.push({ participant, role: row.role, text: maskPii(row.text).text });\n  }\n  return out;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "piiMask.ts",
+      "language": "typescript",
+      "code": "/** LLM や外部サービスへ送る前に個人情報をプレースホルダーへ置換し、応答中のプレースホルダーを元に戻す。メール・日本の電話番号・クレジットカード(Luhn検証)・マイナンバー(検査用数字検証)に対応。検出は完全ではないため、機密性の高い情報は送らない設計を優先すること。 */\nexport type PiiKind = 'EMAIL' | 'PHONE' | 'CARD' | 'MYNUMBER';\n\nconst luhn = (digits: string) => {\n  let sum = 0;\n  for (let i = 0; i < digits.length; i++) {\n    let d = Number(digits[digits.length - 1 - i]);\n    if (i % 2 === 1) (d *= 2), d > 9 && (d -= 9);\n    sum += d;\n  }\n  return sum % 10 === 0;\n};\n/** マイナンバー(個人番号)12 桁の検査用数字。 */\nexport function isValidMyNumber(digits: string): boolean {\n  if (!/^\\d{12}$/.test(digits)) return false;\n  let sum = 0;\n  for (let n = 1; n <= 11; n++) sum += Number(digits[11 - n]) * (n <= 6 ? n + 1 : n - 5);\n  const r = sum % 11;\n  return Number(digits[11]) === (r <= 1 ? 0 : 11 - r);\n}\n\nconst RULES: { kind: PiiKind; re: RegExp; ok?: (m: string) => boolean }[] = [\n  // 先頭の否定後読みで、同じ文字列の途中から何度も照合し直す二乗時間の劣化（ReDoS）を防ぐ\n  { kind: 'EMAIL', re: /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+/g },\n  { kind: 'CARD', re: /(?<![\\d-])(?:\\d[ -]?){12,18}\\d(?![\\d-])/g, ok: (m) => { const d = m.replace(/\\D/g, ''); return d.length >= 13 && d.length <= 19 && luhn(d); } },\n  { kind: 'MYNUMBER', re: /(?<![\\d-])\\d{4}[ -]?\\d{4}[ -]?\\d{4}(?![\\d-])/g, ok: (m) => isValidMyNumber(m.replace(/\\D/g, '')) },\n  { kind: 'PHONE', re: /(?<![\\d-])(?:\\+81[ -]?|0)\\d{1,4}[ -]?\\d{1,4}[ -]?\\d{3,4}(?![\\d-])/g, ok: (m) => { const d = m.replace(/\\D/g, ''); return d.length >= 10 && d.length <= 13; } },\n];\n\nexport type MaskResult = { text: string; entries: { placeholder: string; original: string; kind: PiiKind }[]; restore: (s: string) => string };\nexport function maskPii(\n  input: string, kinds: readonly PiiKind[] = ['EMAIL', 'PHONE', 'CARD', 'MYNUMBER'],\n  { namespace }: { namespace?: string } = {},\n): MaskResult {\n  const entries: MaskResult['entries'] = [];\n  const seen = new Map<string, string>();\n  const counters: Record<string, number> = {};\n  let text = input.normalize('NFKC');\n  if (namespace !== undefined && (!/^[A-Za-z0-9]{8,32}$/.test(namespace) || text.includes(`[${namespace}:`))) {\n    throw new TypeError('Invalid or reserved mask namespace');\n  }\n  const prefix = namespace ? namespace + ':' : '';\n  for (const rule of RULES) {\n    if (!kinds.includes(rule.kind)) continue;\n    text = text.replace(rule.re, (m) => {\n      if (rule.ok && !rule.ok(m)) return m;\n      const known = seen.get(`${rule.kind}:${m}`);\n      if (known) return known;\n      const placeholder = `[${prefix}${rule.kind}_${(counters[rule.kind] = (counters[rule.kind] ?? 0) + 1)}]`;\n      seen.set(`${rule.kind}:${m}`, placeholder);\n      entries.push({ placeholder, original: m, kind: rule.kind });\n      return placeholder;\n    });\n  }\n  const restore = (s: string) => entries.reduce((acc, e) => acc.split(e.placeholder).join(e.original), s);\n  return { text, entries, restore };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "webhookSignature.ts",
+      "language": "typescript",
+      "code": "/** Webhook 署名検証（Stripe / Slack / LINE / 汎用 HMAC）。パース・デコード前の生ボディで検証する。 */\nexport type WebhookBody = string | Uint8Array;\nconst enc = new TextEncoder();\nconst toBytes = (value: WebhookBody) => typeof value === 'string' ? enc.encode(value) : new Uint8Array(value);\nconst algorithm = { name: 'HMAC', hash: 'SHA-256' };\nasync function hmac(secret: WebhookBody, data: WebhookBody): Promise<Uint8Array> {\n  const key = await crypto.subtle.importKey('raw', toBytes(secret), algorithm, false, ['sign']);\n  return new Uint8Array(await crypto.subtle.sign('HMAC', key, toBytes(data)));\n}\nfunction affixed(prefix: string, body: WebhookBody, suffix = ''): WebhookBody {\n  if (!prefix && !suffix) return body;\n  if (typeof body === 'string') return prefix + body + suffix;\n  const head = enc.encode(prefix);\n  const tail = enc.encode(suffix);\n  const bytes = new Uint8Array(head.length + body.length + tail.length);\n  bytes.set(head);\n  bytes.set(body, head.length);\n  bytes.set(tail, head.length + body.length);\n  return bytes;\n}\n/** ミリ秒の現在時刻と、署名に含まれる秒単位のタイムスタンプを比較する。 */\nexport function isRecentWebhookTimestamp(timestamp: string, toleranceSec: number, now: number): boolean {\n  const seconds = Number(timestamp);\n  return /^\\d+$/.test(timestamp) && Number.isSafeInteger(seconds) && Number.isFinite(now)\n    && Number.isFinite(toleranceSec) && toleranceSec >= 0 && Math.abs(now / 1000 - seconds) <= toleranceSec;\n}\nconst toHex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');\nconst toB64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));\nconst encodeMac = (mac: Uint8Array, encoding: 'hex' | 'base64') => encoding === 'hex' ? toHex(mac) : toB64(mac);\nfunction safeEqual(a: string, b: string): boolean {\n  let diff = a.length ^ b.length;\n  const len = Math.max(a.length, b.length);\n  for (let i = 0; i < len; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);\n  return diff === 0;\n}\n\n/** 照合チャレンジなどに返す HMAC-SHA256 を生成する。 */\nexport async function signWebhookHmac(body: WebhookBody, secret: WebhookBody, encoding: 'hex' | 'base64' = 'hex'): Promise<string> {\n  if (!secret?.length) throw new TypeError('Webhook HMAC key is empty');\n  return encodeMac(await hmac(secret, body), encoding);\n}\n\n/** 汎用: 生バイトを保ったまま、サービス固有の署名対象を Web Crypto で検証する。 */\nexport async function verifyHmacSha256(\n  rawBody: WebhookBody, secret: WebhookBody, signature: string | null | undefined,\n  encoding: 'hex' | 'base64' = 'hex', { prefix = '', suffix = '' }: { prefix?: string; suffix?: string } = {},\n): Promise<boolean> {\n  if (!signature || !secret?.length) return false;\n  const encoded = signature.trim();\n  let mac: Uint8Array<ArrayBuffer>;\n  if (encoding === 'hex') {\n    if (!/^[0-9a-f]{64}$/.test(encoded)) return false;\n    mac = Uint8Array.from(encoded.match(/../g)!, (byte) => parseInt(byte, 16));\n  } else {\n    if (!/^[A-Za-z0-9+/]{43}=$/.test(encoded)) return false;\n    mac = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));\n    if (toB64(mac) !== encoded) return false;\n  }\n  const signed = affixed(prefix, rawBody, suffix);\n  const key = await crypto.subtle.importKey('raw', toBytes(secret), algorithm, false, ['verify']);\n  return crypto.subtle.verify('HMAC', key, mac, toBytes(signed));\n}\n\n/** Stripe: \"t=タイムスタンプ,v1=署名[,v1=...]\"。署名対象は `${t}.${body}`。再送攻撃防止にタイムスタンプ許容差を確認する。 */\nexport async function verifyStripeSignature(rawBody: WebhookBody, header: string | null | undefined, secret: string, toleranceSec = 300, now = Date.now()): Promise<boolean> {\n  if (!header || !secret) return false;\n  let t = '';\n  const sigs: string[] = [];\n  for (const part of header.split(',')) {\n    const [k, v] = part.split('=');\n    if (k?.trim() === 't' && v) t = v.trim();\n    if (k?.trim() === 'v1' && v) sigs.push(v.trim());\n  }\n  if (sigs.length === 0 || !isRecentWebhookTimestamp(t, toleranceSec, now)) return false;\n  const expected = toHex(await hmac(secret, affixed(`${t}.`, rawBody)));\n  return sigs.some((s) => safeEqual(expected, s));\n}\n\n/** Slack: X-Slack-Signature (\"v0=hex\") と X-Slack-Request-Timestamp。署名対象は `v0:${ts}:${body}`。 */\nexport async function verifySlackSignature(rawBody: WebhookBody, headers: { signature: string | null | undefined; timestamp: string | null | undefined }, signingSecret: string, toleranceSec = 300, now = Date.now()): Promise<boolean> {\n  const { signature, timestamp } = headers;\n  if (!signature || !signingSecret || !timestamp || !isRecentWebhookTimestamp(timestamp, toleranceSec, now)) return false;\n  return safeEqual(`v0=${toHex(await hmac(signingSecret, affixed(`v0:${timestamp}:`, rawBody)))}`, signature);\n}\n\n/** LINE: x-line-signature は ボディの HMAC-SHA256 を Base64 にしたもの（チャネルシークレットが鍵）。 */\nexport const verifyLineSignature = (rawBody: WebhookBody, signature: string | null | undefined, channelSecret: string) => verifyHmacSha256(rawBody, channelSecret, signature, 'base64');\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { pseudonymizeChatExport } from './chatExportPseudonyms';\n\nexport async function run(s: { rows: Parameters<typeof pseudonymizeChatExport>[0] }) {\n  const rows = await pseudonymizeChatExport(s.rows, 'a', 'fixture-export-key');\n  return { sameParticipant: rows.length === 2 && rows[0].participant === rows[1].participant, text: rows.map((row) => row.text) };\n}\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T09:55:28.629Z",
+  "updatedAt": "2026-11-10T09:55:28.629Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "同じ評価エクスポート内だけで発言者を関連付け、別テナントのログと連絡先を除きます。",
+    "useCases": [
+      "品質評価用チャットログの仮名化と連絡先マスクが必要な案件の実装で。",
+      "同じ評価エクスポート内だけで発言者を関連付け、別テナントのログと連絡先を除きます。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "chatExportPseudonyms",
+      "生成AI",
+      "chat-quality-export-pseudonyms",
+      "AIプライバシー",
+      "AIプライバシー"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "chatExportPseudonyms.ts",
+        "name": "pseudonymizeChatExport",
+        "declaration": "export async function pseudonymizeChatExport(rows: readonly Log[], tenant: string, exportKey: string);"
+      },
+      {
+        "file": "piiMask.ts",
+        "name": "PiiKind",
+        "declaration": "export type PiiKind = 'EMAIL' | 'PHONE' | 'CARD' | 'MYNUMBER';"
+      },
+      {
+        "file": "piiMask.ts",
+        "name": "isValidMyNumber",
+        "declaration": "export function isValidMyNumber(digits: string): boolean;"
+      },
+      {
+        "file": "piiMask.ts",
+        "name": "MaskResult",
+        "declaration": "export type MaskResult = { text: string; entries: { placeholder: string; original: string; kind: PiiKind }[]; restore: (s: string) => string };"
+      },
+      {
+        "file": "piiMask.ts",
+        "name": "maskPii",
+        "declaration": "export function maskPii(\n  input: string, kinds: readonly PiiKind[] = ['EMAIL', 'PHONE', 'CARD', 'MYNUMBER'],\n  { namespace }: { namespace?: string } = {},\n): MaskResult;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "WebhookBody",
+        "declaration": "export type WebhookBody = string | Uint8Array;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "isRecentWebhookTimestamp",
+        "declaration": "export function isRecentWebhookTimestamp(timestamp: string, toleranceSec: number, now: number): boolean;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "signWebhookHmac",
+        "declaration": "export async function signWebhookHmac(body: WebhookBody, secret: WebhookBody, encoding: 'hex' | 'base64' = 'hex'): Promise<string>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyHmacSha256",
+        "declaration": "export async function verifyHmacSha256(\n  rawBody: WebhookBody, secret: WebhookBody, signature: string | null | undefined,\n  encoding: 'hex' | 'base64' = 'hex', { prefix = '', suffix = '' }: { prefix?: string; suffix?: string } = {},\n): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyStripeSignature",
+        "declaration": "export async function verifyStripeSignature(rawBody: WebhookBody, header: string | null | undefined, secret: string, toleranceSec = 300, now = Date.now()): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifySlackSignature",
+        "declaration": "export async function verifySlackSignature(rawBody: WebhookBody, headers: { signature: string | null | undefined; timestamp: string | null | undefined }, signingSecret: string, toleranceSec = 300, now = Date.now()): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyLineSignature",
+        "declaration": "export const verifyLineSignature"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル chatExportPseudonyms.ts、piiMask.ts、webhookSignature.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "エクスポートごとに異なる秘密鍵を使います。仮名化したログにも機密記述が残り得るため保管権限を管理します。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/chatExportPseudonyms.ts",
+    "commit": null,
+    "sha256": "74d6fe1a3152f3e9fa6b0c11605298e49505a47b069a77281fe037e6f284ca2f",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "chatExportPseudonyms.ts",
+      "path": "scripts/catalog/biz-library/chatExportPseudonyms.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "piiMask.ts",
+      "path": "scripts/catalog/biz-library/piiMask.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "webhookSignature.ts",
+      "path": "scripts/catalog/biz-library/webhookSignature.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

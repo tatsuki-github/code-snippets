@@ -31,7 +31,7 @@
     {
       "name": "sse.ts",
       "language": "typescript",
-      "code": "/** Server-Sent Events のパーサー。チャンク境界・CRLF・複数行 data・コメント行に対応。LLM のストリーミング応答や SSE API の読み取りに使う。 */\nexport type SseMessage = { event: string; data: string; id?: string };\n\n/** 1 回の入力文字列を逐次パースするための状態保持パーサー。 */\nexport function createSseParser(onMessage: (m: SseMessage) => void) {\n  let buffer = '';\n  let event = '';\n  let data: string[] = [];\n  let id: string | undefined;\n  const dispatch = () => {\n    if (data.length > 0) onMessage({ event: event || 'message', data: data.join('\\n'), id });\n    event = '';\n    data = [];\n  };\n  const processLine = (line: string) => {\n    if (line === '') return dispatch();\n    if (line.startsWith(':')) return;\n    const i = line.indexOf(':');\n    const field = i < 0 ? line : line.slice(0, i);\n    let value = i < 0 ? '' : line.slice(i + 1);\n    if (value.startsWith(' ')) value = value.slice(1);\n    if (field === 'event') event = value;\n    else if (field === 'data') data.push(value);\n    else if (field === 'id') id = value;\n  };\n  return {\n    push(chunk: string) {\n      buffer += chunk;\n      // 末尾の \\r は、次のチャンクの先頭 \\n と対（CRLF）かもしれないので保留する\n      const hold = buffer.endsWith('\\r') ? '\\r' : '';\n      if (hold) buffer = buffer.slice(0, -1);\n      const lines = buffer.split(/\\r\\n|\\n|\\r/);\n      buffer = (lines.pop() ?? '') + hold; // 末尾の未完結行も次のチャンクへ持ち越す\n      lines.forEach(processLine);\n    },\n    end() {\n      if (buffer.endsWith('\\r')) buffer = buffer.slice(0, -1);\n      if (buffer) processLine(buffer);\n      buffer = '';\n      dispatch();\n    },\n  };\n}\n\n/** fetch の response.body (ReadableStream) を SSE メッセージの非同期イテレーターにする。 */\nexport async function* readSse(stream: ReadableStream<Uint8Array>): AsyncGenerator<SseMessage> {\n  const reader = stream.getReader();\n  const decoder = new TextDecoder();\n  const queue: SseMessage[] = [];\n  const parser = createSseParser((m) => queue.push(m));\n  let finished = false;\n  try {\n    for (;;) {\n      const { done, value } = await reader.read();\n      if (done) {\n        finished = true;\n        break;\n      }\n      parser.push(decoder.decode(value, { stream: true }));\n      while (queue.length) yield queue.shift()!;\n    }\n    parser.push(decoder.decode());\n    parser.end();\n    while (queue.length) yield queue.shift()!;\n  } finally {\n    if (!finished) await reader.cancel().catch(() => undefined); // 途中で break / 例外になったら接続も閉じる\n    reader.releaseLock();\n  }\n}\n\n/**\n * サーバー側: メッセージの非同期イテレーターを SSE のレスポンスにする（fetch 形式のハンドラーからそのまま返せる）。\n * クライアントが切断したら cancel でイテレーターの return() を呼ぶので、上流（LLM への通信など）も止められる。\n * 途中でエラーになったら、内部の詳細を含めない error イベントを送って閉じる。\n */\nexport function sseResponse(events: AsyncIterable<SseMessage>, o: { onError?: (e: unknown) => void; errorMessage?: string; headers?: Record<string, string> } = {}): Response {\n  const enc = new TextEncoder();\n  const it = events[Symbol.asyncIterator]();\n  const fmt = (m: SseMessage) => `${m.id ? `id: ${m.id.replace(/[\\r\\n]/g, '')}\\n` : ''}event: ${m.event.replace(/[\\r\\n]/g, '')}\\n${m.data.split(/\\r\\n|\\r|\\n/).map((l) => `data: ${l}`).join('\\n')}\\n\\n`;\n  const stream = new ReadableStream<Uint8Array>({\n    async pull(ctrl) {\n      try {\n        const r = await it.next();\n        if (r.done) ctrl.close();\n        else ctrl.enqueue(enc.encode(fmt(r.value)));\n      } catch (e) {\n        o.onError?.(e);\n        ctrl.enqueue(enc.encode(fmt({ event: 'error', data: JSON.stringify({ code: 'stream_error', message: o.errorMessage ?? 'エラーが発生したため中断しました' }) })));\n        ctrl.close();\n      }\n    },\n    async cancel() {\n      await it.return?.(undefined);\n    },\n  });\n  return new Response(stream, { headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', 'x-accel-buffering': 'no', ...o.headers } });\n}\n",
+      "code": "/** Server-Sent Events のパーサー。チャンク境界・CRLF・複数行 data・コメント行に対応。LLM のストリーミング応答や SSE API の読み取りに使う。 */\nexport type SseMessage = { event: string; data: string; id?: string };\nexport type SseReadOptions = { maxEventChars?: number; dispatchOnEof?: boolean };\n\n/** 1 回の入力文字列を逐次パースするための状態保持パーサー。 */\nexport function createSseParser(onMessage: (m: SseMessage) => void, {\n  maxEventChars, dispatchOnEof = true,\n}: SseReadOptions = {}) {\n  if (maxEventChars !== undefined && (!Number.isSafeInteger(maxEventChars) || maxEventChars < 1)) {\n    throw new RangeError('invalid SSE event limit');\n  }\n  const limit = maxEventChars ?? Infinity;\n  let buffer = '';\n  let event = '';\n  let data: string[] = [];\n  let dataChars = 0;\n  let id: string | undefined;\n  const dispatch = () => {\n    if (data.length > 0) onMessage({ event: event || 'message', data: data.join('\\n'), id });\n    event = '';\n    data = [];\n    dataChars = 0;\n  };\n  const processLine = (line: string) => {\n    if (line.length > limit) throw new RangeError('SSE line exceeds character limit');\n    if (line === '') return dispatch();\n    if (line.startsWith(':')) return;\n    const i = line.indexOf(':');\n    const field = i < 0 ? line : line.slice(0, i);\n    let value = i < 0 ? '' : line.slice(i + 1);\n    if (value.startsWith(' ')) value = value.slice(1);\n    if (field === 'event') event = value;\n    else if (field === 'data') {\n      dataChars += value.length + (data.length ? 1 : 0);\n      if (dataChars > limit) throw new RangeError('SSE event exceeds character limit');\n      data.push(value);\n    } else if (field === 'id' && !value.includes('\\0')) id = value;\n  };\n  return {\n    push(chunk: string) {\n      buffer += chunk;\n      // 末尾の \\r は、次のチャンクの先頭 \\n と対（CRLF）かもしれないので保留する\n      const hold = buffer.endsWith('\\r') ? '\\r' : '';\n      if (hold) buffer = buffer.slice(0, -1);\n      const lines = buffer.split(/\\r\\n|\\n|\\r/);\n      buffer = (lines.pop() ?? '') + hold; // 末尾の未完結行も次のチャンクへ持ち越す\n      lines.forEach(processLine);\n      if (buffer.length - hold.length > limit) throw new RangeError('SSE line exceeds character limit');\n    },\n    end() {\n      const hadLineEnd = buffer.endsWith('\\r');\n      if (hadLineEnd) buffer = buffer.slice(0, -1);\n      // 終端の CR が空行を完結させる場合は、厳密モードでもイベント境界になる。\n      if (hadLineEnd && buffer === '') dispatch();\n      if (!dispatchOnEof) {\n        buffer = '';\n        event = '';\n        data = [];\n        dataChars = 0;\n        return;\n      }\n      if (buffer) processLine(buffer);\n      buffer = '';\n      dispatch();\n    },\n  };\n}\n\n/** fetch の response.body (ReadableStream) を SSE メッセージの非同期イテレーターにする。 */\nexport async function* readSse(stream: ReadableStream<Uint8Array>, options: SseReadOptions = {}): AsyncGenerator<SseMessage> {\n  const decoder = new TextDecoder();\n  const queue: SseMessage[] = [];\n  const parser = createSseParser((m) => queue.push(m), options);\n  const reader = stream.getReader();\n  let finished = false;\n  try {\n    for (;;) {\n      const { done, value } = await reader.read();\n      if (done) {\n        finished = true;\n        break;\n      }\n      parser.push(decoder.decode(value, { stream: true }));\n      yield* queue;\n      queue.length = 0;\n    }\n    parser.push(decoder.decode());\n    parser.end();\n    yield* queue;\n  } finally {\n    if (!finished) await reader.cancel().catch(() => undefined); // 途中で break / 例外になったら接続も閉じる\n    reader.releaseLock();\n  }\n}\n\n/**\n * サーバー側: メッセージの非同期イテレーターを SSE のレスポンスにする（fetch 形式のハンドラーからそのまま返せる）。\n * クライアントが切断したら cancel でイテレーターの return() を呼ぶので、上流（LLM への通信など）も止められる。\n * 途中でエラーになったら、内部の詳細を含めない error イベントを送って閉じる。\n */\nexport function sseResponse(events: AsyncIterable<SseMessage>, o: {\n  onError?: (e: unknown) => void; onCancel?: () => void; errorMessage?: string; headers?: Record<string, string>;\n} = {}): Response {\n  const enc = new TextEncoder();\n  const it = events[Symbol.asyncIterator]();\n  let cancelled = false;\n  const fmt = (m: SseMessage) => `${m.id ? `id: ${m.id.replace(/[\\r\\n]/g, '')}\\n` : ''}event: ${m.event.replace(/[\\r\\n]/g, '')}\\n${m.data.split(/\\r\\n|\\r|\\n/).map((l) => `data: ${l}`).join('\\n')}\\n\\n`;\n  const stream = new ReadableStream<Uint8Array>({\n    async pull(ctrl) {\n      try {\n        const r = await it.next();\n        if (cancelled) return;\n        if (r.done) ctrl.close();\n        else ctrl.enqueue(enc.encode(fmt(r.value)));\n      } catch (e) {\n        if (cancelled) return;\n        o.onError?.(e);\n        ctrl.enqueue(enc.encode(fmt({ event: 'error', data: JSON.stringify({ code: 'stream_error', message: o.errorMessage ?? 'エラーが発生したため中断しました' }) })));\n        ctrl.close();\n      }\n    },\n    async cancel() {\n      cancelled = true;\n      try { o.onCancel?.(); }\n      finally { await it.return?.(undefined); }\n    },\n  });\n  return new Response(stream, { headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', 'x-accel-buffering': 'no', ...o.headers } });\n}\n",
       "role": "implementation"
     },
     {
@@ -43,8 +43,8 @@
   ],
   "favorite": false,
   "createdAt": "2026-11-05T09:34:30.153Z",
-  "updatedAt": "2026-11-07T02:48:31.043Z",
-  "revision": 3,
+  "updatedAt": "2026-11-10T09:55:28.629Z",
+  "revision": 4,
   "reuse": {
     "status": "ready",
     "purpose": "Claude のストリーミング応答をテキスト差分の非同期イテレーターで受け取り、最後に usage と stop_reason を返す。",
@@ -170,18 +170,23 @@
       },
       {
         "file": "sse.ts",
+        "name": "SseReadOptions",
+        "declaration": "export type SseReadOptions = { maxEventChars?: number; dispatchOnEof?: boolean };"
+      },
+      {
+        "file": "sse.ts",
         "name": "createSseParser",
-        "declaration": "export function createSseParser(onMessage: (m: SseMessage) => void);"
+        "declaration": "export function createSseParser(onMessage: (m: SseMessage) => void, {\n  maxEventChars, dispatchOnEof = true,\n}: SseReadOptions = {});"
       },
       {
         "file": "sse.ts",
         "name": "readSse",
-        "declaration": "export async function* readSse(stream: ReadableStream<Uint8Array>): AsyncGenerator<SseMessage>;"
+        "declaration": "export async function* readSse(stream: ReadableStream<Uint8Array>, options: SseReadOptions = {}): AsyncGenerator<SseMessage>;"
       },
       {
         "file": "sse.ts",
         "name": "sseResponse",
-        "declaration": "export function sseResponse(events: AsyncIterable<SseMessage>, o: { onError?: (e: unknown) => void; errorMessage?: string; headers?: Record<string, string> } = {}): Response;"
+        "declaration": "export function sseResponse(events: AsyncIterable<SseMessage>, o: {\n  onError?: (e: unknown) => void; onCancel?: () => void; errorMessage?: string; headers?: Record<string, string>;\n} = {}): Response;"
       }
     ],
     "exampleFiles": [
@@ -214,7 +219,7 @@
   "source": {
     "path": "scripts/catalog/biz-library/claudeStream.ts",
     "commit": null,
-    "sha256": "56df9b662a6a2cb4a4dc9185c1391ae9fcf53ba83a31e45ef6bc40ec399221bc",
+    "sha256": "c8038a6030978ffb2a0023e752750279fabac9da7095153b44947dbb6797d6ee",
     "modified": false
   },
   "provenance": [
@@ -236,16 +241,5 @@
       "commit": null,
       "note": "本リポジトリで作成。"
     }
-  ],
-  "verification": {
-    "fingerprint": "8c3c5570ce8e41876a752dedc903e84db8a8bcd29c2b1c8bc14043068a20b614",
-    "checkedAt": "2026-11-09T09:06:07.037Z",
-    "checks": [
-      {
-        "kind": "typecheck",
-        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
-        "command": "npm run check:snippets"
-      }
-    ]
-  }
+  ]
 }

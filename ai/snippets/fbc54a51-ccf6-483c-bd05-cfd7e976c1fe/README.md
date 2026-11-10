@@ -1,8 +1,8 @@
 # 正規化 JSON とハッシュ（凍結・再実行の一致確認・署名の土台）
 
 ID: fbc54a51-ccf6-483c-bd05-cfd7e976c1fe
-Revision: 3
-Fingerprint: de0f745eb99b2358ca123b76f67bba421614640f7e59869b9d2c0e00078bc7bf
+Revision: 4
+Fingerprint: 6077a30298a535040213b3dc20d72d6a0bff9d3ae12a345ef113fcbaad3a18d2
 
 ## 用途
 キー順・空白に依存しない正規化 JSON（RFC 8785 の部分集合）と SHA-256 ハッシュ、構造の等価判定、JSON Pointer 形式の差分。undefined / NaN / Date / 循環参照 / 壊れた文字列は例外にする。
@@ -48,15 +48,15 @@ Runtime: node; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/canonicalJson.ts",
     "commit": null,
-    "sha256": "df7809a21d708906e881d652fe397a00fcd39fb6cdc0c7717003821afb4570b5",
+    "sha256": "84a9c9ef85f49200854e0bb6a6853936a535805f2f8cc4b56a185b85ee099705",
     "modified": false
   },
   "provenance": [

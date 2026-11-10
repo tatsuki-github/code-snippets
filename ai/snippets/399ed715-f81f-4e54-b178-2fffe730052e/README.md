@@ -1,8 +1,8 @@
 # 個人情報マスキング（LLM 送信前）
 
 ID: 399ed715-f81f-4e54-b178-2fffe730052e
-Revision: 2
-Fingerprint: 26657dcaaecf15313c5daf60d094acdeadc358fd30d0b6ec03e13cc4e0490c12
+Revision: 3
+Fingerprint: cd0449223cf986dd8b6ec6408de3773ecba17b7dceb1bd43ae207a43d406ca0a
 
 ## 用途
 メール・電話・カード（Luhn）・マイナンバー（検査用数字）をプレースホルダーへ置換し、応答で復元する。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/piiMask.ts",
     "commit": null,
-    "sha256": "a0e708ac485021c67ee058b17348f79b3effc911a178fcea01ea1037765a472b",
+    "sha256": "86c01a4718066e8c2ce71020c2c8359414ab4c28432306181bea91d2af164a2a",
     "modified": false
   },
   "provenance": [

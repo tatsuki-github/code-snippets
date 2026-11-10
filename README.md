@@ -392,6 +392,90 @@ cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得�
 
 既存の `ndjsonStream` から行番号付きUTF-8読み取りを共用できるようにし、FASTA・FASTQ・VCF・PCDでも使いました。`xmlLite` には名前空間の厳密検査と、OAI-PMHの継続トークンに必要なテキスト保持を追加しました。短いバイナリ形式では、共通の `protocolBytes` でデコード上限とバッファ境界を検査します。
 
+189〜238本目は、最近の公開募集を参考にした生成AI関連の実行例です。RAGアシスタント、電話受付、WhatsAppとCRM連携、PDFからの構造化抽出などの要件を、個別に試せる形にしました。各READMEに関連募集、参考仕様、実行手順を載せています。
+
+### AIチャットの応答と会話状態
+
+- [`ai-sdk-support-chat`](examples/ai-sdk-support-chat) は、問い合わせを許可済みのFAQで回答し、根拠がない場合は有人対応へ引き継ぎます。
+- [`chat-reply-revision-commit`](examples/chat-reply-revision-commit) は、生成中に履歴が更新されても別のターンに回答を書き込まないよう、リビジョンとリクエストIDを照合します。
+- [`chat-sse-cursor-replay`](examples/chat-sse-cursor-replay) は、切断したチャットのSSEを確定済みイベント番号から再開し、欠番や途中終了を検出します。
+- [`chat-user-parts-admission`](examples/chat-user-parts-admission) は、クライアントから届くメッセージ部品を検査し、偽のassistant・toolメッセージを会話履歴へ混入させません。
+- [`chat-generation-tab-race`](examples/chat-generation-tab-race) は、再生成の後で届いた古い応答やキャンセル済みイベントをUIの状態に反映しないようにします。
+
+### 問い合わせ対応・有人引き継ぎ
+
+- [`support-human-handoff`](examples/support-human-handoff) は、問い合わせを自動回答・要確認・有人引き継ぎに振り分け、利用者の有人希望を優先します。
+- [`order-status-chat-privacy`](examples/order-status-chat-privacy) は、注文照会で本人・店舗・注文番号のすべてを照合し、応答に必要な項目だけをモデルへ渡します。
+- [`chat-crm-ticket-dedupe`](examples/chat-crm-ticket-dedupe) は、同じチャットターンから繰り返し起票された依頼を識別し、別の問い合わせと混ぜずにまとめます。
+- [`chat-handoff-evidence-packet`](examples/chat-handoff-evidence-packet) は、要約が参照する発言を照合し、担当者に渡す抜粋から連絡先をマスクします。
+- [`multilingual-chat-queue`](examples/multilingual-chat-queue) は、利用者の言語希望に対応できる有効なキューへ振り分け、該当言語が閉じていれば受付に残します。
+
+### RAG検索と根拠
+
+- [`rag-hybrid-rank-fusion`](examples/rag-hybrid-rank-fusion) は、キーワード検索とベクトル検索を順位で統合し、尺度が異なるスコアを直接比較せずに再ランクします。
+- [`rag-revision-acl-query`](examples/rag-revision-acl-query) は、資料の有効版を先に確定し、新版で閲覧権限が外れた利用者に旧版が出ないようにします。
+- [`rag-verbatim-evidence-spans`](examples/rag-verbatim-evidence-spans) は、生成AIの引用が資料の版・位置・原文に一致するかを検証し、再現可能な引用を返します。
+- [`rag-source-index-reconcile`](examples/rag-source-index-reconcile) は、資料スナップショットを比較し、本文変更と権限変更を別の更新として扱います。
+- [`rag-markdown-section-chunking`](examples/rag-markdown-section-chunking) は、文書を見出しごとに分け、埋め込みと引用に使う見出し階層と元テキストの位置を保持します。
+
+### AIエージェントの実行制御
+
+- [`agent-approved-action-binding`](examples/agent-approved-action-binding) は、人が承認した操作を署名し、操作実行時に担当者・期限・変更されていない引数を照合します。
+- [`agent-effect-execution-ledger`](examples/agent-effect-execution-ledger) は、同じ操作の再実行を防ぎ、通信途絶で結果が不明な処理を照会待ちにします。
+- [`agent-role-tool-inventory`](examples/agent-role-tool-inventory) は、セッションの権限に合うツールだけをモデルに公開し、書き込み操作には承認要否を付けます。
+- [`agent-fetch-route-allowlist`](examples/agent-fetch-route-allowlist) は、モデルが指定したURLを、信頼済みの公開オリジンと許可パスに限定します。
+- [`agent-validated-tool-runner`](examples/agent-validated-tool-runner) は、モデルから届くツール引数をスキーマで検査してから実行し、内部エラーの詳細をモデルへ返さないようにします。
+
+### 音声受付
+
+- [`voice-vad-utterance-boundaries`](examples/voice-vad-utterance-boundaries) は、短いノイズで応答を開始しないよう、連続フレームのVADスコアから発話の開始・終了を求めます。
+- [`voice-barge-in-playback`](examples/voice-barge-in-playback) は、利用者が話し始めたとき、現在の応答を停止し、実際に再生された位置で会話履歴を切り詰めます。
+- [`voice-transcript-final-order`](examples/voice-transcript-final-order) は、順不同の文字起こしイベントから、最新の確定セグメントだけを時刻順にまとめます。
+- [`voice-contact-readback`](examples/voice-contact-readback) は、音声認識した折り返し番号を本人の再入力と照合し、古い会話の確認を拒否します。
+- [`voice-booking-slot-hold`](examples/voice-booking-slot-hold) は、同じ枠を複数の通話が予約しないよう、確定枠と有効な仮押さえを照合します。
+
+### 文書AI
+
+- [`ocr-columns-reading-order`](examples/ocr-columns-reading-order) は、順不同のOCRブロックを、ページ、列、行、横位置の順で並べてモデルへ渡します。
+- [`pdf-ai-page-budget-batches`](examples/pdf-ai-page-budget-batches) は、文書AIに渡すページを原順序のまま分割し、トークンと画像サイズの上限を同時に守ります。
+- [`document-ai-contract-field-proof`](examples/document-ai-contract-field-proof) は、契約書などの抽出候補を、ページ原文と項目別の形式に照らして確認します。
+- [`document-ai-intake-dedupe`](examples/document-ai-intake-dedupe) は、同じ文書の再受領、同一番号の内容変更、同一バイトの再利用を別々に扱います。
+- [`document-ai-field-review-queue`](examples/document-ai-field-review-queue) は、OCRとテキスト抽出が食い違う項目や、根拠が足りない必須項目をレビューへ回します。
+
+### LLM評価と段階リリース
+
+- [`llm-blind-answer-review`](examples/llm-blind-answer-review) は、同じ設問の回答をモデル名を伏せてA/Bに並べ、評価者ごとに再現可能な割り当てを作ります。
+- [`rag-retrieval-recall-mrr`](examples/rag-retrieval-recall-mrr) は、既知の正解資料で、上位K件の取りこぼしと最初の正解順位を測ります。
+- [`llm-eval-language-slice-gate`](examples/llm-eval-language-slice-gate) は、全体平均で見落としやすい言語・用途ごとに、評価件数と合格率の基準を確認します。
+- [`prompt-paired-regression-gate`](examples/prompt-paired-regression-gate) は、同じケースの旧・新の結果を照合し、合計が改善しても重要なケースが失敗した変更を止めます。
+- [`chat-canary-first-token-gate`](examples/chat-canary-first-token-gate) は、少量トラフィックの初回トークン時間と失敗率から、配信範囲を拡大するか判断します。
+
+### LLM運用と計測
+
+- [`chat-provider-failover-decision`](examples/chat-provider-failover-decision) は、モデル接続が失敗したとき、既に受理・配信した応答の二重生成を避けて再試行を判断します。
+- [`chat-token-quota-reservation`](examples/chat-token-quota-reservation) は、同時に走る生成のためトークンを先に予約し、実測値で一度だけ精算します。
+- [`chat-context-tool-pair-budget`](examples/chat-context-tool-pair-budget) は、会話の直近履歴を予算内に入れながら、ツール呼び出しと結果の組を途中で切りません。
+- [`genai-telemetry-attributes`](examples/genai-telemetry-attributes) は、モデル呼び出しの属性とトークン数を、プロンプトや回答本文を含めずに計測基盤へ渡します。
+- [`llm-budget-capability-routing`](examples/llm-budget-capability-routing) は、必要な機能を満たす候補だけを比較し、見積上限に収まるモデルを選びます。
+
+### AIプライバシーと配布管理
+
+- [`rag-source-erasure-plan`](examples/rag-source-erasure-plan) は、資料を削除するとき、その資料から派生した索引と回答キャッシュを同じテナント内で追跡します。
+- [`chat-quality-export-pseudonyms`](examples/chat-quality-export-pseudonyms) は、同じ評価エクスポート内だけで発言者を関連付け、別テナントのログと連絡先を除きます。
+- [`chat-mask-reference-boundary`](examples/chat-mask-reference-boundary) は、個人情報をリクエスト専用のプレースホルダーに置き換え、回答中の未発行参照を拒否します。
+- [`chat-safe-link-cards`](examples/chat-safe-link-cards) は、モデルにはリンクIDだけを選ばせ、表示するURLとラベルはサーバー管理のカタログから取り出します。
+- [`llm-prompt-version-lock`](examples/llm-prompt-version-lock) は、プロンプトとモデル設定を同じ版として固定し、後から違う内容を同じ版名で公開する操作を拒否します。
+
+### MCP・メッセージ連携
+
+- [`mcp-tool-token-audience-scope`](examples/mcp-tool-token-audience-scope) は、署名確認済みのトークンを、対象MCPサーバーと必要スコープに照合します。
+- [`mcp-tool-contract-drift`](examples/mcp-tool-contract-drift) は、ツール一覧の前後差分から、追加・削除と説明やスキーマが変わったツールを検出します。
+- [`whatsapp-ai-reply-window`](examples/whatsapp-ai-reply-window) は、顧客の直近メッセージをもとに、自由文、承認済みテンプレート、送信保留を切り分けます。
+- [`slack-ai-thread-router`](examples/slack-ai-thread-router) は、認証済みのSlackイベントを、許可したチャンネルでのメンションやボットが担当するスレッドだけへ振り分けます。
+- [`discord-ai-mention-safe-reply`](examples/discord-ai-mention-safe-reply) は、生成した長文を文字上限内に分割し、モデルが出したメンションで通知を発生させない投稿データを作ります。
+
+既存の `sse` にイベント上限、途中終了を区別する読み取り、切断時の上流中止を追加しました。`toolLoop` は引数検査、同一呼び出しIDの拒否、内部エラー詳細の非公開を選べます。`piiMask` のリクエスト別名前空間、`chunkText` の小さい分割上限、`canonicalJson` の疎配列検査も案件例に反映しています。
+
 ## 品質について
 
 全スニペットのレビュー結果・修正内容・保証できない範囲は [docs/quality-review.md](docs/quality-review.md) を参照してください。`readiness: draft`（タグ `app-specific`）のスニペットは、元アプリ固有の要素を含むため、そのままでは他案件に流用できません。

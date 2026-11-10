@@ -3,8 +3,8 @@ export type Chunk = { text: string; start: number; end: number }; // start/end ã
 
 export function chunkText(text: string, o: { maxChars?: number; overlap?: number } = {}): Chunk[] {
   const max = o.maxChars ?? 800;
-  const overlap = o.overlap ?? 100;
   if (!Number.isInteger(max) || max < 10) throw new RangeError('maxChars must be an integer >= 10');
+  const overlap = o.overlap ?? Math.min(100, Math.floor((max - 1) / 2));
   if (!Number.isInteger(overlap) || overlap < 0 || overlap >= max / 2) throw new RangeError('overlap must be an integer in [0, maxChars/2)');
   const chunks: Chunk[] = [];
   let start = 0;

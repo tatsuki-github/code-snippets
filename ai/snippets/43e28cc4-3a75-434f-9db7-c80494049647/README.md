@@ -1,8 +1,8 @@
 # 復元ファイルの SHA-256 マニフェスト照合
 
 ID: 43e28cc4-3a75-434f-9db7-c80494049647
-Revision: 1
-Fingerprint: 41b71775526d1e0ab58845e88440e112b8cc8b622dfc88dfd0a3ef4426041173
+Revision: 2
+Fingerprint: 26a2804dbc0cb610c843c9f19edf26999f7758541d45b5332c2e1374bfe52be9
 
 ## 用途
 読み取り済みバイト列を信頼済みの SHA-256 マニフェストと照合し、不足・予定外・ハッシュ不一致を分ける。
@@ -57,7 +57,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/restoreDigest.ts",
     "commit": null,
-    "sha256": "743b0dc022b3cda3ac2e9fb32e925ee8efadc952aeb34e2a5f4810a84b506da9",
+    "sha256": "249f1ae58bdbf9a09b224b50b59507ff6b8f31c2601ed8471d234dc01692fac1",
     "modified": false
   },
   "provenance": [

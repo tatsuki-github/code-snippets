@@ -1,0 +1,217 @@
+{
+  "schemaVersion": 2,
+  "id": "739209cd-cc89-490e-a954-0518bf4a1802",
+  "title": "AIエージェントの承認を操作・担当者・引数へ暗号的に束縛",
+  "description": "人が承認した操作を署名し、操作実行時に担当者・期限・変更されていない引数を照合します。\n前提・注意: 発行は本人確認と承認が済んだサーバーで行います。grantIdの一度限りの消費を実行記録と原子的に処理します。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 各案件のCLIテストで架空データの正常系と異常系を確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "AIエージェント",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "agentActionGrant.ts",
+      "language": "typescript",
+      "code": "import { hashOf } from './canonicalJson';\nimport { signWebhookHmac, verifyHmacSha256 } from './webhookSignature';\n\ntype Action = { tenant: string; actor: string; grantId: string; tool: string; args: unknown; expiresAt: number };\n\nfunction message(action: Action) {\n  const { tenant, actor, grantId, tool, args, expiresAt } = action;\n  if (![tenant, actor, grantId, tool].every((part) => typeof part === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(part)) ||\n      !Number.isSafeInteger(expiresAt) || expiresAt < 1) throw new TypeError('Invalid agent grant identity');\n  return JSON.stringify(['agent-action/v1', tenant, actor, grantId, tool, hashOf(args), expiresAt]);\n}\n\nexport async function signAgentAction(action: Action, key: string, now: number) {\n  if (!Number.isSafeInteger(now) || now < 0 || action.expiresAt <= now || action.expiresAt - now > 900_000) {\n    throw new RangeError('Invalid agent grant lifetime');\n  }\n  return signWebhookHmac(message(action), key);\n}\n\nexport async function verifyAgentAction(action: Action, signature: string, key: string, now: number) {\n  if (!Number.isSafeInteger(now) || now < 0 || action.expiresAt <= now || action.expiresAt - now > 900_000) return false;\n  return verifyHmacSha256(message(action), key, signature);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "canonicalJson.ts",
+      "language": "typescript",
+      "code": "import { createHash } from 'node:crypto';\n\n/**\n * 正規化 JSON（RFC 8785 JCS 準拠のサブセット）とハッシュ。\n * 「同じ内容なら必ず同じバイト列」にするので、凍結（スナップショット）・再実行の一致確認・署名・ハッシュチェーンの土台になる。\n * - キーは UTF-16 コード単位の昇順（localeCompare は環境で変わるので使わない）、空白なし\n * - undefined / NaN / Infinity / BigInt / 関数 / Date / Map / Set / 循環参照は例外（黙って落とすと、ハッシュが環境で変わる）\n * - -0 は 0、数値は JS の最短表現（JCS と同じ）。金額などは整数で持ち、小数の丸め差を持ち込まない\n * - 配列の順序は意味を持つので並べ替えない（集合を表すなら呼び出し側で先にソートする）\n */\nexport class CanonicalJsonError extends Error {\n  constructor(message: string, readonly path: string) { super(`${message} (at ${path || '$'})`); this.name = 'CanonicalJsonError'; }\n}\n\nexport function canonicalize(value: unknown): string {\n  const seen = new Set<object>();\n  const walk = (x: unknown, path: string): string => {\n    if (x === null) return 'null';\n    switch (typeof x) {\n      case 'string': return JSON.stringify(assertWellFormed(x, path));\n      case 'boolean': return x ? 'true' : 'false';\n      case 'number':\n        if (!Number.isFinite(x)) throw new CanonicalJsonError('non-finite number', path);\n        return Object.is(x, -0) ? '0' : String(x);\n      case 'object': {\n        if (seen.has(x)) throw new CanonicalJsonError('circular reference', path);\n        const proto = Object.getPrototypeOf(x);\n        if (!Array.isArray(x) && proto !== Object.prototype && proto !== null) throw new CanonicalJsonError(`unsupported object (${(x as object).constructor?.name ?? 'unknown'})`, path);\n        seen.add(x);\n        try {\n          if (Array.isArray(x)) {\n            const items: string[] = [];\n            for (let i = 0; i < x.length; i++) {\n              const itemPath = `${path}[${i}]`;\n              if (!Object.hasOwn(x, i)) throw new CanonicalJsonError('sparse array item', itemPath);\n              items.push(walk(x[i], itemPath));\n            }\n            return `[${items.join(',')}]`;\n          }\n          const keys = Object.keys(x).sort(); // 既定の sort は UTF-16 コード単位順\n          return `{${keys.map((k) => `${JSON.stringify(assertWellFormed(k, path))}:${walk((x as Record<string, unknown>)[k], `${path}.${k}`)}`).join(',')}}`;\n        } finally { seen.delete(x); }\n      }\n      default: throw new CanonicalJsonError(`unsupported type ${typeof x}`, path); // undefined / bigint / function / symbol\n    }\n  };\n  return walk(value, '');\n}\n\nconst LONE_SURROGATE = /[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/;\n/** 単独のサロゲートを含まない（UTF-8 にしても化けない）文字列か。String#isWellFormed は ES2024 なので、古い lib でも動く正規表現で判定する。 */\nexport const isWellFormedString = (s: string): boolean => !LONE_SURROGATE.test(s);\n/** 単独のサロゲート（壊れた文字列）は UTF-8 にすると U+FFFD に化け、環境でハッシュが変わるので拒否する。 */\nfunction assertWellFormed(s: string, path: string): string {\n  if (!isWellFormedString(s)) throw new CanonicalJsonError('string contains a lone surrogate', path);\n  return s;\n}\n\nexport const sha256Hex = (data: string | Uint8Array): string => createHash('sha256').update(data).digest('hex');\n/** 内容ハッシュ。`sha256:` の接頭辞でアルゴリズムを明示する（将来の変更に備える）。 */\nexport const hashOf = (value: unknown): string => `sha256:${sha256Hex(canonicalize(value))}`;\n\n/** 構造の等価判定（キー順・空白に依存しない）。 */\nexport const deepEqualCanonical = (a: unknown, b: unknown): boolean => canonicalize(a) === canonicalize(b);\n\n/** 追加（add）・削除（remove）・置換（replace）。無い側の値は省略する（undefined を入れると正規化 JSON にできない）。 */\nexport type JsonDiff = { path: string; op: 'add' | 'remove' | 'replace'; before?: unknown; after?: unknown };\n/** 2 つの JSON の差分を JSON Pointer 風のパスで列挙する（再実行の差分比較用）。配列は添字で比較する。 */\nexport function diffJson(before: unknown, after: unknown, path = ''): JsonDiff[] {\n  const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);\n  if (Array.isArray(before) && Array.isArray(after)) {\n    const out: JsonDiff[] = [];\n    for (let i = 0; i < Math.max(before.length, after.length); i++) {\n      if (i >= before.length) out.push({ path: `${path}/${i}`, op: 'add', after: after[i] });\n      else if (i >= after.length) out.push({ path: `${path}/${i}`, op: 'remove', before: before[i] });\n      else out.push(...diffJson(before[i], after[i], `${path}/${i}`));\n    }\n    return out;\n  }\n  if (isObj(before) && isObj(after)) {\n    const out: JsonDiff[] = [];\n    for (const k of [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()) {\n      const p = `${path}/${k.replace(/~/g, '~0').replace(/\\//g, '~1')}`;\n      if (!Object.hasOwn(before, k)) out.push({ path: p, op: 'add', after: after[k] });\n      else if (!Object.hasOwn(after, k)) out.push({ path: p, op: 'remove', before: before[k] });\n      else out.push(...diffJson(before[k], after[k], p));\n    }\n    return out;\n  }\n  return canonicalize(before) === canonicalize(after) ? [] : [{ path, op: 'replace', before, after }];\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "webhookSignature.ts",
+      "language": "typescript",
+      "code": "/** Webhook 署名検証（Stripe / Slack / LINE / 汎用 HMAC）。パース・デコード前の生ボディで検証する。 */\nexport type WebhookBody = string | Uint8Array;\nconst enc = new TextEncoder();\nconst toBytes = (value: WebhookBody) => typeof value === 'string' ? enc.encode(value) : new Uint8Array(value);\nconst algorithm = { name: 'HMAC', hash: 'SHA-256' };\nasync function hmac(secret: WebhookBody, data: WebhookBody): Promise<Uint8Array> {\n  const key = await crypto.subtle.importKey('raw', toBytes(secret), algorithm, false, ['sign']);\n  return new Uint8Array(await crypto.subtle.sign('HMAC', key, toBytes(data)));\n}\nfunction affixed(prefix: string, body: WebhookBody, suffix = ''): WebhookBody {\n  if (!prefix && !suffix) return body;\n  if (typeof body === 'string') return prefix + body + suffix;\n  const head = enc.encode(prefix);\n  const tail = enc.encode(suffix);\n  const bytes = new Uint8Array(head.length + body.length + tail.length);\n  bytes.set(head);\n  bytes.set(body, head.length);\n  bytes.set(tail, head.length + body.length);\n  return bytes;\n}\n/** ミリ秒の現在時刻と、署名に含まれる秒単位のタイムスタンプを比較する。 */\nexport function isRecentWebhookTimestamp(timestamp: string, toleranceSec: number, now: number): boolean {\n  const seconds = Number(timestamp);\n  return /^\\d+$/.test(timestamp) && Number.isSafeInteger(seconds) && Number.isFinite(now)\n    && Number.isFinite(toleranceSec) && toleranceSec >= 0 && Math.abs(now / 1000 - seconds) <= toleranceSec;\n}\nconst toHex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');\nconst toB64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));\nconst encodeMac = (mac: Uint8Array, encoding: 'hex' | 'base64') => encoding === 'hex' ? toHex(mac) : toB64(mac);\nfunction safeEqual(a: string, b: string): boolean {\n  let diff = a.length ^ b.length;\n  const len = Math.max(a.length, b.length);\n  for (let i = 0; i < len; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);\n  return diff === 0;\n}\n\n/** 照合チャレンジなどに返す HMAC-SHA256 を生成する。 */\nexport async function signWebhookHmac(body: WebhookBody, secret: WebhookBody, encoding: 'hex' | 'base64' = 'hex'): Promise<string> {\n  if (!secret?.length) throw new TypeError('Webhook HMAC key is empty');\n  return encodeMac(await hmac(secret, body), encoding);\n}\n\n/** 汎用: 生バイトを保ったまま、サービス固有の署名対象を Web Crypto で検証する。 */\nexport async function verifyHmacSha256(\n  rawBody: WebhookBody, secret: WebhookBody, signature: string | null | undefined,\n  encoding: 'hex' | 'base64' = 'hex', { prefix = '', suffix = '' }: { prefix?: string; suffix?: string } = {},\n): Promise<boolean> {\n  if (!signature || !secret?.length) return false;\n  const encoded = signature.trim();\n  let mac: Uint8Array<ArrayBuffer>;\n  if (encoding === 'hex') {\n    if (!/^[0-9a-f]{64}$/.test(encoded)) return false;\n    mac = Uint8Array.from(encoded.match(/../g)!, (byte) => parseInt(byte, 16));\n  } else {\n    if (!/^[A-Za-z0-9+/]{43}=$/.test(encoded)) return false;\n    mac = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));\n    if (toB64(mac) !== encoded) return false;\n  }\n  const signed = affixed(prefix, rawBody, suffix);\n  const key = await crypto.subtle.importKey('raw', toBytes(secret), algorithm, false, ['verify']);\n  return crypto.subtle.verify('HMAC', key, mac, toBytes(signed));\n}\n\n/** Stripe: \"t=タイムスタンプ,v1=署名[,v1=...]\"。署名対象は `${t}.${body}`。再送攻撃防止にタイムスタンプ許容差を確認する。 */\nexport async function verifyStripeSignature(rawBody: WebhookBody, header: string | null | undefined, secret: string, toleranceSec = 300, now = Date.now()): Promise<boolean> {\n  if (!header || !secret) return false;\n  let t = '';\n  const sigs: string[] = [];\n  for (const part of header.split(',')) {\n    const [k, v] = part.split('=');\n    if (k?.trim() === 't' && v) t = v.trim();\n    if (k?.trim() === 'v1' && v) sigs.push(v.trim());\n  }\n  if (sigs.length === 0 || !isRecentWebhookTimestamp(t, toleranceSec, now)) return false;\n  const expected = toHex(await hmac(secret, affixed(`${t}.`, rawBody)));\n  return sigs.some((s) => safeEqual(expected, s));\n}\n\n/** Slack: X-Slack-Signature (\"v0=hex\") と X-Slack-Request-Timestamp。署名対象は `v0:${ts}:${body}`。 */\nexport async function verifySlackSignature(rawBody: WebhookBody, headers: { signature: string | null | undefined; timestamp: string | null | undefined }, signingSecret: string, toleranceSec = 300, now = Date.now()): Promise<boolean> {\n  const { signature, timestamp } = headers;\n  if (!signature || !signingSecret || !timestamp || !isRecentWebhookTimestamp(timestamp, toleranceSec, now)) return false;\n  return safeEqual(`v0=${toHex(await hmac(signingSecret, affixed(`v0:${timestamp}:`, rawBody)))}`, signature);\n}\n\n/** LINE: x-line-signature は ボディの HMAC-SHA256 を Base64 にしたもの（チャネルシークレットが鍵）。 */\nexport const verifyLineSignature = (rawBody: WebhookBody, signature: string | null | undefined, channelSecret: string) => verifyHmacSha256(rawBody, channelSecret, signature, 'base64');\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { signAgentAction, verifyAgentAction } from './agentActionGrant';\n\nexport async function run(s: { action: Parameters<typeof signAgentAction>[0]; now: number }) {\n  const secret = 'fixture-only-approval-key';\n  const signature = await signAgentAction(s.action, secret, s.now);\n  return {\n    approved: await verifyAgentAction(s.action, signature, secret, s.now),\n    changed: await verifyAgentAction({ ...s.action, args: { id: 'other' } }, signature, secret, s.now),\n    expired: await verifyAgentAction(s.action, signature, secret, s.action.expiresAt),\n  };\n}\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T09:55:28.629Z",
+  "updatedAt": "2026-11-10T09:55:28.629Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "人が承認した操作を署名し、操作実行時に担当者・期限・変更されていない引数を照合します。",
+    "useCases": [
+      "AIエージェントの承認を操作・担当者・引数へ暗号的に束縛が必要な案件の実装で。",
+      "人が承認した操作を署名し、操作実行時に担当者・期限・変更されていない引数を照合します。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "agentActionGrant",
+      "生成AI",
+      "agent-approved-action-binding",
+      "AIエージェント",
+      "AIエージェント"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "crypto",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "agentActionGrant.ts",
+        "name": "signAgentAction",
+        "declaration": "export async function signAgentAction(action: Action, key: string, now: number);"
+      },
+      {
+        "file": "agentActionGrant.ts",
+        "name": "verifyAgentAction",
+        "declaration": "export async function verifyAgentAction(action: Action, signature: string, key: string, now: number);"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "CanonicalJsonError",
+        "declaration": "export class CanonicalJsonError"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "canonicalize",
+        "declaration": "export function canonicalize(value: unknown): string;"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "isWellFormedString",
+        "declaration": "export const isWellFormedString"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "sha256Hex",
+        "declaration": "export const sha256Hex"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "hashOf",
+        "declaration": "export const hashOf"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "deepEqualCanonical",
+        "declaration": "export const deepEqualCanonical"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "JsonDiff",
+        "declaration": "export type JsonDiff = { path: string; op: 'add' | 'remove' | 'replace'; before?: unknown; after?: unknown };"
+      },
+      {
+        "file": "canonicalJson.ts",
+        "name": "diffJson",
+        "declaration": "export function diffJson(before: unknown, after: unknown, path = ''): JsonDiff[];"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "WebhookBody",
+        "declaration": "export type WebhookBody = string | Uint8Array;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "isRecentWebhookTimestamp",
+        "declaration": "export function isRecentWebhookTimestamp(timestamp: string, toleranceSec: number, now: number): boolean;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "signWebhookHmac",
+        "declaration": "export async function signWebhookHmac(body: WebhookBody, secret: WebhookBody, encoding: 'hex' | 'base64' = 'hex'): Promise<string>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyHmacSha256",
+        "declaration": "export async function verifyHmacSha256(\n  rawBody: WebhookBody, secret: WebhookBody, signature: string | null | undefined,\n  encoding: 'hex' | 'base64' = 'hex', { prefix = '', suffix = '' }: { prefix?: string; suffix?: string } = {},\n): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyStripeSignature",
+        "declaration": "export async function verifyStripeSignature(rawBody: WebhookBody, header: string | null | undefined, secret: string, toleranceSec = 300, now = Date.now()): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifySlackSignature",
+        "declaration": "export async function verifySlackSignature(rawBody: WebhookBody, headers: { signature: string | null | undefined; timestamp: string | null | undefined }, signingSecret: string, toleranceSec = 300, now = Date.now()): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyLineSignature",
+        "declaration": "export const verifyLineSignature"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル agentActionGrant.ts、canonicalJson.ts、webhookSignature.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "発行は本人確認と承認が済んだサーバーで行います。grantIdの一度限りの消費を実行記録と原子的に処理します。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/agentActionGrant.ts",
+    "commit": null,
+    "sha256": "45ee333b8b9ffc941f7ec9a34d7ef35e1ae8b38d4aa5e3693cd94552e63e836b",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "agentActionGrant.ts",
+      "path": "scripts/catalog/biz-library/agentActionGrant.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "canonicalJson.ts",
+      "path": "scripts/catalog/biz-library/canonicalJson.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "webhookSignature.ts",
+      "path": "scripts/catalog/biz-library/webhookSignature.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

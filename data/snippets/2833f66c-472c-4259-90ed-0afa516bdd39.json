@@ -20,7 +20,7 @@
     {
       "name": "toolLoop.ts",
       "language": "typescript",
-      "code": "import type { ClaudeResponse, ContentBlock, Message, ToolDefinition, ToolResultBlock, ToolUseBlock } from './claudeClient';\n\n/** ツール利用（function calling）のエージェントループ: モデルの tool_use 要求を実行して結果を返し、最終回答が出るまで繰り返す。 */\nexport type Tool = { description: string; input_schema: Record<string, unknown>; run: (input: Record<string, unknown>) => Promise<unknown> | unknown };\nexport type ToolMap = Record<string, Tool>;\nexport type Send = (messages: Message[], tools: ToolDefinition[]) => Promise<ClaudeResponse>;\n\nexport class MaxTurnsError extends Error {\n  constructor(public readonly turns: number) {\n    super(`tool loop exceeded ${turns} turns`);\n    this.name = 'MaxTurnsError';\n  }\n}\nexport type LoopResult = { response: ClaudeResponse; messages: Message[]; turns: number };\n\nconst stringify = (v: unknown) => (typeof v === 'string' ? v : JSON.stringify(v) ?? 'null');\nasync function execute(block: ToolUseBlock, tools: ToolMap, maxResultChars: number): Promise<ToolResultBlock> {\n  const tool = Object.hasOwn(tools, block.name) ? tools[block.name] : undefined;\n  if (!tool) return { type: 'tool_result', tool_use_id: block.id, content: `Unknown tool: ${block.name}`, is_error: true };\n  try {\n    const out = stringify(await tool.run(block.input ?? {}));\n    return { type: 'tool_result', tool_use_id: block.id, content: out.length > maxResultChars ? out.slice(0, maxResultChars) + '\\n…(truncated)' : out };\n  } catch (e) {\n    // 例外はモデルへエラーとして返し、自己修正の機会を与える（内部情報を含む例外文は必要に応じて整形する）\n    return { type: 'tool_result', tool_use_id: block.id, content: `Tool error: ${(e as Error).message}`, is_error: true };\n  }\n}\n\n/**\n * send は callClaude を包んだ関数（model/max_tokens/system を束ねる）。ツールは並列実行する。\n * 副作用のあるツール（送信・削除・課金）は run の中で権限確認・上限確認を行うこと。maxTurns で無限ループを防ぐ。\n */\nexport async function runToolLoop(send: Send, tools: ToolMap, initial: Message[], o: { maxTurns?: number; maxResultChars?: number } = {}): Promise<LoopResult> {\n  const defs: ToolDefinition[] = Object.entries(tools).map(([name, t]) => ({ name, description: t.description, input_schema: t.input_schema }));\n  const messages: Message[] = [...initial];\n  const maxTurns = o.maxTurns ?? 8;\n  for (let turn = 1; turn <= maxTurns; turn++) {\n    const response = await send(messages, defs);\n    const uses = response.content.filter((b): b is ToolUseBlock => b.type === 'tool_use');\n    if (response.stop_reason !== 'tool_use' || uses.length === 0) return { response, messages: [...messages, { role: 'assistant', content: response.content }], turns: turn };\n    const results = await Promise.all(uses.map((u) => execute(u, tools, o.maxResultChars ?? 20_000)));\n    messages.push({ role: 'assistant', content: response.content as ContentBlock[] }, { role: 'user', content: results });\n  }\n  throw new MaxTurnsError(maxTurns);\n}\n",
+      "code": "import type { ClaudeResponse, ContentBlock, Message, ToolDefinition, ToolResultBlock, ToolUseBlock } from './claudeClient';\n\n/** ツール利用（function calling）のエージェントループ: モデルの tool_use 要求を実行して結果を返し、最終回答が出るまで繰り返す。 */\nexport type Tool = {\n  description: string;\n  input_schema: Record<string, unknown>;\n  validateInput?: (input: unknown) => boolean;\n  run: (input: Record<string, unknown>) => Promise<unknown> | unknown;\n};\nexport type ToolMap = Record<string, Tool>;\nexport type Send = (messages: Message[], tools: ToolDefinition[]) => Promise<ClaudeResponse>;\n\nexport class MaxTurnsError extends Error {\n  constructor(public readonly turns: number) {\n    super(`tool loop exceeded ${turns} turns`);\n    this.name = 'MaxTurnsError';\n  }\n}\nexport type LoopResult = { response: ClaudeResponse; messages: Message[]; turns: number };\n\nconst stringify = (v: unknown) => (typeof v === 'string' ? v : JSON.stringify(v) ?? 'null');\nasync function execute(block: ToolUseBlock, tools: ToolMap, maxResultChars: number, revealToolErrors: boolean): Promise<ToolResultBlock> {\n  const tool = Object.hasOwn(tools, block.name) ? tools[block.name] : undefined;\n  if (!tool) return { type: 'tool_result', tool_use_id: block.id, content: `Unknown tool: ${block.name}`, is_error: true };\n  try {\n    if (tool.validateInput && !tool.validateInput(block.input)) {\n      return { type: 'tool_result', tool_use_id: block.id, content: 'Invalid tool input', is_error: true };\n    }\n    const out = stringify(await tool.run(block.input ?? {}));\n    return { type: 'tool_result', tool_use_id: block.id, content: out.length > maxResultChars ? out.slice(0, maxResultChars) + '\\n…(truncated)' : out };\n  } catch (e) {\n    const content = revealToolErrors ? `Tool error: ${e instanceof Error ? e.message : String(e)}` : 'Tool execution failed';\n    return { type: 'tool_result', tool_use_id: block.id, content, is_error: true };\n  }\n}\n\n/**\n * send は callClaude を包んだ関数（model/max_tokens/system を束ねる）。ツールは並列実行する。\n * 副作用のあるツール（送信・削除・課金）は run の中で権限確認・上限確認を行うこと。maxTurns で無限ループを防ぐ。\n */\nexport async function runToolLoop(send: Send, tools: ToolMap, initial: Message[], o: {\n  maxTurns?: number; maxResultChars?: number; rejectRepeatedToolIds?: boolean; revealToolErrors?: boolean;\n} = {}): Promise<LoopResult> {\n  const defs: ToolDefinition[] = Object.entries(tools).map(([name, t]) => ({ name, description: t.description, input_schema: t.input_schema }));\n  const messages: Message[] = [...initial];\n  const maxTurns = o.maxTurns ?? 8;\n  const seen = new Set<string>();\n  for (let turn = 1; turn <= maxTurns; turn++) {\n    const response = await send(messages, defs);\n    const uses = response.content.filter((b): b is ToolUseBlock => b.type === 'tool_use');\n    if (response.stop_reason !== 'tool_use' || uses.length === 0) return { response, messages: [...messages, { role: 'assistant', content: response.content }], turns: turn };\n    if (o.rejectRepeatedToolIds) {\n      for (const use of uses) {\n        if (!use.id || seen.has(use.id)) throw new TypeError('Missing or repeated tool call ID');\n        seen.add(use.id);\n      }\n    }\n    const results = await Promise.all(uses.map((u) => execute(u, tools, o.maxResultChars ?? 20_000, o.revealToolErrors ?? true)));\n    messages.push({ role: 'assistant', content: response.content as ContentBlock[] }, { role: 'user', content: results });\n  }\n  throw new MaxTurnsError(maxTurns);\n}\n",
       "role": "implementation"
     },
     {
@@ -38,8 +38,8 @@
   ],
   "favorite": false,
   "createdAt": "2026-11-05T09:34:30.153Z",
-  "updatedAt": "2026-11-05T12:47:48.018Z",
-  "revision": 2,
+  "updatedAt": "2026-11-10T09:58:42.611Z",
+  "revision": 4,
   "reuse": {
     "status": "ready",
     "purpose": "モデルの tool_use 要求を並列実行して結果を返し、最終回答が出るまで繰り返す。最大ターン数・エラー返却付き。",
@@ -72,7 +72,7 @@
       {
         "file": "toolLoop.ts",
         "name": "Tool",
-        "declaration": "export type Tool = { description: string; input_schema: Record<string, unknown>; run: (input: Record<string, unknown>) => Promise<unknown> | unknown };"
+        "declaration": "export type Tool = {\n  description: string;\n  input_schema: Record<string, unknown>;\n  validateInput?: (input: unknown) => boolean;\n  run: (input: Record<string, unknown>) => Promise<unknown> | unknown;\n};"
       },
       {
         "file": "toolLoop.ts",
@@ -97,7 +97,7 @@
       {
         "file": "toolLoop.ts",
         "name": "runToolLoop",
-        "declaration": "export async function runToolLoop(send: Send, tools: ToolMap, initial: Message[], o: { maxTurns?: number; maxResultChars?: number } = {}): Promise<LoopResult>;"
+        "declaration": "export async function runToolLoop(send: Send, tools: ToolMap, initial: Message[], o: {\n  maxTurns?: number; maxResultChars?: number; rejectRepeatedToolIds?: boolean; revealToolErrors?: boolean;\n} = {}): Promise<LoopResult>;"
       },
       {
         "file": "claudeClient.ts",
@@ -210,7 +210,7 @@
   "source": {
     "path": "scripts/catalog/biz-library/toolLoop.ts",
     "commit": null,
-    "sha256": "70a4e91e9cdd663fdbccb41c15091b5a6de5df73a48b4b3482c407078af442b9",
+    "sha256": "bcaaaeb19fdcfa520c60bd71fc110f9e6b0ca30742ad301a80dd98a0aef1d885",
     "modified": false
   },
   "provenance": [
@@ -226,16 +226,5 @@
       "commit": null,
       "note": "本リポジトリで作成。"
     }
-  ],
-  "verification": {
-    "fingerprint": "5a95124b462ecb0e3957b3b304eeddf9ebc16266a2ac6cc4b8ac56f8b61270dc",
-    "checkedAt": "2026-11-09T09:06:07.074Z",
-    "checks": [
-      {
-        "kind": "typecheck",
-        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
-        "command": "npm run check:snippets"
-      }
-    ]
-  }
+  ]
 }

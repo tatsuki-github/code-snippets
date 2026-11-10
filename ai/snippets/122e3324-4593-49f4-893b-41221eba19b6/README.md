@@ -1,8 +1,8 @@
 # Claude ストリーミング応答（テキスト差分）
 
 ID: 122e3324-4593-49f4-893b-41221eba19b6
-Revision: 3
-Fingerprint: 8c3c5570ce8e41876a752dedc903e84db8a8bcd29c2b1c8bc14043068a20b614
+Revision: 4
+Fingerprint: 07a085e8824157d47aa5d35481fdc3d1cc6830a112ed4bd42ba06fa83842a54d
 
 ## 用途
 Claude のストリーミング応答をテキスト差分の非同期イテレーターで受け取り、最後に usage と stop_reason を返す。
@@ -50,15 +50,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/claudeStream.ts",
     "commit": null,
-    "sha256": "56df9b662a6a2cb4a4dc9185c1391ae9fcf53ba83a31e45ef6bc40ec399221bc",
+    "sha256": "c8038a6030978ffb2a0023e752750279fabac9da7095153b44947dbb6797d6ee",
     "modified": false
   },
   "provenance": [

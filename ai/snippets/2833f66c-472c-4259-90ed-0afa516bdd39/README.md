@@ -1,8 +1,8 @@
 # Claude ツール利用（function calling）ループ
 
 ID: 2833f66c-472c-4259-90ed-0afa516bdd39
-Revision: 2
-Fingerprint: 5a95124b462ecb0e3957b3b304eeddf9ebc16266a2ac6cc4b8ac56f8b61270dc
+Revision: 4
+Fingerprint: adf0061458ffe256ec334989cd5d07fba57b7dbb55de344cd7fc5685d31df001
 
 ## 用途
 モデルの tool_use 要求を並列実行して結果を返し、最終回答が出るまで繰り返す。最大ターン数・エラー返却付き。
@@ -49,15 +49,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/toolLoop.ts",
     "commit": null,
-    "sha256": "70a4e91e9cdd663fdbccb41c15091b5a6de5df73a48b4b3482c407078af442b9",
+    "sha256": "bcaaaeb19fdcfa520c60bd71fc110f9e6b0ca30742ad301a80dd98a0aef1d885",
     "modified": false
   },
   "provenance": [

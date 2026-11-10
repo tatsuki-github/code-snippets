@@ -1,8 +1,8 @@
 # ルールパッケージの管理（lint・署名・互換性判定・適用開始日）
 
 ID: fb8183d1-13bc-4f2e-9fc2-202fae9a8644
-Revision: 3
-Fingerprint: 45af4e2f3c1be8a099415d724bbe2a5e4d1047a1a8cf3f8f8680265942f8178d
+Revision: 4
+Fingerprint: 65bfe34f7f5fb5e6d0b8e67915c282b645ff7de8d6dfce46294ed7d056edabc8
 
 ## 用途
 ルール一式を版つきデータとして扱うための検査と管理: 形式検査、静的 lint（未知の演算・未束縛変数・スコープ違反）、ハッシュと HMAC 署名、意味変更と表示変更の判別、版上げ規則、基準日に有効な版の選択。
@@ -50,15 +50,15 @@ Runtime: node; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/rulePackage.ts",
     "commit": null,
-    "sha256": "d449b47c0936992107d6ec587f89c6048e5eb7747acc9cc2510782b4d8a418e9",
+    "sha256": "7d85d50a7aa85281c1976b2b2fdc087d40c12879b0038bd5cf80e208fc527fd6",
     "modified": false
   },
   "provenance": [
