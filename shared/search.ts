@@ -47,7 +47,11 @@ function segmentTerms(terms: string[]) {
 }
 
 /** Deterministic Japanese/English keyword search shared by UI, HTTP and MCP. */
-export function rankSnippets(snippets: Snippet[], query: string) {
+export function rankSnippets(
+  snippets: Snippet[],
+  query: string,
+  prior: (snippet: Snippet) => number = () => 0,
+) {
   const phrase = normalize(query).trim().replace(/\s+/g, " ");
   const terms = [...new Set(phrase.split(" ").filter(Boolean))];
   const documents = snippets.map((snippet) => {
@@ -140,6 +144,7 @@ export function rankSnippets(snippets: Snippet[], query: string) {
         (useSegments ? b.score - a.score : b.hits - a.hits) ||
         b.score - a.score ||
         b.hits - a.hits ||
+        prior(b.snippet) - prior(a.snippet) ||
         a.snippet.title.localeCompare(b.snippet.title, "ja") ||
         a.snippet.id.localeCompare(b.snippet.id),
     );

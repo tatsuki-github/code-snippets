@@ -1,8 +1,8 @@
 # Webhook 署名検証（Stripe・Slack・LINE・汎用 HMAC）
 
 ID: a9886ff4-fd42-4829-9993-3d7f122fb9e0
-Revision: 5
-Fingerprint: 38f2ba127bb98f8a17b0bee212ad01610edab2242b18e3748b142ee65c857a07
+Revision: 6
+Fingerprint: 2417222feccaf58bbcd8098bab6bc8f7c3cbbb3b4ceaef93b7f7bb86f3a39c6a
 
 ## 用途
 Stripe / Slack / LINE / 汎用 HMAC の Webhook 署名を生バイト列または元の文字列から検証する。Stripe と Slack はタイムスタンプも検査する。
@@ -44,12 +44,14 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（webhookSignature.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: unverified
-未確認
+状態: current
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

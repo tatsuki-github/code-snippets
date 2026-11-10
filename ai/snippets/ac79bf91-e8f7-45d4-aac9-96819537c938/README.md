@@ -1,8 +1,8 @@
 # OAuth 2.0 認可コードフロー（PKCE）の補助
 
 ID: ac79bf91-e8f7-45d4-aac9-96819537c938
-Revision: 1
-Fingerprint: 3a73ae669ec0aff3aa7949bc15b2c18b8f32acca331e9a9e7935bd341c092aa2
+Revision: 2
+Fingerprint: 81995bee2c63ee7de401ff313b6c793da3dfd0e5520432e76a1bfec43fa9a7c9
 
 ## 用途
 PKCE の生成、認可 URL の組み立て、state 検証、コールバック解析、トークン要求本文の生成。
@@ -44,12 +44,14 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（oauthPkce.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
 - typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

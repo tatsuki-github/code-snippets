@@ -34,6 +34,13 @@ MCPクライアントの設定画面で、以下のstdioサーバーを追加し
 - `get_snippet_files` はIDと `fingerprint` を受け取り、実装とガイド指定の使用例を一括取得します。`filenames` で取得するファイルを指定できます。
 - `get_snippet_file` はファイルを1つずつ取得します。ガイド取得時の `fingerprint` を指定すると、一括取得を分割する場合も同じ内容を参照できます。
 
+- `search_snippets` の `verifiedOnly: true` は現在のコードに検証記録がある部品だけ、`hasTests: true` はテストを同梱する部品だけに絞ります。関連度が同じ場合は、検証済み・テスト同梱・案件での採用実績がある部品が先に並びます。結果の `freshness` は検証の状態（`kinds`）と経過日数で、180日を超えると `outdated` になります。`usage` は採用された案件の数と主な調整点です。
+- テストは `role: test` のファイルとして同梱します（`get_snippet` の `files`、`get_integration_bundle` の `manifest[].tests`）。`get_snippet_files` の `filenames` に指定して取得し、実装と同じ階層に置いて vitest で実行できます。同梱テストは `npm run catalog:test-snippets` で実装と同じ形に展開して実行し、成功した部品に `unit` の検証記録を残します。
+- `runtime` と `target.runtime` は `browser` / `node` に加えて `workers` / `deno` / `bun` を指定できます。コードの静的な走査で `supported` / `needs-compat` / `unsupported` を推定し、`get_snippet` の `runtimeSupport` と互換性の指摘に出します。実行環境での確認の代わりにはなりません。
+- `get_snippet_files` と `target` に `conventions`（`fileNaming`・`pathAlias`・`testRunner`・`importExtensions`）を渡すと、ファイル名・相対 import・テストランナー（jest）を利用先に合わせて返します。変換した内容は `adaptation` に出ます。`fingerprint` は元のコードに対するものです。
+- `search_recipes` と `get_recipe` は、`examples/` の案件から生成した構成例（部品の組み合わせ・配置・調整点・結線ファイル・テスト）を返します。部品の実装自体は `get_integration_bundle` → `get_snippet_files` で取得します。`includeFiles` には、一覧にある結線ファイルとテストだけ指定できます。
+- MCP の Resources として `snippet://{id}`（導入ガイド）と `recipe://{name}`（構成例）を読めます。プロンプトは `implement_with_snippets` に加えて、`review_with_snippets`（既存コードの見直し）、`migrate_to_snippet`（自前実装の置き換え）、`add_tests_for_snippet`（テストの追加）があります。
+
 MCPのプロンプトに対応するクライアントでは、`implement_with_snippets` に実装したい内容を `task` として渡せます。検索、導入条件の照合、実装、動作確認を順に進めるテンプレートです。プロンプト選択機能のないクライアントでも以下のツールは使えます。 [MCPのプロンプト仕様](https://modelcontextprotocol.io/specification/2025-11-25/server/prompts)
 
 `target`の例は`{"runtime":"browser","framework":"nextjs","packages":{"react":"19.2.7","tailwindcss":"3.4.19"}}`です。frameworkはvite／nextjs／express、runtimeはbrowser／nodeです。互換バージョンが不明な依存は「未確認」と返します。「no-known-conflict」は動作保証ではありません。
@@ -59,6 +66,12 @@ MCPのプロンプトに対応するクライアントでは、`implement_with_s
 ## 開発AIへの依頼例
 
 > code-snippetsからフォーム用の部品を探し、このアプリの既存デザインに合わせて実装してください。最初にAGENTS.md・package.json・既存フォームを読み、部品の条件と未確認事項を確認してください。必要なソースと使用例だけ取得し、型チェックとテストを実行してください。変更点と使用した部品を.snippet-usage.jsonへ記録してください。
+
+## 運用
+
+- `npm run catalog:freshness` は、検証記録のない・古くなった部品と、依存の対応範囲を外れている部品を一覧にします。`--strict` は問題があれば失敗します。CIでは週次・手動実行で厳格モードを使います。
+- 検索で見つからない・部分一致だけだった依頼文を貯めるには、サーバーの引数に `--miss-log /path/to/miss.jsonl`（または環境変数 `SNIPPETS_MISS_LOG`）を追加します。既定では何も書きません。カタログ自体は変更しませんが、依頼文がそのファイルに残るため、機密を含む依頼文を扱う環境では有効にしないでください。`npm run catalog:misses -- /path/to/miss.jsonl` で頻度順に集計できます。
+- `ai/recipes.json` と `ai/usage-stats.json` は `npm run catalog:generate` が `examples/*/snippet-usage.json` から生成します。案件の利用記録が増えると検索順位とレシピに反映されます。
 
 ## MCPを使わない参照
 

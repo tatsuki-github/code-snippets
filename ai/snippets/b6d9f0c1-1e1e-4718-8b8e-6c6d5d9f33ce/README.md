@@ -1,8 +1,8 @@
 # 冪等性キーによる二重実行防止
 
 ID: b6d9f0c1-1e1e-4718-8b8e-6c6d5d9f33ce
-Revision: 3
-Fingerprint: ae4b6a147ea58fbc52f26fa26cd2cfaf23de19ff4374e4a5a7fb5ca8e9f2e6e2
+Revision: 4
+Fingerprint: db4d09ac7ff5a15cf6271026d24ba5eca3637d1c6f865654afbda7a1322992fe
 
 ## 用途
 同じ Idempotency-Key のリクエストを 1 回だけ実行し、同時実行も統合する。
@@ -44,12 +44,14 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（idempotency.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
 - typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

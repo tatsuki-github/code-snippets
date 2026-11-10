@@ -1,13 +1,23 @@
 import type { Snippet } from "../../../shared/snippet";
+import { finalName, importPathFor, type Conventions } from "./conventions";
 
 /** Staging paths preserve local imports; final application paths still need review. */
-export function placementPlan(snippets: Snippet[]) {
+export function placementPlan(snippets: Snippet[], conventions?: Conventions) {
   const files = snippets.flatMap((s) =>
     s.files.map((f) => ({
       snippetId: s.id,
       filename: f.name,
       role: f.role,
       stagingPath: `snippets/${s.id}/${f.name}`,
+      ...(conventions && Object.keys(conventions).length
+        ? {
+            suggestedName: finalName(f.name, conventions),
+            ...(f.role === "implementation" &&
+            importPathFor(f.name, conventions)
+              ? { importPath: importPathFor(f.name, conventions) }
+              : {}),
+          }
+        : {}),
     })),
   );
   const groups = new Map<

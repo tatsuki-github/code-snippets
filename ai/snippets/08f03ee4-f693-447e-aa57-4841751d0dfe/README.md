@@ -1,8 +1,8 @@
 # ロールベースのアクセス制御（RBAC）
 
 ID: 08f03ee4-f693-447e-aa57-4841751d0dfe
-Revision: 2
-Fingerprint: 0e28c40ce5fa59ded7aebe996a8c269ad90e09e05cef55ba8530106133daaf20
+Revision: 3
+Fingerprint: b896bfa63756bf1d13b5364039ea84cb798898630451046e253940dc72f3fa2a
 
 ## 用途
 ロール継承・ワイルドカード権限・所有者判定を持つ認可チェック。許可しないものは常に拒否。
@@ -44,12 +44,14 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（rbac.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
 - typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

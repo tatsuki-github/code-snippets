@@ -40,7 +40,7 @@ it('a real stdio MCP client searches, reads and bundles without the HTTP app or 
   await withClient(async client => {
     const tools = await client.listTools();
     expect(tools.tools.map(tool => tool.name).sort()).toEqual([
-      'get_integration_bundle', 'get_snippet', 'get_snippet_file', 'get_snippet_files', 'search_snippets',
+      'get_integration_bundle', 'get_recipe', 'get_snippet', 'get_snippet_file', 'get_snippet_files', 'search_recipes', 'search_snippets',
     ]);
     expect(tools.tools.every(tool => tool.annotations?.readOnlyHint)).toBe(true);
     const call = async (name: string, args: Record<string, unknown>) => result(await client.callTool({ name, arguments: args }));
@@ -177,3 +177,37 @@ it('checks the full dependency set and resolved package versions over stdio', as
     await rm(dir, { recursive: true, force: true });
   }
 }, 15000);
+
+it('exposes recipes, resources, extra prompts and convention-aware files over stdio', async () => {
+  await withClient(async client => {
+    const call = async (name: string, args: Record<string, unknown>) => result(await client.callTool({ name, arguments: args }));
+    const { prompts } = await client.listPrompts();
+    expect(prompts.map(p => p.name)).toEqual(expect.arrayContaining(['implement_with_snippets', 'review_with_snippets', 'migrate_to_snippet', 'add_tests_for_snippet']));
+    const prompt = await client.getPrompt({ name: 'add_tests_for_snippet', arguments: { snippet: 'jwt' } });
+    expect(prompt.messages[0].content).toMatchObject({ text: expect.stringContaining('jwt') });
+
+    const { resourceTemplates } = await client.listResourceTemplates();
+    expect(resourceTemplates.map(t => t.uriTemplate)).toEqual(expect.arrayContaining(['snippet://{id}', 'recipe://{name}']));
+    const [jwt] = await call('search_snippets', { query: 'jwt', hasTests: true, verifiedOnly: true });
+    const guideResource = await client.readResource({ uri: `snippet://${jwt.id}` });
+    expect(guideResource.contents[0]).toMatchObject({ mimeType: 'text/markdown', text: expect.stringContaining('## 検証記録') });
+    const recipes = await client.readResource({ uri: 'recipe://a2a-agent-card-skill-endpoint' });
+    expect(JSON.parse((recipes.contents[0] as { text: string }).text).parts.length).toBeGreaterThan(0);
+    expect((await client.listResources()).resources.some(r => r.uri === `snippet://${jwt.id}`)).toBe(true);
+
+    const found = await call('search_recipes', { query: 'Docker 隔離ジョブ', limit: 3 });
+    expect(found[0].parts.length).toBeGreaterThan(0);
+    const recipe = await call('get_recipe', { name: found[0].name });
+    expect(recipe.workflow.length).toBeGreaterThan(0);
+    expect((await client.callTool({ name: 'get_recipe', arguments: { name: found[0].name, includeFiles: ['package.json'] } })).isError).toBe(true);
+
+    const { fingerprint } = await call('get_snippet', { id: jwt.id });
+    const files = await call('get_snippet_files', {
+      id: jwt.id, fingerprint, filenames: ['jwt.test.ts'], conventions: { testRunner: 'jest', fileNaming: 'kebab-case' },
+    });
+    expect(files.files[0].code).not.toContain('vitest');
+    expect(files.adaptation.applied.length).toBeGreaterThan(0);
+    const detail = await call('get_snippet', { id: jwt.id });
+    expect(detail.runtimeSupport.workers).toBeTruthy();
+  });
+}, 20000);

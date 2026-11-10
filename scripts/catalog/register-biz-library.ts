@@ -441,6 +441,9 @@ for (const s of SPECS) {
   const extras = await Promise.all((s.extra ?? []).map(async (n) => ({ name: `${n}.ts`, language: lang, code: await read(`${n}.ts`), role: 'implementation' as const })));
   const exampleName = `example.${ext}`;
   const example = { name: exampleName, language: lang, code: await read(`${s.name}.example.${ext}`), role: 'example' as const };
+  // 同梱テスト: <name>.snippet-test.ts があれば <name>.test.ts として登録する（実装と同じ階層で vitest が実行できる）
+  const testSource = await read(`${s.name}.snippet-test.ts`).catch(() => null);
+  const testFiles = testSource ? [{ name: `${s.name}.test.ts`, language: lang, code: testSource, role: 'test' as const }] : [];
   const analyzed = analyzeFiles([impl, ...extras]);
   const usesSqlite = analyzed.imports.includes('node:sqlite');
   const sqliteRequirement = 'Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。';
@@ -456,7 +459,7 @@ for (const s of SPECS) {
       '出典: 本リポジトリで作成（scripts/catalog/biz-library）。',
     ].join('\n'),
     technologies: s.tech ?? ['TypeScript'], category: 'Utilities', tags: [...(isGas ? ['javascript', 'gas'] : ['typescript']), GROUP_LABEL[s.group], ...s.tags, 'authored'],
-    files: [impl, ...extras, example], favorite: prev?.favorite ?? false, createdAt: prev?.createdAt ?? now, updatedAt: now, revision: prev ? prev.revision + 1 : 1,
+    files: [impl, ...extras, example, ...testFiles], favorite: prev?.favorite ?? false, createdAt: prev?.createdAt ?? now, updatedAt: now, revision: prev ? prev.revision + 1 : 1,
     reuse: {
       status: 'ready', purpose: s.purpose, useCases: [`${s.title}が必要な案件の実装で。`, s.purpose],
       notFor: ['実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え', '法令・税務・セキュリティの最終判断（利用先で確認する）'],
@@ -467,7 +470,7 @@ for (const s of SPECS) {
       adaptations: ['配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。', 'ログ出力・環境変数の取得方法を対象環境に合わせる。'],
       invariants: ['セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。', '入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。'],
       limitations: [s.caution, '外部サービスとの実接続・負荷条件は利用先で確認する。'],
-      checks: ['対象プロジェクトの型チェック・ビルドを実行する。', '使用例（' + exampleName + '）の入出力を確認する。', '本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。'],
+      checks: ['対象プロジェクトの型チェック・ビルドを実行する。', ...(testFiles.length ? [`同梱のテスト（${testFiles[0]!.name}）を利用先のvitestで実行する。`] : []), '使用例（' + exampleName + '）の入出力を確認する。', '本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。'],
     },
     source: { path: rel, commit: null, sha256: createHash('sha256').update([impl, ...extras].map((f) => f.code).join('\n')).digest('hex'), modified: false },
     provenance: [impl, ...extras].map((f) => ({ file: f.name, path: `scripts/catalog/biz-library/${f.name}`, commit: null, note: '本リポジトリで作成。' })),

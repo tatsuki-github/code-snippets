@@ -63,7 +63,7 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 ## AIによる別アプリへの導入
 
-MCPは読み取り専用のスニペットカタログです。日本語の依頼文で検索し、導入条件と検証項目を確認した版の実装・使用例を一括取得できます。`implement_with_snippets` プロンプトには、部品選びから利用先の動作確認までの手順が入っています。 [AI向け利用手順](docs/ai/README.md) · [ファイル参照用の索引](ai/README.md) · [スキャン抽出パーツ](docs/scanned-snippets.md)
+MCPは読み取り専用のスニペットカタログです。検証済み・テスト同梱の絞り込み、Workers / Deno / Bun への適合の推定、案件の構成例（レシピ）、利用先の規約に合わせたファイル取得にも対応します。日本語の依頼文で検索し、導入条件と検証項目を確認した版の実装・使用例を一括取得できます。`implement_with_snippets` プロンプトには、部品選びから利用先の動作確認までの手順が入っています。 [AI向け利用手順](docs/ai/README.md) · [ファイル参照用の索引](ai/README.md) · [スキャン抽出パーツ](docs/scanned-snippets.md)
 
 ```sh
 npm run build            # WebとMCPをビルド

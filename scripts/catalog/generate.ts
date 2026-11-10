@@ -3,6 +3,7 @@ import { join, relative, dirname, sep } from 'node:path';
 import { CatalogStore, projectRoot } from '../../backend/src/catalog/store';
 import { guide, summary } from '../../backend/src/catalog/service';
 import { fingerprint } from '../../backend/src/catalog/analyze';
+import { scanExamples, usageStats } from '../../backend/src/catalog/examples';
 
 // The output belongs to this repository, even when the app uses a custom catalog.
 const source = join(projectRoot, 'data/snippets');
@@ -37,6 +38,10 @@ const entries = snippets.map(snippet => {
   };
 });
 addOutput('catalog.json', JSON.stringify({ schemaVersion: 2, snippets: entries }, null, 2) + '\n');
+// 案件の構成例と部品の採用実績。MCPのsearch_recipes / get_recipe と検索順位に使う。
+const recipes = await scanExamples(join(projectRoot, 'examples'));
+addOutput('recipes.json', JSON.stringify({ schemaVersion: 1, recipes }, null, 2) + '\n');
+addOutput('usage-stats.json', JSON.stringify({ schemaVersion: 1, snippets: usageStats(recipes) }, null, 2) + '\n');
 addOutput('README.md', `# AI向けスニペットカタログ
 
 このディレクトリは生成物です。正本はdata/snippets。編集後にnpm run catalog:generateを実行してください。

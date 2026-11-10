@@ -1,8 +1,8 @@
 # 日本の祝日判定・営業日計算
 
 ID: efdfb215-8108-46f5-88a6-dfcca0067acd
-Revision: 4
-Fingerprint: 445dcf810010acc12a91faba2a173f4e74a3b8cf95f47f140058c408764e2ff6
+Revision: 7
+Fingerprint: 1b4e8832ee871c26beaef7c7409654d2cd373e0be5bfaf8ffd4bd3f233e49c02
 
 ## 用途
 2003〜2099 年の祝日（振替休日・国民の休日・特例）判定と営業日加減算、月末営業日補正。月末にそろえる月の加算（有効期限・契約期間）と、時刻から日本時間の日付への変換つき。
@@ -44,12 +44,14 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（jpHolidays.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
 - typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

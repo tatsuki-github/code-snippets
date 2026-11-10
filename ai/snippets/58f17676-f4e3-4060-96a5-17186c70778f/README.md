@@ -1,8 +1,8 @@
 # 法人番号・インボイス登録番号の検証
 
 ID: 58f17676-f4e3-4060-96a5-17186c70778f
-Revision: 2
-Fingerprint: 3db649093a35a5cedded9e893d200989cb28451596a5a52f91b8d74096f354a4
+Revision: 3
+Fingerprint: 6bf3ded786f6f1e8096eb45a04bd52b1387d58c2872fb0b9a8ee66e221246826
 
 ## 用途
 法人番号のチェックデジット検証、入力欄向けの正規化(全角・ハイフン除去)と 4-4-5 桁の表示整形、T+13桁の適格請求書発行事業者番号の正規化。
@@ -44,12 +44,14 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（invoiceNumber.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
 - typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

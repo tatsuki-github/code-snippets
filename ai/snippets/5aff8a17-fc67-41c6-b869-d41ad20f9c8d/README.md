@@ -1,8 +1,8 @@
 # 金額の整数演算・按分・通貨整形
 
 ID: 5aff8a17-fc67-41c6-b869-d41ad20f9c8d
-Revision: 5
-Fingerprint: 0c7860b449d15efcb5dfa4fbaeba77f306497f84eed966a5b98dafc74d7ef0bd
+Revision: 6
+Fingerprint: 9241a8eab3cfc326f4b9238a4142ac45769049040a2e664a1c44e6fb2ff038ce
 
 ## 用途
 金額を最小通貨単位の整数で扱い、丸め（四捨五入・切り捨て・切り上げ・五捨六入・銀行丸め）・按分（最大剰余法）・文字列変換・整形を行う。
@@ -44,12 +44,14 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（money.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
 - typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

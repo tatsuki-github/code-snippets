@@ -1,8 +1,8 @@
 # 全角・半角・かな変換と検索用正規化
 
 ID: 3e12f2af-4553-4584-b75f-ef6347beb58f
-Revision: 3
-Fingerprint: 96b49b1c7d08fdda18d7ab70abf38381116f7eefcff41367dc5a494663acd6e2
+Revision: 4
+Fingerprint: ac81f948ee04521955ad07b4f45f8a28f993286f11d4532e754d516fd739d13c
 
 ## 用途
 全角/半角英数、ひらがな/カタカナ、半角カナ（濁点）変換と、名寄せ・検索用の正規化。銀行の振込人名義の正規化(法人格の略記ｶ)・半角カナ・小書き文字)にも対応。
@@ -44,12 +44,14 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（kana.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
 - typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

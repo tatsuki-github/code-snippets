@@ -1,8 +1,8 @@
 # 二要素認証 TOTP（Google Authenticator 対応）
 
 ID: 68a1cd20-316f-49a3-8a6b-51dae8c69356
-Revision: 1
-Fingerprint: 09f575a8df02ec230e7da553c6bf2e3ad99d4ce3c7e5799f32b77c532e4bdd90
+Revision: 2
+Fingerprint: 60f45760f66f4de79252c973890f4deef7fc547ef0fd571c418145233fb5e631
 
 ## 用途
 RFC 6238 の TOTP を生成・検証し、otpauth URI を作る。
@@ -44,12 +44,14 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（totp.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
 - typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

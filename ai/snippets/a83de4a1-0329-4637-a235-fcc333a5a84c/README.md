@@ -1,8 +1,8 @@
 # パスワードのハッシュ化と検証（scrypt）
 
 ID: a83de4a1-0329-4637-a235-fcc333a5a84c
-Revision: 1
-Fingerprint: d298d67d2231026c635619ed6a922d5621112b2e46c046ddc9f1d35e0bc53c25
+Revision: 2
+Fingerprint: 8efbc3690115ca111765da0c68e0f027a9e148a14557e5a320e450069be242ae
 
 ## 用途
 scrypt でパスワードをハッシュ化し、定数時間で検証する。再ハッシュ判定付き。
@@ -44,12 +44,14 @@ Runtime: node; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（passwordHash.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
 - typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # パスワードリセットトークンとパスワードポリシー
 
 ID: d29fed73-f226-431f-b61d-b10913ec83b4
-Revision: 1
-Fingerprint: acb58d6ad024589f2069fe46cb26eec4c20ece041d8eb13e9a6033e565c39dd1
+Revision: 2
+Fingerprint: 8032637ea7507c083d6f5518ed451ce193a37a992493a716e0ce419887f0d3af
 
 ## 用途
 ワンタイムトークン発行（ハッシュ保存）・有効期限/使用済み検証と、長さ重視のパスワードポリシー。
@@ -44,12 +44,14 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（passwordReset.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
 - typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
