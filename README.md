@@ -237,6 +237,16 @@ cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得�
 
 既存の `webhookSignature` は生バイト列に対応し、`lineBot` はLINEの仕様どおりUTF-16単位でテキストを分割します。`kintoneApi` にはリビジョンを必須とする単件更新を追加しました。
 
+96〜100本目は、大容量アップロード、IaCのレビュー、CRM同期、PR受付、アクセシビリティ検査を題材にしたダミー案件です。各案件のREADMEに公開募集、公式仕様、実行手順を載せています。
+
+- [`s3-media-multipart`](examples/s3-media-multipart) は大容量ファイルの分割・パート署名・完了リストを生成します。
+- [`terraform-plan-review`](examples/terraform-plan-review) はTerraformの削除・置換・管理解除を検出してCIへ終了コードを返すします。
+- [`salesforce-bulk-sync`](examples/salesforce-bulk-sync) はSalesforce Bulk APIの外部ID照合、CSV生成、送信受付を検証します。
+- [`github-pr-review-intake`](examples/github-pr-review-intake) は署名済みPR Webhookから許可ブランチのレビュー候補を抽出します。
+- [`design-contrast-check`](examples/design-contrast-check) はデザイントークンの文字色と背景色をWCAGの閾値で検査します。
+
+既存の `s3Presign` は、クエリ名をURIエンコードした後に並べ替えます。URLクライアントが正規化する `.` と `..` のキー区間、および署名パラメーターの外部指定も拒否します。
+
 ## 品質について
 
 全スニペットのレビュー結果・修正内容・保証できない範囲は [docs/quality-review.md](docs/quality-review.md) を参照してください。`readiness: draft`（タグ `app-specific`）のスニペットは、元アプリ固有の要素を含むため、そのままでは他案件に流用できません。

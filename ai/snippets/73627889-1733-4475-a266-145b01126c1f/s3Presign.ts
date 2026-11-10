@@ -6,6 +6,9 @@ async function hmac(key: ArrayBuffer | Uint8Array, data: string): Promise<ArrayB
   return crypto.subtle.sign('HMAC', k, enc.encode(data));
 }
 const sha256Hex = async (s: string) => hex(await crypto.subtle.digest('SHA-256', enc.encode(s)));
+const SIGNING_PARAMS = new Set([
+  'x-amz-algorithm', 'x-amz-credential', 'x-amz-date', 'x-amz-expires', 'x-amz-signedheaders', 'x-amz-signature', 'x-amz-security-token',
+]);
 /** AWS 流の URI エンコード（RFC 3986。encodeURIComponent に ! ' ( ) * の追加エンコードが必要）。 */
 const uriEncode = (s: string, keepSlash = false) =>
   encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`).replace(/%2F/g, keepSlash ? '/' : '%2F');
@@ -30,7 +33,12 @@ export async function presignUrl(o: PresignOptions): Promise<string> {
   const method = o.method ?? 'GET';
   const expires = o.expiresInSec ?? 900;
   if (!Number.isInteger(expires) || expires < 1 || expires > 604_800) throw new RangeError('expiresInSec must be 1..604800');
-  if (!o.key || o.key.startsWith('/') || o.key.split('/').includes('..')) throw new RangeError('invalid object key');
+  if (!o.key || o.key.startsWith('/') || o.key.split('/').some((part) => part === '.' || part === '..')) {
+    throw new RangeError('invalid object key');
+  }
+  if (Object.keys(o.query ?? {}).some((name) => SIGNING_PARAMS.has(name.toLowerCase()))) {
+    throw new RangeError('cannot supply signing query parameters');
+  }
   const now = o.now ?? new Date();
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, ''); // 20130524T000000Z
   const date = amzDate.slice(0, 8);
@@ -56,7 +64,11 @@ export async function presignUrl(o: PresignOptions): Promise<string> {
     'X-Amz-SignedHeaders': 'host',
   };
   if (o.sessionToken) params['X-Amz-Security-Token'] = o.sessionToken;
-  const canonicalQuery = Object.keys(params).sort().map((k) => `${uriEncode(k)}=${uriEncode(params[k]!)}`).join('&');
+  const canonicalQuery = Object.entries(params)
+    .map(([name, value]) => [uriEncode(name), uriEncode(value)] as const)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([name, value]) => `${name}=${value}`)
+    .join('&');
   const canonicalRequest = [method, path, canonicalQuery, `host:${host}\n`, 'host', 'UNSIGNED-PAYLOAD'].join('\n');
   const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, await sha256Hex(canonicalRequest)].join('\n');
   let k: ArrayBuffer | Uint8Array = enc.encode(`AWS4${o.secretAccessKey}`);

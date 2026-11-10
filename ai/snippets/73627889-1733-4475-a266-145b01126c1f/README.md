@@ -1,8 +1,8 @@
 # S3 互換ストレージの署名付き URL（SigV4）
 
 ID: 73627889-1733-4475-a266-145b01126c1f
-Revision: 1
-Fingerprint: 6b1e1ac70719bc3271959c32357a883bb70a1f0bd2abf7c43f10ed75f67a01f1
+Revision: 2
+Fingerprint: ff2d5c16e42b22ccb4ab98087260aec95e2bceb403f7f70a52edebb4c4660038
 
 ## 用途
 SDK なしで S3 / R2 / MinIO の署名付き URL を生成する。AWS 公式の署名例と一致を確認済み。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/s3Presign.ts",
     "commit": null,
-    "sha256": "9923fdca2bc6fbf44b06f4963435d34b4a409e661452797bbc39620ebd1e677e",
+    "sha256": "41bf9a30f84330aed79b4edb362d0e946401c51e441e9579addefffd57905dd6",
     "modified": false
   },
   "provenance": [

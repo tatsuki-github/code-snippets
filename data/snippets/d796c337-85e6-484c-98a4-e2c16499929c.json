@@ -1,0 +1,155 @@
+{
+  "schemaVersion": 2,
+  "id": "d796c337-85e6-484c-98a4-e2c16499929c",
+  "title": "GitHub PR Webhook の署名検証とレビュー受付フィルター",
+  "description": "署名、リポジトリ、対象ブランチを確認し、同一リポジトリの非ドラフト PR からレビュー対象の SHA と配送 ID を取り出す。\n前提・注意: JSON の HTTPS 配送が対象。HTTP 側でサイズを制限し、配送 ID で重複を排除する。受信結果はコード実行やマージの承認を表さない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "GitHub",
+    "Webhook",
+    "Pull Request",
+    "CI",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "githubPrWebhook.ts",
+      "language": "typescript",
+      "code": "import { verifyHmacSha256 } from './webhookSignature';\n\nexport type GitHubPrReviewJob = { repository: string; number: number; baseRef: string; headSha: string; deliveryId: string };\nconst REVIEW_ACTIONS = new Set(['opened', 'reopened', 'synchronize', 'ready_for_review']);\n\n/** 署名済みの PR Webhook から、同一リポジトリ・許可済み対象ブランチのレビュー候補を抽出する。 */\nexport async function readGitHubPrReview(rawBody: Uint8Array, headers: Headers, o: {\n  secret: string; repository: string; baseRefs: readonly string[];\n}): Promise<GitHubPrReviewJob | null> {\n  const signature = /^sha256=([a-f0-9]{64})$/.exec(headers.get('x-hub-signature-256') ?? '');\n  if (!signature || !await verifyHmacSha256(rawBody, o.secret, signature[1])) throw new Error('invalid GitHub signature');\n  if (headers.get('x-github-event') !== 'pull_request') return null;\n  const deliveryId = headers.get('x-github-delivery') ?? '';\n  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(deliveryId)) throw new TypeError('invalid GitHub delivery ID');\n  const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBody));\n  const repository = body?.repository?.full_name;\n  if (typeof repository !== 'string' || repository.toLowerCase() !== o.repository.toLowerCase()) throw new Error('unexpected GitHub repository');\n  if (!REVIEW_ACTIONS.has(body.action)) return null;\n  const pr = body.pull_request;\n  const { number } = body;\n  const baseRef = pr?.base?.ref;\n  const headSha = pr?.head?.sha;\n  if (!Number.isSafeInteger(number) || number <= 0 || typeof pr?.draft !== 'boolean'\n    || typeof baseRef !== 'string' || !baseRef || typeof headSha !== 'string' || !/^[a-f0-9]{40}$/.test(headSha)) {\n    throw new TypeError('invalid GitHub pull request');\n  }\n  if (pr.draft || !o.baseRefs.includes(baseRef) || pr.head?.repo?.full_name?.toLowerCase() !== repository.toLowerCase()) return null;\n  return { repository, number, baseRef, headSha, deliveryId };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "webhookSignature.ts",
+      "language": "typescript",
+      "code": "/** Webhook 署名検証（Stripe / Slack / LINE / 汎用 HMAC）。パース・デコード前の生ボディで検証する。 */\nexport type WebhookBody = string | Uint8Array;\nconst enc = new TextEncoder();\nasync function hmac(secret: string, data: WebhookBody): Promise<Uint8Array> {\n  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);\n  const bytes = typeof data === 'string' ? enc.encode(data) : new Uint8Array(data);\n  return new Uint8Array(await crypto.subtle.sign('HMAC', key, bytes));\n}\nfunction prefixed(prefix: string, body: WebhookBody): WebhookBody {\n  if (typeof body === 'string') return prefix + body;\n  const head = enc.encode(prefix);\n  const bytes = new Uint8Array(head.length + body.length);\n  bytes.set(head);\n  bytes.set(body, head.length);\n  return bytes;\n}\nfunction recent(timestamp: string, toleranceSec: number, now: number): boolean {\n  const seconds = Number(timestamp);\n  return /^\\d+$/.test(timestamp) && Number.isSafeInteger(seconds) && Number.isFinite(now)\n    && Number.isFinite(toleranceSec) && toleranceSec >= 0 && Math.abs(now / 1000 - seconds) <= toleranceSec;\n}\nconst toHex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');\nconst toB64 = (b: Uint8Array) => btoa(String.fromCharCode(...b));\nfunction safeEqual(a: string, b: string): boolean {\n  let diff = a.length ^ b.length;\n  const len = Math.max(a.length, b.length);\n  for (let i = 0; i < len; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);\n  return diff === 0;\n}\n\n/** 汎用: HMAC-SHA256 の hex または base64 署名を検証する。 */\nexport async function verifyHmacSha256(rawBody: WebhookBody, secret: string, signature: string | null | undefined, encoding: 'hex' | 'base64' = 'hex'): Promise<boolean> {\n  if (!signature || !secret) return false;\n  const mac = await hmac(secret, rawBody);\n  return safeEqual(encoding === 'hex' ? toHex(mac) : toB64(mac), signature.trim());\n}\n\n/** Stripe: \"t=タイムスタンプ,v1=署名[,v1=...]\"。署名対象は `${t}.${body}`。再送攻撃防止にタイムスタンプ許容差を確認する。 */\nexport async function verifyStripeSignature(rawBody: WebhookBody, header: string | null | undefined, secret: string, toleranceSec = 300, now = Date.now()): Promise<boolean> {\n  if (!header || !secret) return false;\n  let t = '';\n  const sigs: string[] = [];\n  for (const part of header.split(',')) {\n    const [k, v] = part.split('=');\n    if (k?.trim() === 't' && v) t = v.trim();\n    if (k?.trim() === 'v1' && v) sigs.push(v.trim());\n  }\n  if (sigs.length === 0 || !recent(t, toleranceSec, now)) return false;\n  const expected = toHex(await hmac(secret, prefixed(`${t}.`, rawBody)));\n  return sigs.some((s) => safeEqual(expected, s));\n}\n\n/** Slack: X-Slack-Signature (\"v0=hex\") と X-Slack-Request-Timestamp。署名対象は `v0:${ts}:${body}`。 */\nexport async function verifySlackSignature(rawBody: WebhookBody, headers: { signature: string | null | undefined; timestamp: string | null | undefined }, signingSecret: string, toleranceSec = 300, now = Date.now()): Promise<boolean> {\n  const { signature, timestamp } = headers;\n  if (!signature || !signingSecret || !timestamp || !recent(timestamp, toleranceSec, now)) return false;\n  return safeEqual(`v0=${toHex(await hmac(signingSecret, prefixed(`v0:${timestamp}:`, rawBody)))}`, signature);\n}\n\n/** LINE: x-line-signature は ボディの HMAC-SHA256 を Base64 にしたもの（チャネルシークレットが鍵）。 */\nexport const verifyLineSignature = (rawBody: WebhookBody, signature: string | null | undefined, channelSecret: string) => verifyHmacSha256(rawBody, channelSecret, signature, 'base64');\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { readGitHubPrReview } from './githubPrWebhook';\n\nconsole.log(await readGitHubPrReview(new Uint8Array(), new Headers(), {\n  secret: 'configured-secret', repository: 'example/demo', baseRefs: ['main'],\n}).catch((error: Error) => error.message)); // invalid GitHub signature\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T00:45:11.045Z",
+  "updatedAt": "2026-11-10T00:45:11.045Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "署名、リポジトリ、対象ブランチを確認し、同一リポジトリの非ドラフト PR からレビュー対象の SHA と配送 ID を取り出す。",
+    "useCases": [
+      "GitHub PR Webhook の署名検証とレビュー受付フィルターが必要な案件の実装で。",
+      "署名、リポジトリ、対象ブランチを確認し、同一リポジトリの非ドラフト PR からレビュー対象の SHA と配送 ID を取り出す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "githubPrWebhook",
+      "外部連携",
+      "X-Hub-Signature-256",
+      "PRレビュー",
+      "レビューキュー",
+      "GitHub",
+      "Webhook",
+      "Pull Request",
+      "CI"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "githubPrWebhook.ts",
+        "name": "GitHubPrReviewJob",
+        "declaration": "export type GitHubPrReviewJob = { repository: string; number: number; baseRef: string; headSha: string; deliveryId: string };"
+      },
+      {
+        "file": "githubPrWebhook.ts",
+        "name": "readGitHubPrReview",
+        "declaration": "export async function readGitHubPrReview(rawBody: Uint8Array, headers: Headers, o: {\n  secret: string; repository: string; baseRefs: readonly string[];\n}): Promise<GitHubPrReviewJob | null>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "WebhookBody",
+        "declaration": "export type WebhookBody = string | Uint8Array;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyHmacSha256",
+        "declaration": "export async function verifyHmacSha256(rawBody: WebhookBody, secret: string, signature: string | null | undefined, encoding: 'hex' | 'base64' = 'hex'): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyStripeSignature",
+        "declaration": "export async function verifyStripeSignature(rawBody: WebhookBody, header: string | null | undefined, secret: string, toleranceSec = 300, now = Date.now()): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifySlackSignature",
+        "declaration": "export async function verifySlackSignature(rawBody: WebhookBody, headers: { signature: string | null | undefined; timestamp: string | null | undefined }, signingSecret: string, toleranceSec = 300, now = Date.now()): Promise<boolean>;"
+      },
+      {
+        "file": "webhookSignature.ts",
+        "name": "verifyLineSignature",
+        "declaration": "export const verifyLineSignature"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル githubPrWebhook.ts、webhookSignature.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "JSON の HTTPS 配送が対象。HTTP 側でサイズを制限し、配送 ID で重複を排除する。受信結果はコード実行やマージの承認を表さない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/githubPrWebhook.ts",
+    "commit": null,
+    "sha256": "160495389ea68fbdf80f278311f105623bb6343352fa6797933c81c6a099cb8e",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "githubPrWebhook.ts",
+      "path": "scripts/catalog/biz-library/githubPrWebhook.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "webhookSignature.ts",
+      "path": "scripts/catalog/biz-library/webhookSignature.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

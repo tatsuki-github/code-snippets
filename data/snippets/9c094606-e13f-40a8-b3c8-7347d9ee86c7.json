@@ -1,0 +1,155 @@
+{
+  "schemaVersion": 2,
+  "id": "9c094606-e13f-40a8-b3c8-7347d9ee86c7",
+  "title": "S3 マルチパートアップロードの分割・パート署名・完了リスト",
+  "description": "S3 の上限に収まるバイト範囲を計算し、UploadId と PartNumber を含む PUT URL を署名する。全 ETag を検査して完了用リストにする。\n前提・注意: Amazon S3 の一般用途バケットが対象。UploadId の作成・記録・所有権確認、ListParts、完了リクエスト、チェックサム、期限切れの中止は呼び出し側で行う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "S3",
+    "マルチパート",
+    "大容量",
+    "SigV4",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "s3Multipart.ts",
+      "language": "typescript",
+      "code": "import { presignUrl, type PresignOptions } from './s3Presign';\n\nconst MIB = 1024 ** 2;\nconst MIN_PART = 5 * MIB;\nconst MAX_PART = 5 * 1024 * MIB;\nconst MAX_PARTS = 10_000;\nexport type S3Part = { partNumber: number; start: number; endExclusive: number };\nexport type S3UploadedPart = { partNumber: number; eTag: string };\n\n/** 大容量オブジェクトを、再開時にも同じ番号になる連続したバイト範囲に分ける。 */\nexport function planS3Multipart(bytes: number, preferredPartBytes = 16 * MIB): S3Part[] {\n  if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > MAX_PART * MAX_PARTS) throw new RangeError('invalid S3 object size');\n  if (!Number.isSafeInteger(preferredPartBytes) || preferredPartBytes < MIN_PART || preferredPartBytes > MAX_PART) {\n    throw new RangeError('preferred part size must be 5 MiB to 5 GiB');\n  }\n  const size = Math.max(preferredPartBytes, Math.ceil(bytes / MAX_PARTS));\n  return Array.from({ length: Math.ceil(bytes / size) }, (_, i) => ({\n    partNumber: i + 1, start: i * size, endExclusive: Math.min(bytes, (i + 1) * size),\n  }));\n}\n\n/** サーバー側で作成済みの UploadId に対して、対象パートだけを PUT できる URL を署名する。 */\nexport function presignS3UploadPart(o: Omit<PresignOptions, 'method' | 'query'>, uploadId: string, partNumber: number): Promise<string> {\n  if (typeof uploadId !== 'string' || !uploadId || /[\\u0000-\\u001f\\u007f]/.test(uploadId)) throw new TypeError('invalid S3 upload ID');\n  if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > MAX_PARTS) throw new RangeError('invalid S3 part number');\n  return presignUrl({ ...o, method: 'PUT', query: { uploadId, partNumber: String(partNumber) } });\n}\n\n/** 全パートの ETag が揃ったときだけ、番号順の CompleteMultipartUpload 用リストを返す。 */\nexport function s3CompletionParts(partCount: number, uploaded: readonly S3UploadedPart[]): { PartNumber: number; ETag: string }[] {\n  if (!Number.isInteger(partCount) || partCount < 1 || partCount > MAX_PARTS || !Array.isArray(uploaded)) {\n    throw new TypeError('invalid S3 part count or upload results');\n  }\n  const tags = new Map<number, string>();\n  for (const part of uploaded) {\n    if (!Number.isInteger(part?.partNumber) || part.partNumber < 1 || part.partNumber > partCount\n      || tags.has(part.partNumber) || typeof part.eTag !== 'string' || !part.eTag.trim() || /[\\u0000-\\u001f\\u007f]/.test(part.eTag)) {\n      throw new TypeError('invalid or duplicate S3 part result');\n    }\n    tags.set(part.partNumber, part.eTag);\n  }\n  return Array.from({ length: partCount }, (_, i) => {\n    const number = i + 1;\n    const tag = tags.get(number);\n    if (tag === undefined) throw new Error(`missing S3 part ${number}`);\n    return { PartNumber: number, ETag: tag };\n  });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "s3Presign.ts",
+      "language": "typescript",
+      "code": "/** S3 互換ストレージ（AWS S3 / Cloudflare R2 / MinIO）の署名付き URL を SDK なしで生成する（SigV4・クエリ署名）。ブラウザから直接アップロード/ダウンロードさせる用。 */\nconst enc = new TextEncoder();\nconst hex = (b: ArrayBuffer) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');\nasync function hmac(key: ArrayBuffer | Uint8Array, data: string): Promise<ArrayBuffer> {\n  const k = await crypto.subtle.importKey('raw', key as BufferSource, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);\n  return crypto.subtle.sign('HMAC', k, enc.encode(data));\n}\nconst sha256Hex = async (s: string) => hex(await crypto.subtle.digest('SHA-256', enc.encode(s)));\nconst SIGNING_PARAMS = new Set([\n  'x-amz-algorithm', 'x-amz-credential', 'x-amz-date', 'x-amz-expires', 'x-amz-signedheaders', 'x-amz-signature', 'x-amz-security-token',\n]);\n/** AWS 流の URI エンコード（RFC 3986。encodeURIComponent に ! ' ( ) * の追加エンコードが必要）。 */\nconst uriEncode = (s: string, keepSlash = false) =>\n  encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`).replace(/%2F/g, keepSlash ? '/' : '%2F');\n\nexport type PresignOptions = {\n  accessKeyId: string;\n  secretAccessKey: string;\n  sessionToken?: string;\n  region: string; // R2 は 'auto'\n  bucket: string;\n  key: string;\n  method?: 'GET' | 'PUT' | 'DELETE' | 'HEAD';\n  expiresInSec?: number; // 最大 604800（7 日）\n  /** 例: R2 は https://<accountid>.r2.cloudflarestorage.com（パススタイルになる）。省略時は AWS の仮想ホスト形式。 */\n  endpoint?: string;\n  now?: Date;\n  /** 署名に含めるクエリ（例: response-content-disposition）。 */\n  query?: Record<string, string>;\n};\n\nexport async function presignUrl(o: PresignOptions): Promise<string> {\n  const method = o.method ?? 'GET';\n  const expires = o.expiresInSec ?? 900;\n  if (!Number.isInteger(expires) || expires < 1 || expires > 604_800) throw new RangeError('expiresInSec must be 1..604800');\n  if (!o.key || o.key.startsWith('/') || o.key.split('/').some((part) => part === '.' || part === '..')) {\n    throw new RangeError('invalid object key');\n  }\n  if (Object.keys(o.query ?? {}).some((name) => SIGNING_PARAMS.has(name.toLowerCase()))) {\n    throw new RangeError('cannot supply signing query parameters');\n  }\n  const now = o.now ?? new Date();\n  const amzDate = now.toISOString().replace(/[:-]|\\.\\d{3}/g, ''); // 20130524T000000Z\n  const date = amzDate.slice(0, 8);\n  const scope = `${date}/${o.region}/s3/aws4_request`;\n\n  let host: string, path: string, origin: string;\n  if (o.endpoint) {\n    const u = new URL(o.endpoint);\n    host = u.host;\n    origin = u.origin;\n    path = `/${uriEncode(o.bucket)}/${uriEncode(o.key, true)}`;\n  } else {\n    host = `${o.bucket}.s3.${o.region === 'us-east-1' ? '' : o.region + '.'}amazonaws.com`;\n    origin = `https://${host}`;\n    path = `/${uriEncode(o.key, true)}`;\n  }\n  const params: Record<string, string> = {\n    ...o.query,\n    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',\n    'X-Amz-Credential': `${o.accessKeyId}/${scope}`,\n    'X-Amz-Date': amzDate,\n    'X-Amz-Expires': String(expires),\n    'X-Amz-SignedHeaders': 'host',\n  };\n  if (o.sessionToken) params['X-Amz-Security-Token'] = o.sessionToken;\n  const canonicalQuery = Object.entries(params)\n    .map(([name, value]) => [uriEncode(name), uriEncode(value)] as const)\n    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))\n    .map(([name, value]) => `${name}=${value}`)\n    .join('&');\n  const canonicalRequest = [method, path, canonicalQuery, `host:${host}\\n`, 'host', 'UNSIGNED-PAYLOAD'].join('\\n');\n  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, await sha256Hex(canonicalRequest)].join('\\n');\n  let k: ArrayBuffer | Uint8Array = enc.encode(`AWS4${o.secretAccessKey}`);\n  for (const part of [date, o.region, 's3', 'aws4_request']) k = await hmac(k, part);\n  const signature = hex(await hmac(k, stringToSign));\n  return `${origin}${path}?${canonicalQuery}&X-Amz-Signature=${signature}`;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { planS3Multipart, presignS3UploadPart, s3CompletionParts } from './s3Multipart';\n\nconsole.log(planS3Multipart(12 * 1024 ** 2, 5 * 1024 ** 2));\nconsole.log(s3CompletionParts(1, [{ partNumber: 1, eTag: '\"opaque-tag\"' }]));\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T00:45:11.045Z",
+  "updatedAt": "2026-11-10T00:45:11.045Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "S3 の上限に収まるバイト範囲を計算し、UploadId と PartNumber を含む PUT URL を署名する。全 ETag を検査して完了用リストにする。",
+    "useCases": [
+      "S3 マルチパートアップロードの分割・パート署名・完了リストが必要な案件の実装で。",
+      "S3 の上限に収まるバイト範囲を計算し、UploadId と PartNumber を含む PUT URL を署名する。全 ETag を検査して完了用リストにする。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "s3Multipart",
+      "インフラ",
+      "multipart upload",
+      "UploadPart",
+      "CompleteMultipartUpload",
+      "S3",
+      "マルチパート",
+      "大容量",
+      "SigV4"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "s3Multipart.ts",
+        "name": "S3Part",
+        "declaration": "export type S3Part = { partNumber: number; start: number; endExclusive: number };"
+      },
+      {
+        "file": "s3Multipart.ts",
+        "name": "S3UploadedPart",
+        "declaration": "export type S3UploadedPart = { partNumber: number; eTag: string };"
+      },
+      {
+        "file": "s3Multipart.ts",
+        "name": "planS3Multipart",
+        "declaration": "export function planS3Multipart(bytes: number, preferredPartBytes = 16 * MIB): S3Part[];"
+      },
+      {
+        "file": "s3Multipart.ts",
+        "name": "presignS3UploadPart",
+        "declaration": "export function presignS3UploadPart(o: Omit<PresignOptions, 'method' | 'query'>, uploadId: string, partNumber: number): Promise<string>;"
+      },
+      {
+        "file": "s3Multipart.ts",
+        "name": "s3CompletionParts",
+        "declaration": "export function s3CompletionParts(partCount: number, uploaded: readonly S3UploadedPart[]): { PartNumber: number; ETag: string }[];"
+      },
+      {
+        "file": "s3Presign.ts",
+        "name": "PresignOptions",
+        "declaration": "export type PresignOptions = {\n  accessKeyId: string;\n  secretAccessKey: string;\n  sessionToken?: string;\n  region: string; // R2 は 'auto'\n  bucket: string;\n  key: string;\n  method?: 'GET' | 'PUT' | 'DELETE' | 'HEAD';\n  expiresInSec?: number; // 最大 604800（7 日）\n  /** 例: R2 は https://<accountid>.r2.cloudflarestorage.com（パススタイルになる）。省略時は AWS の仮想ホスト形式。 */\n  endpoint?: string;\n  now?: Date;\n  /** 署名に含めるクエリ（例: response-content-disposition）。 */\n  query?: Record<string, string>;\n};"
+      },
+      {
+        "file": "s3Presign.ts",
+        "name": "presignUrl",
+        "declaration": "export async function presignUrl(o: PresignOptions): Promise<string>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル s3Multipart.ts、s3Presign.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "Amazon S3 の一般用途バケットが対象。UploadId の作成・記録・所有権確認、ListParts、完了リクエスト、チェックサム、期限切れの中止は呼び出し側で行う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/s3Multipart.ts",
+    "commit": null,
+    "sha256": "85ef7a7324607a5a922de7159ee0c64396e8ded18232dae11f17c347df6780cd",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "s3Multipart.ts",
+      "path": "scripts/catalog/biz-library/s3Multipart.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "s3Presign.ts",
+      "path": "scripts/catalog/biz-library/s3Presign.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
