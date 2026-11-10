@@ -1,8 +1,8 @@
 # サイトマップ XML の生成（同一オリジン・件数・サイズ検査）
 
 ID: 1a0cd3fa-1a79-4155-bf56-af5afe13394e
-Revision: 2
-Fingerprint: 03a65595770ae048b9d93823c55a9e6c1a8ab14008516b64588d5025dc3aa09c
+Revision: 4
+Fingerprint: 58c30df44d772bb2cd899841ccd3bfc5a8a9a5b759deac8abd8e26aee3210949
 
 ## 用途
 正規 URL の一覧からサイトルート用の XML サイトマップを生成する。重複、別オリジン、URL 長、件数、UTF-8 サイズを検査する。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/sitemapXml.ts",
     "commit": null,
-    "sha256": "c5dbc56402956a43e9a8bbbdf275842de198801f138f0f3554a865d5cb18f300",
+    "sha256": "38b0ba5c556e174403a18c2f89377b7a90ae99b8f4bc314012a3e0f7996aff26",
     "modified": false
   },
   "provenance": [

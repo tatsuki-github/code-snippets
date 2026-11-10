@@ -1,8 +1,8 @@
 # 安全な XML の読み取りと書き出し（DOCTYPE・ENTITY 拒否・サイズと深さの上限・名前空間・ローカル名でたどる）
 
 ID: 0b1daed0-0c4a-49ac-bc5f-21a13f4e6df8
-Revision: 3
-Fingerprint: 35d465a4c6815fd3f94bc6014641b3d50ac9b7b46d69d7ee5a128184de949767
+Revision: 5
+Fingerprint: ab0c421d132deb4457c9d670b6d96d3cca41c5f1e726c96c7ecf0b6c331c9b2c
 
 ## 用途
 外部から受け取る XML を、依存なしの小さなパーサーで要素の木にする。DOCTYPE・ENTITY（XXE・entity 展開爆弾の入口）は拒否し、定義済みの 5 つと数値参照だけ展開。サイズ・深さ・ノード数の上限があり、スタックで読むので深い入れ子でも再帰しない。名前空間は接頭辞と解決した URI を持ち、A/B/C のローカル名のパスでたどれる。書き出し用に escapeXml（XML で使えない制御文字の除去）と tag を備える。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/xmlLite.ts",
     "commit": null,
-    "sha256": "8ce2e7408a74f975e53141a48bdbaf69b64c90de42de9169cb53a7e8e7edf5c0",
+    "sha256": "24f8cd30a0f37c0c975b7969d8af817e6719679600c40f53daab26549e547e19",
     "modified": false
   },
   "provenance": [

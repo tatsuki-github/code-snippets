@@ -1,8 +1,8 @@
 # RSS 2.0 記事の正規化と複数フィードの重複排除
 
 ID: f9b79e81-1043-4a3b-9c5e-76b84861bd5f
-Revision: 2
-Fingerprint: 92f60b16fbcd8b003f0a1b707cb367549050b2692e2ee80c5519789c83168512
+Revision: 4
+Fingerprint: 06c31c9e389010e177f8226a76a6a5a1fb5c106bb5422100a86c01cf8851fda2
 
 ## 用途
 RSS XML から記事名・リンク・GUID・公開時刻を抽出し、URL とフィード内の GUID で重複を除く。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/rssArticles.ts",
     "commit": null,
-    "sha256": "175757d68c6180c8a5642b0a78593cb516a29c7d7a41006871fa5126609ee693",
+    "sha256": "ca1c2542d64fdc4c916a2b8622d9d8a8429bb8b1ef579d635ec1c2757a2d1652",
     "modified": false
   },
   "provenance": [

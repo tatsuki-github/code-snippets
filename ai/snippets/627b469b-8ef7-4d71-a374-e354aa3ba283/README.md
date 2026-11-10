@@ -1,8 +1,8 @@
 # DMARC 集計 XML の要約（アラインメント・適用処置）
 
 ID: 627b469b-8ef7-4d71-a374-e354aa3ba283
-Revision: 1
-Fingerprint: 4f43043d0c39fa5a2273556657e0382928093fd003bc906759c68c4b05ab17c4
+Revision: 3
+Fingerprint: 679ad67968ba9afbb0a2195f1df827a33f26b1448a48c96ff7c1f7fc62a942e7
 
 ## 用途
 DMARC 集計レポートの件数を、SPF/DKIM アラインメントと none・pass・quarantine・reject の適用処置に分けて集計する。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/dmarcAggregate.ts",
     "commit": null,
-    "sha256": "0179c41effd02db48e131104bb62f803b49c833b0212ad16a35102a8ed499d36",
+    "sha256": "7183816b99693f2ac1b186577ed721136a87a6afeb3a53ebbfac4dd450b4322f",
     "modified": false
   },
   "provenance": [

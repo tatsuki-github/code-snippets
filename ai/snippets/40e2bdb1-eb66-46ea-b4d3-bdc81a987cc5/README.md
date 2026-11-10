@@ -1,8 +1,8 @@
 # JUnit XML の入れ子スイート集計とCI判定
 
 ID: 40e2bdb1-eb66-46ea-b4d3-bdc81a987cc5
-Revision: 1
-Fingerprint: 1ade4e0eccca642cbfb5e8c42076cf301ff21e6a686fd36c0f322a85dfeb9863
+Revision: 3
+Fingerprint: 5c4f4fa0dd3982aab34a501adbe72767fa47ef9160cd95874c23ab70d302b141
 
 ## 用途
 複数のJUnit XMLを読み、実際のtestcaseから成功・失敗・エラー・スキップを集計します。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/junitSummary.ts",
     "commit": null,
-    "sha256": "6fc39f5818fe4fa1d0de4a16a52ca2050c69884b602f14f44e6b406f70f0dd42",
+    "sha256": "1fb1a257553002c6a891826a6e1389271839a888120598ed47a40746ace2081e",
     "modified": false
   },
   "provenance": [

@@ -1,0 +1,163 @@
+{
+  "schemaVersion": 2,
+  "id": "6fb64767-65a7-49d3-b47c-f549729ee1e5",
+  "title": "OAI-PMH ListRecords の削除とresumptionToken保持",
+  "description": "リポジトリのOAI-PMH応答から更新と削除を分け、継続トークンをそのまま次の取得に使います。\n前提・注意: ListRecordsの1応答を対象にします。全ページの成功を確認してからハーベストのチェックポイントを進めます。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 各案件のCLIテストで架空データの正常系と異常系を確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "電子図書館",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "oaiPmhHarvest.ts",
+      "language": "typescript",
+      "code": "import { parseXml, type XmlNode } from './xmlLite';\n\nexport function inspectOaiHarvestPage(xml: string, endpoint: string) {\n  const ns = 'http://www.openarchives.org/OAI/2.0/';\n  const root = parseXml(xml, { strictNamespaces: true, preserveText: true });\n  const children = (node: XmlNode, name: string) => node.children.filter((child) => child.ns === ns && child.name === name);\n  if (root.name !== 'OAI-PMH' || root.ns !== ns || children(root, 'error').length) throw new SyntaxError('Invalid or failed OAI-PMH response');\n  const lists = children(root, 'ListRecords');\n  if (lists.length !== 1) throw new SyntaxError('Expected one OAI-PMH ListRecords');\n  const tokens = children(lists[0], 'resumptionToken');\n  if (tokens.length > 1 || tokens.some((token) => token.children.length)) throw new SyntaxError('Invalid OAI-PMH resumptionToken');\n  const seen = new Set<string>();\n  const records = children(lists[0], 'record').map((record) => {\n    const headers = children(record, 'header');\n    if (headers.length !== 1) throw new SyntaxError('Expected one OAI-PMH header');\n    const header = headers[0];\n    const ids = children(header, 'identifier');\n    const dates = children(header, 'datestamp');\n    const id = ids[0]?.text.trim();\n    const datestamp = dates[0]?.text.trim();\n    const deleted = header.attrs.status === 'deleted';\n    if (ids.length !== 1 || dates.length !== 1 || !id || seen.has(id) || !datestamp ||\n        !/^\\d{4}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}:\\d{2}Z)?$/.test(datestamp) ||\n        (header.attrs.status !== undefined && !deleted) || children(record, 'metadata').length !== (deleted ? 0 : 1)) {\n      throw new SyntaxError('Invalid OAI-PMH record');\n    }\n    seen.add(id);\n    return { id, datestamp, deleted };\n  });\n  const base = new URL(endpoint);\n  if (base.protocol !== 'https:' || base.username || base.password || /[?#]/.test(endpoint)) {\n    throw new TypeError('Invalid OAI-PMH endpoint');\n  }\n  const token = tokens[0]?.text || null;\n  if (token) base.search = new URLSearchParams({ verb: 'ListRecords', resumptionToken: token }).toString();\n  return { records, token, nextUrl: token ? base.href : null };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "xmlLite.ts",
+      "language": "typescript",
+      "code": "/**\n * 外部から受け取る XML（請求書・API の応答・エクスポート）を安全に読むための小さな XML パーサーと、書き出しの補助。依存なし。\n * - parseXml: 要素の木（名前空間の接頭辞は分けて持ち、name は接頭辞なしの名前、ns は解決した名前空間 URI）にする。\n *     DOCTYPE・ENTITY（XXE や entity 展開爆弾の入口）は拒否、定義済みの 5 つと数値参照だけ展開。サイズ・深さ・ノード数の上限つき。スタックで読むので深い入れ子でも再帰しない\n * - child / children / pick / textOf: 接頭辞を気にせずローカル名でたどる（'AccountingSupplierParty/Party/PartyName/Name' のようなパス）\n * - escapeXml / tag: 書き出し（属性と本文のエスケープ、制御文字の除去）\n * strictNamespaces は未宣言の接頭辞と名前空間展開後の重複属性を拒否する。preserveText は要素の空白を保持する。\n * XSD や XPath は扱わない。形式が崩れた入力は XmlError。\n */\nexport type XmlNode = { name: string; prefix: string; ns: string; attrs: Record<string, string>; children: XmlNode[]; text: string };\nexport class XmlError extends Error { constructor(message: string, readonly pos: number) { super(`${message} (位置 ${pos})`); this.name = 'XmlError'; } }\n\nconst ENT: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\" };\nfunction decode(s: string, pos: number): string {\n  if (/&(?!(?:#x[0-9a-fA-F]{1,6}|#\\d{1,7}|[A-Za-z][A-Za-z0-9]*);)/.test(s)) throw new XmlError('& が実体参照になっていません', pos);\n  return s.replace(/&(#x[0-9a-fA-F]{1,6}|#\\d{1,7}|[A-Za-z][A-Za-z0-9]*);/g, (m, e: string) => {\n    if (e[0] === '#') { const cp = e[1] === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1)); if (!(cp === 9 || cp === 10 || cp === 13 || (cp >= 32 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)))) throw new XmlError(`不正な文字参照 ${m}`, pos); return String.fromCodePoint(cp); }\n    if (!Object.hasOwn(ENT, e)) throw new XmlError(`未定義の実体参照 ${m}`, pos);\n    return ENT[e]!;\n  });\n}\nconst NAME = /[A-Za-z_][\\w.\\-]*(?::[A-Za-z_][\\w.\\-]*)?/y;\n\nconst XML_NS = 'http://www.w3.org/XML/1998/namespace';\nconst XMLNS_NS = 'http://www.w3.org/2000/xmlns/';\n\nexport function parseXml(input: string, o: {\n  maxBytes?: number; maxDepth?: number; maxNodes?: number; strictNamespaces?: boolean; preserveText?: boolean;\n} = {}): XmlNode {\n  const maxBytes = o.maxBytes ?? 5_000_000, maxDepth = o.maxDepth ?? 100, maxNodes = o.maxNodes ?? 200_000;\n  // UTF-16 のコード単位数は UTF-8 バイト数以下。巨大入力を先に落とし、境界付近だけ実バイト数を数える。\n  if (input.length > maxBytes || (input.length * 3 > maxBytes && new TextEncoder().encode(input).byteLength > maxBytes)) {\n    throw new XmlError('XML が大きすぎます', 0);\n  }\n  const s = input.charCodeAt(0) === 0xfeff ? input.slice(1) : input;\n  let i = 0, nodes = 0; let root: XmlNode | null = null;\n  const stack: { node: XmlNode; scope: Record<string, string>; text: string[] }[] = [];\n  const scopeOf = () => stack[stack.length - 1]?.scope ?? { xml: XML_NS };\n  while (i < s.length) {\n    if (s[i] !== '<') {\n      const j = s.indexOf('<', i); const end = j === -1 ? s.length : j; const t = s.slice(i, end);\n      if (stack.length) stack[stack.length - 1]!.text.push(decode(t, i)); else if (t.trim()) throw new XmlError('ルートの外に文字があります', i);\n      i = end; continue;\n    }\n    if (s.startsWith('<!--', i)) { const j = s.indexOf('-->', i + 4); if (j === -1) throw new XmlError('コメントが閉じていません', i); i = j + 3; continue; }\n    if (s.startsWith('<![CDATA[', i)) { const j = s.indexOf(']]>', i + 9); if (j === -1 || !stack.length) throw new XmlError('CDATA が不正です', i); stack[stack.length - 1]!.text.push(s.slice(i + 9, j)); i = j + 3; continue; }\n    if (s.startsWith('<?', i)) { const j = s.indexOf('?>', i + 2); if (j === -1) throw new XmlError('処理命令が閉じていません', i); i = j + 2; continue; }\n    if (s.startsWith('<!', i)) throw new XmlError('DOCTYPE・ENTITY は受け付けません', i);\n    if (s[i + 1] === '/') {\n      const j = s.indexOf('>', i); if (j === -1) throw new XmlError('終了タグが閉じていません', i);\n      const top = stack.pop(); const nm = s.slice(i + 2, j).trim();\n      if (!top || (top.node.prefix ? `${top.node.prefix}:${top.node.name}` : top.node.name) !== nm) throw new XmlError(`終了タグが対応していません: ${nm.slice(0, 40)}`, i);\n      const text = top.text.join('');\n      top.node.text = o.preserveText ? text : text.trim();\n      i = j + 1;\n      continue;\n    }\n    // 開始タグ\n    if (++nodes > maxNodes) throw new XmlError('要素が多すぎます', i);\n    if (stack.length >= maxDepth) throw new XmlError('入れ子が深すぎます', i);\n    NAME.lastIndex = i + 1; const m = NAME.exec(s); if (!m) throw new XmlError('要素名が不正です', i);\n    const qn = m[0]; let p = NAME.lastIndex; const attrs: Record<string, string> = {};\n    for (;;) {\n      const before = p;\n      while (p < s.length && /\\s/.test(s[p]!)) p++;\n      if (s[p] === '>' || (s[p] === '/' && s[p + 1] === '>')) break;\n      if (p === before) throw new XmlError('属性の前に空白がありません', p);\n      NAME.lastIndex = p; const a = NAME.exec(s); if (!a) throw new XmlError('属性名が不正です', p);\n      p = NAME.lastIndex; while (/\\s/.test(s[p] ?? '')) p++;\n      if (s[p] !== '=') throw new XmlError('属性に = がありません', p); p++;\n      while (/\\s/.test(s[p] ?? '')) p++;\n      const q = s[p]; if (q !== '\"' && q !== \"'\") throw new XmlError('属性値が引用符で囲まれていません', p);\n      const e = s.indexOf(q, p + 1); if (e === -1) throw new XmlError('属性値が閉じていません', p);\n      if (Object.hasOwn(attrs, a[0])) throw new XmlError(`属性が重複しています: ${a[0]}`, p);\n      const value = s.slice(p + 1, e);\n      if (value.includes('<')) throw new XmlError('属性値に未エスケープの < があります', p);\n      Object.defineProperty(attrs, a[0], { value: decode(value, p), enumerable: true, configurable: true, writable: true });\n      p = e + 1;\n    }\n    const selfClose = s[p] === '/'; const colon = qn.indexOf(':');\n    const prefix = colon === -1 ? '' : qn.slice(0, colon); const name = colon === -1 ? qn : qn.slice(colon + 1);\n    const scope: Record<string, string> = Object.assign(Object.create(null), scopeOf());\n    for (const [key, value] of Object.entries(attrs)) {\n      if (key !== 'xmlns' && !key.startsWith('xmlns:')) continue;\n      const declared = key === 'xmlns' ? '' : key.slice(6);\n      if (o.strictNamespaces && (declared === 'xmlns' || value === XMLNS_NS ||\n          (declared === 'xml') !== (value === XML_NS) || (declared && !value))) {\n        throw new XmlError('名前空間宣言が不正です', i);\n      }\n      scope[declared] = value;\n    }\n    if (o.strictNamespaces) {\n      if (prefix && !scope[prefix]) throw new XmlError('要素の接頭辞が宣言されていません', i);\n      const expanded = new Set<string>();\n      for (const key of Object.keys(attrs)) {\n        if (key === 'xmlns' || key.startsWith('xmlns:')) continue;\n        const colon = key.indexOf(':');\n        const attrPrefix = colon === -1 ? '' : key.slice(0, colon);\n        if (attrPrefix && !scope[attrPrefix]) throw new XmlError('属性の接頭辞が宣言されていません', i);\n        const identity = JSON.stringify([attrPrefix ? scope[attrPrefix] : '', key.slice(colon + 1)]);\n        if (expanded.has(identity)) throw new XmlError('展開した属性名が重複しています', i);\n        expanded.add(identity);\n      }\n    }\n    const node: XmlNode = { name, prefix, ns: scope[prefix] ?? '', attrs, children: [], text: '' };\n    if (stack.length) stack[stack.length - 1]!.node.children.push(node); else if (root) throw new XmlError('ルートが複数あります', i); else root = node;\n    i = p + (selfClose ? 2 : 1);\n    if (!selfClose) stack.push({ node, scope, text: [] });\n  }\n  if (stack.length) throw new XmlError('閉じていない要素があります', s.length);\n  if (!root) throw new XmlError('要素がありません', 0);\n  return root;\n}\n\nexport const children = (n: XmlNode | undefined, name: string): XmlNode[] => (n ? n.children.filter((c) => c.name === name) : []);\nexport const child = (n: XmlNode | undefined, name: string): XmlNode | undefined => n?.children.find((c) => c.name === name);\n/** 'A/B/C' のようにローカル名でたどり、最初に見つかった要素を返す。 */\nexport function pick(n: XmlNode | undefined, path: string): XmlNode | undefined { let cur = n; for (const part of path.split('/')) { cur = child(cur, part); if (!cur) return undefined; } return cur; }\nexport const textOf = (n: XmlNode | undefined, path: string): string | undefined => { const x = pick(n, path); return x ? x.text : undefined; };\n\nconst BAD = /[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f￾￿]/g; // XML 1.0 で使えない文字\nexport const escapeXml = (s: string): string => s.replace(BAD, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;').replace(/'/g, '&apos;');\n/** tag('cbc:ID', { schemeID: '0188' }, '123') / tag('cac:Party', {}, [子の文字列...])。undefined の子は無視。 */\nexport function tag(name: string, attrs: Record<string, string | undefined> = {}, content: string | readonly (string | undefined)[] = ''): string {\n  if (!/^[A-Za-z_][\\w.\\-]*(?::[A-Za-z_][\\w.\\-]*)?$/.test(name)) throw new RangeError(`invalid tag name: ${name}`);\n  const a = Object.entries(attrs).filter(([, v]) => v !== undefined).map(([k, v]) => ` ${k}=\"${escapeXml(v!)}\"`).join('');\n  const body = typeof content === 'string' ? escapeXml(content) : content.filter((x) => x !== undefined).join('');\n  return body === '' ? `<${name}${a}/>` : `<${name}${a}>${body}</${name}>`;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { inspectOaiHarvestPage } from './oaiPmhHarvest';\n\nexport function run(s: { xml: string }) {\n  return inspectOaiHarvestPage(s.xml, 'https://archive.example/oai');\n}\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T06:55:15.697Z",
+  "updatedAt": "2026-11-10T06:58:03.177Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "リポジトリのOAI-PMH応答から更新と削除を分け、継続トークンをそのまま次の取得に使います。",
+    "useCases": [
+      "OAI-PMH ListRecords の削除とresumptionToken保持が必要な案件の実装で。",
+      "リポジトリのOAI-PMH応答から更新と削除を分け、継続トークンをそのまま次の取得に使います。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "oaiPmhHarvest",
+      "データ・API",
+      "oai-pmh-harvest-page",
+      "電子図書館",
+      "電子図書館"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "oaiPmhHarvest.ts",
+        "name": "inspectOaiHarvestPage",
+        "declaration": "export function inspectOaiHarvestPage(xml: string, endpoint: string);"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "XmlNode",
+        "declaration": "export type XmlNode = { name: string; prefix: string; ns: string; attrs: Record<string, string>; children: XmlNode[]; text: string };"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "XmlError",
+        "declaration": "export class XmlError"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "parseXml",
+        "declaration": "export function parseXml(input: string, o: {\n  maxBytes?: number; maxDepth?: number; maxNodes?: number; strictNamespaces?: boolean; preserveText?: boolean;\n} = {}): XmlNode;"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "children",
+        "declaration": "export const children"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "child",
+        "declaration": "export const child"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "pick",
+        "declaration": "export function pick(n: XmlNode | undefined, path: string): XmlNode | undefined;"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "textOf",
+        "declaration": "export const textOf"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "escapeXml",
+        "declaration": "export const escapeXml"
+      },
+      {
+        "file": "xmlLite.ts",
+        "name": "tag",
+        "declaration": "export function tag(name: string, attrs: Record<string, string | undefined> = {}, content: string | readonly (string | undefined)[] = ''): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル oaiPmhHarvest.ts、xmlLite.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "ListRecordsの1応答を対象にします。全ページの成功を確認してからハーベストのチェックポイントを進めます。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/oaiPmhHarvest.ts",
+    "commit": null,
+    "sha256": "da2c6838462ec0e43d187b2dd92ac7129542b8926139b8de5b56580bab5441f5",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "oaiPmhHarvest.ts",
+      "path": "scripts/catalog/biz-library/oaiPmhHarvest.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "xmlLite.ts",
+      "path": "scripts/catalog/biz-library/xmlLite.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

@@ -1,8 +1,8 @@
 # Shopify Bulk Operation の商品とバリエーション復元
 
 ID: 273440e8-e367-4fe8-ac01-f7f68252ce4a
-Revision: 1
-Fingerprint: f52179fd73105cc9a3e5b0716ca27a0b07e4bcf628068730076cb9c6e96579e2
+Revision: 2
+Fingerprint: 9dafcb6860e9c851ff4ebf90bfbc163e921fdc6d85f7bfa7d2938816aede340f
 
 ## 用途
 ShopifyのBulk Operation出力を読み、商品ごとにバリエーションをまとめて取り込みます。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/shopifyBulkCatalog.ts",
     "commit": null,
-    "sha256": "ee6e0150fbb7e4e99f8a307004f5b401e7ef11faa60820bdf2d17a99a855bfcd",
+    "sha256": "d86fd50b0cf0d2ae93ad673e56b4f01055e3b798f816a795ed4bf739f120bbd8",
     "modified": false
   },
   "provenance": [

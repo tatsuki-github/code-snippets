@@ -308,6 +308,90 @@ cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得�
 
 複数の案件で共用する `webhookSignature` は、生バイトを保持したまま署名対象の前後に情報を追加でき、バイナリ鍵も扱えるようにしました。`csv` には引用符の厳密検査と、TSVで引用符を文字として保持するモードを追加しました。新規案件のMCP取得では、カタログIDで取得先を固定し、タイトル・版・配置先の衝突を検査してから書き込みます。
 
+139〜188本目では、10分野にわたり既存案件で未収録の形式・規格を扱います。案件ごとに公式仕様、実行手順、正常入力と異常入力を用意しています。関連する公開募集がある場合は各READMEに載せています。
+
+### ゲノム解析
+
+- [`fasta-reference-qc`](examples/fasta-reference-qc) は、参照ゲノムのFASTAを逐次読み、配列ごとの塩基数とGC比を検査します。
+- [`fastq-sequencing-qc`](examples/fastq-sequencing-qc) は、シーケンサーのFASTQを読み、リードの整合性とQ30以上の塩基割合を集計します。
+- [`vcf-target-snv`](examples/vcf-target-snv) は、VCFの1始まりの座標とFILTERを確認し、対象領域の一塩基変異を抽出します。
+- [`sam-cigar-span`](examples/sam-cigar-span) は、SAMのPOSとCIGARから、参照座標とクエリ配列の消費長を求めます。
+- [`bed-target-coverage`](examples/bed-target-coverage) は、BED3の0始まり半開区間を重ね、指定領域に含まれる塩基数を二重計上せずに求めます。
+
+### 科学画像・点群
+
+- [`fits-image-preflight`](examples/fits-image-preflight) は、天体画像のFITSヘッダーから軸長、格納位置、必要なデータ量を算出します。
+- [`nifti-volume-preflight`](examples/nifti-volume-preflight) は、NIfTI-1のヘッダーから画像寸法、データ型、ボクセル開始位置を読み取ります。
+- [`las-point-cloud-header`](examples/las-point-cloud-header) は、LASのヘッダーだけで点数、XYZ範囲、点レコードに必要なファイル長を照合します。
+- [`pcd-ascii-cloud-qc`](examples/pcd-ascii-cloud-qc) は、PCDのASCII点群を読み、NaNの点を分けて有効点のXYZ範囲を集計します。
+- [`coco-yolo-bbox-export`](examples/coco-yolo-bbox-export) は、COCOのxywh注釈を画像境界で切り取り、YOLO形式の正規化座標へ変換します。
+
+### 貿易EDI
+
+- [`container-number-ocr-check`](examples/container-number-ocr-check) は、コンテナ番号を正規化し、OCRで読み取った番号のチェックディジットを照合します。
+- [`x12-purchase-order-preflight`](examples/x12-purchase-order-preflight) は、EDIで受け取った850発注のISA・GS・STの制御番号、件数、発注番号を検査します。
+- [`edifact-desadv-preflight`](examples/edifact-desadv-preflight) は、EDIFACTの区切りとリリース文字を解釈し、出荷通知のメッセージ参照と件数を照合します。
+- [`epcis-shipping-dedupe`](examples/epcis-shipping-dedupe) は、EPCISの出荷ObjectEventを選び、同じeventIDの再送と内容の衝突を区別します。
+- [`unlocode-port-routing`](examples/unlocode-port-routing) は、UN/LOCODEの港機能とステータスを使い、船積み先コードを事前検査します。
+
+### 産業機器
+
+- [`modbus-holding-register-read`](examples/modbus-holding-register-read) は、取得済みのModbus RTU応答のCRC・機器アドレス・件数を照合してレジスタを読みます。
+- [`mqtt-sensor-subscriptions`](examples/mqtt-sensor-subscriptions) は、MQTTトピックを購読フィルターと照合し、階層ワイルドカードとシステムトピックを扱います。
+- [`can-dbc-signal-read`](examples/can-dbc-signal-read) は、CANフレームからビット位置と長さで信号を切り出し、符号と係数を適用します。
+- [`intel-hex-flash-plan`](examples/intel-hex-flash-plan) は、ファームウェアのIntel HEXを検査し、実機へ書き込む前のアドレス区間を抽出します。
+- [`bacnet-priority-relinquish`](examples/bacnet-priority-relinquish) は、BACnetの優先順位配列から有効値を求め、上位の解除で下位の値へ戻る動作を再現します。
+
+### 医療データ交換
+
+- [`hl7-v2-ack-routing`](examples/hl7-v2-ack-routing) は、受信済みのHL7 v2メッセージからMSHを読み、送受信先を反転したアプリケーションACKを組み立てます。
+- [`fhir-transaction-reference-check`](examples/fhir-transaction-reference-check) は、FHIRの新規作成トランザクションでローカルUUID参照を照合し、参照が欠けたBundleを送信前に検出します。
+- [`fhir-bulk-download-manifest`](examples/fhir-bulk-download-manifest) は、FHIR Bulk Dataの完了応答からNDJSON成果物とエラー出力を分け、取得先とトークン送付先を照合します。
+- [`dicom-uid-import`](examples/dicom-uid-import) は、DICOM UIの数値成分と終端パディングを検査し、UUIDを2.25形式へ変換します。
+- [`cda-document-index`](examples/cda-document-index) は、CDA文書の識別子、文書コード、文書日時を索引用に取り出します。
+
+### 電子図書館
+
+- [`epub-package-discovery`](examples/epub-package-discovery) は、EPUBのcontainer.xmlからOPFを見つけ、ZIP内にあることとパスの安全性を確認します。
+- [`iiif-scan-crop`](examples/iiif-scan-crop) は、デジタルアーカイブの画像で、元画像の範囲に収まるIIIF切り抜きURLを作ります。
+- [`oai-pmh-harvest-page`](examples/oai-pmh-harvest-page) は、リポジトリのOAI-PMH応答から更新と削除を分け、継続トークンをそのまま次の取得に使います。
+- [`orcid-author-import`](examples/orcid-author-import) は、研究者のORCID iDを検査して、論文メタデータへ保存する同一形式のURLに変換します。
+- [`isbn-book-catalog-dedupe`](examples/isbn-book-catalog-dedupe) は、書籍カタログでISBNの検査桁を確認し、10桁と13桁で重複する書誌を同じキーにします。
+
+### 放送メディア
+
+- [`smpte-dropframe-cue`](examples/smpte-dropframe-cue) は、放送素材の29.97／59.94 fpsタイムコードを、欠番を考慮して連続フレーム番号に変換します。
+- [`wav-pcm-ingest-check`](examples/wav-pcm-ingest-check) は、WAVE音源のチャンクをたどり、PCM形式、1フレームの幅、サンプル数を照合します。
+- [`hls-live-window-resume`](examples/hls-live-window-resume) は、ライブプレイリストの更新で、再取得済みの区間、新規区間、取り逃したシーケンス数を区別します。
+- [`dash-segment-timeline-expansion`](examples/dash-segment-timeline-expansion) は、MPDのSegmentTimelineから、取り出すセグメントの時刻と長さを展開します。
+- [`mp4-top-level-preflight`](examples/mp4-top-level-preflight) は、MP4のトップレベルboxを読み、moovとmdatの位置を確認します。
+
+### ネットワーク
+
+- [`cidr-firewall-overlap`](examples/cidr-firewall-overlap) は、アクセス許可リストのIPv4とIPv6のCIDRを正規化して、重なる範囲を確認します。
+- [`dns-zone-serial-rollover`](examples/dns-zone-serial-rollover) は、ゾーン転送のSOAシリアルを、32ビットの周回を考慮して比較します。
+- [`openssh-ed25519-inventory`](examples/openssh-ed25519-inventory) は、インベントリに取り込むOpenSSH公開鍵を検査し、SHA256指紋に正規化します。
+- [`jwk-thumbprint-key-rotation`](examples/jwk-thumbprint-key-rotation) は、JWKの公開メンバーだけからSHA-256のthumbprintを求め、kidが変わっても同じ鍵を識別します。
+- [`sri-release-asset-check`](examples/sri-release-asset-check) は、配信前の静的アセットをSRIメタデータと比較し、指定された最強のハッシュだけで判定します。
+
+### 地理・気象
+
+- [`cap-alert-revision-links`](examples/cap-alert-revision-links) は、CAP XMLの識別子と参照を取り出し、更新・取消を元の通知と結び付けます。
+- [`xyz-antimeridian-tile-cover`](examples/xyz-antimeridian-tile-cover) は、日付変更線をまたぐ地図範囲を分割し、必要なXYZタイルを重複なく求めます。
+- [`nmea-gga-fix-import`](examples/nmea-gga-fix-import) は、GPS受信機のGGA文を検査し、測位できた行から緯度経度と高度を取り出します。
+- [`metar-wind-ingest`](examples/metar-wind-ingest) は、METARとSPECIから地上風のグループを読み、固定風向、可変風向、無風を区別します。
+- [`raster-world-file-footprint`](examples/raster-world-file-footprint) は、World Fileの6係数を読み、ピクセル中心と画像外周の違いを考慮して四隅を求めます。
+
+### ソフトウェア供給網
+
+- [`git-lfs-object-audit`](examples/git-lfs-object-audit) は、Git LFSポインターと実ファイルを照合し、欠損や別オブジェクトを検出します。
+- [`sarif-ci-baseline-gate`](examples/sarif-ci-baseline-gate) は、SARIFのルールID・相対パス・指紋で基準との差分を求め、新規警告をCIへ渡します。
+- [`slsa-artifact-subject-check`](examples/slsa-artifact-subject-check) は、署名検証後のprovenanceに記録されたビルダーと成果物SHA256を、配布ファイルに照合します。
+- [`cyclonedx-release-bom-diff`](examples/cyclonedx-release-bom-diff) は、リリース間のSBOMから、追加・削除されたパッケージと同じ版のハッシュ変化を抽出します。
+- [`unified-patch-hunk-audit`](examples/unified-patch-hunk-audit) は、単一ファイルのunified diffを読み、hunkヘッダーと実際の変更行数の整合性を確認します。
+
+既存の `ndjsonStream` から行番号付きUTF-8読み取りを共用できるようにし、FASTA・FASTQ・VCF・PCDでも使いました。`xmlLite` には名前空間の厳密検査と、OAI-PMHの継続トークンに必要なテキスト保持を追加しました。短いバイナリ形式では、共通の `protocolBytes` でデコード上限とバッファ境界を検査します。
+
 ## 品質について
 
 全スニペットのレビュー結果・修正内容・保証できない範囲は [docs/quality-review.md](docs/quality-review.md) を参照してください。`readiness: draft`（タグ `app-specific`）のスニペットは、元アプリ固有の要素を含むため、そのままでは他案件に流用できません。

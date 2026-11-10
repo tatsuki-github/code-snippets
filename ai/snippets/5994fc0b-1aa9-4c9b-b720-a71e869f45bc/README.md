@@ -1,8 +1,8 @@
 # GPX 1.1 の経路取り込みと GeoJSON プレビュー
 
 ID: 5994fc0b-1aa9-4c9b-b720-a71e869f45bc
-Revision: 2
-Fingerprint: 6c78c00c60b8747e8ca9f1971b87c8abd0b60b14dfd1c6160c992d5efbe913aa
+Revision: 4
+Fingerprint: e0c0aff655ab48e24ee5fdbbc57228174ea14d565d6ef6f3cf7c73284deeb60e
 
 ## 用途
 GPS のルートとトラックを区間別の GeoJSON に変換し、距離と累積上昇を求める。トラックが途切れた区間の間には線を引かず、標高が欠けた区間の累積上昇は null にする。
@@ -58,7 +58,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/gpxPreview.ts",
     "commit": null,
-    "sha256": "248bde8a3fcc5eee5ab9b0a0babedc90dc37a952c111af200868f178ec900ad5",
+    "sha256": "0de800b961ae4f277f5846dfa0c91c35693213e1a1c2dae29112596d67722aab",
     "modified": false
   },
   "provenance": [

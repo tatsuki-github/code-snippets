@@ -1,8 +1,8 @@
 # NDJSON のUTF-8ストリーム読み取りと行サイズ制限
 
 ID: 3b9167ed-e37e-46e3-bd05-fbb181d1ba21
-Revision: 1
-Fingerprint: 071eb46339f3b79383a2058e13601b561908d655f9750beaadc523deda96d00f
+Revision: 2
+Fingerprint: c1cac9c2d9f09f8e7c6e36b0d10adb0c87fdd44c76267521761e297ab5c75b35
 
 ## 用途
 分割されたUTF-8のJSON Linesを、行のバイト上限を守って逐次読み込みます。
@@ -56,7 +56,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/ndjsonStream.ts",
     "commit": null,
-    "sha256": "d7bbd1568cead28a500cb071cb70798cbf238f8f6a24c127cc8d593b6bc0a7c9",
+    "sha256": "c2af2fce582c640742a8c4f50b5297d60a3178dbc5b0d4507a4a88cc150dfcc0",
     "modified": false
   },
   "provenance": [
