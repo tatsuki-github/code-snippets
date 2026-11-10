@@ -490,6 +490,22 @@ describe('nodeServer', () => {
       await s.close();
     }
   });
+  it('本文の送信中に失敗した場合は接続を終了する', async () => {
+    const body = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = body.writable.getWriter();
+    const s = await serve({ fetch: () => new Response(body.readable) }, { port: 0, hostname: '127.0.0.1' });
+    try {
+      const request = fetch(`http://127.0.0.1:${s.port}/`);
+      await writer.write(Uint8Array.of(65));
+      const response = await request;
+      const reader = response.body!.getReader();
+      expect(await reader.read()).toEqual({ value: Uint8Array.of(65), done: false });
+      await writer.abort(new Error('stream failed'));
+      await expect(reader.read()).rejects.toThrow();
+    } finally {
+      await s.close();
+    }
+  });
 });
 
 describe('staticFiles', () => {

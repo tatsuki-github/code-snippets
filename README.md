@@ -257,6 +257,14 @@ cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得�
 
 既存の `stripeApi` は、JSONが壊れた成功応答をエラーとして扱い、エラー応答の本文が `null` でもHTTP状態とリクエストIDを返すよう改善しました。
 
+106〜108本目は、CRMのバックグラウンド処理、Teamsへの申請通知、メディアの部分取得を題材にしたダミー案件です。各案件のREADMEに公開募集、公式仕様、実行手順を載せています。
+
+- [`sqs-batch-recovery`](examples/sqs-batch-recovery) はSQSとLambdaの部分バッチ再試行を標準キューとFIFOキューで比較します。
+- [`teams-request-notify`](examples/teams-request-notify) はTeams Workflows向けに申請通知のAdaptive Cardを組み立て、モックに送信します。
+- [`http-media-range`](examples/http-media-range) はHEAD、バイト範囲、ETagを使ったダウンロード再開をローカルHTTPサーバーで再現します。
+
+既存の `nodeServer` は、受信側の読み取り速度に合わせて応答をストリーミングし、転送中のエラーで接続を終了するよう改善しました。
+
 ## 品質について
 
 全スニペットのレビュー結果・修正内容・保証できない範囲は [docs/quality-review.md](docs/quality-review.md) を参照してください。`readiness: draft`（タグ `app-specific`）のスニペットは、元アプリ固有の要素を含むため、そのままでは他案件に流用できません。

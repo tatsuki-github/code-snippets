@@ -20,7 +20,7 @@
     {
       "name": "nodeServer.ts",
       "language": "typescript",
-      "code": "import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';\n\n/** fetch 形式のハンドラー（httpApp の app.fetch）を Node.js の http サーバーで動かす。ボディ上限・SIGTERM でのグレースフルシャットダウン付き。 */\nexport type FetchHandler = { fetch(req: Request): Promise<Response> | Response };\nexport type ServeOptions = { port?: number; hostname?: string; maxBodyBytes?: number; shutdownTimeoutMs?: number; trustProxy?: boolean };\n\nasync function readBody(req: IncomingMessage, max: number): Promise<Buffer | null> {\n  const chunks: Buffer[] = [];\n  let size = 0;\n  for await (const chunk of req) {\n    size += (chunk as Buffer).length;\n    if (size > max) return null;\n    chunks.push(chunk as Buffer);\n  }\n  return Buffer.concat(chunks);\n}\n\nasync function handle(app: FetchHandler, req: IncomingMessage, res: ServerResponse, o: ServeOptions) {\n  try {\n    const host = req.headers.host ?? 'localhost';\n    const proto = o.trustProxy && req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';\n    const headers = new Headers();\n    for (const [k, val] of Object.entries(req.headers)) if (val !== undefined) headers.set(k, Array.isArray(val) ? val.join(', ') : val);\n    if (!o.trustProxy) {\n      // プロキシを挟まない公開では、クライアントが付けた転送ヘッダー（レート制限や監査ログの IP 偽装）を信用せず、実際の接続元に置き換える\n      headers.delete('cf-connecting-ip');\n      headers.set('x-forwarded-for', req.socket.remoteAddress ?? 'unknown');\n    }\n    const hasBody = req.method !== 'GET' && req.method !== 'HEAD';\n    const body = hasBody ? await readBody(req, o.maxBodyBytes ?? 1_000_000) : undefined;\n    if (body === null) {\n      res.writeHead(413, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { code: 'payload_too_large', message: 'リクエストが大きすぎます' } }));\n      return;\n    }\n    // クライアントが切断したら req.signal を中止する（LLM への問い合わせなど、時間のかかる上流処理を止められる）\n    const aborter = new AbortController();\n    res.on('close', () => { if (!res.writableFinished) aborter.abort(); });\n    const response = await app.fetch(new Request(`${proto}://${host}${req.url ?? '/'}`, { method: req.method, headers, body: body && body.length ? new Uint8Array(body) : undefined, signal: aborter.signal }));\n    const out: Record<string, string | string[]> = {};\n    response.headers.forEach((val, k) => {\n      if (k !== 'set-cookie') out[k] = val;\n    });\n    const cookies = response.headers.getSetCookie();\n    if (cookies.length) out['set-cookie'] = cookies;\n    res.writeHead(response.status, out);\n    if (!response.body || req.method === 'HEAD') return void res.end();\n    const reader = response.body.getReader();\n    req.on('close', () => void reader.cancel().catch(() => undefined));\n    for (;;) {\n      const { done, value } = await reader.read();\n      if (done) break;\n      res.write(value);\n    }\n    res.end();\n  } catch (err) {\n    console.error(err);\n    if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json' });\n    res.end(JSON.stringify({ error: { code: 'internal', message: 'サーバーエラーが発生しました' } }));\n  }\n}\n\nexport function serve(app: FetchHandler, o: ServeOptions = {}): Promise<{ server: Server; port: number; close: () => Promise<void> }> {\n  const server = createServer((req, res) => void handle(app, req, res, o));\n  server.requestTimeout = 30_000;\n  server.headersTimeout = 15_000;\n  const sockets = new Set<import('node:net').Socket>();\n  server.on('connection', (s) => (sockets.add(s), s.on('close', () => sockets.delete(s))));\n  const close = () =>\n    new Promise<void>((resolve) => {\n      const force = setTimeout(() => sockets.forEach((s) => s.destroy()), o.shutdownTimeoutMs ?? 10_000);\n      server.close(() => (clearTimeout(force), resolve()));\n      server.closeIdleConnections();\n    });\n  return new Promise((resolve, reject) => {\n    server.once('error', reject);\n    server.listen(o.port ?? 3000, o.hostname ?? '0.0.0.0', () => resolve({ server, port: (server.address() as { port: number }).port, close }));\n  });\n}\n\n/** SIGTERM / SIGINT で新規接続を止め、処理中のリクエストの完了を待ってから終了する（コンテナの停止に対応）。 */\nexport function shutdownOnSignal(close: () => Promise<void>, signals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT']): void {\n  let closing = false;\n  for (const s of signals) process.on(s, () => void (!closing && ((closing = true), close().then(() => process.exit(0)))));\n}\n",
+      "code": "import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';\nimport { Readable } from 'node:stream';\nimport { pipeline } from 'node:stream/promises';\nimport type { ReadableStream as NodeReadableStream } from 'node:stream/web';\n\n/** fetch 形式のハンドラー（httpApp の app.fetch）を Node.js の http サーバーで動かす。ボディ上限・SIGTERM でのグレースフルシャットダウン付き。 */\nexport type FetchHandler = { fetch(req: Request): Promise<Response> | Response };\nexport type ServeOptions = { port?: number; hostname?: string; maxBodyBytes?: number; shutdownTimeoutMs?: number; trustProxy?: boolean };\n\nasync function readBody(req: IncomingMessage, max: number): Promise<Buffer | null> {\n  const chunks: Buffer[] = [];\n  let size = 0;\n  for await (const chunk of req) {\n    size += (chunk as Buffer).length;\n    if (size > max) return null;\n    chunks.push(chunk as Buffer);\n  }\n  return Buffer.concat(chunks);\n}\n\nasync function handle(app: FetchHandler, req: IncomingMessage, res: ServerResponse, o: ServeOptions) {\n  try {\n    const host = req.headers.host ?? 'localhost';\n    const proto = o.trustProxy && req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';\n    const headers = new Headers();\n    for (const [k, val] of Object.entries(req.headers)) if (val !== undefined) headers.set(k, Array.isArray(val) ? val.join(', ') : val);\n    if (!o.trustProxy) {\n      // プロキシを挟まない公開では、クライアントが付けた転送ヘッダー（レート制限や監査ログの IP 偽装）を信用せず、実際の接続元に置き換える\n      headers.delete('cf-connecting-ip');\n      headers.set('x-forwarded-for', req.socket.remoteAddress ?? 'unknown');\n    }\n    const hasBody = req.method !== 'GET' && req.method !== 'HEAD';\n    const body = hasBody ? await readBody(req, o.maxBodyBytes ?? 1_000_000) : undefined;\n    if (body === null) {\n      res.writeHead(413, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { code: 'payload_too_large', message: 'リクエストが大きすぎます' } }));\n      return;\n    }\n    // クライアントが切断したら req.signal を中止する（LLM への問い合わせなど、時間のかかる上流処理を止められる）\n    const aborter = new AbortController();\n    res.on('close', () => { if (!res.writableFinished) aborter.abort(); });\n    const response = await app.fetch(new Request(`${proto}://${host}${req.url ?? '/'}`, { method: req.method, headers, body: body && body.length ? new Uint8Array(body) : undefined, signal: aborter.signal }));\n    const out: Record<string, string | string[]> = {};\n    response.headers.forEach((val, k) => {\n      if (k !== 'set-cookie') out[k] = val;\n    });\n    const cookies = response.headers.getSetCookie();\n    if (cookies.length) out['set-cookie'] = cookies;\n    res.writeHead(response.status, out);\n    if (!response.body || req.method === 'HEAD') return void res.end();\n    await pipeline(Readable.fromWeb(response.body as NodeReadableStream<Uint8Array>), res);\n  } catch (err) {\n    if (res.destroyed) return;\n    console.error(err);\n    if (res.headersSent) return void res.destroy();\n    res.writeHead(500, { 'content-type': 'application/json' });\n    res.end(JSON.stringify({ error: { code: 'internal', message: 'サーバーエラーが発生しました' } }));\n  }\n}\n\nexport function serve(app: FetchHandler, o: ServeOptions = {}): Promise<{ server: Server; port: number; close: () => Promise<void> }> {\n  const server = createServer((req, res) => void handle(app, req, res, o));\n  server.requestTimeout = 30_000;\n  server.headersTimeout = 15_000;\n  const sockets = new Set<import('node:net').Socket>();\n  server.on('connection', (s) => (sockets.add(s), s.on('close', () => sockets.delete(s))));\n  const close = () =>\n    new Promise<void>((resolve) => {\n      const force = setTimeout(() => sockets.forEach((s) => s.destroy()), o.shutdownTimeoutMs ?? 10_000);\n      server.close(() => (clearTimeout(force), resolve()));\n      server.closeIdleConnections();\n    });\n  return new Promise((resolve, reject) => {\n    server.once('error', reject);\n    server.listen(o.port ?? 3000, o.hostname ?? '0.0.0.0', () => resolve({ server, port: (server.address() as { port: number }).port, close }));\n  });\n}\n\n/** SIGTERM / SIGINT で新規接続を止め、処理中のリクエストの完了を待ってから終了する（コンテナの停止に対応）。 */\nexport function shutdownOnSignal(close: () => Promise<void>, signals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT']): void {\n  let closing = false;\n  for (const s of signals) process.on(s, () => void (!closing && ((closing = true), close().then(() => process.exit(0)))));\n}\n",
       "role": "implementation"
     },
     {
@@ -38,8 +38,8 @@
   ],
   "favorite": false,
   "createdAt": "2026-11-05T10:15:55.424Z",
-  "updatedAt": "2026-11-09T08:33:52.930Z",
-  "revision": 8,
+  "updatedAt": "2026-11-10T01:29:57.856Z",
+  "revision": 10,
   "reuse": {
     "status": "ready",
     "purpose": "app.fetch を node:http で配信する。ボディ上限・Set-Cookie 複数・ストリーミング・SIGTERM での停止待ち。",
@@ -70,6 +70,12 @@
         "range": null,
         "kind": "builtin",
         "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "stream",
+        "range": null,
+        "kind": "builtin",
+        "notes": "応答のバックプレッシャーと切断を処理する。"
       }
     ],
     "requirements": [
@@ -187,7 +193,7 @@
   "source": {
     "path": "scripts/catalog/scaffold-library/nodeServer.ts",
     "commit": null,
-    "sha256": "c8432f5c5de7a3130d08177fb340fe3542db7fee01a02b0990c8c3dc6c846463",
+    "sha256": "1811a7167856fa4ba50cbf643d03b872765cc350b2d7cd92ee5ed7a5ad3a1d50",
     "modified": false
   },
   "provenance": [
@@ -203,16 +209,5 @@
       "commit": null,
       "note": "本リポジトリで作成。"
     }
-  ],
-  "verification": {
-    "fingerprint": "2aae594bbbe62b880c67313263807727489a794904ded85a0615616651c7c094",
-    "checkedAt": "2026-11-09T09:06:07.056Z",
-    "checks": [
-      {
-        "kind": "typecheck",
-        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
-        "command": "npm run check:snippets"
-      }
-    ]
-  }
+  ]
 }

@@ -1,8 +1,8 @@
 # Node.js で fetch ハンドラーを動かすサーバー（グレースフルシャットダウン）
 
 ID: 2134495e-3782-40b7-b49f-29a71bb74365
-Revision: 8
-Fingerprint: 2aae594bbbe62b880c67313263807727489a794904ded85a0615616651c7c094
+Revision: 10
+Fingerprint: f22239c198137f612829758fbfc03643863913446eb8276865f7493059175fcf
 
 ## 用途
 app.fetch を node:http で配信する。ボディ上限・Set-Cookie 複数・ストリーミング・SIGTERM での停止待ち。
@@ -16,6 +16,7 @@ app.fetch を node:http で配信する。ボディ上限・Set-Cookie 複数・
 ## 環境と依存
 Runtime: node; SSR: compatible
 - http: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- stream: 対応バージョン未確認 (builtin) 応答のバックプレッシャーと切断を処理する。
 - 対象プロジェクトに合わせて配置する。
 - TypeScript（strict）。
 
@@ -49,15 +50,15 @@ Runtime: node; SSR: compatible
 - 本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/scaffold-library/nodeServer.ts",
     "commit": null,
-    "sha256": "c8432f5c5de7a3130d08177fb340fe3542db7fee01a02b0990c8c3dc6c846463",
+    "sha256": "1811a7167856fa4ba50cbf643d03b872765cc350b2d7cd92ee5ed7a5ad3a1d50",
     "modified": false
   },
   "provenance": [

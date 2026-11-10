@@ -1,4 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 
 /** fetch 形式のハンドラー（httpApp の app.fetch）を Node.js の http サーバーで動かす。ボディ上限・SIGTERM でのグレースフルシャットダウン付き。 */
 export type FetchHandler = { fetch(req: Request): Promise<Response> | Response };
@@ -44,17 +47,12 @@ async function handle(app: FetchHandler, req: IncomingMessage, res: ServerRespon
     if (cookies.length) out['set-cookie'] = cookies;
     res.writeHead(response.status, out);
     if (!response.body || req.method === 'HEAD') return void res.end();
-    const reader = response.body.getReader();
-    req.on('close', () => void reader.cancel().catch(() => undefined));
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      res.write(value);
-    }
-    res.end();
+    await pipeline(Readable.fromWeb(response.body as NodeReadableStream<Uint8Array>), res);
   } catch (err) {
+    if (res.destroyed) return;
     console.error(err);
-    if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json' });
+    if (res.headersSent) return void res.destroy();
+    res.writeHead(500, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: { code: 'internal', message: 'サーバーエラーが発生しました' } }));
   }
 }
