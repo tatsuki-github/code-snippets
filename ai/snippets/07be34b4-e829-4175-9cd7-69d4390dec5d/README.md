@@ -1,8 +1,8 @@
 # useClipboard
 
 ID: 07be34b4-e829-4175-9cd7-69d4390dec5d
-Revision: 1
-Fingerprint: d7d1d5b8fe4eebf1d6584f4440313eff98e191705b8354040d0cee854f228656
+Revision: 2
+Fingerprint: 8ef424c6403f302f21704bffb73a20ebaaed799bf6a59bbd7d07f686d457e83a
 
 ## 用途
 useClipboard — クリップボードへのコピーを管理する Hook
@@ -14,7 +14,7 @@ useClipboard — クリップボードへのコピーを管理する Hook
 
 ## 環境と依存
 Runtime: browser; SSR: client-only
-- react: 対応バージョン未確認 (runtime) 元コードに依存。
+- react: >=18.0.0 (runtime) 導入条件に記載された下限。動作の確認範囲は検証記録を参照。
 - React 18以上が必要。
 
 ## 配置する実装
@@ -44,7 +44,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0, TypeScript 5.9.3, @types/react 19.3.0; tsc --noEmit; npm run check:snippets
 
 ## 出典
 {

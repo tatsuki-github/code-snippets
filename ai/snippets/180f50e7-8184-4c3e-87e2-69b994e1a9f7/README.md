@@ -1,8 +1,8 @@
 # useEventListener
 
 ID: 180f50e7-8184-4c3e-87e2-69b994e1a9f7
-Revision: 1
-Fingerprint: 0e17c1575f5bd9cddc63e4e8a0893b21bcd318868ba0ad409fc68c2dcf2b55a4
+Revision: 2
+Fingerprint: 76598af8b8fe0502eb21f4f96b5185a0b092981a7edca6679497d382ff5defd8
 
 ## 用途
 useEventListener — addEventListener を React に安全に統合する Hook
@@ -14,7 +14,7 @@ useEventListener — addEventListener を React に安全に統合する Hook
 
 ## 環境と依存
 Runtime: browser; SSR: client-only
-- react: 対応バージョン未確認 (runtime) 元コードに依存。
+- react: >=18.0.0 (runtime) 導入条件に記載された下限。動作の確認範囲は検証記録を参照。
 - React 18以上が必要。
 
 ## 配置する実装
@@ -44,7 +44,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0, TypeScript 5.9.3, @types/react 19.3.0; tsc --noEmit; npm run check:snippets
 
 ## 出典
 {

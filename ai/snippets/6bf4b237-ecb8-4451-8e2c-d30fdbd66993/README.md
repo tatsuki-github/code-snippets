@@ -1,8 +1,8 @@
 # useMediaQuery
 
 ID: 6bf4b237-ecb8-4451-8e2c-d30fdbd66993
-Revision: 1
-Fingerprint: 2fe9dade395892a0478c7f71b498e932fc7c680b0599939b8f365ef6eefb2e1d
+Revision: 2
+Fingerprint: 6c8f7f9e875f8786bc44d9caa108ecfa5882aac03fdc17dd64c2f2af00d42b1a
 
 ## 用途
 useMediaQuery — メディアクエリ Hook（レスポンシブ対応）
@@ -14,7 +14,7 @@ useMediaQuery — メディアクエリ Hook（レスポンシブ対応）
 
 ## 環境と依存
 Runtime: browser; SSR: client-only
-- react: 対応バージョン未確認 (runtime) 元コードに依存。
+- react: >=18.0.0 (runtime) 導入条件に記載された下限。動作の確認範囲は検証記録を参照。
 - React 18以上が必要。
 
 ## 配置する実装
@@ -44,7 +44,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0, TypeScript 5.9.3, @types/react 19.3.0; tsc --noEmit; npm run check:snippets
 
 ## 出典
 {

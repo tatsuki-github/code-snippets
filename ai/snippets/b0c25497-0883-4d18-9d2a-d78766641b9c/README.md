@@ -1,8 +1,8 @@
 # useHeaderHeight
 
 ID: b0c25497-0883-4d18-9d2a-d78766641b9c
-Revision: 1
-Fingerprint: 620e023a5ef90790c9999258d874a0f0fd6c9c54a641efbbcf7b3fa7f88b319b
+Revision: 2
+Fingerprint: 3d8784387329817dce3ce7b829c82470485f4a6f28da82831d757ee2bf5b496b
 
 ## 用途
 useHeaderHeight — 固定ヘッダーの実際の高さを取得
@@ -14,7 +14,7 @@ useHeaderHeight — 固定ヘッダーの実際の高さを取得
 
 ## 環境と依存
 Runtime: browser; SSR: client-only
-- react: 対応バージョン未確認 (runtime) 元コードに依存。
+- react: >=18.0.0 (runtime) 導入条件に記載された下限。動作の確認範囲は検証記録を参照。
 - React 18以上が必要。
 
 ## 配置する実装
@@ -44,7 +44,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0, TypeScript 5.9.3, @types/react 19.3.0; tsc --noEmit; npm run check:snippets
 
 ## 出典
 {

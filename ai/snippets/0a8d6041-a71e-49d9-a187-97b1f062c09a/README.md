@@ -1,8 +1,8 @@
 # useLockBodyScroll
 
 ID: 0a8d6041-a71e-49d9-a187-97b1f062c09a
-Revision: 1
-Fingerprint: 3b900135bef8d71928a8f007a7c2270f719a19bceed5e351a9acfb08bdb71422
+Revision: 2
+Fingerprint: 8a643063932d934f9b31eec701d8c8f30a53234800aec1b0eb0aef1e9fcd8cb4
 
 ## 用途
 useLockBodyScroll — モーダル・メニュー開閉時の body スクロール停止
@@ -14,7 +14,7 @@ useLockBodyScroll — モーダル・メニュー開閉時の body スクロー�
 
 ## 環境と依存
 Runtime: browser; SSR: client-only
-- react: 対応バージョン未確認 (runtime) 元コードに依存。
+- react: >=18.0.0 (runtime) 導入条件に記載された下限。動作の確認範囲は検証記録を参照。
 - React 18以上が必要。
 
 ## 配置する実装
@@ -44,7 +44,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0, TypeScript 5.9.3, @types/react 19.3.0; tsc --noEmit; npm run check:snippets
 
 ## 出典
 {

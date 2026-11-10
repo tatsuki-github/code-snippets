@@ -1,8 +1,8 @@
 # useLocalStorage
 
 ID: da5113ee-8263-494c-a2d5-faa73909c804
-Revision: 1
-Fingerprint: 6d988bb9d4d13fd793a9f34d6e687f9fd2c8b0e55bd1fee5811176544188d6fd
+Revision: 2
+Fingerprint: 7c9440d28e95f4df0e25e9472cb6d9aed84ece315df3150c11fe12dc3333f237
 
 ## 用途
 useLocalStorage — 型安全な localStorage Hook
@@ -14,7 +14,7 @@ useLocalStorage — 型安全な localStorage Hook
 
 ## 環境と依存
 Runtime: browser; SSR: client-only
-- react: 対応バージョン未確認 (runtime) 元コードに依存。
+- react: >=18.0.0 (runtime) 導入条件に記載された下限。動作の確認範囲は検証記録を参照。
 - React 18以上が必要。
 
 ## 配置する実装
@@ -45,7 +45,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0, TypeScript 5.9.3, @types/react 19.3.0; tsc --noEmit; npm run check:snippets
 
 ## 出典
 {

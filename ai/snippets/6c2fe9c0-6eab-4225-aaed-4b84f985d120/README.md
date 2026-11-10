@@ -1,8 +1,8 @@
 # useMounted
 
 ID: 6c2fe9c0-6eab-4225-aaed-4b84f985d120
-Revision: 1
-Fingerprint: 2fd4f65c5a486cb9cb95ec5b988656b0870af17c0fa502f4c7ab0a0bb4243c66
+Revision: 2
+Fingerprint: 8d4c811e5ac22ef0e3a80f9afec94ba2961ff30e9595fadd4a6727b437455b0e
 
 ## 用途
 useMounted — クライアントサイドのマウント状態を検出する Hook
@@ -14,7 +14,7 @@ useMounted — クライアントサイドのマウント状態を検出する H
 
 ## 環境と依存
 Runtime: browser; SSR: client-only
-- react: 対応バージョン未確認 (runtime) 元コードに依存。
+- react: >=18.0.0 (runtime) 導入条件に記載された下限。動作の確認範囲は検証記録を参照。
 - React 18以上が必要。
 
 ## 配置する実装
@@ -44,7 +44,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0, TypeScript 5.9.3, @types/react 19.3.0; tsc --noEmit; npm run check:snippets
 
 ## 出典
 {

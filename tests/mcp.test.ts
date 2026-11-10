@@ -50,6 +50,11 @@ it('a real stdio MCP client searches, reads and bundles without the HTTP app or 
     const drafts = await call('search_snippets', { readiness: 'draft', limit: 2 });
     expect(drafts).toHaveLength(2);
     expect(drafts.every((item: { readiness: string }) => item.readiness === 'draft')).toBe(true);
+    const hooks = await call('search_snippets', {
+      query: 'useClipboard', readiness: 'ready', target: { packageVersions: { react: '17.0.2' } },
+    });
+    const clipboard = hooks.find((item: { title: string }) => item.title === 'useClipboard');
+    expect(clipboard?.compatibility.issues).toEqual([expect.stringContaining('要求>=18.0.0と実バージョン17.0.2が不一致')]);
     const [{ id }] = await call('search_snippets', { query: 'useNeedsVerticalScroll' });
     const detail = await call('get_snippet', { id });
     expect(detail.files.some((file: { name: string }) => file.name === 'elementNeedsVerticalScroll.ts')).toBe(true);

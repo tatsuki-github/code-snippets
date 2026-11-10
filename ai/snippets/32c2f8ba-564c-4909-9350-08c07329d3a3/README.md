@@ -1,8 +1,8 @@
 # useInterval
 
 ID: 32c2f8ba-564c-4909-9350-08c07329d3a3
-Revision: 1
-Fingerprint: b2daf2a22d072b7baa211ae3e5591cb86a7c7137dccdee7224fc71057784f715
+Revision: 2
+Fingerprint: 079178d45abedaa7928498dd1bc98d4d418e70a9ca9e2244c16fd0d01015efd5
 
 ## 用途
 useInterval — setInterval を React に安全に統合する Hook
@@ -14,7 +14,7 @@ useInterval — setInterval を React に安全に統合する Hook
 
 ## 環境と依存
 Runtime: browser; SSR: client-only
-- react: 対応バージョン未確認 (runtime) 元コードに依存。
+- react: >=18.0.0 (runtime) 導入条件に記載された下限。動作の確認範囲は検証記録を参照。
 - React 18以上が必要。
 
 ## 配置する実装
@@ -44,7 +44,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0, TypeScript 5.9.3, @types/react 19.3.0; tsc --noEmit; npm run check:snippets
 
 ## 出典
 {

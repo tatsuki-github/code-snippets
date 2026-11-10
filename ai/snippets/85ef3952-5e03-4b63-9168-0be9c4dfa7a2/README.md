@@ -1,8 +1,8 @@
 # useModalFocus
 
 ID: 85ef3952-5e03-4b63-9168-0be9c4dfa7a2
-Revision: 1
-Fingerprint: 5e6d7a4a35b994d09561be4b00c2ad417e220fe597b66f3b7a893aa4e98bf21d
+Revision: 2
+Fingerprint: f028984c0d23356814b7413e5c38c2f86e39301f2b1b101f6f1fa865b89dcce6
 
 ## 用途
 Keep keyboard focus inside an open modal and restore its opener on close.
@@ -14,7 +14,7 @@ Keep keyboard focus inside an open modal and restore its opener on close.
 
 ## 環境と依存
 Runtime: browser; SSR: client-only
-- react: 対応バージョン未確認 (runtime) 元コードに依存。
+- react: >=18.0.0 (runtime) 導入条件に記載された下限。動作の確認範囲は検証記録を参照。
 - React 18以上が必要。
 
 ## 配置する実装
@@ -44,7 +44,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0, TypeScript 5.9.3, @types/react 19.3.0; tsc --noEmit; npm run check:snippets
 
 ## 出典
 {
