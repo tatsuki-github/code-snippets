@@ -26,6 +26,7 @@ for (const name of names) {
       timeout: 300000,
     });
   run(["ci", "--no-audit", "--no-fund"]);
+  if (scripts["prepare:check"]) run(["run", "prepare:check"]);
   for (const task of ["typecheck", "test", "build"]) run(["run", task]);
 }
 console.log(`Examples checked: ${names.length}`);

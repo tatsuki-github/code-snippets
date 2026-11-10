@@ -27,7 +27,7 @@ npm run format:check              # 管理アプリと検証コードの書式
 
 ブラウザテストは一時ディレクトリにデータを作り、APIを20180、画面を10083で起動します。`data/snippets/` は書き換えません。管理画面は一覧の概要だけを取得し、コード本文は選択時に取得します。検索はサーバーで本文まで調べ、既定では関連度順、検索語が空の場合は更新順です。保存後は対象の項目だけを更新します。
 
-CIは上記の検証に加え、PRとmainへのpushで変更されたサンプル案件・利用記録で紐づく案件・代表案件を検証します。週次と手動実行では全案件を8グループに分けて検証します。案件の検証は `EXAMPLE_PROJECTS='["invoice-admin"]' npm run check:examples` のように絞れます。全案件の計画は `node scripts/plan-examples.mjs --all` で確認できます。
+CIは上記の検証に加え、PRとmainへのpushで変更されたサンプル案件・利用記録で紐づく案件・代表案件を検証します。週次と手動実行では全案件を8グループに分けて検証します。`invoice-admin` は `prepare:check` で無視対象のライブラリをMCPから再取得するため、事前にルートで `npm ci && npm run build:mcp` を実行してください。案件の検証は `EXAMPLE_PROJECTS='["invoice-admin"]' npm run check:examples` のように絞れます。全案件の計画は `node scripts/plan-examples.mjs --all` で確認できます。
 
 `catalog:verify` は同じfingerprintに対する既存の検証記録を保持して型検査を更新します。変更前の検証は `verificationHistory` に保存し、変更後の成功としては表示しません。`check:integration` に `--no-record` を付けると正本へ記録しません。
 

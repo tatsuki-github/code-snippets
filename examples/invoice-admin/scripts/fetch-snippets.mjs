@@ -1,56 +1,128 @@
-// code-snippets の MCP サーバー（stdio）から、この案件で使うスニペットを取得して配置する。
-// 開発 AI が行う手順（search_snippets → get_integration_bundle → get_snippet_file）と同じ流れ。
-// 事前準備: リポジトリ直下で `npm ci && npm run build`（dist-mcp/index.mjs を生成）。
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const here = dirname(fileURLToPath(import.meta.url));
-const project = resolve(here, '..');
-const repo = resolve(project, '../..');
-const { Client } = await import(join(repo, 'node_modules/@modelcontextprotocol/client/dist/index.mjs'));
-const { StdioClientTransport } = await import(join(repo, 'node_modules/@modelcontextprotocol/client/dist/stdio.mjs'));
-
-// [検索語（タイトルの先頭）, 配置先]
+// Restore the generated library through the public MCP API, including snapshot validation.
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+const project = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const repo = resolve(project, "../..");
 const NEEDS = [
-  ['認証 API（登録・ログイン', 'src/lib'], ['CRUD API 一式', 'src/lib'], ['API ミドルウェア集', 'src/lib'], ['Node.js で fetch ハンドラー', 'src/lib'],
-  ['CSV の読み書き', 'src/lib'], ['静的ファイル配信', 'src/lib'], ['消費税・インボイス計算', 'src/lib'], ['日本の祝日判定', 'src/lib'], ['環境変数の検証', 'src/lib'], ['API テストキット', 'src/lib'],
-  ['ユーザー・ロール・権限・セッションのスキーマ', 'db'], ['請求・サブスクリプションのスキーマ', 'db'],
-  ['データテーブル（並び替え', 'web/src/lib'], ['認証状態の Context', 'web/src/lib'], ['管理画面レイアウト', 'web/src/lib'], ['useForm（フォーム', 'web/src/lib'], ['useQuery / useMutation', 'web/src/lib'],
+  ["認証 API（登録・ログイン", "src/lib"],
+  ["CRUD API 一式", "src/lib"],
+  ["API ミドルウェア集", "src/lib"],
+  ["Node.js で fetch ハンドラー", "src/lib"],
+  ["CSV の読み書き", "src/lib"],
+  ["静的ファイル配信", "src/lib"],
+  ["消費税・インボイス計算", "src/lib"],
+  ["日本の祝日判定", "src/lib"],
+  ["環境変数の検証", "src/lib"],
+  ["API テストキット", "src/lib"],
+  ["ユーザー・ロール・権限・セッションのスキーマ", "db"],
+  ["請求・サブスクリプションのスキーマ", "db"],
+  ["データテーブル（並び替え", "web/src/lib"],
+  ["認証状態の Context", "web/src/lib"],
+  ["管理画面レイアウト", "web/src/lib"],
+  ["useForm（フォーム", "web/src/lib"],
+  ["useQuery / useMutation", "web/src/lib"],
 ];
-
-const client = new Client({ name: 'invoice-admin-setup', version: '1.0.0' });
-await client.connect(new StdioClientTransport({ command: 'node', args: [join(repo, 'dist-mcp/index.mjs')] }));
+const client = new Client({ name: "invoice-admin-setup", version: "2.0.0" });
+const transport = new StdioClientTransport({
+  command: process.execPath,
+  args: [join(repo, "dist-mcp/index.mjs")],
+  cwd: repo,
+});
 const call = async (name, args) => {
-  const r = await client.callTool({ name, arguments: args });
-  return r.content.map((c) => c.text).join('');
+  const result = await client.callTool({ name, arguments: args });
+  if (result.isError) throw new Error(JSON.stringify(result.content));
+  return (
+    result.structuredContent?.result ??
+    JSON.parse(result.content.find((c) => c.type === "text").text)
+  );
 };
-
-const found = [];
-for (const [query, dest] of NEEDS) {
-  const hits = JSON.parse(await call('search_snippets', { query, limit: 5 }));
-  const hit = hits.find((h) => h.title.startsWith(query)) ?? hits[0];
-  if (!hit) throw new Error(`見つかりません: ${query}`);
-  found.push({ ...hit, dest });
-}
-
-// 導入バンドル: 依存競合・導入手順・利用記録の雛形を確認する（結果は無視せず、conflicts があれば止める）
-for (const [target, items] of [[{ runtime: 'node', framework: 'express' }, found.filter((f) => f.dest !== 'web/src/lib').slice(0, 10)], [{ runtime: 'browser', framework: 'vite', packages: { react: '18.3.1', tailwindcss: '3.4.19' } }, found.filter((f) => f.dest === 'web/src/lib')]]) {
-  const bundle = JSON.parse(await call('get_integration_bundle', { ids: items.map((f) => f.id), target }));
-  if (bundle.conflicts?.length) throw new Error(`依存の競合: ${JSON.stringify(bundle.conflicts)}`);
-}
-
-const usage = [];
-for (const f of found) {
-  const info = JSON.parse(await call('get_snippet', { id: f.id }));
-  for (const file of info.files.filter((x) => x.role === 'implementation')) {
-    const res = JSON.parse(await call('get_snippet_file', { id: f.id, filename: file.name }));
-    const dir = join(project, file.name.endsWith('.sql') ? 'db' : f.dest);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, file.name), res.code);
-    usage.push({ id: f.id, revision: res.revision, fingerprint: res.fingerprint, placements: [join(dir.replace(project + '/', ''), file.name)] });
+try {
+  await client.connect(transport);
+  const found = [];
+  for (const [query, destination] of NEEDS) {
+    const hits = await call("search_snippets", {
+      query,
+      readiness: "ready",
+      language: destination === "db" ? "sql" : "typescript",
+      limit: 20,
+    });
+    const hit = hits.find((item) => item.title.startsWith(query));
+    if (!hit) throw new Error(`Exact catalog entry missing: ${query}`);
+    found.push({ ...hit, destination });
   }
-  console.log(`取得: ${f.title}`);
+  const manifests = new Map();
+  for (const browser of [false, true]) {
+    const entries = found.filter(
+      (item) => (item.destination === "web/src/lib") === browser,
+    );
+    for (let offset = 0; offset < entries.length; offset += 10) {
+      const target = browser
+        ? {
+            runtime: "browser",
+            framework: "vite",
+            packages: {
+              react: "18.3.1",
+              "react-dom": "18.3.1",
+              tailwindcss: "3.4.19",
+            },
+          }
+        : { runtime: "node", framework: "express" };
+      const bundle = await call("get_integration_bundle", {
+        ids: entries.slice(offset, offset + 10).map((item) => item.id),
+        target,
+        format: "compact",
+      });
+      if (bundle.conflicts.length)
+        throw new Error(JSON.stringify(bundle.conflicts));
+      for (const item of bundle.compatibility) {
+        const blockers = item.issues.filter(
+          (issue) => !issue.includes("バージョン互換性は未確認"),
+        );
+        if (blockers.length)
+          throw new Error(JSON.stringify({ ...item, issues: blockers }));
+        if (item.issues.length)
+          console.warn(
+            `Consumer typecheck/tests/build must verify unknown dependency support: ${JSON.stringify(item)}`,
+          );
+      }
+      for (const item of bundle.manifest) manifests.set(item.id, item);
+    }
+  }
+  const usage = [];
+  for (const item of found) {
+    const manifest = manifests.get(item.id);
+    const snapshot = await call("get_snippet_files", {
+      id: item.id,
+      fingerprint: manifest.fingerprint,
+    });
+    for (const file of snapshot.files.filter(
+      (file) => file.role === "implementation",
+    )) {
+      const directory = join(
+        project,
+        file.name.endsWith(".sql") ? "db" : item.destination,
+      );
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, file.name), file.code);
+      usage.push({
+        id: item.id,
+        revision: snapshot.revision,
+        fingerprint: snapshot.fingerprint,
+        placements: [
+          relative(project, join(directory, file.name)).split("\\").join("/"),
+        ],
+      });
+    }
+    console.log(`Restored: ${item.title}`);
+  }
+  writeFileSync(
+    join(project, "snippet-usage.json"),
+    JSON.stringify({ schemaVersion: 1, snippets: usage }, null, 2) + "\n",
+  );
+} finally {
+  await client.close();
+  await transport.close();
 }
-writeFileSync(join(project, 'snippet-usage.json'), JSON.stringify({ schemaVersion: 1, snippets: usage }, null, 2) + '\n'); // 利用記録（どの版を使ったか）
-await client.close();
