@@ -207,6 +207,21 @@ cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得�
 - 74本目の [`examples/event-ical`](examples/event-ical) は、イベントサービスのカレンダー書き出しを題材に、終日とUTCの予定をICSに変換するCLIです。新規の `eventIcal` はテキストのエスケープとUTF-8の行折り返しに対応します。
 - 75本目の [`examples/openapi-contract-check`](examples/openapi-contract-check) は、API連携の契約変更を題材に、操作や成功ステータスの削除、入力の必須化をチェックするCLIです。新規の `openapiCompatibility` の結果をJSONで出力し、終了コードでCIから判定できます。
 
+76〜85本目は、公開募集の一部を切り出したダミー案件です。それぞれCLI・サンプル・テストを用意し、処理をMCPで取得できるようにしました。
+
+- [`seo-sitemap`](examples/seo-sitemap) はサイトの正規URL一覧をXMLに変換し、重複・サイズ・オリジンを検査する `sitemapXml` を使います。
+- [`barcode-loading-check`](examples/barcode-loading-check) はバーコード検品で不足・二重読み取り・予定外・再送を区別する `scanAudit` を使います。
+- [`video-mask-plan`](examples/video-mask-plan) は固定の黒塗り矩形と時刻からFFmpegフィルターを生成する `redactionFilter` を使います。
+- [`dmarc-report`](examples/dmarc-report) はDMARC集計XMLからアラインメントと適用処置を別々に集計する `dmarcAggregate` を使います。
+- [`rss-ingest`](examples/rss-ingest) は複数のRSSを記事一覧に正規化し、再掲を重複排除する `rssArticles` を使います。
+- [`chess-rank`](examples/chess-rank) は対局結果から勝点とSonneborn–Bergerで順位を集計する `chessStandings` を使います。
+- [`wallpaper-crop`](examples/wallpaper-crop) は壁の縦横比と焦点を保つ切り抜き矩形を計算する `focalCrop` を使います。
+- [`backup-restore-check`](examples/backup-restore-check) は復元ファイルをSHA-256で照合し、不足・予定外・破損を区別する `restoreDigest` を使います。
+- [`scim-group-sync`](examples/scim-group-sync) はSCIMグループの現在と希望の差から追加・削除のPATCH本文を生成する `scimGroupPatch` を使います。
+- [`locale-qa`](examples/locale-qa) は翻訳JSONで欠落キーとi18next補間の変化を検出する `localeAudit` を使います。
+
+サイトマップ・DMARC・RSSで再利用した `xmlLite` は、入力サイズの上限をUTF-8の実バイト数で判定するよう修正しました。
+
 ## 品質について
 
 全スニペットのレビュー結果・修正内容・保証できない範囲は [docs/quality-review.md](docs/quality-review.md) を参照してください。`readiness: draft`（タグ `app-specific`）のスニペットは、元アプリ固有の要素を含むため、そのままでは他案件に流用できません。

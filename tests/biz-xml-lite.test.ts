@@ -28,6 +28,11 @@ describe('parseXml', () => {
     expect(() => parseXml('<r>' + '<i/>'.repeat(11) + '</r>', { maxNodes: 10 })).toThrow(/多すぎ/);
     expect(parseXml('<a>'.repeat(100) + '</a>'.repeat(100)).name).toBe('a');
   });
+  it('サイズ上限を UTF-8 バイト数で判定する', () => {
+    const xml = '<a>éあ😀</a>';
+    expect(parseXml(xml, { maxBytes: 16 }).text).toBe('éあ😀');
+    expect(() => parseXml(xml, { maxBytes: 15 })).toThrow(/大きすぎ/);
+  });
 });
 
 describe('書き出し', () => {

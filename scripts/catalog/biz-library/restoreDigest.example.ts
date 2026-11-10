@@ -1,0 +1,4 @@
+import { verifyRestoredFiles } from './restoreDigest';
+
+const manifest = [{ path: 'hello.txt', sha256: '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824' }];
+console.log(verifyRestoredFiles(manifest, [{ path: 'hello.txt', bytes: Buffer.from('hello') }])); // ok: true

@@ -22,7 +22,10 @@ const NAME = /[A-Za-z_][\w.\-]*(?::[A-Za-z_][\w.\-]*)?/y;
 
 export function parseXml(input: string, o: { maxBytes?: number; maxDepth?: number; maxNodes?: number } = {}): XmlNode {
   const maxBytes = o.maxBytes ?? 5_000_000, maxDepth = o.maxDepth ?? 100, maxNodes = o.maxNodes ?? 200_000;
-  if (input.length > maxBytes) throw new XmlError('XML が大きすぎます', 0);
+  // UTF-16 のコード単位数は UTF-8 バイト数以下。巨大入力を先に落とし、境界付近だけ実バイト数を数える。
+  if (input.length > maxBytes || (input.length * 3 > maxBytes && new TextEncoder().encode(input).byteLength > maxBytes)) {
+    throw new XmlError('XML が大きすぎます', 0);
+  }
   const s = input.charCodeAt(0) === 0xfeff ? input.slice(1) : input;
   let i = 0, nodes = 0; let root: XmlNode | null = null;
   const stack: { node: XmlNode; scope: Record<string, string>; text: string[] }[] = [];
