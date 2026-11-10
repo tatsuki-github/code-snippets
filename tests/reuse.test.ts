@@ -38,6 +38,55 @@ describe('cross-project reuse',()=>{
   expect(compatibility(draft).status).toBe('review-required');
   expect(guide(draft)).toContain('draft: 案件固有の前提');
  });
+ it('filters by implementation language before ranking, including TSX for TypeScript', () => {
+  const typescript = sample();
+  typescript.files[0] = { name: 'Helper.tsx', role: 'implementation', language: 'tsx', code: '' };
+  typescript.files.push({ name: 'example.py', role: 'example', language: 'python', code: '' });
+  const python = sample();
+  python.id = '550e8400-e29b-41d4-a716-446655440001';
+  python.files[0] = { name: 'helper.py', role: 'implementation', language: 'python', code: '' };
+  expect(search([typescript, python], 'helper', { language: 'Python' }).map(item => item.id)).toEqual([python.id]);
+  expect(search([typescript, python], 'helper', { language: 'TypeScript' }).map(item => item.id)).toEqual([typescript.id]);
+ });
+ it('pins default and individual file reads to the manifest fingerprint and separates old verification', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'reuse-revision-'));
+  try {
+   const service = new CatalogService(new CatalogStore(dir));
+   const snippet = sample();
+   snippet.files.push(
+    { name: 'example.ts', role: 'example', language: 'typescript', code: '' },
+    { name: 'helper.test.ts', role: 'test', language: 'typescript', code: '' },
+   );
+   snippet.reuse.exampleFiles.push('example.ts');
+   await service.store.write(snippet);
+   const first = (await service.bundle([snippet.id], {}, 'compact')).manifest[0];
+   snippet.verification = {
+    fingerprint: first.fingerprint, checkedAt: '2026-11-10',
+    checks: [{ kind: 'unit', environment: 'Node', command: 'npm test' }],
+   };
+   await service.store.write(snippet);
+   expect((await service.bundle([snippet.id])).manifest[0].verification).toEqual({
+    state: 'current', checks: snippet.verification.checks,
+   });
+   const batch = await service.files(snippet.id, first.fingerprint);
+   expect(batch.files.map(file => file.name)).toEqual(['helper.ts', 'example.ts']);
+   const selected = await service.files(snippet.id, first.fingerprint, ['helper.test.ts', 'helper.test.ts']);
+   expect(selected.files.map(file => file.name)).toEqual(['helper.test.ts']);
+   await expect(service.files(snippet.id, first.fingerprint, ['helper.ts', 'missing.ts'])).rejects.toMatchObject({ status: 404 });
+
+   snippet.files[0].code = 'export const value=2;';
+   snippet.revision += 1;
+   await service.store.write(snippet);
+   await expect(service.files(snippet.id, first.fingerprint)).rejects.toMatchObject({ status: 409 });
+   await expect(service.file(snippet.id, 'helper.ts', first.fingerprint)).rejects.toMatchObject({ status: 409 });
+   const updated = (await service.bundle([snippet.id], {}, 'compact')).manifest[0];
+   expect(updated.fingerprint).not.toBe(first.fingerprint);
+   expect(updated.verification).toEqual({ state: 'stale', checks: [] });
+   expect((await service.file(snippet.id, 'helper.ts', updated.fingerprint)).code).toContain('value=2');
+  } finally {
+   await rm(dir, { recursive: true, force: true });
+  }
+ });
  it('reports missing packages without suggesting npm installs for builtins',()=>{
   const s=sample();s.reuse.status='ready';
   s.reuse.dependencies=[

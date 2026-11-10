@@ -139,10 +139,10 @@ export function fingerprint(s: Snippet): string {
   return createHash('sha256').update(JSON.stringify({ files: s.files, reuse: s.reuse })).digest('hex');
 }
 
-export function verificationState(s: Snippet) {
+export function verificationState(s: Snippet, currentFingerprint?: string) {
   return !s.verification
     ? 'unverified'
-    : s.verification.fingerprint === fingerprint(s)
+    : s.verification.fingerprint === (currentFingerprint ?? fingerprint(s))
       ? 'current'
       : 'stale';
 }
