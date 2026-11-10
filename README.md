@@ -476,6 +476,92 @@ cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得�
 
 既存の `sse` にイベント上限、途中終了を区別する読み取り、切断時の上流中止を追加しました。`toolLoop` は引数検査、同一呼び出しIDの拒否、内部エラー詳細の非公開を選べます。`piiMask` のリクエスト別名前空間、`chunkText` の小さい分割上限、`canonicalJson` の疎配列検査も案件例に反映しています。
 
+## AIワークフロー・エージェント・ボットの50案件
+
+239〜288本目は、公開募集と製品仕様を参考にした、架空データで実行できる案件例です。各案件にMCPで取得できるスニペット、CLI、正常系と異常系のテストがあります。DotsとMuseは常駐エージェントの機能を題材にし、Grok Botは公開されている推論フックの仕様を使用しています。 [Dots](https://openai.com/index/introducing-dots/) [Muse](https://about.fb.com/news/2026/09/introducing-muse-personal-ai-agent/) [Grok Bot推論フック](https://docs.x.ai/grok-bot/inference-hooks)
+
+### ワークフローの定義と起動
+
+- [`workflow-compile-port-bindings`](examples/workflow-compile-port-bindings) は、AIや外部APIの出力を後続ステップへつなぐ定義を検査し、実行できる並列段階を求めます。
+- [`workflow-exclusive-switch`](examples/workflow-exclusive-switch) は、構造化したAI出力から実行する分岐を一つ選び、複数の条件に当てはまる定義を検出します。
+- [`workflow-fan-in-item-retries`](examples/workflow-fan-in-item-retries) は、並列処理の結果を項目ごとに照合し、未到着や再試行待ちと確定済みを区別します。
+- [`workflow-record-change-trigger`](examples/workflow-record-change-trigger) は、CRMなどの更新で、指定項目が変わった場合だけワークフローを開始します。
+- [`workflow-cron-catchup`](examples/workflow-cron-catchup) は、停止中に予定されていた実行を、チェックポイントから上限つきで回収します。
+
+### ワークフローの再開・再試行
+
+- [`workflow-replay-checkpoint`](examples/workflow-replay-checkpoint) は、中断したワークフローを再開するとき、検証済み成果物のあるステップだけを再利用します。
+- [`workflow-worker-fencing-lease`](examples/workflow-worker-fencing-lease) は、ワーカー交代時にフェンシング番号を進め、前のワーカーの遅延した完了を拒否します。
+- [`workflow-retry-after-deadline`](examples/workflow-retry-after-deadline) は、一時障害で、外部サービスの再試行指定と実行全体の期限を両方守る時刻を求めます。
+- [`workflow-saga-rollback-order`](examples/workflow-saga-rollback-order) は、書き込みに成功したステップだけを逆順で取り消し、結果が不明な補償は先に照合します。
+- [`workflow-signal-timeout-race`](examples/workflow-signal-timeout-race) は、外部完了通知を受信時刻で照合し、遅れて配送された期限内通知を取りこぼさないようにします。
+
+### 人による承認と修正
+
+- [`workflow-multi-role-approval`](examples/workflow-multi-role-approval) は、同じ提案版に対する承認を役割別に数え、担当者の二重投票と自分の申請の承認を防ぎます。
+- [`workflow-reviewer-capacity-dispatch`](examples/workflow-reviewer-capacity-dispatch) は、レビュー待ちの案件を期限の早い順に、担当可能なレビュアーへ割り当てます。
+- [`workflow-approval-form-admission`](examples/workflow-approval-form-admission) は、ボットの承認カードから返る値を、提示した選択肢、入力上限、フォームの版に照合します。
+- [`workflow-human-correction-resume`](examples/workflow-human-correction-resume) は、レビュー担当者が訂正できる項目を絞り、古い版への訂正で新しい結果を上書きしないようにします。
+- [`workflow-operator-dry-run`](examples/workflow-operator-dry-run) は、提案された変更を実行前に確認し、対象環境と許可された操作の範囲から外れた変更を止めます。
+
+### エージェントのツール実行
+
+- [`agent-tool-batch-budget`](examples/agent-tool-batch-budget) は、複数のツール呼び出しを受けたとき、呼び出し数と操作単位を合算して実行前に判定します。
+- [`agent-replan-stale-dependencies`](examples/agent-replan-stale-dependencies) は、参照データの版が変わったとき、影響のあるステップだけを失効させ、無関係な結果を再利用します。
+- [`agent-conflicting-tool-layers`](examples/agent-conflicting-tool-layers) は、モデルが提案した並列操作から、同じ資源を変更する操作だけを順番に並べます。
+- [`agent-artifact-export-manifest`](examples/agent-artifact-export-manifest) は、隔離環境から出力された成果物を、許可フォルダー、サイズ、型、チェックサムで検査します。
+- [`agent-completion-receipt-gate`](examples/agent-completion-receipt-gate) は、エージェントの報告前に、必要な操作が対象ワークスペースと同じ提案内容で確定したことを確認します。
+
+### A2Aエージェント間連携
+
+- [`a2a-task-lifecycle-reducer`](examples/a2a-task-lifecycle-reducer) は、エージェント間タスクを状態通知から更新し、別タスクの通知や終了後の巻き戻りを拒否します。
+- [`a2a-agent-card-skill-endpoint`](examples/a2a-agent-card-skill-endpoint) は、外部エージェントのカードから、要求スキルを持つ許可済みのHTTPS接続先を選びます。
+- [`a2a-artifact-text-assembly`](examples/a2a-artifact-text-assembly) は、エージェントから届く分割成果物を、appendとlastChunkを照合して確定します。
+- [`a2a-task-input-resume`](examples/a2a-task-input-resume) は、人への質問で止まっているタスクに、同じ担当者・コンテキスト・版からの回答だけを受け付けます。
+- [`a2a-delegation-data-minimization`](examples/a2a-delegation-data-minimization) は、別のエージェントに渡す項目を明示的に選び、同じ担当へ戻る循環や再委任の増えすぎを防ぎます。
+
+### 複数チャネルのボット運用
+
+- [`chat-sdk-workflow-status-bot`](examples/chat-sdk-workflow-status-bot) は、同じ進捗照会ハンドラーを複数チャネルで使い、本人に許可された状態だけを返信します。
+- [`bot-thread-state-rehydrate`](examples/bot-thread-state-rehydrate) は、再起動したボットが保存済みスレッドを復元するとき、ワークスペースと設定版を確認します。
+- [`bot-inbound-quiet-window`](examples/bot-inbound-quiet-window) は、利用者の連投を一つの処理にまとめ、最後のメッセージから一定時間後に確定します。
+- [`bot-outbox-reply-reconcile`](examples/bot-outbox-reply-reconcile) は、ボット返信の送信結果が不明なとき、チャネルの記録で確認できるまで二重送信を保留します。
+- [`bot-bridge-loop-guard`](examples/bot-bridge-loop-guard) は、メッセージの転送履歴からボット間のループを検出し、許可した接続先へだけ転送します。
+
+### Grok Bot推論フック
+
+- [`grok-hook-signed-intake`](examples/grok-hook-signed-intake) は、署名済みの生ボディを照合し、テナントとリクエストIDで再配信を判定します。
+- [`grok-hook-prompt-policy`](examples/grok-hook-prompt-policy) は、複数のブロック型を対象に固定マーカーを検出し、本文を含まない拒否理由を返します。
+- [`grok-hook-tool-batch-policy`](examples/grok-hook-tool-batch-policy) は、同じ応答から生じたすべてのツール呼び出しを検査し、外部ツールの名前・ツールセット・検証済みオリジン・対象を照合します。
+- [`grok-hook-rollout-mode`](examples/grok-hook-rollout-mode) は、判定結果と通信障害を区別し、監視専用と本番適用の想定結果を比較します。
+- [`grok-hook-audit-correlation`](examples/grok-hook-audit-correlation) は、同じテナントとリクエストIDのログを突合し、疎通確認を集計対象から分離します。
+
+### 常駐リサーチアシスタント
+
+- [`assistant-watchlist-change-detection`](examples/assistant-watchlist-change-detection) は、監視項目ごとに観測履歴を保存し、一時的な欠落を待ってから変更を通知します。
+- [`assistant-research-evidence-freshness`](examples/assistant-research-evidence-freshness) は、主張ごとに有効な期間内の出典を絞り、賛否が混在する主張を確認待ちに回します。
+- [`assistant-clarification-slots`](examples/assistant-clarification-slots) は、信頼できる条件定義から入力候補を検査し、不足や曖昧さがある項目の質問だけを返します。
+- [`assistant-digest-checkpoint`](examples/assistant-digest-checkpoint) は、確定済みの取込連番区間から決定的な配信IDと出力順序を作ります。
+- [`assistant-source-independence`](examples/assistant-source-independence) は、登録済みの配信元と編集主体を照合し、同じ主体による転載を1票にまとめます。
+
+### 常駐エージェントの権限と操作履歴
+
+- [`dot-style-agent-permission-layers`](examples/dot-style-agent-permission-layers) は、接続済みアプリの操作権限に組織と利用者の制約を重ね、現在のポリシー版で判定します。
+- [`dot-style-agent-draft-approval`](examples/dot-style-agent-draft-approval) は、承認後に宛先や件名、本文が変わっていないことをハッシュと有効期限で確かめ、送信計画を作ります。
+- [`agent-browser-action-viewport-guard`](examples/agent-browser-action-viewport-guard) は、画面認識時のタブ・文書・表示領域が一致する場合だけ、領域内の座標を実行計画に含めます。
+- [`dot-style-agent-routine-revocation`](examples/dot-style-agent-routine-revocation) は、定期タスクが登録されたときの権限と現在の接続状態を比較し、失効や接続の変更で一時停止します。
+- [`dot-style-agent-activity-view`](examples/dot-style-agent-activity-view) は、本人の操作履歴を実行・世代単位に絞り、同じ実行の最新状態と確認が必要な操作を返します。
+
+### 本番運用とワークフローの組み合わせ
+
+- [`bot-channel-attachment-routing`](examples/bot-channel-attachment-routing) は、チャネルのMIME・サイズ・件数制約で添付を分け、共有リンクが許可されない場合は手動確認に回します。
+- [`agent-tenant-fair-queue`](examples/agent-tenant-fair-queue) は、テナントごとの同時実行枠を守り、ラウンドロビンで待機中のジョブを選びます。
+- [`agent-connector-secret-binding`](examples/agent-connector-secret-binding) は、実行テナント・コネクタ・アクション・許可された送信先に資格情報の参照を束縛します。
+- [`workflow-dead-letter-redrive`](examples/workflow-dead-letter-redrive) は、隔離時と一致するリビジョン、回数上限、原因コードを確認し、元ジョブを参照する新しい試行を作ります。
+- [`workflow-research-brief-approval`](examples/workflow-research-brief-approval) は、調査の根拠、ブリーフ生成、承認、配信計画をDAGとしてつなぎ、再試行と承認待ちを確認します。
+
+共通の `workflowDag` では、再試行中に届いた古い完了通知を `expectedAttempt` で拒否できるようにし、不正な再試行待ち時間も検査します。`cron` では不正なステップ指定を拒否し、Unixエポック前後の分境界を正しく計算します。
+
 ## 品質について
 
 全スニペットのレビュー結果・修正内容・保証できない範囲は [docs/quality-review.md](docs/quality-review.md) を参照してください。`readiness: draft`（タグ `app-specific`）のスニペットは、元アプリ固有の要素を含むため、そのままでは他案件に流用できません。

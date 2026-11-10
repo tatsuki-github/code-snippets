@@ -144,6 +144,12 @@ describe('cron', () => {
     for (const bad of ['', '* * * *', '* * * * * *', '60 * * * *', '* 24 * * *', '* * 0 * *', '* * * 13 *', '*/0 * * * *', '5-1 * * * *', 'a * * * *', '* * * * 8']) expect(() => parseCron(bad), bad).toThrow(SyntaxError);
     expect(next('0 0 30 2 *', '2026-01-01T00:00:00Z')).toBeNull(); // 存在しない日付
   });
+  it('不正な刻みを拒否し、Unixエポックをまたぐ分境界を保持する', () => {
+    for (const bad of ['*/5/2', '*/1e1', '1-2-3', '*/9007199254740992']) {
+      expect(() => parseCron(bad + ' * * * *'), bad).toThrow(SyntaxError);
+    }
+    expect(nextRun('* * * * *', new Date(-1), { utc: true })?.getTime()).toBe(0);
+  });
 });
 
 describe('JobQueue', () => {

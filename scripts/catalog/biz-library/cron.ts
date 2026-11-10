@@ -4,9 +4,11 @@ export type CronSchedule = { minute: number[]; hour: number[]; dom: number[]; mo
 function field(src: string, min: number, max: number, name: string, names?: string[]): number[] {
   const out = new Set<number>();
   for (const part of src.split(',')) {
-    const [range = '', stepText] = part.split('/');
+    const parts = part.split('/');
+    const [range = '', stepText] = parts;
     const step = stepText === undefined ? 1 : Number(stepText);
-    if (!Number.isInteger(step) || step < 1) throw new SyntaxError(`invalid step in ${name}: ${part}`);
+    if (parts.length > 2 || (stepText !== undefined && !/^\d+$/.test(stepText)) ||
+        !Number.isSafeInteger(step) || step < 1) throw new SyntaxError(`invalid step in ${name}: ${part}`);
     const num = (t: string) => {
       const idx = names ? names.indexOf(t.toUpperCase()) : -1;
       const n = idx >= 0 ? idx + min : /^\d+$/.test(t) ? Number(t) : NaN;
@@ -16,7 +18,9 @@ function field(src: string, min: number, max: number, name: string, names?: stri
     let lo: number, hi: number;
     if (range === '*') [lo, hi] = [min, max];
     else if (range.includes('-')) {
-      const [a = '', b = ''] = range.split('-');
+      const values = range.split('-');
+      if (values.length !== 2) throw new SyntaxError(`invalid range in ${name}: ${part}`);
+      const [a, b] = values;
       [lo, hi] = [num(a), num(b)];
       if (lo > hi) throw new SyntaxError(`invalid range in ${name}: ${part}`);
     } else {
@@ -49,7 +53,9 @@ export function nextRun(expr: string | CronSchedule, from: Date = new Date(), o:
   const utc = o.utc ?? false;
   const get = (d: Date) => (utc ? { y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate(), h: d.getUTCHours(), mi: d.getUTCMinutes(), w: d.getUTCDay() } : { y: d.getFullYear(), mo: d.getMonth() + 1, d: d.getDate(), h: d.getHours(), mi: d.getMinutes(), w: d.getDay() });
   const make = (y: number, mo: number, d: number, h: number, mi: number) => (utc ? new Date(Date.UTC(y, mo - 1, d, h, mi)) : new Date(y, mo - 1, d, h, mi));
-  const start = get(new Date(from.getTime() + 60_000 - (from.getTime() % 60_000))); // 次の分の頭から
+  const time = from.getTime();
+  if (!Number.isFinite(time)) throw new RangeError('invalid cron date');
+  const start = get(new Date((Math.floor(time / 60_000) + 1) * 60_000)); // 次の分の頭から
   let cursor = make(start.y, start.mo, start.d, 0, 0);
   for (let i = 0; i < 366 * 8; i++, cursor = make(get(cursor).y, get(cursor).mo, get(cursor).d + 1, 0, 0)) {
     const c = get(cursor);

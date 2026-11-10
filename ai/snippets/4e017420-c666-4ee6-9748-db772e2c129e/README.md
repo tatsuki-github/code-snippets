@@ -1,8 +1,8 @@
 # cron 式のパースと次回実行時刻
 
 ID: 4e017420-c666-4ee6-9748-db772e2c129e
-Revision: 1
-Fingerprint: 71271ebe6eb725fd55b93d71cbde5e11f22f9bd11b0f79218255e9e6a1830a0d
+Revision: 2
+Fingerprint: 92f5bdda04d8af44ed86f5b2b16b043c910d864b44ae5dc89e49fb3894f5d365
 
 ## 用途
 5 フィールド cron 式を解析し、次回実行時刻を計算する（曜日名・刻み・範囲対応）。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/cron.ts",
     "commit": null,
-    "sha256": "af1920580d7d9d1b72ffd14f2f5d83e4ba086d95699cc8bd72eee4c82eae8629",
+    "sha256": "52376ba40f454af4bd736b9a7e29f6ae2edafbcc68d312f3bb5589cbcbe730cb",
     "modified": false
   },
   "provenance": [

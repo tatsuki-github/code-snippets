@@ -67,10 +67,11 @@ export function downstream(steps: readonly StepDef[], id: string): string[] {
 }
 /** 全処理を pending にした初期状態。 */
 export const initialRuns = (steps: readonly StepDef[]): Runs => Object.fromEntries(steps.map((s) => [s.id, { state: 'pending' as StepState, attempts: 0 }]));
+const ownRun = (runs: Runs, id: string) => Object.hasOwn(runs, id) ? runs[id] : undefined;
 
 /** いま動かしてよい処理: pending で、待っている処理がすべて成功し、再試行の待ち時間が過ぎているもの。 */
 export function readySteps(steps: readonly StepDef[], runs: Runs, nowMs: number): string[] {
-  return steps.filter((s) => { const r = runs[s.id]; return r?.state === 'pending' && (r.notBefore ?? 0) <= nowMs && s.needs.every((n) => runs[n]?.state === 'succeeded'); }).map((s) => s.id);
+  return steps.filter((s) => { const r = ownRun(runs, s.id); return r?.state === 'pending' && (r.notBefore ?? 0) <= nowMs && s.needs.every((n) => ownRun(runs, n)?.state === 'succeeded'); }).map((s) => s.id);
 }
 /** 処理を開始した（running にして回数を数える）。動かせない状態の処理は例外。 */
 export function markStarted(steps: readonly StepDef[], runs: Runs, id: string, nowMs: number): Runs {
@@ -79,19 +80,28 @@ export function markStarted(steps: readonly StepDef[], runs: Runs, id: string, n
 }
 /**
  * 処理が終わった。成功なら succeeded。失敗で再試行の残りがあれば、待ち時間（backoff）をおいて pending に戻す。
- * 残りがなければ（または retryable: false なら）failed にし、下流の処理をすべて skipped にする（動かさない）。running でない処理への通知は例外（二重の完了通知を防ぐ）。
+ * 残りがなければ（または retryable: false なら）failed にし、下流の処理をすべて skipped にする（動かさない）。
+ * ワーカーへ渡した試行番号を expectedAttempt に指定すると、再試行中に届いた古い完了通知を拒否できる。
  */
-export function onFinished(steps: readonly StepDef[], runs: Runs, id: string, outcome: 'succeeded' | 'failed', o: { nowMs: number; backoffMs?: (attempt: number) => number; /** false なら再試行せず確定の失敗にする（品質検査の不合格・入力の誤りなど、やり直しても直らない失敗）。既定 true。 */ retryable?: boolean }): { runs: Runs; retried: boolean } {
-  const cur = runs[id];
+export function onFinished(steps: readonly StepDef[], runs: Runs, id: string, outcome: 'succeeded' | 'failed', o: {
+  nowMs: number; backoffMs?: (attempt: number) => number; retryable?: boolean; expectedAttempt?: number;
+}): { runs: Runs; retried: boolean } {
+  const cur = ownRun(runs, id);
   if (!cur || cur.state !== 'running') throw new RangeError(`step ${id} is not running`);
-  const def = steps.find((s) => s.id === id)!;
+  if (o.expectedAttempt !== undefined && cur.attempts !== o.expectedAttempt) throw new RangeError(`stale attempt for step ${id}`);
+  const def = steps.find((s) => s.id === id);
+  if (!def || (outcome !== 'succeeded' && outcome !== 'failed')) throw new RangeError('unknown workflow step or outcome');
   if (outcome === 'succeeded') return { runs: { ...runs, [id]: { state: 'succeeded', attempts: cur.attempts } }, retried: false };
   if (o.retryable !== false && cur.attempts <= (def.retries ?? 0)) {
     const wait = (o.backoffMs ?? ((a) => Math.min(60_000 * 2 ** (a - 1), 3_600_000)))(cur.attempts);
+    if (!Number.isFinite(wait) || wait < 0 || !Number.isFinite(o.nowMs + wait)) throw new RangeError('invalid workflow retry delay');
     return { runs: { ...runs, [id]: { state: 'pending', attempts: cur.attempts, notBefore: o.nowMs + wait } }, retried: true };
   }
   const next: Runs = { ...runs, [id]: { state: 'failed', attempts: cur.attempts } };
-  for (const d of downstream(steps, id)) if (next[d]!.state === 'pending') next[d] = { ...next[d]!, state: 'skipped' };
+  for (const d of downstream(steps, id)) {
+    const run = ownRun(next, d);
+    if (run?.state === 'pending') next[d] = { ...run, state: 'skipped' };
+  }
   return { runs: next, retried: false };
 }
 /**
@@ -99,7 +109,7 @@ export function onFinished(steps: readonly StepDef[], runs: Runs, id: string, ou
  * （一部が失敗していても、独立した枝が残っている間は running のまま）。残りがすべて終わった（成功・失敗・見送り）あとに失敗があれば failed。
  */
 export function runStatus(steps: readonly StepDef[], runs: Runs): 'pending' | 'running' | 'succeeded' | 'failed' {
-  const states = steps.map((s) => runs[s.id]?.state ?? 'pending');
+  const states = steps.map((s) => ownRun(runs, s.id)?.state ?? 'pending');
   if (states.every((s) => s === 'succeeded')) return 'succeeded';
   if (states.every((s) => s === 'pending')) return 'pending';
   if (states.some((s) => s === 'running' || s === 'pending')) return 'running';

@@ -1,8 +1,8 @@
 # 依存関係つき処理の実行管理（解析パイプライン・バッチ）
 
 ID: 0262f465-12d7-4bcd-ac9b-a59da9eb57de
-Revision: 3
-Fingerprint: 766c393531d94e28cc70c4754ebb1d13456e5b9dbcffd2dd013620e8b05bbe98
+Revision: 4
+Fingerprint: ce4490c6fd5b7dcb1d86f2768f129229876a481934d54f803c3e4c99f943473d
 
 ## 用途
 処理の定義（誰が誰を待つか）の検証（循環・未定義・重複）と、実行状態から「いま動かせる処理」「失敗時の再試行（待ち時間つき）と下流の見送り」「全体の状態」を求める純粋関数。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/workflowDag.ts",
     "commit": null,
-    "sha256": "88fd3404f10e9af6ff2fb6f8a9e80a3b248f3cafafa618012d8ea4c38d17cc0c",
+    "sha256": "e4aece206e9472bd2b95cdc295a1f5d25a8c4f92123e3620941d11969ea3dc22",
     "modified": false
   },
   "provenance": [

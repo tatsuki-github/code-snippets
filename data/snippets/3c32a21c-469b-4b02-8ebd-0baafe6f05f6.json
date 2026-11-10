@@ -1,0 +1,183 @@
+{
+  "schemaVersion": 2,
+  "id": "3c32a21c-469b-4b02-8ebd-0baafe6f05f6",
+  "title": "ワークフロー再開時の定義版・成果物・依存完了照合",
+  "description": "中断したワークフローを再開するとき、検証済み成果物のあるステップだけを再利用します。\n前提・注意: 成果物のダイジェストは実データから確認して渡します。定義版が違う実行は移行手順を別に用意します。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 各案件のCLIテストで架空データの正常系と異常系を確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "実行の再開と復旧",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "workflowReplayCheckpoint.ts",
+      "language": "typescript",
+      "code": "import { topoOrder, type StepDef } from './workflowDag';\n\ntype Saved = { definition: string; completed: { id: string; attempt: number; digest: string }[] };\n\nexport function resumeWorkflowCheckpoint(steps: readonly StepDef[], version: string, saved: Saved, verifiedDigests: ReadonlyMap<string, string>) {\n  const order = topoOrder(steps);\n  const byId = new Map(steps.map((step) => [step.id, step]));\n  if (!version || saved.definition !== version) throw new TypeError('Workflow definition version mismatch');\n  const done = new Map<string, Saved['completed'][number]>();\n  for (const item of saved.completed) {\n    if (!byId.has(item.id) || done.has(item.id) || !Number.isSafeInteger(item.attempt) || item.attempt < 1 ||\n        !/^sha256:[a-f0-9]{64}$/.test(item.digest)) throw new TypeError('Invalid workflow checkpoint entry');\n    if (verifiedDigests.get(item.id) !== item.digest) throw new TypeError('Checkpoint artifact digest mismatch');\n    done.set(item.id, item);\n  }\n  for (const id of done.keys()) {\n    if (byId.get(id)!.needs.some((dep) => !done.has(dep))) throw new TypeError('Checkpoint has incomplete dependencies');\n  }\n  return { reuse: order.flatMap((id) => done.has(id) ? [done.get(id)!] : []),\n    remaining: order.filter((id) => !done.has(id)),\n    ready: order.filter((id) => !done.has(id) && byId.get(id)!.needs.every((dep) => done.has(dep))) };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "workflowDag.ts",
+      "language": "typescript",
+      "code": "/**\n * 依存関係のある処理（解析パイプライン・夜間バッチ・承認の段取り）の実行管理の中核。処理の定義（誰が誰を待つか）の検証と、実行状態から\n * 「いま動かせる処理」「失敗したときの再試行・下流の見送り」「全体の状態」を求める純粋関数。状態の保存と実際の実行は呼び出し側（DB・ワーカー）が行う。\n * 状態の入出力は素のデータなので、そのまま DB の行や JSON に保存でき、テストでは時刻を渡して再現できる。\n */\nexport type StepDef = { id: string; needs: readonly string[]; /** 失敗したときの再試行回数（既定 0）。 */ retries?: number };\nexport type StepState = 'pending' | 'running' | 'succeeded' | 'failed' | 'skipped';\nexport type StepRun = { state: StepState; /** これまでの実行回数。 */ attempts: number; /** この時刻（ミリ秒）より前には再実行しない（再試行の待ち）。 */ notBefore?: number };\nexport type Runs = Record<string, StepRun>;\nexport const MAX_STEPS = 500;\n\n/** 定義の検証。誤りの一覧（空なら OK）: 重複・未定義の依存・自己依存・循環・多すぎる処理。循環は経路を示す。 */\nexport function validateDag(steps: readonly StepDef[]): string[] {\n  const errs: string[] = [];\n  if (steps.length === 0) return ['処理が 1 つもありません'];\n  if (steps.length > MAX_STEPS) return [`処理は ${MAX_STEPS} 個までです`];\n  const ids = new Set<string>();\n  for (const s of steps) {\n    if (!/^[A-Za-z][A-Za-z0-9_.-]{0,60}$/.test(s.id)) errs.push(`処理 ID が正しくありません: ${s.id.slice(0, 30)}`);\n    if (ids.has(s.id)) errs.push(`処理 ID が重複しています: ${s.id}`);\n    ids.add(s.id);\n    if (s.retries !== undefined && !(Number.isInteger(s.retries) && s.retries >= 0 && s.retries <= 10)) errs.push(`${s.id}: retries は 0〜10 の整数です`);\n  }\n  for (const s of steps) {\n    for (const n of s.needs) {\n      if (n === s.id) errs.push(`${s.id}: 自分自身を待っています`);\n      else if (!ids.has(n)) errs.push(`${s.id}: 未定義の処理を待っています(${n})`);\n    }\n    if (new Set(s.needs).size !== s.needs.length) errs.push(`${s.id}: 依存が重複しています`);\n  }\n  if (errs.length) return errs;\n  // 循環の検出（深さ優先。見つけた経路を示す）\n  const by = new Map(steps.map((s) => [s.id, s]));\n  const color = new Map<string, 1 | 2>();\n  const stack: string[] = [];\n  const visit = (id: string): string[] | null => {\n    color.set(id, 1);\n    stack.push(id);\n    for (const n of by.get(id)!.needs) {\n      if (color.get(n) === 1) return [...stack.slice(stack.indexOf(n)), n];\n      if (!color.has(n)) { const c = visit(n); if (c) return c; }\n    }\n    stack.pop();\n    color.set(id, 2);\n    return null;\n  };\n  for (const s of steps) if (!color.has(s.id)) { const c = visit(s.id); if (c) return [`循環しています: ${c.join(' → ')}`]; }\n  return [];\n}\n\n/** 実行順（依存を満たす順）。定義が不正なら例外。同じ段階の処理は定義の順。 */\nexport function topoOrder(steps: readonly StepDef[]): string[] {\n  const errs = validateDag(steps);\n  if (errs.length) throw new RangeError(errs[0]);\n  const done = new Set<string>(), out: string[] = [];\n  while (out.length < steps.length) for (const s of steps) if (!done.has(s.id) && s.needs.every((n) => done.has(n))) (done.add(s.id), out.push(s.id));\n  return out;\n}\n/** ある処理が失敗したときに巻き込まれる処理（直接・間接に待っているものすべて）。 */\nexport function downstream(steps: readonly StepDef[], id: string): string[] {\n  const out = new Set<string>();\n  for (let grew = true; grew; ) {\n    grew = false;\n    for (const s of steps) if (!out.has(s.id) && s.needs.some((n) => n === id || out.has(n))) (out.add(s.id), (grew = true));\n  }\n  return [...out];\n}\n/** 全処理を pending にした初期状態。 */\nexport const initialRuns = (steps: readonly StepDef[]): Runs => Object.fromEntries(steps.map((s) => [s.id, { state: 'pending' as StepState, attempts: 0 }]));\nconst ownRun = (runs: Runs, id: string) => Object.hasOwn(runs, id) ? runs[id] : undefined;\n\n/** いま動かしてよい処理: pending で、待っている処理がすべて成功し、再試行の待ち時間が過ぎているもの。 */\nexport function readySteps(steps: readonly StepDef[], runs: Runs, nowMs: number): string[] {\n  return steps.filter((s) => { const r = ownRun(runs, s.id); return r?.state === 'pending' && (r.notBefore ?? 0) <= nowMs && s.needs.every((n) => ownRun(runs, n)?.state === 'succeeded'); }).map((s) => s.id);\n}\n/** 処理を開始した（running にして回数を数える）。動かせない状態の処理は例外。 */\nexport function markStarted(steps: readonly StepDef[], runs: Runs, id: string, nowMs: number): Runs {\n  if (!readySteps(steps, runs, nowMs).includes(id)) throw new RangeError(`step ${id} is not ready`);\n  return { ...runs, [id]: { state: 'running', attempts: runs[id]!.attempts + 1 } };\n}\n/**\n * 処理が終わった。成功なら succeeded。失敗で再試行の残りがあれば、待ち時間（backoff）をおいて pending に戻す。\n * 残りがなければ（または retryable: false なら）failed にし、下流の処理をすべて skipped にする（動かさない）。\n * ワーカーへ渡した試行番号を expectedAttempt に指定すると、再試行中に届いた古い完了通知を拒否できる。\n */\nexport function onFinished(steps: readonly StepDef[], runs: Runs, id: string, outcome: 'succeeded' | 'failed', o: {\n  nowMs: number; backoffMs?: (attempt: number) => number; retryable?: boolean; expectedAttempt?: number;\n}): { runs: Runs; retried: boolean } {\n  const cur = ownRun(runs, id);\n  if (!cur || cur.state !== 'running') throw new RangeError(`step ${id} is not running`);\n  if (o.expectedAttempt !== undefined && cur.attempts !== o.expectedAttempt) throw new RangeError(`stale attempt for step ${id}`);\n  const def = steps.find((s) => s.id === id);\n  if (!def || (outcome !== 'succeeded' && outcome !== 'failed')) throw new RangeError('unknown workflow step or outcome');\n  if (outcome === 'succeeded') return { runs: { ...runs, [id]: { state: 'succeeded', attempts: cur.attempts } }, retried: false };\n  if (o.retryable !== false && cur.attempts <= (def.retries ?? 0)) {\n    const wait = (o.backoffMs ?? ((a) => Math.min(60_000 * 2 ** (a - 1), 3_600_000)))(cur.attempts);\n    if (!Number.isFinite(wait) || wait < 0 || !Number.isFinite(o.nowMs + wait)) throw new RangeError('invalid workflow retry delay');\n    return { runs: { ...runs, [id]: { state: 'pending', attempts: cur.attempts, notBefore: o.nowMs + wait } }, retried: true };\n  }\n  const next: Runs = { ...runs, [id]: { state: 'failed', attempts: cur.attempts } };\n  for (const d of downstream(steps, id)) {\n    const run = ownRun(next, d);\n    if (run?.state === 'pending') next[d] = { ...run, state: 'skipped' };\n  }\n  return { runs: next, retried: false };\n}\n/**\n * 全体の状態: すべて成功なら succeeded、すべて未着手なら pending。動いている・まだ動かせる処理が残っていれば running\n * （一部が失敗していても、独立した枝が残っている間は running のまま）。残りがすべて終わった（成功・失敗・見送り）あとに失敗があれば failed。\n */\nexport function runStatus(steps: readonly StepDef[], runs: Runs): 'pending' | 'running' | 'succeeded' | 'failed' {\n  const states = steps.map((s) => ownRun(runs, s.id)?.state ?? 'pending');\n  if (states.every((s) => s === 'succeeded')) return 'succeeded';\n  if (states.every((s) => s === 'pending')) return 'pending';\n  if (states.some((s) => s === 'running' || s === 'pending')) return 'running';\n  return 'failed';\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { resumeWorkflowCheckpoint } from './workflowReplayCheckpoint';\n\nexport async function run(s: { steps: Parameters<typeof resumeWorkflowCheckpoint>[0]; saved: Parameters<typeof resumeWorkflowCheckpoint>[2]; artifacts: Record<string, string> }) {\n  const verified = new Map<string, string>();\n  for (const [id, content] of Object.entries(s.artifacts)) {\n    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content));\n    const hex = [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, '0')).join('');\n    verified.set(id, 'sha256:' + hex);\n  }\n  return resumeWorkflowCheckpoint(s.steps, 'v1', s.saved, verified);\n}\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T10:43:29.024Z",
+  "updatedAt": "2026-11-10T10:47:36.332Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "中断したワークフローを再開するとき、検証済み成果物のあるステップだけを再利用します。",
+    "useCases": [
+      "ワークフロー再開時の定義版・成果物・依存完了照合が必要な案件の実装で。",
+      "中断したワークフローを再開するとき、検証済み成果物のあるステップだけを再利用します。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "workflowReplayCheckpoint",
+      "生成AI",
+      "workflow-replay-checkpoint",
+      "実行の再開と復旧",
+      "実行の再開と復旧"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "workflowReplayCheckpoint.ts",
+        "name": "resumeWorkflowCheckpoint",
+        "declaration": "export function resumeWorkflowCheckpoint(steps: readonly StepDef[], version: string, saved: Saved, verifiedDigests: ReadonlyMap<string, string>);"
+      },
+      {
+        "file": "workflowDag.ts",
+        "name": "StepDef",
+        "declaration": "export type StepDef = { id: string; needs: readonly string[]; /** 失敗したときの再試行回数（既定 0）。 */ retries?: number };"
+      },
+      {
+        "file": "workflowDag.ts",
+        "name": "StepState",
+        "declaration": "export type StepState = 'pending' | 'running' | 'succeeded' | 'failed' | 'skipped';"
+      },
+      {
+        "file": "workflowDag.ts",
+        "name": "StepRun",
+        "declaration": "export type StepRun = { state: StepState; /** これまでの実行回数。 */ attempts: number; /** この時刻（ミリ秒）より前には再実行しない（再試行の待ち）。 */ notBefore?: number };"
+      },
+      {
+        "file": "workflowDag.ts",
+        "name": "Runs",
+        "declaration": "export type Runs = Record<string, StepRun>;"
+      },
+      {
+        "file": "workflowDag.ts",
+        "name": "MAX_STEPS",
+        "declaration": "export const MAX_STEPS"
+      },
+      {
+        "file": "workflowDag.ts",
+        "name": "validateDag",
+        "declaration": "export function validateDag(steps: readonly StepDef[]): string[];"
+      },
+      {
+        "file": "workflowDag.ts",
+        "name": "topoOrder",
+        "declaration": "export function topoOrder(steps: readonly StepDef[]): string[];"
+      },
+      {
+        "file": "workflowDag.ts",
+        "name": "downstream",
+        "declaration": "export function downstream(steps: readonly StepDef[], id: string): string[];"
+      },
+      {
+        "file": "workflowDag.ts",
+        "name": "initialRuns",
+        "declaration": "export const initialRuns"
+      },
+      {
+        "file": "workflowDag.ts",
+        "name": "readySteps",
+        "declaration": "export function readySteps(steps: readonly StepDef[], runs: Runs, nowMs: number): string[];"
+      },
+      {
+        "file": "workflowDag.ts",
+        "name": "markStarted",
+        "declaration": "export function markStarted(steps: readonly StepDef[], runs: Runs, id: string, nowMs: number): Runs;"
+      },
+      {
+        "file": "workflowDag.ts",
+        "name": "onFinished",
+        "declaration": "export function onFinished(steps: readonly StepDef[], runs: Runs, id: string, outcome: 'succeeded' | 'failed', o: {\n  nowMs: number; backoffMs?: (attempt: number) => number; retryable?: boolean; expectedAttempt?: number;\n}): { runs: Runs; retried: boolean };"
+      },
+      {
+        "file": "workflowDag.ts",
+        "name": "runStatus",
+        "declaration": "export function runStatus(steps: readonly StepDef[], runs: Runs): 'pending' | 'running' | 'succeeded' | 'failed';"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル workflowReplayCheckpoint.ts、workflowDag.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "成果物のダイジェストは実データから確認して渡します。定義版が違う実行は移行手順を別に用意します。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/workflowReplayCheckpoint.ts",
+    "commit": null,
+    "sha256": "0efd70aa496c3ac99e128001789b6f7bcb7792eb34432b0cfe15808d83dfdef6",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "workflowReplayCheckpoint.ts",
+      "path": "scripts/catalog/biz-library/workflowReplayCheckpoint.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "workflowDag.ts",
+      "path": "scripts/catalog/biz-library/workflowDag.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

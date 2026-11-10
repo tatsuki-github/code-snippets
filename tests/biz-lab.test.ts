@@ -98,6 +98,24 @@ describe('workflowDag: 実行', () => {
     run(runs, 'qc', 'failed');
     expect(JSON.stringify(runs)).toBe(snapshot);
   });
+  it('再試行中に届いた以前の試行の完了通知を拒否する', () => {
+    const afterQc = run(initialRuns(P), 'qc', 'succeeded').runs;
+    const first = markStarted(P, afterQc, 'align', 0);
+    const retry = onFinished(P, first, 'align', 'failed', { nowMs: 0, backoffMs: () => 0, expectedAttempt: 1 });
+    const second = markStarted(P, retry.runs, 'align', 0);
+    expect(() => onFinished(P, second, 'align', 'succeeded', { nowMs: 0, expectedAttempt: 1 })).toThrow(/stale attempt/);
+    expect(onFinished(P, second, 'align', 'succeeded', { nowMs: 0, expectedAttempt: 2 }).runs.align)
+      .toEqual({ state: 'succeeded', attempts: 2 });
+  });
+  it('不正な待ち時間で処理を再試行に戻さない', () => {
+    const afterQc = run(initialRuns(P), 'qc', 'succeeded').runs;
+    const active = markStarted(P, afterQc, 'align', 0);
+    for (const wait of [-1, NaN, Infinity]) {
+      expect(() => onFinished(P, active, 'align', 'failed', { nowMs: 0, backoffMs: () => wait }))
+        .toThrow(/invalid workflow retry delay/);
+    }
+    expect(active.align).toEqual({ state: 'running', attempts: 1 });
+  });
 });
 
 describe('labIds: ウェル位置', () => {

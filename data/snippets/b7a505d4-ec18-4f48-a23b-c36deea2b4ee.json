@@ -1,0 +1,133 @@
+{
+  "schemaVersion": 2,
+  "id": "b7a505d4-ec18-4f48-a23b-c36deea2b4ee",
+  "title": "常時動作ワークフローのcron取り逃し回収と実行キー",
+  "description": "停止中に予定されていた実行を、チェックポイントから上限つきで回収します。\n前提・注意: UTC基準です。実行予定時刻から作るキーを永続層で一意にし、投入とチェックポイント更新を一緒に行います。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 各案件のCLIテストで架空データの正常系と異常系を確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "ワークフロー定義",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "workflowCronCatchup.ts",
+      "language": "typescript",
+      "code": "import { nextRun, parseCron } from './cron';\n\nexport function planWorkflowCronCatchup(workflow: string, expression: string, afterMs: number, throughMs: number, limit = 20) {\n  if (!workflow || !Number.isSafeInteger(afterMs) || !Number.isSafeInteger(throughMs) || throughMs < afterMs ||\n      !Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isFinite(new Date(throughMs).getTime())) {\n    throw new RangeError('Invalid workflow schedule window');\n  }\n  const cron = parseCron(expression);\n  const jobs: { scheduledAt: number; key: string }[] = [];\n  let next = nextRun(cron, new Date(afterMs), { utc: true });\n  while (next && next.getTime() <= throughMs && jobs.length < limit) {\n    const scheduledAt = next.getTime();\n    jobs.push({ scheduledAt, key: JSON.stringify([workflow, scheduledAt]) });\n    next = nextRun(cron, next, { utc: true });\n  }\n  return { jobs, truncated: next !== null && next.getTime() <= throughMs, checkpoint: jobs.at(-1)?.scheduledAt ?? afterMs };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "cron.ts",
+      "language": "typescript",
+      "code": "/** 5 フィールド cron 式（分 時 日 月 曜日）のパースと次回実行時刻の計算。*, 範囲(1-5), 刻み(*\\/15, 1-30/5), リスト(1,15)に対応。 */\nexport type CronSchedule = { minute: number[]; hour: number[]; dom: number[]; month: number[]; dow: number[]; domAny: boolean; dowAny: boolean };\n\nfunction field(src: string, min: number, max: number, name: string, names?: string[]): number[] {\n  const out = new Set<number>();\n  for (const part of src.split(',')) {\n    const parts = part.split('/');\n    const [range = '', stepText] = parts;\n    const step = stepText === undefined ? 1 : Number(stepText);\n    if (parts.length > 2 || (stepText !== undefined && !/^\\d+$/.test(stepText)) ||\n        !Number.isSafeInteger(step) || step < 1) throw new SyntaxError(`invalid step in ${name}: ${part}`);\n    const num = (t: string) => {\n      const idx = names ? names.indexOf(t.toUpperCase()) : -1;\n      const n = idx >= 0 ? idx + min : /^\\d+$/.test(t) ? Number(t) : NaN;\n      if (!Number.isInteger(n) || n < min || n > max) throw new SyntaxError(`invalid value in ${name}: ${t}`);\n      return n;\n    };\n    let lo: number, hi: number;\n    if (range === '*') [lo, hi] = [min, max];\n    else if (range.includes('-')) {\n      const values = range.split('-');\n      if (values.length !== 2) throw new SyntaxError(`invalid range in ${name}: ${part}`);\n      const [a, b] = values;\n      [lo, hi] = [num(a), num(b)];\n      if (lo > hi) throw new SyntaxError(`invalid range in ${name}: ${part}`);\n    } else {\n      lo = num(range);\n      hi = stepText === undefined ? lo : max;\n    }\n    for (let v = lo; v <= hi; v += step) out.add(v);\n  }\n  return [...out].sort((a, b) => a - b);\n}\n\nexport function parseCron(expr: string): CronSchedule {\n  const f = expr.trim().split(/\\s+/);\n  if (f.length !== 5) throw new SyntaxError('cron expression must have 5 fields');\n  const dowValues = field(f[4]!, 0, 7, 'day-of-week', ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT']);\n  return {\n    minute: field(f[0]!, 0, 59, 'minute'),\n    hour: field(f[1]!, 0, 23, 'hour'),\n    dom: field(f[2]!, 1, 31, 'day-of-month'),\n    month: field(f[3]!, 1, 12, 'month', ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC']),\n    dow: [...new Set(dowValues.map((d) => d % 7))].sort((a, b) => a - b), // 7 は日曜(0)\n    domAny: f[2]!.startsWith('*'),\n    dowAny: f[4]!.startsWith('*'),\n  };\n}\n\n/** from より後の次回実行時刻。タイムゾーンは実行環境のローカル時刻（サーバーを UTC にするか、utc:true で UTC 基準にする）。最大 8 年先まで探索し、無ければ null。 */\nexport function nextRun(expr: string | CronSchedule, from: Date = new Date(), o: { utc?: boolean } = {}): Date | null {\n  const s = typeof expr === 'string' ? parseCron(expr) : expr;\n  const utc = o.utc ?? false;\n  const get = (d: Date) => (utc ? { y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate(), h: d.getUTCHours(), mi: d.getUTCMinutes(), w: d.getUTCDay() } : { y: d.getFullYear(), mo: d.getMonth() + 1, d: d.getDate(), h: d.getHours(), mi: d.getMinutes(), w: d.getDay() });\n  const make = (y: number, mo: number, d: number, h: number, mi: number) => (utc ? new Date(Date.UTC(y, mo - 1, d, h, mi)) : new Date(y, mo - 1, d, h, mi));\n  const time = from.getTime();\n  if (!Number.isFinite(time)) throw new RangeError('invalid cron date');\n  const start = get(new Date((Math.floor(time / 60_000) + 1) * 60_000)); // 次の分の頭から\n  let cursor = make(start.y, start.mo, start.d, 0, 0);\n  for (let i = 0; i < 366 * 8; i++, cursor = make(get(cursor).y, get(cursor).mo, get(cursor).d + 1, 0, 0)) {\n    const c = get(cursor);\n    if (!s.month.includes(c.mo)) continue;\n    const domOk = s.dom.includes(c.d), dowOk = s.dow.includes(c.w);\n    const dayOk = s.domAny || s.dowAny ? domOk && dowOk : domOk || dowOk; // 両方指定時は OR（標準 cron の挙動）\n    if (!dayOk) continue;\n    const first = i === 0;\n    for (const h of s.hour) for (const mi of s.minute) {\n      if (first && (h < start.h || (h === start.h && mi < start.mi))) continue;\n      const cand = make(c.y, c.mo, c.d, h, mi);\n      if (get(cand).d === c.d && get(cand).h === h) return cand; // 夏時間で存在しない時刻をスキップ\n    }\n  }\n  return null;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { planWorkflowCronCatchup } from './workflowCronCatchup';\n\nexport function run(s: { cron: string; after: number; through: number; limit: number }) {\n  return planWorkflowCronCatchup('daily-bot', s.cron, s.after, s.through, s.limit);\n}\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T10:43:29.024Z",
+  "updatedAt": "2026-11-10T10:43:29.024Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "停止中に予定されていた実行を、チェックポイントから上限つきで回収します。",
+    "useCases": [
+      "常時動作ワークフローのcron取り逃し回収と実行キーが必要な案件の実装で。",
+      "停止中に予定されていた実行を、チェックポイントから上限つきで回収します。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "workflowCronCatchup",
+      "生成AI",
+      "workflow-cron-catchup",
+      "ワークフロー定義",
+      "ワークフロー定義"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "workflowCronCatchup.ts",
+        "name": "planWorkflowCronCatchup",
+        "declaration": "export function planWorkflowCronCatchup(workflow: string, expression: string, afterMs: number, throughMs: number, limit = 20);"
+      },
+      {
+        "file": "cron.ts",
+        "name": "CronSchedule",
+        "declaration": "export type CronSchedule = { minute: number[]; hour: number[]; dom: number[]; month: number[]; dow: number[]; domAny: boolean; dowAny: boolean };"
+      },
+      {
+        "file": "cron.ts",
+        "name": "parseCron",
+        "declaration": "export function parseCron(expr: string): CronSchedule;"
+      },
+      {
+        "file": "cron.ts",
+        "name": "nextRun",
+        "declaration": "export function nextRun(expr: string | CronSchedule, from: Date = new Date(), o: { utc?: boolean } = {}): Date | null;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル workflowCronCatchup.ts、cron.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "UTC基準です。実行予定時刻から作るキーを永続層で一意にし、投入とチェックポイント更新を一緒に行います。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/workflowCronCatchup.ts",
+    "commit": null,
+    "sha256": "17f506c3f0c3b2c9c25203fb963c62b370eb7e63c53c59c7f696423984932edd",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "workflowCronCatchup.ts",
+      "path": "scripts/catalog/biz-library/workflowCronCatchup.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "cron.ts",
+      "path": "scripts/catalog/biz-library/cron.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
