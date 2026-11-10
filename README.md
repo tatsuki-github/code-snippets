@@ -11,6 +11,26 @@ http://127.0.0.1:10081 を開いてください。データは `data/snippets/` 
 
 `npm run build` で型検査とフロントエンドのビルドを実行します。保存したコードは「プレビュー」を開いたときだけ、分離したiframe内で実行します。
 
+## 検証とCI
+
+```bash
+npm test                         # カタログ・API・部品の振る舞い
+npm run build                    # 型検査とWeb / MCPビルド
+npm run check:snippets            # 全登録部品のスキーマ・型・構文
+npm run catalog:check             # 正本と生成物の一致
+npx playwright install chromium # 初回のみ
+npm run test:e2e                  # 管理画面の作成・編集・409競合・削除・検索・プレビュー
+npm run check:examples            # 代表4案件を独立した依存環境で型検査・テスト・ビルド
+npm run check:integration -- --no-record # MCP経由で新規Vite / Next.js / Node環境に導入
+npm run format:check              # 管理アプリと検証コードの書式
+```
+
+ブラウザテストは一時ディレクトリにデータを作り、APIを20180、画面を10083で起動します。`data/snippets/` は書き換えません。管理画面は一覧の概要だけを取得し、コード本文は選択時に取得します。検索はサーバーで本文まで調べ、既定では関連度順、検索語が空の場合は更新順です。保存後は対象の項目だけを更新します。
+
+CIは上記の検証に加え、PRとmainへのpushで変更されたサンプル案件・利用記録で紐づく案件・代表案件を検証します。週次と手動実行では全案件を8グループに分けて検証します。案件の検証は `EXAMPLE_PROJECTS='["invoice-admin"]' npm run check:examples` のように絞れます。全案件の計画は `node scripts/plan-examples.mjs --all` で確認できます。
+
+`catalog:verify` は同じfingerprintに対する既存の検証記録を保持して型検査を更新します。変更前の検証は `verificationHistory` に保存し、変更後の成功としては表示しません。`check:integration` に `--no-record` を付けると正本へ記録しません。
+
 ## 抽出した共通パーツ
 
 aiplatformから抽出したUI・ユーティリティの一覧は [共通パーツ一覧](docs/extracted-snippets.md) を参照してください。出典、取得時のコミット、実行環境、追加ライブラリ、利用上の制約はスニペットの説明に記録しています。元ファイルの内容のSHA-256も出典メタデータに保持しています。
