@@ -1,0 +1,140 @@
+{
+  "schemaVersion": 2,
+  "id": "3bbb95f3-8372-4204-a9e1-78b84ddb5332",
+  "title": "Docker隔離コンテナの作成・検査・実行・削除",
+  "description": "作成した不変IDで設定を照合し、制約に合うコンテナだけを実行して、成功・失敗に関係なく削除します。\n前提・注意: Docker操作はシェルを介さず、管理下の専用デーモンに接続します。作成応答を受け取れなかった場合の回収は実行基盤側で扱います。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 各案件のCLIテストで架空データの正常系と異常系を確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "コンテナCI",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "dockerVerifiedContainerRun.ts",
+      "language": "typescript",
+      "code": "import { planDockerIsolatedJob } from './dockerIsolatedJobArgv';\nimport { inspectDockerIsolation } from './dockerJobRuntimeInspection';\n\nexport async function runVerifiedContainer(\n  job: Parameters<typeof planDockerIsolatedJob>[0], approved: readonly string[],\n  docker: (argv: string[]) => Promise<string>,\n) {\n  const id = (await docker(planDockerIsolatedJob(job, approved))).trim();\n  if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('Unexpected Docker container ID');\n  let failed = false;\n  let failure: unknown;\n  try {\n    const reports = JSON.parse(await docker(['inspect', '--type=container', id]));\n    if (!Array.isArray(reports) || reports.length !== 1 || reports[0]?.Id !== id) throw new Error('Unexpected Docker inspection identity');\n    const issues = inspectDockerIsolation(reports[0]);\n    if (issues.length) throw new Error('Docker isolation check failed: ' + issues.join(', '));\n    return await docker(['start', '--attach', id]);\n  } catch (error) {\n    failed = true;\n    failure = error;\n    throw error;\n  } finally {\n    try {\n      await docker(['rm', '--force', '--volumes', id]);\n    } catch (error) {\n      if (failed) throw new AggregateError([failure, error], 'Docker run and cleanup both failed');\n      throw error;\n    }\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "dockerIsolatedJobArgv.ts",
+      "language": "typescript",
+      "code": "type Job = { name: string; image: string; entrypoint: string; args: string[]; memoryMiB: number; cpus: number; pids: number };\n\nexport function planDockerIsolatedJob(job: Job, approvedImages: readonly string[]) {\n  if (!/^[a-z][a-z0-9-]{0,62}$/.test(job.name) ||\n      !/^[a-z0-9]+[a-z0-9./_:-]*@sha256:[a-f0-9]{64}$/.test(job.image) || !approvedImages.includes(job.image)) {\n    throw new Error('Docker job or image not approved');\n  }\n  if (!/^\\/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\\/)*[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(job.entrypoint) ||\n      !Array.isArray(job.args) || job.args.length > 32 ||\n      job.args.some((arg) => typeof arg !== 'string' || arg.length > 4096 || arg.includes('\\0'))) {\n    throw new TypeError('Invalid container command');\n  }\n  if (!Number.isSafeInteger(job.memoryMiB) || job.memoryMiB < 32 || job.memoryMiB > 4096 ||\n      !Number.isFinite(job.cpus) || job.cpus < 0.1 || job.cpus > 4 ||\n      !Number.isSafeInteger(job.pids) || job.pids < 8 || job.pids > 256) {\n    throw new RangeError('Invalid container resource limits');\n  }\n  return ['create', '--name', job.name, '--pull=never', '--network=none',\n    '--read-only', '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=16m', '--user=65532:65532',\n    '--no-healthcheck', '--cap-drop=ALL', '--security-opt=no-new-privileges=true', '--init',\n    '--memory=' + job.memoryMiB + 'm', '--memory-swap=' + job.memoryMiB + 'm',\n    '--cpus=' + job.cpus.toFixed(2), '--pids-limit=' + job.pids,\n    '--entrypoint', job.entrypoint, job.image, ...job.args];\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "dockerJobRuntimeInspection.ts",
+      "language": "typescript",
+      "code": "type Inspect = { Config: { User: string; Healthcheck?: { Test?: string[] } }; HostConfig: {\n  NetworkMode: string; Privileged: boolean; ReadonlyRootfs: boolean; Binds: unknown[] | null;\n  PortBindings: Record<string, unknown> | null; CapDrop: string[] | null; CapAdd: string[] | null;\n  SecurityOpt: string[] | null; Memory: number; MemorySwap: number; NanoCpus: number; PidsLimit: number;\n  PidMode: string; IpcMode: string; UTSMode: string; UsernsMode: string;\n  PublishAllPorts: boolean; Devices: unknown[] | null; DeviceRequests: unknown[] | null; GroupAdd: unknown[] | null;\n  Tmpfs: Record<string, string> | null;\n}; Mounts: { Type: string; Destination: string }[] };\n\nexport function inspectDockerIsolation(value: Inspect) {\n  const { Config: config, HostConfig: host, Mounts: mounts } = value;\n  if (!config || !host || !Array.isArray(mounts)) throw new TypeError('Invalid Docker inspection');\n  const checks = {\n    user: /^[1-9]\\d*:[1-9]\\d*$/.test(config.User),\n    network: host.NetworkMode === 'none' && host.PublishAllPorts === false && !Object.keys(host.PortBindings ?? {}).length,\n    privileges: host.Privileged === false && host.CapDrop?.includes('ALL') === true && !host.CapAdd?.length &&\n      host.SecurityOpt?.length === 1 && /^no-new-privileges(?:[=:]true)?$/.test(host.SecurityOpt[0]) &&\n      ['', 'private'].includes(host.PidMode) && ['', 'private', 'none'].includes(host.IpcMode) &&\n      host.UTSMode === '' && host.UsernsMode === '' && !host.Devices?.length && !host.DeviceRequests?.length &&\n      !host.GroupAdd?.length && (!config.Healthcheck || config.Healthcheck.Test?.[0] === 'NONE'),\n    filesystem: host.ReadonlyRootfs === true && !host.Binds?.length &&\n      Object.keys(host.Tmpfs ?? {}).length === 1 && host.Tmpfs?.['/tmp'] === 'rw,noexec,nosuid,nodev,size=16m' &&\n      mounts.every((mount) => mount.Type === 'tmpfs' && mount.Destination === '/tmp'),\n    limits: [host.Memory, host.MemorySwap, host.NanoCpus, host.PidsLimit].every((limit) => Number.isSafeInteger(limit) && limit > 0) &&\n      host.MemorySwap === host.Memory,\n  };\n  return Object.entries(checks).filter(([, ok]) => !ok).map(([name]) => name);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { runVerifiedContainer } from './dockerVerifiedContainerRun';\n\nexport async function run(s: { job: Parameters<typeof runVerifiedContainer>[0]; inspect: Record<string, unknown> }) {\n  const id = 'b'.repeat(64);\n  const calls: string[] = [];\n  try {\n    const stdout = await runVerifiedContainer(s.job, [s.job.image], async ([operation]) => {\n      calls.push(operation);\n      if (operation === 'create') return id + '\\n';\n      if (operation === 'inspect') return JSON.stringify([{ ...s.inspect, Id: id }]);\n      return operation === 'start' ? 'fixture output' : id;\n    });\n    return { stdout, calls };\n  } catch (error) {\n    if (calls.at(-1) !== 'rm') throw new Error('Docker cleanup was skipped');\n    throw error;\n  }\n}\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-10T11:03:36.973Z",
+  "updatedAt": "2026-11-10T11:03:36.973Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "作成した不変IDで設定を照合し、制約に合うコンテナだけを実行して、成功・失敗に関係なく削除します。",
+    "useCases": [
+      "Docker隔離コンテナの作成・検査・実行・削除が必要な案件の実装で。",
+      "作成した不変IDで設定を照合し、制約に合うコンテナだけを実行して、成功・失敗に関係なく削除します。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "dockerVerifiedContainerRun",
+      "インフラ",
+      "docker-verified-container-run",
+      "コンテナCI",
+      "コンテナCI"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "dockerVerifiedContainerRun.ts",
+        "name": "runVerifiedContainer",
+        "declaration": "export async function runVerifiedContainer(\n  job: Parameters<typeof planDockerIsolatedJob>[0], approved: readonly string[],\n  docker: (argv: string[]) => Promise<string>,\n);"
+      },
+      {
+        "file": "dockerIsolatedJobArgv.ts",
+        "name": "planDockerIsolatedJob",
+        "declaration": "export function planDockerIsolatedJob(job: Job, approvedImages: readonly string[]);"
+      },
+      {
+        "file": "dockerJobRuntimeInspection.ts",
+        "name": "inspectDockerIsolation",
+        "declaration": "export function inspectDockerIsolation(value: Inspect);"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル dockerVerifiedContainerRun.ts、dockerIsolatedJobArgv.ts、dockerJobRuntimeInspection.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "Docker操作はシェルを介さず、管理下の専用デーモンに接続します。作成応答を受け取れなかった場合の回収は実行基盤側で扱います。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/dockerVerifiedContainerRun.ts",
+    "commit": null,
+    "sha256": "7a2795c6ab50702b439191d07c5a65a48ae75b8482bcf3745ff13511b77e199d",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "dockerVerifiedContainerRun.ts",
+      "path": "scripts/catalog/biz-library/dockerVerifiedContainerRun.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "dockerIsolatedJobArgv.ts",
+      "path": "scripts/catalog/biz-library/dockerIsolatedJobArgv.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "dockerJobRuntimeInspection.ts",
+      "path": "scripts/catalog/biz-library/dockerJobRuntimeInspection.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

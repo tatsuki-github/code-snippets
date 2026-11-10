@@ -562,6 +562,60 @@ cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得�
 
 共通の `workflowDag` では、再試行中に届いた古い完了通知を `expectedAttempt` で拒否できるようにし、不正な再試行待ち時間も検査します。`cron` では不正なステップ指定を拒否し、Unixエポック前後の分境界を正しく計算します。
 
+## コンテナ・サンドボックスの30案件
+
+289〜318本目は、固定したイメージの検証、制限付き起動、結果の回収と後片付けまでを試す実行例です。各案件のCLIは架空データで動き、MCPからスニペットを取得できます。Dockerの一連の操作を実コンテナで試す手順は `docker-verified-container-run` にあります。 [Docker](https://docs.docker.com/engine/containers/run/) [Kubernetes Pod Security Standards](https://kubernetes.io/docs/concepts/security/pod-security-standards/) [Vercel Sandbox](https://vercel.com/docs/sandbox)
+
+### Docker隔離ジョブ
+
+- [`docker-isolated-job-argv`](examples/docker-isolated-job-argv) は、固定ダイジェストの許可済みイメージを、ネットワークなし・非root・読み取り専用・リソース上限付きで起動する引数を作ります。
+- [`docker-job-exit-outcome`](examples/docker-job-exit-outcome) は、Dockerの状態を使って、ジョブ自身の終了コード、OOM、起動エラー、キャンセルを区別します。
+- [`docker-job-runtime-inspection`](examples/docker-job-runtime-inspection) は、Docker inspectの出力を読み、起動前にネットワーク、特権、マウント、制約の設定を照合します。
+- [`docker-job-deadline-signal`](examples/docker-job-deadline-signal) は、期限・キャンセルで停止要求を送り、同じ試行が停止猶予を超えた場合だけ強制終了を選びます。
+- [`docker-workspace-bind-approval`](examples/docker-workspace-bind-approval) は、解決済みの入力パスがジョブ専用ディレクトリ配下にあるときだけ、読み取り専用マウントを計画します。
+
+### OCIイメージとレジストリ
+
+- [`oci-platform-manifest-pinning`](examples/oci-platform-manifest-pinning) は、OS・CPU・バリアントが一致する実行用マニフェストを1つ選び、子イメージのダイジェストを返します。
+- [`oci-blob-descriptor-verify`](examples/oci-blob-descriptor-verify) は、展開前の実バイトをOCI descriptorのサイズとSHA-256に照合します。
+- [`registry-tag-pagination-origin`](examples/registry-tag-pagination-origin) は、タグ一覧の次ページURLを同じHTTPSオリジンとリポジトリに制限し、カーソル循環を検知します。
+- [`container-release-provenance-gate`](examples/container-release-provenance-gate) は、固定イメージのダイジェストと、CIの由来証跡、脆弱性スキャンの対象と有効期間を照合します。
+- [`registry-image-promotion-cas`](examples/registry-image-promotion-cas) は、検証済みのダイジェストを昇格し、現在のタグと期待値の違いや再試行を区別します。
+
+### Kubernetesの隔離Job
+
+- [`kubernetes-sandbox-job-manifest`](examples/kubernetes-sandbox-job-manifest) は、許可済みイメージとRuntimeClassを固定し、Podの特権、ホストとの共有、リソースを制限したJobを生成します。
+- [`kubernetes-job-network-policy`](examples/kubernetes-job-network-policy) は、ジョブPodの受信を遮断し、指定したnamespaceとPodラベルの組にだけTCP送信を許可します。
+- [`kubernetes-job-terminal-conditions`](examples/kubernetes-job-terminal-conditions) は、Jobの早期判定と全Pod停止後の終了条件を分け、成果物回収に進める時点を判定します。
+- [`kubernetes-runtime-overhead-budget`](examples/kubernetes-runtime-overhead-budget) は、コンテナ要求とRuntimeClassのPodオーバーヘッドを合算し、利用可能なCPU・メモリ・Pod枠で並列数を求めます。
+- [`kubernetes-job-output-before-ttl`](examples/kubernetes-job-output-before-ttl) は、実行時のUIDと回収台帳を照合し、成果物の回収・確定済み・削除間際を区別します。
+
+### Vercel Sandboxの一時VM
+
+- [`microvm-ephemeral-job-lifecycle`](examples/microvm-ephemeral-job-lifecycle) は、一時VMを閉域で作成し、コマンドが失敗した場合も停止して両方のエラーを区別します。
+- [`microvm-approved-tool-command`](examples/microvm-approved-tool-command) は、登録済みのツールIDだけから実行ファイルと引数を作り、モデルが任意のコマンドやオプションを追加できないようにします。
+- [`microvm-network-allowlist`](examples/microvm-network-allowlist) は、必要な送信先だけをVercel Sandboxの許可ホストに変換し、ワイルドカードや未承認ホストを拒否します。
+- [`microvm-snapshot-restore-approval`](examples/microvm-snapshot-restore-approval) は、利用者、固定イメージ、ポリシー版、期限が一致する場合に限りスナップショットを再利用します。
+- [`microvm-preview-readiness-session`](examples/microvm-preview-readiness-session) は、現在のセッションだけの疎通を数え、連続成功を確認してからプレビューを公開します。
+
+### 成果物・ログ・作業領域
+
+- [`sandbox-archive-extraction-manifest`](examples/sandbox-archive-extraction-manifest) は、アーカイブの相対パス、ファイル型、重複、展開サイズを検査し、展開可能な項目だけを計画します。
+- [`sandbox-output-content-verification`](examples/sandbox-output-content-verification) は、実行ID・成果物名・MIME・バイト列を許可された出力宣言と照合します。
+- [`sandbox-job-log-byte-budget`](examples/sandbox-job-log-byte-budget) は、標準出力・標準エラーを個別に制限し、分割されたUTF-8文字を途中で表示しません。
+- [`sandbox-artifact-range-continuity`](examples/sandbox-artifact-range-continuity) は、部分取得の開始オフセットと強いETagを照合し、途中で置き換わったファイルへの追記を拒否します。
+- [`sandbox-scratch-cleanup-selection`](examples/sandbox-scratch-cleanup-selection) は、実行基盤の管理ラベルとリース期限を照合し、活動中の領域を除いた削除候補を返します。
+
+### コンテナCIと実行検証
+
+- [`buildkit-secret-env-plan`](examples/buildkit-secret-env-plan) は、CIの資格情報をBuildKitのシークレット参照に変換し、秘密値を起動引数に含めません。
+- [`buildkit-cache-trust-scope`](examples/buildkit-cache-trust-scope) は、CIで検証したリポジトリ・イベント・コミットから、読み書きできるキャッシュ名前空間を分けます。
+- [`compose-ephemeral-test-stack`](examples/compose-ephemeral-test-stack) は、実行と試行からComposeのプロジェクト名を作り、同じ名前を使う起動と後片付けの引数を生成します。
+- [`sandbox-job-retry-boundary`](examples/sandbox-job-retry-boundary) は、コンテナの起動失敗と処理中断を区別し、書き込みの結果が不明な場合は照会に回します。
+- [`docker-verified-container-run`](examples/docker-verified-container-run) は、作成した不変IDで設定を照合し、制約に合うコンテナだけを実行して、成功・失敗に関係なく削除します。
+
+成果物の検証にはOCIと同じサイズ・ダイジェスト照合を使います。Dockerの実行例は起動引数生成と `docker inspect` の設定照合を組み合わせ、同じコンテナIDで起動から削除まで行います。
+
 ## 品質について
 
 全スニペットのレビュー結果・修正内容・保証できない範囲は [docs/quality-review.md](docs/quality-review.md) を参照してください。`readiness: draft`（タグ `app-specific`）のスニペットは、元アプリ固有の要素を含むため、そのままでは他案件に流用できません。
