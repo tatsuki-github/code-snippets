@@ -39,9 +39,14 @@ export async function stripeRequest<T = Record<string, unknown>>(
   if (o.apiVersion) headers['Stripe-Version'] = o.apiVersion;
   const url = `https://api.stripe.com${path}${method === 'GET' && form ? `?${form}` : ''}`;
   const res = await (o.fetchImpl ?? (fetch as unknown as Fetch))(url, { method, headers, body: method === 'GET' ? undefined : form });
-  const json = (await res.json().catch(() => ({}))) as { error?: { type?: string; code?: string; message?: string } } & Record<string, unknown>;
-  if (!res.ok) throw new StripeError(res.status, json.error?.type ?? 'api_error', json.error?.code, json.error?.message ?? `Stripe error (HTTP ${res.status})`, res.headers.get('request-id') ?? undefined);
-  return json as T;
+  const json = await res.json().catch(() => undefined);
+  const requestId = res.headers.get('request-id') ?? undefined;
+  if (!res.ok) {
+    const { error } = (json ?? {}) as { error?: { type?: string; code?: string; message?: string } };
+    throw new StripeError(res.status, error?.type ?? 'api_error', error?.code, error?.message ?? `Stripe error (HTTP ${res.status})`, requestId);
+  }
+  if (json == null && res.status !== 204) throw new StripeError(res.status, 'api_error', 'invalid_response', 'Stripe returned an invalid JSON response', requestId);
+  return (json ?? {}) as T;
 }
 
 /**

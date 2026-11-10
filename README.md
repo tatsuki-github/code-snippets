@@ -247,6 +247,16 @@ cd examples/my-project && npm run fetch:snippets   # MCP から部品を取得�
 
 既存の `s3Presign` は、クエリ名をURIエンコードした後に並べ替えます。URLクライアントが正規化する `.` と `..` のキー区間、および署名パラメーターの外部指定も拒否します。
 
+101〜105本目は、機能権限同期、商品識別、分散トレース、配信失敗処理、性能予算を題材にしたダミー案件です。各案件のREADMEに公開募集、公式仕様、実行手順を載せています。
+
+- [`stripe-feature-sync`](examples/stripe-feature-sync) はStripeの有効な機能キーを全ページ取得し、追加・削除を抽出します。
+- [`gs1-product-link`](examples/gs1-product-link) はGTINを検査し、ロットとシリアルを含むDigital Linkを生成します。
+- [`http-trace-propagation`](examples/http-trace-propagation) は信頼境界に応じてHTTPのトレースを引き継ぐか新規に開始します。
+- [`ses-feedback-queue`](examples/ses-feedback-queue) はSESの通知を抑止候補・要確認・無視に分類します。
+- [`lighthouse-performance-gate`](examples/lighthouse-performance-gate) は同一条件のLighthouse結果を中央値で評価し、性能予算をCIで判定します。
+
+既存の `stripeApi` は、JSONが壊れた成功応答をエラーとして扱い、エラー応答の本文が `null` でもHTTP状態とリクエストIDを返すよう改善しました。
+
 ## 品質について
 
 全スニペットのレビュー結果・修正内容・保証できない範囲は [docs/quality-review.md](docs/quality-review.md) を参照してください。`readiness: draft`（タグ `app-specific`）のスニペットは、元アプリ固有の要素を含むため、そのままでは他案件に流用できません。

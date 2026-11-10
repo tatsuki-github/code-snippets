@@ -1,8 +1,8 @@
 # Stripe API クライアント（Checkout・サブスク状態）
 
 ID: e74016b9-3981-422b-afa3-3ca1f50e9db3
-Revision: 4
-Fingerprint: 3030cc477bfb7a84ae50e74840645b83903c5b2ac020bdaf824cd6df806ed716
+Revision: 5
+Fingerprint: 52c39328f64e82e47cd96f70e2862a92a7bd8beb6eb94b9e8cdb3c949b280f2d
 
 ## 用途
 SDK なしで Stripe を呼ぶ最小クライアント。フォームエンコード・冪等性キー・Checkout 作成・利用可否判定。
@@ -48,15 +48,15 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: unverified
+未確認
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/stripeApi.ts",
     "commit": null,
-    "sha256": "191b34f6a754d2d59e4edfbd6bba9e423d6adb7cd5f395a748faed728bba3b91",
+    "sha256": "23e1d1672535d1aff5adcc14df803b1cba18377c916280d0bd65cbd0894f39ed",
     "modified": false
   },
   "provenance": [
