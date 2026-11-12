@@ -1,0 +1,229 @@
+{
+  "schemaVersion": 2,
+  "id": "06459ff3-f9f8-47a1-a19b-4010aec35615",
+  "title": "Silver 層向けの整形（列名の統一・空白と空文字・失敗を残す型変換・日本時間の日付・入れ子の展開）",
+  "description": "Bronze の生データを整える PySpark の関数群。列名を snake_case にし、文字列の前後の空白（全角を含む）と空文字を処理し、型変換に失敗した列名を行ごとに残し、UTC の日時から日本時間の日付を作り、struct を展開する。\n前提・注意: 全角英数字の半角化は列名だけに行い、値には行わない。safe_cast の数値変換は「,」「¥」と空白を除くが、全角数字・漢数字・△の負数は扱わない。日付の書式は Spark の既定（yyyy-MM-dd）で、2026/04/01 のような書式は失敗として記録される。\n動作環境: Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。\n検証: ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "Python",
+    "PySpark",
+    "Delta Lake"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "Databricks",
+    "データ基盤",
+    "変換・反映",
+    "pyspark",
+    "silver",
+    "cleansing",
+    "transform",
+    "medallion",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "spark_clean.py",
+      "language": "python",
+      "code": "\"\"\"Silver 層向けの整形（PySpark）。列名の統一・文字列の前後の空白と空文字・安全な型変換・日本時間の日付・入れ子の展開。\n\nどの関数も DataFrame を受け取って DataFrame を返す（`df.transform(fn)` でつなげられる）。\n型変換は「変換できなかった値を黙って NULL にしない」ことを重視し、失敗した列名を _cast_errors に残す。\nDatabricks（DBR 13 以上）とローカルの PySpark 3.5 以上で動く。\n\"\"\"\nfrom __future__ import annotations\n\nimport re\nimport unicodedata\nfrom typing import Mapping, Sequence\n\nfrom pyspark.sql import DataFrame\nfrom pyspark.sql import functions as F\nfrom pyspark.sql import types as T\n\nCAST_ERRORS_COL = \"_cast_errors\"\n\n\ndef to_snake_case(name: str) -> str:\n    \"\"\"列名を snake_case にする（'Order ID' → 'order_id'、'totalAmountJPY' → 'total_amount_jpy'、全角英数字は半角に）。\"\"\"\n    s = unicodedata.normalize(\"NFKC\", name).strip()\n    s = re.sub(r\"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])\", \"_\", s)\n    s = re.sub(r\"[^0-9A-Za-z぀-ヿ㐀-鿿]+\", \"_\", s).strip(\"_\").lower()\n    if not s:\n        raise ValueError(f\"列名を変換できません: {name!r}\")\n    return f\"_{s}\" if s[0].isdigit() else s\n\n\ndef snake_case_columns(df: DataFrame) -> DataFrame:\n    \"\"\"すべての列名を snake_case にする。変換後に同じ名前になる列があれば例外（黙って片方を失わないため）。\"\"\"\n    renamed = [to_snake_case(c) for c in df.columns]\n    duplicates = sorted({c for c in renamed if renamed.count(c) > 1})\n    if duplicates:\n        raise ValueError(f\"変換後の列名が重複します: {duplicates}\")\n    return df.toDF(*renamed)\n\n\ndef trim_strings(df: DataFrame, *, empty_to_null: bool = True, columns: Sequence[str] | None = None) -> DataFrame:\n    \"\"\"文字列の列の前後の空白（全角空白・タブ・改行を含む）を除き、空になった値を NULL にする。\"\"\"\n    targets = set(columns) if columns is not None else {f.name for f in df.schema.fields if isinstance(f.dataType, T.StringType)}\n    missing = targets - set(df.columns)\n    if missing:\n        raise ValueError(f\"列がありません: {sorted(missing)}\")\n    cols = []\n    for f in df.schema.fields:\n        if f.name in targets and isinstance(f.dataType, T.StringType):\n            c = F.regexp_replace(F.col(f\"`{f.name}`\"), r\"^[\\s　]+|[\\s　]+$\", \"\")\n            cols.append((F.when(c == \"\", F.lit(None)).otherwise(c) if empty_to_null else c).alias(f.name))\n        else:\n            cols.append(F.col(f\"`{f.name}`\"))\n    return df.select(*cols)\n\n\ndef safe_cast(df: DataFrame, types: Mapping[str, str]) -> DataFrame:\n    \"\"\"列を指定の型へ変換する。変換できない値は NULL にし、その列名を _cast_errors（array<string>）に残す。\n\n    元から NULL の値はエラーにしない。数値は「1,234」「¥1,234」のような区切り・通貨記号を除いてから変換する。\n    ANSI モード（Databricks の既定）でも例外にならないよう try_cast を使う。\n    \"\"\"\n    missing = set(types) - set(df.columns)\n    if missing:\n        raise ValueError(f\"列がありません: {sorted(missing)}\")\n    casted: dict[str, object] = {}\n    errors = []\n    for name, target in types.items():\n        if not re.match(r\"^[A-Za-z0-9_ ,()<>:]+$\", target):\n            raise ValueError(f\"型の指定が不正です: {target!r}\")\n        if not re.match(r\"^[A-Za-z_][A-Za-z0-9_]*$\", name):\n            raise ValueError(f\"列名が不正です（先に snake_case_columns をかける）: {name!r}\")\n        numeric = re.match(r\"^(tinyint|smallint|int|integer|bigint|long|float|double|decimal)\", target.strip().lower())\n        source = f\"regexp_replace(trim(`{name}`), '[,¥￥\\\\\\\\s]', '')\" if numeric and isinstance(df.schema[name].dataType, T.StringType) else f\"`{name}`\"\n        # try_cast は SQL の式として書く（Column.try_cast は Spark 4 以降のため）\n        value = F.expr(f\"try_cast({source} AS {target})\")\n        casted[name] = value\n        errors.append(F.when(F.col(f\"`{name}`\").isNotNull() & value.isNull(), F.lit(name)))\n    previous = F.col(CAST_ERRORS_COL) if CAST_ERRORS_COL in df.columns else F.array().cast(\"array<string>\")\n    # 判定は変換前の値で行うので、1 回の select で値とエラーを同時に求める\n    columns = [casted[c].alias(c) if c in casted else F.col(f\"`{c}`\") for c in df.columns if c != CAST_ERRORS_COL]\n    return df.select(*columns, (F.array_union(previous, F.array_compact(F.array(*errors))) if errors else previous).alias(CAST_ERRORS_COL))\n\n\ndef to_jst_date(df: DataFrame, source: str, target: str) -> DataFrame:\n    \"\"\"UTC の timestamp 列から、日本時間での日付の列を作る（売上日・集計日のずれを防ぐ）。\"\"\"\n    if not isinstance(df.schema[source].dataType, (T.TimestampType, T.TimestampNTZType)):\n        raise ValueError(f\"{source} は timestamp 型にしてください（文字列は先に safe_cast で変換する）\")\n    return df.withColumn(target, F.to_date(F.from_utc_timestamp(F.col(f\"`{source}`\"), \"Asia/Tokyo\")))\n\n\ndef flatten_struct(df: DataFrame, *, separator: str = \"_\", max_depth: int = 5) -> DataFrame:\n    \"\"\"struct の列を '親_子' の列に展開する（配列と map はそのまま）。\"\"\"\n    def walk(fields, prefix_path: str, prefix_name: str, depth: int):\n        for f in fields:\n            path = f\"{prefix_path}.`{f.name}`\" if prefix_path else f\"`{f.name}`\"\n            name = f\"{prefix_name}{separator}{f.name}\" if prefix_name else f.name\n            if isinstance(f.dataType, T.StructType) and depth < max_depth:\n                yield from walk(f.dataType.fields, path, name, depth + 1)\n            else:\n                yield F.col(path).alias(name), name\n\n    pairs = list(walk(df.schema.fields, \"\", \"\", 0))\n    names = [n for _, n in pairs]\n    duplicates = sorted({n for n in names if names.count(n) > 1})\n    if duplicates:\n        raise ValueError(f\"展開後の列名が重複します: {duplicates}\")\n    return df.select(*[c for c, _ in pairs])\n\n\ndef drop_exact_duplicates(df: DataFrame, *, ignore: Sequence[str] = ()) -> DataFrame:\n    \"\"\"全列が同じ行を 1 行にする（取り込みの監査列など、ignore の列は比べない）。\"\"\"\n    keys = [c for c in df.columns if c not in set(ignore)]\n    if not keys:\n        raise ValueError(\"比べる列がありません\")\n    return df.dropDuplicates(keys)\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"spark_clean の使用例: Bronze の生データを Silver 向けに整える。\"\"\"\nfrom pyspark.sql import SparkSession\n\nfrom spark_clean import drop_exact_duplicates, safe_cast, snake_case_columns, to_jst_date, trim_strings\n\nspark = SparkSession.builder.getOrCreate()\nraw = spark.table(\"dev_sales.bronze.orders\")  # CSV 由来で、すべて文字列・列名は 'Order ID' など\n\nsilver = (\n    raw.transform(snake_case_columns)\n    .transform(trim_strings)\n    .transform(lambda df: safe_cast(df, {\"order_id\": \"bigint\", \"amount\": \"decimal(12,0)\", \"ordered_at\": \"timestamp\"}))\n    .transform(lambda df: to_jst_date(df, \"ordered_at\", \"order_date\"))\n    .transform(lambda df: drop_exact_duplicates(df, ignore=[\"_ingested_at\", \"_source_file\", \"_batch_id\"]))\n)\n# 変換できなかった値がある行は、Silver に入れずに調べる\nsilver.filter(\"size(_cast_errors) > 0\").write.mode(\"append\").saveAsTable(\"dev_sales.ops.orders_cast_errors\")\nsilver.filter(\"size(_cast_errors) = 0\").drop(\"_cast_errors\").write.mode(\"append\").saveAsTable(\"dev_sales.silver.orders\")\n",
+      "role": "example"
+    },
+    {
+      "name": "test_spark_clean.py",
+      "language": "python",
+      "code": "import datetime\nfrom decimal import Decimal\n\nimport pytest\n\npytest.importorskip(\"pyspark\")\n\nfrom conftest import assert_df_equal  # noqa: E402\nfrom spark_clean import drop_exact_duplicates, flatten_struct, safe_cast, snake_case_columns, to_jst_date, to_snake_case, trim_strings  # noqa: E402\n\n\ndef test_to_snake_case():\n    cases = {\"Order ID\": \"order_id\", \"totalAmountJPY\": \"total_amount_jpy\", \"HTTPStatus\": \"http_status\", \" customer-name \": \"customer_name\", \"ｏｒｄｅｒ　ＩＤ\": \"order_id\", \"金額(税込)\": \"金額_税込\", \"2024_sales\": \"_2024_sales\", \"a__b..c\": \"a_b_c\", \"already_snake\": \"already_snake\"}\n    assert {k: to_snake_case(k) for k in cases} == cases\n    for bad in [\"\", \"  \", \"()\"]:\n        with pytest.raises(ValueError):\n            to_snake_case(bad)\n\n\ndef test_snake_case_columns_detects_collisions(spark):\n    df = spark.createDataFrame([(1, 2)], \"`Order ID` int, `totalAmount` int\")\n    assert snake_case_columns(df).columns == [\"order_id\", \"total_amount\"]\n    with pytest.raises(ValueError, match=\"重複\"):\n        snake_case_columns(spark.createDataFrame([(1, 2)], \"`Order ID` int, `order_id` int\"))\n\n\ndef test_trim_strings_handles_fullwidth_space_and_empty(spark):\n    df = spark.createDataFrame([(\"  a b  \", \"　全角　\", 1), (\"\", \" \\t\\n\", 2), (None, \"x\", 3)], \"`a b` string, b string, n int\")\n    assert_df_equal(trim_strings(df), [(\"a b\", \"全角\", 1), (None, None, 2), (None, \"x\", 3)])\n    assert_df_equal(trim_strings(df, empty_to_null=False, columns=[\"b\"]), [(\"  a b  \", \"全角\", 1), (\"\", \"\", 2), (None, \"x\", 3)])\n    with pytest.raises(ValueError):\n        trim_strings(df, columns=[\"missing\"])\n\n\ndef test_safe_cast_records_failures_instead_of_silent_null(spark):\n    df = spark.createDataFrame(\n        [(\"1\", \"1,234\", \"2026-04-01 09:00:00\", \"2026-04-01\"), (\"x\", \"¥ 5,000\", \"not a time\", \"2026-02-30\"), (None, None, None, None), (\" 7 \", \"1.5\", \"2026-04-01T00:00:00Z\", \"2026/04/01\")],\n        \"id string, amount string, at string, d string\",\n    )\n    out = safe_cast(df, {\"id\": \"bigint\", \"amount\": \"decimal(12,0)\", \"at\": \"timestamp\", \"d\": \"date\"})\n    assert [f.dataType.simpleString() for f in out.schema.fields] == [\"bigint\", \"decimal(12,0)\", \"timestamp\", \"date\", \"array<string>\"]\n    rows = {r[\"id\"] if r[\"id\"] is not None else r[\"amount\"]: r for r in out.collect()}\n    assert rows[1][\"amount\"] == Decimal(\"1234\") and rows[1][\"at\"] == datetime.datetime(2026, 4, 1, 9) and rows[1][\"_cast_errors\"] == []\n    assert rows[Decimal(\"5000\")][\"_cast_errors\"] == [\"id\", \"at\", \"d\"]  # 'x'・不正な日時・実在しない日付\n    assert rows[7][\"amount\"] == Decimal(\"2\") and rows[7][\"_cast_errors\"] == [\"d\"]  # ' 7 ' は 7、2026/04/01 は date にならない\n    none_row = [r for r in out.collect() if r[\"id\"] is None and r[\"amount\"] is None][0]\n    assert none_row[\"_cast_errors\"] == []  # 元から NULL はエラーにしない\n    again = safe_cast(out, {\"id\": \"int\"})  # 2 回目は _cast_errors に追記する\n    assert sorted(r[\"_cast_errors\"] for r in again.collect()) == [[], [], [\"d\"], [\"id\", \"at\", \"d\"]]\n    with pytest.raises(ValueError):\n        safe_cast(df, {\"missing\": \"int\"})\n    with pytest.raises(ValueError):\n        safe_cast(df, {\"id\": \"int); DROP TABLE x; --\"})\n\n\ndef test_to_jst_date_crosses_midnight(spark):\n    df = spark.createDataFrame([(datetime.datetime(2026, 3, 31, 15, 0),), (datetime.datetime(2026, 3, 31, 14, 59, 59),), (None,)], \"at timestamp\")\n    assert_df_equal(to_jst_date(df, \"at\", \"d\"), [(datetime.date(2026, 4, 1),), (datetime.date(2026, 3, 31),), (None,)], columns=[\"d\"])\n    with pytest.raises(ValueError):\n        to_jst_date(spark.createDataFrame([(\"x\",)], \"at string\"), \"at\", \"d\")\n\n\ndef test_flatten_struct_and_duplicates(spark):\n    df = spark.createDataFrame([(1, (\"Tokyo\", (\"100\", \"0001\")), [1, 2])], \"id int, address struct<city:string, zip:struct<a:string, b:string>>, tags array<int>\")\n    flat = flatten_struct(df)\n    assert flat.columns == [\"id\", \"address_city\", \"address_zip_a\", \"address_zip_b\", \"tags\"]\n    assert_df_equal(flat, [(1, \"Tokyo\", \"100\", \"0001\", [1, 2])])\n    assert flatten_struct(df, max_depth=1).columns == [\"id\", \"address_city\", \"address_zip\", \"tags\"]\n    with pytest.raises(ValueError, match=\"重複\"):\n        flatten_struct(spark.createDataFrame([(1, (2,))], \"a_b int, a struct<b:int>\"))\n    dup = spark.createDataFrame([(1, \"a\", \"f1\"), (1, \"a\", \"f2\"), (2, \"a\", \"f1\")], \"id int, v string, _source_file string\")\n    assert drop_exact_duplicates(dup, ignore=[\"_source_file\"]).count() == 2\n    with pytest.raises(ValueError):\n        drop_exact_duplicates(dup, ignore=dup.columns)\n",
+      "role": "test"
+    },
+    {
+      "name": "conftest.py",
+      "language": "python",
+      "code": "\"\"\"PySpark + Delta Lake のテスト雛形（pytest）。\n\nDatabricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための fixture。\n- spark: セッション全体で 1 つの SparkSession（Delta 有効・UTC・シャッフル 1 分割・UI なし）\n- schema: テストごとの空のスキーマ（終了時に削除）。表名は f\"{schema}.orders\" のように作る\n- assert_df_equal: 列名・型・行（順不同）の比較。差分を見やすく表示する\n\n必要なもの: pip install pyspark delta-spark pytest（Java 17 以上）。初回は Delta の jar を Maven から取得する。\nUnity Catalog・Auto Loader・Lakeflow 宣言型パイプライン（DLT）・Photon はローカルにはないので、Databricks 上で別に確認する。\n\"\"\"\nfrom __future__ import annotations\n\nimport uuid\nfrom typing import Iterable, Sequence\n\nimport pytest\n\ntry:  # pyspark がない環境では、Spark を使うテストだけを skip する\n    from pyspark.sql import DataFrame, SparkSession\nexcept ImportError:  # pragma: no cover\n    DataFrame = SparkSession = None  # type: ignore[assignment,misc]\n\n\n@pytest.fixture(scope=\"session\")\ndef spark(tmp_path_factory: pytest.TempPathFactory):\n    pytest.importorskip(\"pyspark\")\n    delta = pytest.importorskip(\"delta\")\n    warehouse = tmp_path_factory.mktemp(\"warehouse\")\n    builder = (\n        SparkSession.builder.master(\"local[2]\")\n        .appName(\"unit-tests\")\n        .config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\n        .config(\"spark.sql.catalog.spark_catalog\", \"org.apache.spark.sql.delta.catalog.DeltaCatalog\")\n        .config(\"spark.sql.warehouse.dir\", str(warehouse))\n        .config(\"spark.sql.session.timeZone\", \"UTC\")  # Databricks の既定と同じ。日時の期待値がずれないようにする\n        .config(\"spark.sql.shuffle.partitions\", \"1\")\n        .config(\"spark.default.parallelism\", \"1\")\n        .config(\"spark.ui.enabled\", \"false\")\n        .config(\"spark.sql.ansi.enabled\", \"true\")  # Databricks（DBR 17 / Spark 4）と同じく、不正なキャストを例外にする\n        .config(\"spark.databricks.delta.snapshotPartitions\", \"1\")\n        .config(\"spark.driver.extraJavaOptions\", f\"-Dderby.system.home={warehouse}\")\n    )\n    session = delta.configure_spark_with_delta_pip(builder).getOrCreate()\n    session.sparkContext.setLogLevel(\"ERROR\")\n    yield session\n    session.stop()\n\n\n@pytest.fixture()\ndef schema(spark):\n    \"\"\"テストごとの空のスキーマ名を返す（並列実行や再実行で表が衝突しないようにする）。\"\"\"\n    name = f\"t_{uuid.uuid4().hex[:12]}\"\n    spark.sql(f\"CREATE SCHEMA {name}\")\n    yield name\n    spark.sql(f\"DROP SCHEMA IF EXISTS {name} CASCADE\")\n\n\ndef rows_of(df, columns: Sequence[str] | None = None) -> list[tuple]:\n    \"\"\"比較用に、行をタプルの一覧にして並べ替える（None を含んでも並べ替えられるようにする）。\"\"\"\n    cols = list(columns or df.columns)\n    rows = [tuple(r[c] for c in cols) for r in df.select(*cols).collect()]\n    return sorted(rows, key=lambda r: tuple((v is None, str(v)) for v in r))\n\n\ndef assert_df_equal(actual, expected: \"DataFrame | Iterable[tuple]\", *, columns: Sequence[str] | None = None, check_types: bool = True) -> None:\n    \"\"\"DataFrame を比較する（行の順序は問わない）。expected は DataFrame か、タプルの一覧。\n\n    columns を渡すと、その列だけを、その順で比べる（監査列など、比べたくない列を外す）。\n    \"\"\"\n    cols = list(columns or actual.columns)\n    missing = [c for c in cols if c not in actual.columns]\n    assert not missing, f\"actual に列がありません: {missing}（実際の列: {actual.columns}）\"\n    if DataFrame is not None and isinstance(expected, DataFrame):\n        assert [c for c in expected.columns if not columns or c in cols] == cols, f\"列が違います: actual={cols} expected={expected.columns}\"\n        if check_types:\n            a = {f.name: f.dataType.simpleString() for f in actual.schema.fields if f.name in cols}\n            e = {f.name: f.dataType.simpleString() for f in expected.schema.fields if f.name in cols}\n            assert a == e, f\"型が違います: actual={a} expected={e}\"\n        want = rows_of(expected, cols)\n    else:\n        want = sorted((tuple(r) for r in expected), key=lambda r: tuple((v is None, str(v)) for v in r))\n    got = rows_of(actual, cols)\n    if got != want:\n        only_actual = [r for r in got if r not in want]\n        only_expected = [r for r in want if r not in got]\n        raise AssertionError(f\"行が違います（列: {cols}）\\n actual だけ: {only_actual[:10]}\\n expected だけ: {only_expected[:10]}\\n 件数: actual={len(got)} expected={len(want)}\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T14:25:47.298Z",
+  "updatedAt": "2026-11-12T14:25:47.298Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Bronze の生データを整える PySpark の関数群。列名を snake_case にし、文字列の前後の空白（全角を含む）と空文字を処理し、型変換に失敗した列名を行ごとに残し、UTC の日時から日本時間の日付を作り、struct を展開する。",
+    "useCases": [
+      "Databricks の案件で、Silver 層向けの整形が必要なとき。",
+      "Bronze の生データを整える PySpark の関数群。列名を snake_case にし、文字列の前後の空白（全角を含む）と空文字を処理し、型変換に失敗した列名を行ごとに残し、UTC の日時から日本時間の日付を作り、struct を展開する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "spark_clean.py",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "変換・反映",
+      "データクレンジング",
+      "Silver",
+      "シルバー",
+      "型変換",
+      "try_cast",
+      "snake_case",
+      "日本時間",
+      "JST",
+      "前処理",
+      "ETL",
+      "pyspark",
+      "silver",
+      "cleansing",
+      "transform",
+      "medallion"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "unicodedata",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "pyspark.sql",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install pyspark（Runtime と同じ系列の版）。"
+      }
+    ],
+    "requirements": [
+      "Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。"
+    ],
+    "exports": [
+      {
+        "file": "spark_clean.py",
+        "name": "to_snake_case",
+        "declaration": "def to_snake_case(...)"
+      },
+      {
+        "file": "spark_clean.py",
+        "name": "snake_case_columns",
+        "declaration": "def snake_case_columns(...)"
+      },
+      {
+        "file": "spark_clean.py",
+        "name": "trim_strings",
+        "declaration": "def trim_strings(...)"
+      },
+      {
+        "file": "spark_clean.py",
+        "name": "safe_cast",
+        "declaration": "def safe_cast(...)"
+      },
+      {
+        "file": "spark_clean.py",
+        "name": "to_jst_date",
+        "declaration": "def to_jst_date(...)"
+      },
+      {
+        "file": "spark_clean.py",
+        "name": "flatten_struct",
+        "declaration": "def flatten_struct(...)"
+      },
+      {
+        "file": "spark_clean.py",
+        "name": "walk",
+        "declaration": "def walk(...)"
+      },
+      {
+        "file": "spark_clean.py",
+        "name": "drop_exact_duplicates",
+        "declaration": "def drop_exact_duplicates(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル spark_clean.py を同じフォルダーへ配置する（ワークスペースのファイル、または Python パッケージとして）。",
+      "example.py を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_spark_clean.py と conftest.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "全角英数字の半角化は列名だけに行い、値には行わない。safe_cast の数値変換は「,」「¥」と空白を除くが、全角数字・漢数字・△の負数は扱わない。日付の書式は Spark の既定（yyyy-MM-dd）で、2026/04/01 のような書式は失敗として記録される。",
+      "ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。"
+    ],
+    "checks": [
+      "同梱のテストをローカルの PySpark + delta-spark で実行する（pip install pyspark delta-spark pytest）。",
+      "example.py の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/spark_clean.py",
+    "commit": null,
+    "sha256": "bd25b7c6fd3ddbd2be43e3ea890a0822ee7852fe53380b9e64013a85865059cb",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "spark_clean.py",
+      "path": "scripts/catalog/databricks-library/spark_clean.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "fdc0e83e1043391a247ae9d4f26cdfab3b1077c367ac0c8f450122c69a01f20b",
+    "checkedAt": "2026-11-12T14:38:28.443Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T14:33:28.549Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; PySpark 4.0.1; delta-spark 4.0.0（ローカル。Databricks 上では未実行）; 同梱テストを実装と同じフォルダーへ展開して実行（6 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T14:38:28.443Z"
+      }
+    ]
+  }
+}

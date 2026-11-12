@@ -1,0 +1,259 @@
+{
+  "schemaVersion": 2,
+  "id": "b616f19f-0eea-4ce7-932e-7cb3558272bd",
+  "title": "Databricks ジョブの設定（環境別のカタログ名・安全な表名・パラメーター取得）",
+  "description": "環境（dev / stg / prod）ごとに Unity Catalog のカタログを分け、層と表名から完全な表名を組み立てる。名前は検査してバッククォートで囲む。パラメーターはウィジェット・引数・環境変数・既定値の順に探すので、ノートブック・Python タスク・ローカルのテストで同じコードが動く。\n前提・注意: 名前に使えるのは英数字とアンダースコアだけ（日本語や記号を含む既存の表名は扱えない）。値（日付など）は表名のように文へ埋め込まず、spark.sql の args で渡す。\n動作環境: Python 3.9 以上（Spark 不要）。\n検証: Python 3.13 で同梱の pytest を実行して確認済み（Spark 不要）。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "Python"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "Databricks",
+    "データ基盤",
+    "配置・運用",
+    "databricks",
+    "config",
+    "unity-catalog",
+    "parameters",
+    "widgets",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "dbx_config.py",
+      "language": "python",
+      "code": "\"\"\"Databricks ジョブの設定（環境ごとのカタログ名・表名の組み立て・パラメーターの取得）。\n\n- 環境（dev / stg / prod）ごとに Unity Catalog のカタログを分け、コードは同じにする\n- 表名は必ず検査してバッククォートで囲む（パラメーターを SQL に埋め込むときの事故を防ぐ）\n- パラメーターは「ジョブのウィジェット → コマンドライン引数 → 環境変数 → 既定値」の順に探すので、\n  ノートブック・Python ホイールのタスク・ローカルのテストのどれでも同じコードで動く\nSpark にも Databricks にも依存しない（純粋な Python。3.9 以上）。\n\"\"\"\nfrom __future__ import annotations\n\nimport os\nimport re\nfrom dataclasses import dataclass, field\nfrom typing import Any, Mapping, Sequence\n\n_IDENT = re.compile(r\"^[A-Za-z_][A-Za-z0-9_]{0,254}$\")\n_PARAM = re.compile(r\"^[A-Za-z_][A-Za-z0-9_-]{0,99}$\")\nLAYERS = (\"bronze\", \"silver\", \"gold\")\n\n\nclass ConfigError(ValueError):\n    \"\"\"設定・パラメーターの誤り。\"\"\"\n\n\ndef check_ident(name: str, what: str = \"名前\") -> str:\n    \"\"\"カタログ・スキーマ・表・列の名前を検査する（英数字とアンダースコアだけ。Unity Catalog の推奨に合わせる）。\"\"\"\n    if not isinstance(name, str) or not _IDENT.match(name):\n        raise ConfigError(f\"{what}が不正です（英字かアンダースコアで始まる英数字・アンダースコア、255 文字以内）: {name!r}\")\n    return name\n\n\ndef quote_ident(name: str) -> str:\n    \"\"\"名前を検査してバッククォートで囲む。\"\"\"\n    return f\"`{check_ident(name)}`\"\n\n\ndef full_name(catalog: str | None, schema: str, table: str) -> str:\n    \"\"\"`catalog`.`schema`.`table` を作る。catalog が None なら 2 階層（ローカルのテスト・hive_metastore 用）。\"\"\"\n    parts = ([catalog] if catalog else []) + [schema, table]\n    return \".\".join(quote_ident(p) for p in parts)\n\n\ndef parse_full_name(name: str) -> tuple[str | None, str, str]:\n    \"\"\"'catalog.schema.table' または 'schema.table' を分解して検査する（バッククォートつきも可）。\"\"\"\n    parts = [p.strip().strip(\"`\") for p in name.split(\".\")]\n    if len(parts) not in (2, 3):\n        raise ConfigError(f\"表名は schema.table か catalog.schema.table で指定してください: {name!r}\")\n    for p in parts:\n        check_ident(p, \"表名の一部\")\n    return (parts[0], parts[1], parts[2]) if len(parts) == 3 else (None, parts[0], parts[1])\n\n\n@dataclass(frozen=True)\nclass EnvConfig:\n    \"\"\"環境ごとの配置先。カタログは '<env>_<domain>'（例: prod_sales）、スキーマは層の名前（bronze / silver / gold）。\"\"\"\n\n    env: str\n    domain: str\n    catalog: str | None = None  # 省略時は '<env>_<domain>'。ローカルのテストでは use_catalog=False にする\n    use_catalog: bool = True\n    schema_prefix: str = \"\"  # 開発者ごとに分けるとき（例: 'taro_'）\n    checkpoint_root: str | None = None  # 例: '/Volumes/prod_sales/ops/checkpoints'\n    extra: Mapping[str, str] = field(default_factory=dict)\n\n    def __post_init__(self) -> None:\n        if self.env not in (\"dev\", \"stg\", \"prod\"):\n            raise ConfigError(f\"env は dev / stg / prod のいずれかです: {self.env!r}\")\n        check_ident(self.domain, \"domain\")\n        if self.catalog is not None:\n            check_ident(self.catalog, \"catalog\")\n        if self.schema_prefix and not re.match(r\"^[A-Za-z_][A-Za-z0-9_]{0,63}$\", self.schema_prefix):\n            raise ConfigError(f\"schema_prefix が不正です: {self.schema_prefix!r}\")\n        if self.env == \"prod\" and self.schema_prefix:\n            raise ConfigError(\"prod では schema_prefix を使えません（個人用のスキーマは dev だけ）\")\n\n    @property\n    def catalog_name(self) -> str | None:\n        if not self.use_catalog:\n            return None\n        return self.catalog or f\"{self.env}_{self.domain}\"\n\n    def schema(self, layer: str) -> str:\n        if layer not in LAYERS and not _IDENT.match(layer):\n            raise ConfigError(f\"層の名前が不正です: {layer!r}\")\n        return check_ident(f\"{self.schema_prefix}{layer}\", \"スキーマ名\")\n\n    def table(self, layer: str, name: str) -> str:\n        \"\"\"層と表名から、バッククォートつきの完全な表名を返す。\"\"\"\n        return full_name(self.catalog_name, self.schema(layer), name)\n\n    def checkpoint(self, name: str) -> str:\n        \"\"\"ストリーミングのチェックポイントの場所（表ごとに 1 つ。使い回さない）。\"\"\"\n        if not self.checkpoint_root:\n            raise ConfigError(\"checkpoint_root が設定されていません\")\n        return f\"{self.checkpoint_root.rstrip('/')}/{check_ident(name, 'チェックポイント名')}\"\n\n\ndef _from_argv(name: str, argv: Sequence[str]) -> str | None:\n    for i, arg in enumerate(argv):\n        if arg == f\"--{name}\":\n            if i + 1 >= len(argv):\n                raise ConfigError(f\"--{name} に値がありません\")\n            return argv[i + 1]\n        if arg.startswith(f\"--{name}=\"):\n            return arg.split(\"=\", 1)[1]\n    return None\n\n\n_MISSING: Any = object()\n\n\ndef get_param(name: str, default: Any = _MISSING, *, dbutils: Any = None, argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None) -> str:\n    \"\"\"パラメーターを「ウィジェット → 引数（--name value / --name=value）→ 環境変数（NAME）→ 既定値」の順に探す。\n\n    空文字は「未指定」とみなす（ジョブのパラメーターを空欄にした場合に、既定値を使えるようにするため）。\n    見つからず既定値もなければ ConfigError。\n    \"\"\"\n    if not _PARAM.match(name):\n        raise ConfigError(f\"パラメーター名が不正です: {name!r}\")\n    if dbutils is not None:\n        try:\n            value = dbutils.widgets.get(name)\n        except Exception:  # ウィジェットが定義されていない（Py4JJavaError など）\n            value = None\n        if value not in (None, \"\"):\n            return str(value)\n    value = _from_argv(name, argv if argv is not None else [])\n    if value not in (None, \"\"):\n        return str(value)\n    value = (env if env is not None else os.environ).get(name.upper().replace(\"-\", \"_\"))\n    if value not in (None, \"\"):\n        return str(value)\n    if default is _MISSING:\n        raise ConfigError(f\"パラメーター {name} が指定されていません\")\n    return default\n\n\ndef get_date_param(name: str, default: Any = _MISSING, **kwargs: Any) -> str:\n    \"\"\"YYYY-MM-DD の日付パラメーターを取得して検査する（処理対象日など）。\"\"\"\n    import datetime\n\n    value = get_param(name, default, **kwargs)\n    try:\n        if not re.match(r\"^\\d{4}-\\d{2}-\\d{2}$\", value):\n            raise ValueError\n        datetime.date.fromisoformat(value)\n    except (ValueError, TypeError):\n        raise ConfigError(f\"パラメーター {name} は YYYY-MM-DD の実在する日付にしてください: {value!r}\") from None\n    return value\n\n\ndef load_env_config(*, dbutils: Any = None, argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None, domain: str | None = None) -> EnvConfig:\n    \"\"\"パラメーター env / domain / catalog / schema_prefix / checkpoint_root から EnvConfig を作る。\"\"\"\n    kw = {\"dbutils\": dbutils, \"argv\": argv, \"env\": env}\n    return EnvConfig(\n        env=get_param(\"env\", **kw),\n        domain=domain or get_param(\"domain\", **kw),\n        catalog=get_param(\"catalog\", None, **kw),\n        schema_prefix=get_param(\"schema_prefix\", \"\", **kw),\n        checkpoint_root=get_param(\"checkpoint_root\", None, **kw),\n    )\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"dbx_config の使用例（ノートブック / Python タスクの先頭）。\"\"\"\nimport sys\n\nfrom dbx_config import get_date_param, load_env_config\n\n# ノートブックでは dbutils=dbutils を渡す。Python ホイール / スクリプトのタスクでは argv を渡す\n# ジョブの定義例: parameters: [\"--env\", \"prod\", \"--target_date\", \"{{job.start_time.iso_date}}\"]\ncfg = load_env_config(argv=sys.argv[1:] or [\"--env\", \"dev\"], domain=\"sales\")\ntarget_date = get_date_param(\"target_date\", \"2026-04-01\", argv=sys.argv[1:])\n\norders_bronze = cfg.table(\"bronze\", \"orders\")  # `dev_sales`.`bronze`.`orders`\norders_silver = cfg.table(\"silver\", \"orders\")\nprint(orders_bronze, orders_silver, target_date)\n\n# 表名は検査済みなので f-string に入れてよい。値（日付など）は必ずパラメーターで渡す\n# spark.sql(f\"SELECT * FROM {orders_silver} WHERE order_date = :d\", args={\"d\": target_date})\n",
+      "role": "example"
+    },
+    {
+      "name": "test_dbx_config.py",
+      "language": "python",
+      "code": "import pytest\n\nfrom dbx_config import ConfigError, EnvConfig, check_ident, full_name, get_date_param, get_param, load_env_config, parse_full_name, quote_ident\n\n\nclass FakeWidgets:\n    def __init__(self, values):\n        self.values = values\n\n    def get(self, name):\n        if name not in self.values:\n            raise RuntimeError(\"InputWidgetNotDefined\")\n        return self.values[name]\n\n\nclass FakeDbutils:\n    def __init__(self, values):\n        self.widgets = FakeWidgets(values)\n\n\ndef test_identifiers_are_validated_and_quoted():\n    assert quote_ident(\"orders_2026\") == \"`orders_2026`\"\n    assert full_name(\"prod_sales\", \"silver\", \"orders\") == \"`prod_sales`.`silver`.`orders`\"\n    assert full_name(None, \"silver\", \"orders\") == \"`silver`.`orders`\"\n    for bad in [\"\", \"1abc\", \"a-b\", \"a b\", \"a`; DROP TABLE x; --\", \"a.b\", \"日本語\", \"a\" * 256, None, 1]:\n        with pytest.raises(ConfigError):\n            check_ident(bad)\n    assert parse_full_name(\"`c`.`s`.`t`\") == (\"c\", \"s\", \"t\")\n    assert parse_full_name(\"s.t\") == (None, \"s\", \"t\")\n    for bad in [\"t\", \"a.b.c.d\", \"s.t; DROP\", \"s.\", \"\"]:\n        with pytest.raises(ConfigError):\n            parse_full_name(bad)\n\n\ndef test_env_config_builds_names_per_environment():\n    prod = EnvConfig(env=\"prod\", domain=\"sales\", checkpoint_root=\"/Volumes/prod_sales/ops/checkpoints/\")\n    assert prod.table(\"silver\", \"orders\") == \"`prod_sales`.`silver`.`orders`\"\n    assert prod.checkpoint(\"bronze_orders\") == \"/Volumes/prod_sales/ops/checkpoints/bronze_orders\"\n    dev = EnvConfig(env=\"dev\", domain=\"sales\", schema_prefix=\"taro_\")\n    assert dev.table(\"bronze\", \"orders\") == \"`dev_sales`.`taro_bronze`.`orders`\"\n    assert EnvConfig(env=\"stg\", domain=\"sales\", catalog=\"shared\").table(\"gold\", \"kpi\") == \"`shared`.`gold`.`kpi`\"\n    assert EnvConfig(env=\"dev\", domain=\"sales\", use_catalog=False).table(\"gold\", \"kpi\") == \"`gold`.`kpi`\"\n    for kwargs in [{\"env\": \"production\", \"domain\": \"sales\"}, {\"env\": \"dev\", \"domain\": \"sa-les\"}, {\"env\": \"prod\", \"domain\": \"sales\", \"schema_prefix\": \"taro_\"}, {\"env\": \"dev\", \"domain\": \"sales\", \"schema_prefix\": \"x;\"}, {\"env\": \"dev\", \"domain\": \"sales\", \"catalog\": \"a.b\"}]:\n        with pytest.raises(ConfigError):\n            EnvConfig(**kwargs)\n    with pytest.raises(ConfigError):\n        dev.checkpoint(\"x\")\n    with pytest.raises(ConfigError):\n        prod.checkpoint(\"../x\")\n    with pytest.raises(ConfigError):\n        prod.table(\"silver\", \"orders; DROP\")\n\n\ndef test_get_param_precedence_widget_argv_env_default():\n    dbutils = FakeDbutils({\"env\": \"prod\", \"empty\": \"\"})\n    argv = [\"--env\", \"stg\", \"--limit=10\", \"--empty\", \"\", \"--flag\"]\n    env = {\"ENV\": \"dev\", \"TARGET_DATE\": \"2026-04-01\", \"EMPTY\": \"\"}\n    assert get_param(\"env\", dbutils=dbutils, argv=argv, env=env) == \"prod\"\n    assert get_param(\"env\", argv=argv, env=env) == \"stg\"\n    assert get_param(\"env\", argv=[], env=env) == \"dev\"\n    assert get_param(\"limit\", argv=argv, env={}) == \"10\"\n    assert get_param(\"target-date\", argv=[], env=env) == \"2026-04-01\"\n    assert get_param(\"empty\", \"fallback\", dbutils=dbutils, argv=argv, env=env) == \"fallback\"  # 空欄は未指定\n    assert get_param(\"missing\", None, argv=[], env={}) is None\n    with pytest.raises(ConfigError, match=\"指定されていません\"):\n        get_param(\"missing\", argv=[], env={})\n    with pytest.raises(ConfigError, match=\"値がありません\"):\n        get_param(\"flag\", argv=argv, env={})\n    with pytest.raises(ConfigError):\n        get_param(\"bad name\", \"x\")\n\n\ndef test_date_param_and_load_env_config():\n    assert get_date_param(\"d\", argv=[\"--d\", \"2024-02-29\"], env={}) == \"2024-02-29\"\n    for bad in [\"2026-02-30\", \"2026/04/01\", \"20260401\", \"2026-4-1\", \"today\", \"2026-04-01; DROP\"]:\n        with pytest.raises(ConfigError):\n            get_date_param(\"d\", argv=[\"--d\", bad], env={})\n    cfg = load_env_config(argv=[\"--env\", \"dev\", \"--schema_prefix\", \"taro_\", \"--checkpoint_root\", \"/Volumes/x/y\"], env={}, domain=\"sales\")\n    assert cfg == EnvConfig(env=\"dev\", domain=\"sales\", schema_prefix=\"taro_\", checkpoint_root=\"/Volumes/x/y\")\n    with pytest.raises(ConfigError):\n        load_env_config(argv=[], env={}, domain=\"sales\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T14:25:47.298Z",
+  "updatedAt": "2026-11-12T14:25:47.298Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "環境（dev / stg / prod）ごとに Unity Catalog のカタログを分け、層と表名から完全な表名を組み立てる。名前は検査してバッククォートで囲む。パラメーターはウィジェット・引数・環境変数・既定値の順に探すので、ノートブック・Python タスク・ローカルのテストで同じコードが動く。",
+    "useCases": [
+      "Databricks の案件で、Databricks ジョブの設定が必要なとき。",
+      "環境（dev / stg / prod）ごとに Unity Catalog のカタログを分け、層と表名から完全な表名を組み立てる。名前は検査してバッククォートで囲む。パラメーターはウィジェット・引数・環境変数・既定値の順に探すので、ノートブック・Python タスク・ローカルのテストで同じコードが動く。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "dbx_config.py",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "配置・運用",
+      "環境切り替え",
+      "dev/prod",
+      "カタログ名",
+      "ジョブパラメーター",
+      "dbutils.widgets",
+      "表名の組み立て",
+      "処理対象日",
+      "databricks",
+      "config",
+      "unity-catalog",
+      "parameters",
+      "widgets"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "os",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "datetime",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Python 3.9 以上（Spark 不要）。"
+    ],
+    "exports": [
+      {
+        "file": "dbx_config.py",
+        "name": "ConfigError",
+        "declaration": "class ConfigError"
+      },
+      {
+        "file": "dbx_config.py",
+        "name": "check_ident",
+        "declaration": "def check_ident(...)"
+      },
+      {
+        "file": "dbx_config.py",
+        "name": "quote_ident",
+        "declaration": "def quote_ident(...)"
+      },
+      {
+        "file": "dbx_config.py",
+        "name": "full_name",
+        "declaration": "def full_name(...)"
+      },
+      {
+        "file": "dbx_config.py",
+        "name": "parse_full_name",
+        "declaration": "def parse_full_name(...)"
+      },
+      {
+        "file": "dbx_config.py",
+        "name": "EnvConfig",
+        "declaration": "class EnvConfig"
+      },
+      {
+        "file": "dbx_config.py",
+        "name": "__post_init__",
+        "declaration": "def __post_init__(...)"
+      },
+      {
+        "file": "dbx_config.py",
+        "name": "catalog_name",
+        "declaration": "def catalog_name(...)"
+      },
+      {
+        "file": "dbx_config.py",
+        "name": "schema",
+        "declaration": "def schema(...)"
+      },
+      {
+        "file": "dbx_config.py",
+        "name": "table",
+        "declaration": "def table(...)"
+      },
+      {
+        "file": "dbx_config.py",
+        "name": "checkpoint",
+        "declaration": "def checkpoint(...)"
+      },
+      {
+        "file": "dbx_config.py",
+        "name": "_from_argv",
+        "declaration": "def _from_argv(...)"
+      },
+      {
+        "file": "dbx_config.py",
+        "name": "get_param",
+        "declaration": "def get_param(...)"
+      },
+      {
+        "file": "dbx_config.py",
+        "name": "get_date_param",
+        "declaration": "def get_date_param(...)"
+      },
+      {
+        "file": "dbx_config.py",
+        "name": "load_env_config",
+        "declaration": "def load_env_config(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル dbx_config.py を同じフォルダーへ配置する（ワークスペースのファイル、または Python パッケージとして）。",
+      "example.py を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_dbx_config.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "名前に使えるのは英数字とアンダースコアだけ（日本語や記号を含む既存の表名は扱えない）。値（日付など）は表名のように文へ埋め込まず、spark.sql の args で渡す。",
+      "Python 3.13 で同梱の pytest を実行して確認済み（Spark 不要）。"
+    ],
+    "checks": [
+      "同梱のテストを pytest で実行する。",
+      "example.py の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/dbx_config.py",
+    "commit": null,
+    "sha256": "0cc55248dc299056b520a4260a17bcb5e81d01f202cc827d3807890352d42b98",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "dbx_config.py",
+      "path": "scripts/catalog/databricks-library/dbx_config.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "be8366ff552f216f4b79dd1624b2e5f6318bf23f5b04cc16103d6cc44b981865",
+    "checkedAt": "2026-11-12T14:38:28.465Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T14:33:29.874Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（4 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T14:38:28.465Z"
+      }
+    ]
+  }
+}

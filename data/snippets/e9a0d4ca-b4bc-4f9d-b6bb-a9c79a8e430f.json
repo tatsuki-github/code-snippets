@@ -1,0 +1,200 @@
+{
+  "schemaVersion": 2,
+  "id": "e9a0d4ca-b4bc-4f9d-b6bb-a9c79a8e430f",
+  "title": "PySpark + Delta Lake のテスト雛形（pytest の fixture・DataFrame の比較）",
+  "description": "Databricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための pytest の雛形。Delta を有効にした SparkSession、テストごとの空のスキーマ、行の順序を問わない DataFrame の比較（差分の表示つき）を提供する。\n前提・注意: Unity Catalog・Auto Loader・宣言型パイプライン・Photon はローカルにないので、Databricks 上で別に確認する。初回は Delta の jar を Maven から取得するため、ネットワークが必要。pyspark と delta-spark の版は、利用する Databricks Runtime の系列に合わせる。\n動作環境: Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。\n検証: ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "Python",
+    "PySpark",
+    "Delta Lake"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "Databricks",
+    "データ基盤",
+    "テスト",
+    "pyspark",
+    "pytest",
+    "delta-lake",
+    "testing",
+    "fixture",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "conftest.py",
+      "language": "python",
+      "code": "\"\"\"PySpark + Delta Lake のテスト雛形（pytest）。\n\nDatabricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための fixture。\n- spark: セッション全体で 1 つの SparkSession（Delta 有効・UTC・シャッフル 1 分割・UI なし）\n- schema: テストごとの空のスキーマ（終了時に削除）。表名は f\"{schema}.orders\" のように作る\n- assert_df_equal: 列名・型・行（順不同）の比較。差分を見やすく表示する\n\n必要なもの: pip install pyspark delta-spark pytest（Java 17 以上）。初回は Delta の jar を Maven から取得する。\nUnity Catalog・Auto Loader・Lakeflow 宣言型パイプライン（DLT）・Photon はローカルにはないので、Databricks 上で別に確認する。\n\"\"\"\nfrom __future__ import annotations\n\nimport uuid\nfrom typing import Iterable, Sequence\n\nimport pytest\n\ntry:  # pyspark がない環境では、Spark を使うテストだけを skip する\n    from pyspark.sql import DataFrame, SparkSession\nexcept ImportError:  # pragma: no cover\n    DataFrame = SparkSession = None  # type: ignore[assignment,misc]\n\n\n@pytest.fixture(scope=\"session\")\ndef spark(tmp_path_factory: pytest.TempPathFactory):\n    pytest.importorskip(\"pyspark\")\n    delta = pytest.importorskip(\"delta\")\n    warehouse = tmp_path_factory.mktemp(\"warehouse\")\n    builder = (\n        SparkSession.builder.master(\"local[2]\")\n        .appName(\"unit-tests\")\n        .config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\n        .config(\"spark.sql.catalog.spark_catalog\", \"org.apache.spark.sql.delta.catalog.DeltaCatalog\")\n        .config(\"spark.sql.warehouse.dir\", str(warehouse))\n        .config(\"spark.sql.session.timeZone\", \"UTC\")  # Databricks の既定と同じ。日時の期待値がずれないようにする\n        .config(\"spark.sql.shuffle.partitions\", \"1\")\n        .config(\"spark.default.parallelism\", \"1\")\n        .config(\"spark.ui.enabled\", \"false\")\n        .config(\"spark.sql.ansi.enabled\", \"true\")  # Databricks（DBR 17 / Spark 4）と同じく、不正なキャストを例外にする\n        .config(\"spark.databricks.delta.snapshotPartitions\", \"1\")\n        .config(\"spark.driver.extraJavaOptions\", f\"-Dderby.system.home={warehouse}\")\n    )\n    session = delta.configure_spark_with_delta_pip(builder).getOrCreate()\n    session.sparkContext.setLogLevel(\"ERROR\")\n    yield session\n    session.stop()\n\n\n@pytest.fixture()\ndef schema(spark):\n    \"\"\"テストごとの空のスキーマ名を返す（並列実行や再実行で表が衝突しないようにする）。\"\"\"\n    name = f\"t_{uuid.uuid4().hex[:12]}\"\n    spark.sql(f\"CREATE SCHEMA {name}\")\n    yield name\n    spark.sql(f\"DROP SCHEMA IF EXISTS {name} CASCADE\")\n\n\ndef rows_of(df, columns: Sequence[str] | None = None) -> list[tuple]:\n    \"\"\"比較用に、行をタプルの一覧にして並べ替える（None を含んでも並べ替えられるようにする）。\"\"\"\n    cols = list(columns or df.columns)\n    rows = [tuple(r[c] for c in cols) for r in df.select(*cols).collect()]\n    return sorted(rows, key=lambda r: tuple((v is None, str(v)) for v in r))\n\n\ndef assert_df_equal(actual, expected: \"DataFrame | Iterable[tuple]\", *, columns: Sequence[str] | None = None, check_types: bool = True) -> None:\n    \"\"\"DataFrame を比較する（行の順序は問わない）。expected は DataFrame か、タプルの一覧。\n\n    columns を渡すと、その列だけを、その順で比べる（監査列など、比べたくない列を外す）。\n    \"\"\"\n    cols = list(columns or actual.columns)\n    missing = [c for c in cols if c not in actual.columns]\n    assert not missing, f\"actual に列がありません: {missing}（実際の列: {actual.columns}）\"\n    if DataFrame is not None and isinstance(expected, DataFrame):\n        assert [c for c in expected.columns if not columns or c in cols] == cols, f\"列が違います: actual={cols} expected={expected.columns}\"\n        if check_types:\n            a = {f.name: f.dataType.simpleString() for f in actual.schema.fields if f.name in cols}\n            e = {f.name: f.dataType.simpleString() for f in expected.schema.fields if f.name in cols}\n            assert a == e, f\"型が違います: actual={a} expected={e}\"\n        want = rows_of(expected, cols)\n    else:\n        want = sorted((tuple(r) for r in expected), key=lambda r: tuple((v is None, str(v)) for v in r))\n    got = rows_of(actual, cols)\n    if got != want:\n        only_actual = [r for r in got if r not in want]\n        only_expected = [r for r in want if r not in got]\n        raise AssertionError(f\"行が違います（列: {cols}）\\n actual だけ: {only_actual[:10]}\\n expected だけ: {only_expected[:10]}\\n 件数: actual={len(got)} expected={len(want)}\")\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"conftest.py の使用例。このファイルを test_orders.py のような名前で conftest.py と同じフォルダに置き、`pytest` を実行する。\"\"\"\nfrom pyspark.sql import functions as F\n\nfrom conftest import assert_df_equal\n\n\ndef add_tax(df, rate: float = 0.1):\n    \"\"\"テスト対象の変換は、DataFrame を受け取って DataFrame を返す関数にする（ノートブックのセルに直接書かない）。\"\"\"\n    return df.withColumn(\"total\", (F.col(\"amount\") * (1 + rate)).cast(\"bigint\"))\n\n\ndef test_add_tax(spark):\n    df = spark.createDataFrame([(1, 1000), (2, None)], \"id int, amount bigint\")\n    assert_df_equal(add_tax(df), [(1, 1000, 1100), (2, None, None)])\n\n\ndef test_write_and_read_delta(spark, schema):\n    spark.createDataFrame([(1, \"a\")], \"id int, name string\").write.format(\"delta\").saveAsTable(f\"{schema}.items\")\n    spark.sql(f\"UPDATE {schema}.items SET name = 'b' WHERE id = 1\")  # Delta なので UPDATE / MERGE も試せる\n    assert_df_equal(spark.table(f\"{schema}.items\"), [(1, \"b\")])\n",
+      "role": "example"
+    },
+    {
+      "name": "test_spark_test_kit.py",
+      "language": "python",
+      "code": "\"\"\"conftest.py の使用例。このファイルを test_orders.py のような名前で conftest.py と同じフォルダに置き、`pytest` を実行する。\"\"\"\nfrom pyspark.sql import functions as F\n\nfrom conftest import assert_df_equal\n\n\ndef add_tax(df, rate: float = 0.1):\n    \"\"\"テスト対象の変換は、DataFrame を受け取って DataFrame を返す関数にする（ノートブックのセルに直接書かない）。\"\"\"\n    return df.withColumn(\"total\", (F.col(\"amount\") * (1 + rate)).cast(\"bigint\"))\n\n\ndef test_add_tax(spark):\n    df = spark.createDataFrame([(1, 1000), (2, None)], \"id int, amount bigint\")\n    assert_df_equal(add_tax(df), [(1, 1000, 1100), (2, None, None)])\n\n\ndef test_write_and_read_delta(spark, schema):\n    spark.createDataFrame([(1, \"a\")], \"id int, name string\").write.format(\"delta\").saveAsTable(f\"{schema}.items\")\n    spark.sql(f\"UPDATE {schema}.items SET name = 'b' WHERE id = 1\")  # Delta なので UPDATE / MERGE も試せる\n    assert_df_equal(spark.table(f\"{schema}.items\"), [(1, \"b\")])\n\n\ndef test_assert_df_equal_reports_differences(spark):\n    import pytest\n\n    df = spark.createDataFrame([(1, \"a\"), (2, None)], \"id int, name string\")\n    assert_df_equal(df, [(2, None), (1, \"a\")])  # 順不同\n    assert_df_equal(df, spark.createDataFrame([(2, None), (1, \"a\")], \"id int, name string\"))\n    assert_df_equal(df, [(1,), (2,)], columns=[\"id\"])\n    with pytest.raises(AssertionError, match=\"行が違います\"):\n        assert_df_equal(df, [(1, \"a\"), (2, \"x\")])\n    with pytest.raises(AssertionError, match=\"型が違います\"):\n        assert_df_equal(df, spark.createDataFrame([(1, \"a\"), (2, None)], \"id bigint, name string\"))\n    with pytest.raises(AssertionError, match=\"列がありません\"):\n        assert_df_equal(df, [(1,)], columns=[\"missing\"])\n\n\ndef test_session_settings_match_databricks_defaults(spark, schema):\n    import pytest\n\n    assert spark.conf.get(\"spark.sql.session.timeZone\") == \"UTC\"\n    assert spark.sql(f\"SHOW TABLES IN {schema}\").count() == 0\n    with pytest.raises(Exception):  # ANSI モード: 不正なキャストは NULL にならず例外\n        spark.sql(\"SELECT CAST('abc' AS INT)\").collect()\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T14:25:47.298Z",
+  "updatedAt": "2026-11-12T14:25:47.298Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Databricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための pytest の雛形。Delta を有効にした SparkSession、テストごとの空のスキーマ、行の順序を問わない DataFrame の比較（差分の表示つき）を提供する。",
+    "useCases": [
+      "Databricks の案件で、PySpark + Delta Lake のテスト雛形が必要なとき。",
+      "Databricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための pytest の雛形。Delta を有効にした SparkSession、テストごとの空のスキーマ、行の順序を問わない DataFrame の比較（差分の表示つき）を提供する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "conftest.py",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "テスト",
+      "PySparkテスト",
+      "Sparkの単体テスト",
+      "Databricksのテスト",
+      "conftest",
+      "DataFrame比較",
+      "ローカルSpark",
+      "ノートブックのテスト",
+      "pyspark",
+      "pytest",
+      "delta-lake",
+      "testing",
+      "fixture"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "uuid",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "pytest",
+        "range": null,
+        "kind": "runtime",
+        "notes": "テストの実行に使う（pip install pytest）。"
+      },
+      {
+        "name": "pyspark.sql",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install pyspark（Runtime と同じ系列の版）。"
+      }
+    ],
+    "requirements": [
+      "Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。"
+    ],
+    "exports": [
+      {
+        "file": "conftest.py",
+        "name": "spark",
+        "declaration": "def spark(...)"
+      },
+      {
+        "file": "conftest.py",
+        "name": "schema",
+        "declaration": "def schema(...)"
+      },
+      {
+        "file": "conftest.py",
+        "name": "rows_of",
+        "declaration": "def rows_of(...)"
+      },
+      {
+        "file": "conftest.py",
+        "name": "assert_df_equal",
+        "declaration": "def assert_df_equal(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル conftest.py を同じフォルダーへ配置する（ワークスペースのファイル、または Python パッケージとして）。",
+      "example.py を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_spark_test_kit.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "Unity Catalog・Auto Loader・宣言型パイプライン・Photon はローカルにないので、Databricks 上で別に確認する。初回は Delta の jar を Maven から取得するため、ネットワークが必要。pyspark と delta-spark の版は、利用する Databricks Runtime の系列に合わせる。",
+      "ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。"
+    ],
+    "checks": [
+      "同梱のテストをローカルの PySpark + delta-spark で実行する（pip install pyspark delta-spark pytest）。",
+      "example.py の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/conftest.py",
+    "commit": null,
+    "sha256": "ae55d9a00ea95a3cebb70192d3fcd03283decbaaf90f1964ada2e180d913be45",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "conftest.py",
+      "path": "scripts/catalog/databricks-library/conftest.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "a7c146cd66c7e71a0b024a8e5f79181d8311386e06237ac09b2aa49cd326185f",
+    "checkedAt": "2026-11-12T14:38:28.476Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T14:33:30.301Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; PySpark 4.0.1; delta-spark 4.0.0（ローカル。Databricks 上では未実行）; 同梱テストを実装と同じフォルダーへ展開して実行（4 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T14:38:28.476Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,238 @@
+{
+  "schemaVersion": 2,
+  "id": "01d1afd9-e6d4-4182-8a66-bc5354087667",
+  "title": "Bronze 層への取り込み（監査列・バッチ単位の置き換え・Auto Loader の設定とストリーム書き込み）",
+  "description": "ファイルを Bronze の Delta テーブルへ取り込む。取り込み日時・元ファイル・バッチ ID を付け、読めなかった行を残し、同じバッチの再実行で重複させない。Auto Loader の設定の組み立てと、新しいファイルだけを処理するストリーム書き込みも含む。\n前提・注意: read_autoloader（cloudFiles）は Databricks 上だけで動く。Delta の列名には空白と , ; { } ( ) = を使えないので、スキーマで英数字の名前を付ける。チェックポイントは表ごとに 1 つにし、消したり使い回したりしない。\n動作環境: Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。\n検証: ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 Auto Loader は設定の内容だけを検証し、ストリームの書き込みはファイルのストリームで確認した。Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "Python",
+    "PySpark",
+    "Delta Lake"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "Databricks",
+    "データ基盤",
+    "取り込み",
+    "pyspark",
+    "delta-lake",
+    "bronze",
+    "auto-loader",
+    "ingestion",
+    "medallion",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "bronze_ingest.py",
+      "language": "python",
+      "code": "\"\"\"Bronze 層への取り込み（PySpark + Delta Lake）。\n\n- add_ingest_metadata: 取り込み日時・元ファイル・バッチ ID を付ける（後から「いつ・どのファイルで入ったか」を追える）\n- read_files: スキーマを明示してファイルを読み、読めなかった行を _corrupt_record に残す（黙って捨てない）\n- ingest_batch: バッチ ID 単位で置き換えるので、同じバッチを再実行しても重複しない\n- autoloader_options / read_autoloader / write_bronze_stream: Auto Loader（新しいファイルだけを取り込む）の設定と書き込み\nBronze では値を直さない（型変換・整形・検査は Silver で行う）。\nDelta の列名には空白と , ; { } ( ) = を使えないので、スキーマで英数字の列名を付ける（CSV は列の位置で対応づく）。\nDatabricks（DBR 13 以上）で動く。read_autoloader 以外は、ローカルの PySpark 3.5 以上 + delta-spark でも動く。\n\"\"\"\nfrom __future__ import annotations\n\nimport re\nfrom typing import Any, Mapping, Sequence\n\nfrom delta.tables import DeltaTable\nfrom pyspark.sql import DataFrame, SparkSession\nfrom pyspark.sql import functions as F\nfrom pyspark.sql.utils import AnalysisException\n\nINGESTED_AT = \"_ingested_at\"\nSOURCE_FILE = \"_source_file\"\nBATCH_ID = \"_batch_id\"\nCORRUPT = \"_corrupt_record\"\nRESCUED = \"_rescued_data\"\n_BATCH = re.compile(r\"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$\")\n_FORMATS = (\"json\", \"csv\", \"parquet\", \"avro\", \"text\", \"binaryFile\", \"orc\", \"xml\")\n_EVOLUTION = (\"addNewColumns\", \"rescue\", \"failOnNewColumns\", \"none\")\n\n\nclass IngestError(ValueError):\n    \"\"\"取り込みの設定・入力の誤り。\"\"\"\n\n\ndef check_batch_id(batch_id: str) -> str:\n    \"\"\"バッチ ID を検査する（日付・実行 ID など。SQL の条件に入れるので、使える文字を限定する）。\"\"\"\n    if not isinstance(batch_id, str) or not _BATCH.match(batch_id):\n        raise IngestError(f\"batch_id が不正です（英数字と _ . : - で 100 文字以内）: {batch_id!r}\")\n    return batch_id\n\n\ndef add_ingest_metadata(df: DataFrame, batch_id: str, *, ingested_at: Any = None) -> DataFrame:\n    \"\"\"監査用の列 _ingested_at / _source_file / _batch_id を付ける。\n\n    _source_file は、ファイルから読んだ DataFrame なら元ファイルのパス、それ以外（JDBC・API など）は NULL。\n    ingested_at を渡すと、その値を使う（再実行で同じ値にしたい場合や、テスト用）。\n    \"\"\"\n    check_batch_id(batch_id)\n    existing = [c for c in (INGESTED_AT, SOURCE_FILE, BATCH_ID) if c in df.columns]\n    if existing:\n        raise IngestError(f\"監査用の列が既にあります: {existing}\")\n    try:\n        source = df.select(F.col(\"_metadata.file_path\").alias(SOURCE_FILE))  # ファイル由来かどうかを解析だけで確かめる\n        source.schema  # noqa: B018\n        file_col = F.col(\"_metadata.file_path\")\n    except AnalysisException:\n        file_col = F.lit(None).cast(\"string\")\n    at = F.current_timestamp() if ingested_at is None else F.lit(ingested_at).cast(\"timestamp\")\n    return df.select(\"*\", at.alias(INGESTED_AT), file_col.alias(SOURCE_FILE), F.lit(batch_id).alias(BATCH_ID))\n\n\ndef read_files(spark: SparkSession, path: str, file_format: str, schema: str, *, options: Mapping[str, str] | None = None) -> DataFrame:\n    \"\"\"スキーマ（DDL 文字列）を明示してファイルを読む。CSV / JSON で解釈できなかった行は _corrupt_record に元の文字列を残す。\n\n    スキーマを推測させない（ファイルによって型が変わり、ある日だけ失敗する原因になる）。\n    \"\"\"\n    if file_format not in _FORMATS:\n        raise IngestError(f\"未対応の形式です: {file_format!r}（{' / '.join(_FORMATS)}）\")\n    if not schema.strip():\n        raise IngestError(\"schema を指定してください（例: 'id BIGINT, name STRING'）\")\n    reader = spark.read.format(file_format)\n    opts = dict(options or {})\n    if file_format in (\"json\", \"csv\"):\n        if CORRUPT not in schema:\n            schema = f\"{schema}, {CORRUPT} STRING\"\n        opts = {\"mode\": \"PERMISSIVE\", \"columnNameOfCorruptRecord\": CORRUPT, **opts}\n        if file_format == \"csv\":\n            opts = {\"header\": \"true\", \"multiLine\": \"true\", \"escape\": '\"', **opts}\n    return reader.schema(schema).options(**opts).load(path)\n\n\ndef ingest_batch(spark: SparkSession, df: DataFrame, target: str, batch_id: str, *, partition_by: Sequence[str] = (), ingested_at: Any = None) -> dict[str, Any]:\n    \"\"\"1 回分のデータを Bronze の表へ書く。同じ batch_id の行を置き換えるので、再実行しても重複しない。\n\n    表がなければ作る。列が増えた場合は表に追加する（mergeSchema）。\n    戻り値: {'batch_id', 'rows'}。\n    \"\"\"\n    out = df if BATCH_ID in df.columns else add_ingest_metadata(df, batch_id, ingested_at=ingested_at)\n    check_batch_id(batch_id)\n    writer = out.write.format(\"delta\").option(\"mergeSchema\", \"true\")\n    if spark.catalog.tableExists(target):\n        writer = writer.mode(\"overwrite\").option(\"replaceWhere\", f\"{BATCH_ID} = '{batch_id}'\")\n    else:\n        writer = writer.mode(\"errorifexists\")\n        if partition_by:\n            writer = writer.partitionBy(*partition_by)\n    writer.saveAsTable(target)\n    metrics = DeltaTable.forName(spark, target).history(1).select(\"operationMetrics\").collect()[0][0] or {}\n    return {\"batch_id\": batch_id, \"rows\": int(metrics.get(\"numOutputRows\", 0))}\n\n\ndef autoloader_options(\n    file_format: str,\n    schema_location: str,\n    *,\n    schema_hints: str | None = None,\n    evolution_mode: str = \"addNewColumns\",\n    infer_column_types: bool = False,\n    max_files_per_trigger: int | None = None,\n    extra: Mapping[str, str] | None = None,\n) -> dict[str, str]:\n    \"\"\"Auto Loader（cloudFiles）の設定を作る。\n\n    schema_location: 推測したスキーマの保存先（チェックポイントと同じ場所でよい。表ごとに分ける）。\n    schema_hints: 型を固定したい列（例: 'amount DECIMAL(12,0), ordered_at TIMESTAMP'）。\n    evolution_mode: 新しい列が現れたとき。addNewColumns（列を追加して再起動）/ rescue（_rescued_data に退避）/\n      failOnNewColumns（失敗）/ none（無視）。\n    infer_column_types: False なら CSV / JSON の列はすべて文字列（Bronze の既定。型は Silver で決める）。\n    型が合わない値・未知の列は _rescued_data に入る（rescue / addNewColumns のとき）。\n    \"\"\"\n    if file_format not in _FORMATS:\n        raise IngestError(f\"未対応の形式です: {file_format!r}\")\n    if not schema_location.strip():\n        raise IngestError(\"schema_location を指定してください\")\n    if evolution_mode not in _EVOLUTION:\n        raise IngestError(f\"evolution_mode が不正です: {evolution_mode!r}（{' / '.join(_EVOLUTION)}）\")\n    if max_files_per_trigger is not None and (not isinstance(max_files_per_trigger, int) or max_files_per_trigger < 1):\n        raise IngestError(\"max_files_per_trigger は 1 以上の整数にしてください\")\n    options = {\n        \"cloudFiles.format\": file_format,\n        \"cloudFiles.schemaLocation\": schema_location,\n        \"cloudFiles.schemaEvolutionMode\": evolution_mode,\n        \"cloudFiles.inferColumnTypes\": \"true\" if infer_column_types else \"false\",\n    }\n    if evolution_mode != \"none\":\n        options[\"rescuedDataColumn\"] = RESCUED\n    if schema_hints:\n        options[\"cloudFiles.schemaHints\"] = schema_hints\n    if max_files_per_trigger is not None:\n        options[\"cloudFiles.maxFilesPerTrigger\"] = str(max_files_per_trigger)\n    if file_format == \"csv\":\n        options.update({\"header\": \"true\", \"multiLine\": \"true\", \"escape\": '\"'})\n    for key, value in (extra or {}).items():\n        if key in (\"cloudFiles.format\", \"cloudFiles.schemaLocation\"):\n            raise IngestError(f\"{key} は引数で指定してください\")\n        options[key] = str(value)\n    return options\n\n\ndef read_autoloader(spark: SparkSession, path: str, options: Mapping[str, str]) -> DataFrame:\n    \"\"\"Auto Loader でファイルを読むストリーム（Databricks 上だけで動く）。\"\"\"\n    return spark.readStream.format(\"cloudFiles\").options(**options).load(path)\n\n\ndef write_bronze_stream(df: DataFrame, target: str, checkpoint: str, *, batch_id: str, partition_by: Sequence[str] = (), available_now: bool = True):\n    \"\"\"ストリームを Bronze の表へ追記する。チェックポイントが処理済みのファイルを覚えるので、再実行しても重複しない。\n\n    available_now=True: たまっている分を処理して終了する（スケジュール実行向け。常時起動より安い）。\n    戻り値は StreamingQuery。ジョブでは query.awaitTermination() で終了を待つ。\n    チェックポイントは表ごとに 1 つ。場所を変える・消すと、すべてのファイルを取り込み直す。\n    \"\"\"\n    if not df.isStreaming:\n        raise IngestError(\"ストリーミングの DataFrame を渡してください（一括の場合は ingest_batch）\")\n    if not checkpoint.strip():\n        raise IngestError(\"checkpoint を指定してください\")\n    out = df if BATCH_ID in df.columns else add_ingest_metadata(df, batch_id)\n    writer = out.writeStream.format(\"delta\").option(\"checkpointLocation\", checkpoint).option(\"mergeSchema\", \"true\").outputMode(\"append\")\n    if partition_by:\n        writer = writer.partitionBy(*partition_by)\n    writer = writer.trigger(availableNow=True) if available_now else writer.trigger(processingTime=\"1 minute\")\n    return writer.toTable(target)\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"bronze_ingest の使用例。\"\"\"\nfrom pyspark.sql import SparkSession\n\nfrom bronze_ingest import autoloader_options, ingest_batch, read_autoloader, read_files, write_bronze_stream\n\nspark = SparkSession.builder.getOrCreate()\nLANDING = \"/Volumes/dev_sales/landing/orders\"\n\n# A) 日次の一括取り込み（その日のフォルダーを読み、バッチ ID = 日付で置き換える）\ntarget_date = \"2026-04-01\"\ndf = read_files(spark, f\"{LANDING}/{target_date}/\", \"csv\", \"order_id STRING, amount STRING, ordered_at STRING\")  # Bronze は文字列のまま\nprint(ingest_batch(spark, df, \"dev_sales.bronze.orders\", batch_id=target_date))  # 再実行しても同じ日の行が置き換わるだけ\n\n# B) Auto Loader（新しく置かれたファイルだけを取り込む）。Databricks 上で実行する\noptions = autoloader_options(\"json\", \"/Volumes/dev_sales/ops/checkpoints/bronze_events/_schema\", schema_hints=\"occurred_at TIMESTAMP\", evolution_mode=\"rescue\")\nstream = read_autoloader(spark, \"/Volumes/dev_sales/landing/events/\", options)\nquery = write_bronze_stream(stream, \"dev_sales.bronze.events\", \"/Volumes/dev_sales/ops/checkpoints/bronze_events\", batch_id=\"run-20260401-0900\")\nquery.awaitTermination()  # availableNow なので、たまっている分を処理したら終わる\n",
+      "role": "example"
+    },
+    {
+      "name": "test_bronze_ingest.py",
+      "language": "python",
+      "code": "import datetime\nimport json\n\nimport pytest\n\npytest.importorskip(\"pyspark\")\npytest.importorskip(\"delta\")\n\nfrom bronze_ingest import IngestError, add_ingest_metadata, autoloader_options, check_batch_id, ingest_batch, read_files, write_bronze_stream  # noqa: E402\nfrom conftest import assert_df_equal  # noqa: E402\n\n\ndef write(path, name, text):\n    path.mkdir(parents=True, exist_ok=True)\n    (path / name).write_text(text, encoding=\"utf-8\")\n\n\ndef test_metadata_columns_and_source_file(spark, tmp_path):\n    write(tmp_path / \"in\", \"a.csv\", \"id,name\\n1,山田\\n\")\n    df = add_ingest_metadata(read_files(spark, str(tmp_path / \"in\"), \"csv\", \"id STRING, name STRING\"), \"2026-04-01\", ingested_at=\"2026-04-01 09:00:00\")\n    row = df.collect()[0]\n    assert (row[\"id\"], row[\"name\"], row[\"_batch_id\"], row[\"_ingested_at\"]) == (\"1\", \"山田\", \"2026-04-01\", datetime.datetime(2026, 4, 1, 9))\n    assert row[\"_source_file\"].endswith(\"/in/a.csv\")\n    memory = add_ingest_metadata(spark.createDataFrame([(1,)], \"id int\"), \"run-1\")\n    assert memory.columns == [\"id\", \"_ingested_at\", \"_source_file\", \"_batch_id\"]\n    assert memory.collect()[0][\"_source_file\"] is None and memory.collect()[0][\"_ingested_at\"] is not None\n    with pytest.raises(IngestError, match=\"既にあります\"):\n        add_ingest_metadata(memory, \"run-2\")\n\n\ndef test_read_files_keeps_unparseable_rows(spark, tmp_path):\n    write(tmp_path / \"j\", \"a.json\", '{\"id\": 1, \"v\": \"a\"}\\n{\"id\": \"x\", \"v\": \"b\"}\\nnot json\\n{\"id\": 2, \"v\": \"改行\\\\nあり\"}\\n')\n    df = read_files(spark, str(tmp_path / \"j\"), \"json\", \"id BIGINT, v STRING\").cache()  # _corrupt_record だけを参照する問い合わせは cache が必要\n    assert df.columns == [\"id\", \"v\", \"_corrupt_record\"]\n    rows = sorted(((r[\"id\"], r[\"v\"], r[\"_corrupt_record\"]) for r in df.collect()), key=str)\n    assert (1, \"a\", None) in rows and (2, \"改行\\nあり\", None) in rows\n    assert (None, None, \"not json\") in rows\n    assert df.filter(\"_corrupt_record IS NOT NULL\").count() == 2  # 型が合わない行も残る\n    write(tmp_path / \"c\", \"a.csv\", 'id,memo\\n1,\"a,b\"\\n2,\"複数行\\nのメモ \"\"引用\"\"\"\\n')\n    assert_df_equal(read_files(spark, str(tmp_path / \"c\"), \"csv\", \"id STRING, memo STRING\"), [(\"1\", \"a,b\"), (\"2\", '複数行\\nのメモ \"引用\"')], columns=[\"id\", \"memo\"])\n    with pytest.raises(IngestError):\n        read_files(spark, \"x\", \"xlsx\", \"id STRING\")\n    with pytest.raises(IngestError):\n        read_files(spark, \"x\", \"csv\", \" \")\n\n\ndef test_ingest_batch_is_idempotent_per_batch(spark, schema):\n    target = f\"{schema}.orders\"\n    day1 = spark.createDataFrame([(\"1\", \"100\"), (\"2\", \"200\")], \"id string, amount string\")\n    assert ingest_batch(spark, day1, target, \"2026-04-01\") == {\"batch_id\": \"2026-04-01\", \"rows\": 2}\n    assert ingest_batch(spark, spark.createDataFrame([(\"3\", \"300\")], \"id string, amount string\"), target, \"2026-04-02\")[\"rows\"] == 1\n    # 同じ日を取り込み直す（修正されたファイル）。その日の行だけが置き換わる\n    fixed = spark.createDataFrame([(\"1\", \"150\"), (\"2\", \"200\"), (\"9\", \"900\")], \"id string, amount string\")\n    assert ingest_batch(spark, fixed, target, \"2026-04-01\") == {\"batch_id\": \"2026-04-01\", \"rows\": 3}\n    assert_df_equal(spark.table(target), [(\"1\", \"150\", \"2026-04-01\"), (\"2\", \"200\", \"2026-04-01\"), (\"9\", \"900\", \"2026-04-01\"), (\"3\", \"300\", \"2026-04-02\")], columns=[\"id\", \"amount\", \"_batch_id\"])\n    # 列が増えた場合は表に追加される（既存の行は NULL）\n    ingest_batch(spark, spark.createDataFrame([(\"4\", \"400\", \"tokyo\")], \"id string, amount string, shop string\"), target, \"2026-04-03\")\n    assert spark.table(target).filter(\"shop IS NULL\").count() == 4\n    for bad in [\"\", \"2026/04/01\", \"a' OR '1'='1\", \"x\" * 101, None, \"-x\"]:\n        with pytest.raises(IngestError):\n            ingest_batch(spark, day1, target, bad)\n    assert spark.table(target).count() == 5\n\n\ndef test_ingest_batch_partitioned(spark, schema):\n    target = f\"{schema}.events\"\n    ingest_batch(spark, spark.createDataFrame([(\"1\", \"2026-04-01\")], \"id string, d string\"), target, \"b1\", partition_by=[\"d\"])\n    assert spark.sql(f\"DESCRIBE DETAIL {target}\").collect()[0][\"partitionColumns\"] == [\"d\"]\n\n\ndef test_stream_processes_only_new_files(spark, schema, tmp_path):\n    target, src, ckpt = f\"{schema}.events\", tmp_path / \"landing\", str(tmp_path / \"ckpt\")\n\n    def run(batch_id):\n        stream = spark.readStream.schema(\"id BIGINT, v STRING\").json(str(src))\n        write_bronze_stream(stream, target, ckpt, batch_id=batch_id).awaitTermination()\n\n    write(src, \"1.json\", json.dumps({\"id\": 1, \"v\": \"a\"}) + \"\\n\" + json.dumps({\"id\": 2, \"v\": \"b\"}) + \"\\n\")\n    run(\"run-1\")\n    run(\"run-1b\")  # 新しいファイルがなければ何も増えない\n    write(src, \"2.json\", json.dumps({\"id\": 3, \"v\": \"c\"}) + \"\\n\")\n    run(\"run-2\")\n    rows = sorted((r[\"id\"], r[\"_batch_id\"], r[\"_source_file\"].rsplit(\"/\", 1)[1]) for r in spark.table(target).collect())\n    assert rows == [(1, \"run-1\", \"1.json\"), (2, \"run-1\", \"1.json\"), (3, \"run-2\", \"2.json\")]\n    with pytest.raises(IngestError, match=\"ストリーミング\"):\n        write_bronze_stream(spark.createDataFrame([(1,)], \"id int\"), target, ckpt, batch_id=\"x\")\n    with pytest.raises(IngestError):\n        write_bronze_stream(spark.readStream.schema(\"id BIGINT\").json(str(src)), target, \" \", batch_id=\"x\")\n\n\ndef test_autoloader_options():\n    assert autoloader_options(\"json\", \"/Volumes/c/s/v/_schema\") == {\n        \"cloudFiles.format\": \"json\",\n        \"cloudFiles.schemaLocation\": \"/Volumes/c/s/v/_schema\",\n        \"cloudFiles.schemaEvolutionMode\": \"addNewColumns\",\n        \"cloudFiles.inferColumnTypes\": \"false\",\n        \"rescuedDataColumn\": \"_rescued_data\",\n    }\n    csv = autoloader_options(\"csv\", \"/x\", schema_hints=\"amount DECIMAL(12,0)\", evolution_mode=\"none\", infer_column_types=True, max_files_per_trigger=100, extra={\"encoding\": \"Shift_JIS\"})\n    assert csv[\"cloudFiles.schemaHints\"] == \"amount DECIMAL(12,0)\" and csv[\"cloudFiles.maxFilesPerTrigger\"] == \"100\" and csv[\"header\"] == \"true\" and csv[\"encoding\"] == \"Shift_JIS\"\n    assert \"rescuedDataColumn\" not in csv and csv[\"cloudFiles.inferColumnTypes\"] == \"true\"\n    for kwargs in [{\"file_format\": \"xlsx\"}, {\"schema_location\": \" \"}, {\"evolution_mode\": \"auto\"}, {\"max_files_per_trigger\": 0}, {\"extra\": {\"cloudFiles.format\": \"csv\"}}]:\n        with pytest.raises(IngestError):\n            autoloader_options(**{\"file_format\": \"json\", \"schema_location\": \"/x\", **kwargs})\n    assert check_batch_id(\"run-2026-04-01T09:00\") == \"run-2026-04-01T09:00\"\n",
+      "role": "test"
+    },
+    {
+      "name": "conftest.py",
+      "language": "python",
+      "code": "\"\"\"PySpark + Delta Lake のテスト雛形（pytest）。\n\nDatabricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための fixture。\n- spark: セッション全体で 1 つの SparkSession（Delta 有効・UTC・シャッフル 1 分割・UI なし）\n- schema: テストごとの空のスキーマ（終了時に削除）。表名は f\"{schema}.orders\" のように作る\n- assert_df_equal: 列名・型・行（順不同）の比較。差分を見やすく表示する\n\n必要なもの: pip install pyspark delta-spark pytest（Java 17 以上）。初回は Delta の jar を Maven から取得する。\nUnity Catalog・Auto Loader・Lakeflow 宣言型パイプライン（DLT）・Photon はローカルにはないので、Databricks 上で別に確認する。\n\"\"\"\nfrom __future__ import annotations\n\nimport uuid\nfrom typing import Iterable, Sequence\n\nimport pytest\n\ntry:  # pyspark がない環境では、Spark を使うテストだけを skip する\n    from pyspark.sql import DataFrame, SparkSession\nexcept ImportError:  # pragma: no cover\n    DataFrame = SparkSession = None  # type: ignore[assignment,misc]\n\n\n@pytest.fixture(scope=\"session\")\ndef spark(tmp_path_factory: pytest.TempPathFactory):\n    pytest.importorskip(\"pyspark\")\n    delta = pytest.importorskip(\"delta\")\n    warehouse = tmp_path_factory.mktemp(\"warehouse\")\n    builder = (\n        SparkSession.builder.master(\"local[2]\")\n        .appName(\"unit-tests\")\n        .config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\n        .config(\"spark.sql.catalog.spark_catalog\", \"org.apache.spark.sql.delta.catalog.DeltaCatalog\")\n        .config(\"spark.sql.warehouse.dir\", str(warehouse))\n        .config(\"spark.sql.session.timeZone\", \"UTC\")  # Databricks の既定と同じ。日時の期待値がずれないようにする\n        .config(\"spark.sql.shuffle.partitions\", \"1\")\n        .config(\"spark.default.parallelism\", \"1\")\n        .config(\"spark.ui.enabled\", \"false\")\n        .config(\"spark.sql.ansi.enabled\", \"true\")  # Databricks（DBR 17 / Spark 4）と同じく、不正なキャストを例外にする\n        .config(\"spark.databricks.delta.snapshotPartitions\", \"1\")\n        .config(\"spark.driver.extraJavaOptions\", f\"-Dderby.system.home={warehouse}\")\n    )\n    session = delta.configure_spark_with_delta_pip(builder).getOrCreate()\n    session.sparkContext.setLogLevel(\"ERROR\")\n    yield session\n    session.stop()\n\n\n@pytest.fixture()\ndef schema(spark):\n    \"\"\"テストごとの空のスキーマ名を返す（並列実行や再実行で表が衝突しないようにする）。\"\"\"\n    name = f\"t_{uuid.uuid4().hex[:12]}\"\n    spark.sql(f\"CREATE SCHEMA {name}\")\n    yield name\n    spark.sql(f\"DROP SCHEMA IF EXISTS {name} CASCADE\")\n\n\ndef rows_of(df, columns: Sequence[str] | None = None) -> list[tuple]:\n    \"\"\"比較用に、行をタプルの一覧にして並べ替える（None を含んでも並べ替えられるようにする）。\"\"\"\n    cols = list(columns or df.columns)\n    rows = [tuple(r[c] for c in cols) for r in df.select(*cols).collect()]\n    return sorted(rows, key=lambda r: tuple((v is None, str(v)) for v in r))\n\n\ndef assert_df_equal(actual, expected: \"DataFrame | Iterable[tuple]\", *, columns: Sequence[str] | None = None, check_types: bool = True) -> None:\n    \"\"\"DataFrame を比較する（行の順序は問わない）。expected は DataFrame か、タプルの一覧。\n\n    columns を渡すと、その列だけを、その順で比べる（監査列など、比べたくない列を外す）。\n    \"\"\"\n    cols = list(columns or actual.columns)\n    missing = [c for c in cols if c not in actual.columns]\n    assert not missing, f\"actual に列がありません: {missing}（実際の列: {actual.columns}）\"\n    if DataFrame is not None and isinstance(expected, DataFrame):\n        assert [c for c in expected.columns if not columns or c in cols] == cols, f\"列が違います: actual={cols} expected={expected.columns}\"\n        if check_types:\n            a = {f.name: f.dataType.simpleString() for f in actual.schema.fields if f.name in cols}\n            e = {f.name: f.dataType.simpleString() for f in expected.schema.fields if f.name in cols}\n            assert a == e, f\"型が違います: actual={a} expected={e}\"\n        want = rows_of(expected, cols)\n    else:\n        want = sorted((tuple(r) for r in expected), key=lambda r: tuple((v is None, str(v)) for v in r))\n    got = rows_of(actual, cols)\n    if got != want:\n        only_actual = [r for r in got if r not in want]\n        only_expected = [r for r in want if r not in got]\n        raise AssertionError(f\"行が違います（列: {cols}）\\n actual だけ: {only_actual[:10]}\\n expected だけ: {only_expected[:10]}\\n 件数: actual={len(got)} expected={len(want)}\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T14:25:47.298Z",
+  "updatedAt": "2026-11-12T14:25:47.298Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "ファイルを Bronze の Delta テーブルへ取り込む。取り込み日時・元ファイル・バッチ ID を付け、読めなかった行を残し、同じバッチの再実行で重複させない。Auto Loader の設定の組み立てと、新しいファイルだけを処理するストリーム書き込みも含む。",
+    "useCases": [
+      "Databricks の案件で、Bronze 層への取り込みが必要なとき。",
+      "ファイルを Bronze の Delta テーブルへ取り込む。取り込み日時・元ファイル・バッチ ID を付け、読めなかった行を残し、同じバッチの再実行で重複させない。Auto Loader の設定の組み立てと、新しいファイルだけを処理するストリーム書き込みも含む。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "bronze_ingest.py",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "取り込み",
+      "データ取り込み",
+      "Bronze",
+      "ブロンズ",
+      "Auto Loader",
+      "cloudFiles",
+      "ファイル取り込み",
+      "メダリオンアーキテクチャ",
+      "増分取り込み",
+      "ETL",
+      "データパイプライン",
+      "pyspark",
+      "delta-lake",
+      "bronze",
+      "auto-loader",
+      "ingestion",
+      "medallion"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "delta.tables",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install delta-spark（pyspark の版に対応するもの）。"
+      },
+      {
+        "name": "pyspark.sql",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install pyspark（Runtime と同じ系列の版）。"
+      },
+      {
+        "name": "pyspark.sql.utils",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install pyspark（Runtime と同じ系列の版）。"
+      }
+    ],
+    "requirements": [
+      "Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。",
+      "Databricks 上でしか動かない部分: read_autoloader。"
+    ],
+    "exports": [
+      {
+        "file": "bronze_ingest.py",
+        "name": "IngestError",
+        "declaration": "class IngestError"
+      },
+      {
+        "file": "bronze_ingest.py",
+        "name": "check_batch_id",
+        "declaration": "def check_batch_id(...)"
+      },
+      {
+        "file": "bronze_ingest.py",
+        "name": "add_ingest_metadata",
+        "declaration": "def add_ingest_metadata(...)"
+      },
+      {
+        "file": "bronze_ingest.py",
+        "name": "read_files",
+        "declaration": "def read_files(...)"
+      },
+      {
+        "file": "bronze_ingest.py",
+        "name": "ingest_batch",
+        "declaration": "def ingest_batch(...)"
+      },
+      {
+        "file": "bronze_ingest.py",
+        "name": "autoloader_options",
+        "declaration": "def autoloader_options(...)"
+      },
+      {
+        "file": "bronze_ingest.py",
+        "name": "read_autoloader",
+        "declaration": "def read_autoloader(...)"
+      },
+      {
+        "file": "bronze_ingest.py",
+        "name": "write_bronze_stream",
+        "declaration": "def write_bronze_stream(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル bronze_ingest.py を同じフォルダーへ配置する（ワークスペースのファイル、または Python パッケージとして）。",
+      "example.py を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_bronze_ingest.py と conftest.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "read_autoloader（cloudFiles）は Databricks 上だけで動く。Delta の列名には空白と , ; { } ( ) = を使えないので、スキーマで英数字の名前を付ける。チェックポイントは表ごとに 1 つにし、消したり使い回したりしない。",
+      "ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 Auto Loader は設定の内容だけを検証し、ストリームの書き込みはファイルのストリームで確認した。Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。"
+    ],
+    "checks": [
+      "同梱のテストをローカルの PySpark + delta-spark で実行する（pip install pyspark delta-spark pytest）。",
+      "example.py の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/bronze_ingest.py",
+    "commit": null,
+    "sha256": "4d231ff527b97e131679c1922c684370e5faf3d3486f20b3ec39d6da2ec87129",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "bronze_ingest.py",
+      "path": "scripts/catalog/databricks-library/bronze_ingest.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "43103c3e81b6a2654eaf31044211b3e72addec6fe473c12bdb8a54ef1d1682bc",
+    "checkedAt": "2026-11-12T14:38:28.436Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T14:33:28.507Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; PySpark 4.0.1; delta-spark 4.0.0（ローカル。Databricks 上では未実行）; 同梱テストを実装と同じフォルダーへ展開して実行（6 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T14:38:28.436Z"
+      }
+    ]
+  }
+}

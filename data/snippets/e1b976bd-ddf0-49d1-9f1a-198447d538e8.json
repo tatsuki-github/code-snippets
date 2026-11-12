@@ -1,0 +1,238 @@
+{
+  "schemaVersion": 2,
+  "id": "e1b976bd-ddf0-49d1-9f1a-198447d538e8",
+  "title": "Unity Catalog の権限を宣言で管理（GRANT / REVOKE の生成・現在との差分・上位の USE 権限の補完）",
+  "description": "「誰に・何を・どの権限」を宣言し、GRANT / REVOKE 文を作る。対象の種類と権限の組み合わせを検査し、名前をバッククォートで囲み、上位の USE CATALOG / USE SCHEMA を補い、SHOW GRANTS の結果との差分だけを出す。\n前提・注意: 文を作るだけで、実行はしない（表示してレビューしてから spark.sql で実行する）。権限の一覧は主なものだけで、Databricks の更新で増えた権限は PRIVILEGES に追加する。所有者の変更・行フィルター・列マスク・外部ロケーションの権限は扱わない。\n動作環境: Python 3.9 以上（Spark 不要）。\n検証: Python 3.13 で同梱の pytest を実行して確認済み（Spark 不要）。生成した文を Databricks で実行する確認は未実施。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "Python"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "Databricks",
+    "データ基盤",
+    "権限・ガバナンス",
+    "unity-catalog",
+    "grants",
+    "governance",
+    "access-control",
+    "databricks",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "uc_grants.py",
+      "language": "python",
+      "code": "\"\"\"Unity Catalog の権限を、宣言（誰に・何を・どの権限）から GRANT / REVOKE 文にする。\n\n- 権限の名前と、対象の種類（CATALOG / SCHEMA / TABLE / VOLUME / FUNCTION）の組み合わせを検査する\n- 対象と付与先は必ずバッククォートで囲む\n- plan_grants で、現在の権限（SHOW GRANTS の結果）との差分だけを出す（余分な権限は REVOKE）\nSpark にも Databricks にも依存しない（文を作るだけ。実行は呼び出し側で spark.sql に渡す）。\n権限の体系は Databricks の更新で増えるので、新しい権限は PRIVILEGES に追加する。\n\"\"\"\nfrom __future__ import annotations\n\nimport re\nfrom dataclasses import dataclass\nfrom typing import Iterable, Mapping, Sequence\n\n# 対象の種類ごとに付与できる権限（主なもの）。ALL PRIVILEGES は広すぎるので、既定では受け付けない\nPRIVILEGES: Mapping[str, frozenset[str]] = {\n    \"CATALOG\": frozenset({\"USE CATALOG\", \"USE SCHEMA\", \"SELECT\", \"MODIFY\", \"CREATE SCHEMA\", \"CREATE TABLE\", \"CREATE VOLUME\", \"CREATE FUNCTION\", \"CREATE MATERIALIZED VIEW\", \"CREATE MODEL\", \"EXECUTE\", \"READ VOLUME\", \"WRITE VOLUME\", \"APPLY TAG\", \"BROWSE\", \"REFRESH\", \"MANAGE\"}),\n    \"SCHEMA\": frozenset({\"USE SCHEMA\", \"SELECT\", \"MODIFY\", \"CREATE TABLE\", \"CREATE VOLUME\", \"CREATE FUNCTION\", \"CREATE MATERIALIZED VIEW\", \"CREATE MODEL\", \"EXECUTE\", \"READ VOLUME\", \"WRITE VOLUME\", \"APPLY TAG\", \"REFRESH\", \"MANAGE\"}),\n    \"TABLE\": frozenset({\"SELECT\", \"MODIFY\", \"APPLY TAG\", \"MANAGE\"}),\n    \"VIEW\": frozenset({\"SELECT\", \"APPLY TAG\", \"MANAGE\"}),\n    \"VOLUME\": frozenset({\"READ VOLUME\", \"WRITE VOLUME\", \"APPLY TAG\", \"MANAGE\"}),\n    \"FUNCTION\": frozenset({\"EXECUTE\", \"MANAGE\"}),\n}\n_IDENT = re.compile(r\"^[A-Za-z_][A-Za-z0-9_]{0,254}$\")\n# グループ名・サービスプリンシパルのアプリケーション ID・メールアドレスに使われる文字だけを許可する\n_PRINCIPAL = re.compile(r\"^[A-Za-z0-9][A-Za-z0-9 _.@+-]{0,254}$\")\n_DEPTH = {\"CATALOG\": 1, \"SCHEMA\": 2, \"TABLE\": 3, \"VIEW\": 3, \"VOLUME\": 3, \"FUNCTION\": 3}\n\n\nclass GrantError(ValueError):\n    \"\"\"権限の宣言の誤り。\"\"\"\n\n\n@dataclass(frozen=True, order=True)\nclass Grant:\n    securable_type: str\n    securable: str  # 'catalog' / 'catalog.schema' / 'catalog.schema.table'\n    principal: str\n    privilege: str\n\n\ndef _securable(securable_type: str, name: str) -> str:\n    parts = [p.strip().strip(\"`\") for p in name.split(\".\")]\n    if len(parts) != _DEPTH[securable_type]:\n        raise GrantError(f\"{securable_type} の名前は {_DEPTH[securable_type]} 階層で指定してください: {name!r}\")\n    for p in parts:\n        if not _IDENT.match(p):\n            raise GrantError(f\"名前が不正です: {name!r}\")\n    return \".\".join(parts)\n\n\ndef normalize(grant: Grant, *, allow_all_privileges: bool = False) -> Grant:\n    \"\"\"大文字小文字と空白をそろえ、種類・名前・権限・付与先を検査する。\"\"\"\n    stype = \" \".join(str(grant.securable_type).upper().split())\n    if stype not in PRIVILEGES:\n        raise GrantError(f\"対象の種類が不正です: {grant.securable_type!r}（{' / '.join(PRIVILEGES)}）\")\n    privilege = \" \".join(str(grant.privilege).upper().replace(\"_\", \" \").split())\n    if privilege == \"ALL PRIVILEGES\":\n        if not allow_all_privileges:\n            raise GrantError(\"ALL PRIVILEGES は使えません（必要な権限を個別に指定する。意図して使う場合は allow_all_privileges=True）\")\n    elif privilege not in PRIVILEGES[stype]:\n        raise GrantError(f\"{stype} に {grant.privilege!r} は付与できません（{', '.join(sorted(PRIVILEGES[stype]))}）\")\n    principal = str(grant.principal).strip()\n    if not _PRINCIPAL.match(principal):\n        raise GrantError(f\"付与先の名前が不正です: {grant.principal!r}\")\n    return Grant(stype, _securable(stype, grant.securable), principal, privilege)\n\n\ndef _target(g: Grant) -> str:\n    # ビューへの権限は GRANT ... ON TABLE で付与する\n    keyword = \"TABLE\" if g.securable_type == \"VIEW\" else g.securable_type\n    return f\"{keyword} {'.'.join(f'`{p}`' for p in g.securable.split('.'))}\"\n\n\ndef grant_sql(grant: Grant, **kwargs: bool) -> str:\n    g = normalize(grant, **kwargs)\n    return f\"GRANT {g.privilege} ON {_target(g)} TO `{g.principal}`\"\n\n\ndef revoke_sql(grant: Grant, **kwargs: bool) -> str:\n    g = normalize(grant, **kwargs)\n    return f\"REVOKE {g.privilege} ON {_target(g)} FROM `{g.principal}`\"\n\n\ndef expand(spec: Mapping[str, Mapping[str, Mapping[str, Sequence[str]]]]) -> list[Grant]:\n    \"\"\"宣言 {種類: {対象: {付与先: [権限, ...]}}} を Grant の一覧にする。\n\n    例: {\"SCHEMA\": {\"prod_sales.gold\": {\"analysts\": [\"USE SCHEMA\", \"SELECT\"]}}}\n    \"\"\"\n    out: list[Grant] = []\n    for stype, securables in spec.items():\n        for securable, principals in securables.items():\n            for principal, privileges in principals.items():\n                if isinstance(privileges, str):\n                    raise GrantError(f\"権限は一覧で指定してください: {securable} / {principal}\")\n                out.extend(Grant(stype, securable, principal, p) for p in privileges)\n    return out\n\n\ndef with_usage(grants: Iterable[Grant]) -> list[Grant]:\n    \"\"\"表・スキーマへの権限に必要な、上位の USE CATALOG / USE SCHEMA を補う（付け忘れると SELECT があっても読めない）。\"\"\"\n    out: set[Grant] = set()\n    for raw in grants:\n        g = normalize(raw)\n        out.add(g)\n        parts = g.securable.split(\".\")\n        if len(parts) >= 2:\n            out.add(Grant(\"CATALOG\", parts[0], g.principal, \"USE CATALOG\"))\n        if len(parts) == 3:\n            out.add(Grant(\"SCHEMA\", \".\".join(parts[:2]), g.principal, \"USE SCHEMA\"))\n    return sorted(out)\n\n\ndef from_show_grants(securable_type: str, securable: str, rows: Iterable[Mapping[str, str]]) -> list[Grant]:\n    \"\"\"SHOW GRANTS ON <種類> <名前> の結果（Principal / ActionType / ObjectType / ObjectKey）を Grant にする。\n\n    上位から継承された権限（ObjectKey が対象と違う行）は除く。権限の表記（USE_CATALOG など）は normalize でそろえる。\n    \"\"\"\n    stype = \" \".join(securable_type.upper().split())\n    name = _securable(stype, securable)\n    out = []\n    for row in rows:\n        key = str(row.get(\"ObjectKey\") or row.get(\"object_key\") or name).strip(\"`\")\n        if key.lower() != name.lower():\n            continue\n        out.append(Grant(stype, name, str(row.get(\"Principal\") or row.get(\"principal\")), str(row.get(\"ActionType\") or row.get(\"action_type\"))))\n    return out\n\n\n@dataclass(frozen=True)\nclass GrantPlan:\n    grants: tuple[Grant, ...]\n    revokes: tuple[Grant, ...]\n\n    @property\n    def statements(self) -> list[str]:\n        \"\"\"実行する文。REVOKE を先にする（権限を移し替えるとき、一時的に広がらないように）。\"\"\"\n        return [revoke_sql(g, allow_all_privileges=True) for g in self.revokes] + [grant_sql(g) for g in self.grants]\n\n\ndef plan_grants(desired: Iterable[Grant], current: Iterable[Grant], *, revoke_extra: bool = True, protected_principals: Sequence[str] = ()) -> GrantPlan:\n    \"\"\"宣言と現在の権限の差分を出す。\n\n    revoke_extra=False なら、宣言にない権限を残す（付与だけ行う）。\n    protected_principals に入れた付与先（管理者グループなど）の権限は REVOKE しない。\n    宣言に出てこない対象（securable）の権限には触れない。\n    \"\"\"\n    want = {normalize(g) for g in desired}\n    have = {normalize(g, allow_all_privileges=True) for g in current}\n    scopes = {(g.securable_type, g.securable.lower()) for g in want}\n    key = lambda g: (g.securable_type, g.securable.lower(), g.principal.lower(), g.privilege)  # noqa: E731\n    want_keys, have_keys = {key(g) for g in want}, {key(g) for g in have}\n    protected = {p.lower() for p in protected_principals}\n    grants = sorted(g for g in want if key(g) not in have_keys)\n    revokes = sorted(g for g in have if revoke_extra and key(g) not in want_keys and (g.securable_type, g.securable.lower()) in scopes and g.principal.lower() not in protected)\n    return GrantPlan(tuple(grants), tuple(revokes))\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"uc_grants の使用例: 権限を宣言で管理し、差分だけを適用する。\"\"\"\nfrom uc_grants import expand, from_show_grants, plan_grants, with_usage\n\nSPEC = {\n    \"SCHEMA\": {\n        \"prod_sales.gold\": {\"analysts\": [\"SELECT\"], \"bi-service-principal\": [\"SELECT\"]},\n        \"prod_sales.silver\": {\"data-engineers\": [\"SELECT\", \"MODIFY\", \"CREATE TABLE\"]},\n    },\n    \"TABLE\": {\"prod_sales.silver.customers\": {\"support-team\": [\"SELECT\"]}},  # 個人情報を含む表は、表の単位で付与する\n}\ndesired = with_usage(expand(SPEC))  # USE CATALOG / USE SCHEMA を補う\n\n# 現在の権限を読み、差分を出す（Databricks 上で実行する部分）\n# current = []\n# for stype, name in {(g.securable_type, g.securable) for g in desired}:\n#     rows = [r.asDict() for r in spark.sql(f\"SHOW GRANTS ON {stype} {name}\").collect()]\n#     current += from_show_grants(stype, name, rows)\ncurrent = from_show_grants(\"SCHEMA\", \"prod_sales.gold\", [{\"Principal\": \"analysts\", \"ActionType\": \"SELECT\", \"ObjectType\": \"SCHEMA\", \"ObjectKey\": \"prod_sales.gold\"}, {\"Principal\": \"interns\", \"ActionType\": \"SELECT\", \"ObjectType\": \"SCHEMA\", \"ObjectKey\": \"prod_sales.gold\"}])\n\nplan = plan_grants(desired, current, protected_principals=[\"account-admins\"])\nfor statement in plan.statements:  # まず表示してレビューし、問題なければ spark.sql(statement) で実行する\n    print(statement)\n",
+      "role": "example"
+    },
+    {
+      "name": "test_uc_grants.py",
+      "language": "python",
+      "code": "import pytest\n\nfrom uc_grants import Grant, GrantError, expand, from_show_grants, grant_sql, normalize, plan_grants, revoke_sql, with_usage\n\n\ndef test_grant_and_revoke_statements_are_quoted():\n    assert grant_sql(Grant(\"schema\", \"prod_sales.gold\", \"analysts\", \"select\")) == \"GRANT SELECT ON SCHEMA `prod_sales`.`gold` TO `analysts`\"\n    assert grant_sql(Grant(\"TABLE\", \"`c`.`s`.`t`\", \"user@example.com\", \"MODIFY\")) == \"GRANT MODIFY ON TABLE `c`.`s`.`t` TO `user@example.com`\"\n    assert grant_sql(Grant(\"CATALOG\", \"c\", \"6f2c3b1e-0000-4000-8000-123456789abc\", \"use_catalog\")) == \"GRANT USE CATALOG ON CATALOG `c` TO `6f2c3b1e-0000-4000-8000-123456789abc`\"\n    assert grant_sql(Grant(\"VIEW\", \"c.s.v\", \"g\", \"SELECT\")) == \"GRANT SELECT ON TABLE `c`.`s`.`v` TO `g`\"\n    assert grant_sql(Grant(\"VOLUME\", \"c.s.landing\", \"ingest job\", \"READ  VOLUME\")) == \"GRANT READ VOLUME ON VOLUME `c`.`s`.`landing` TO `ingest job`\"\n    assert revoke_sql(Grant(\"FUNCTION\", \"c.s.mask_email\", \"g\", \"EXECUTE\")) == \"REVOKE EXECUTE ON FUNCTION `c`.`s`.`mask_email` FROM `g`\"\n\n\n@pytest.mark.parametrize(\n    \"grant\",\n    [\n        Grant(\"DATABASE\", \"c.s\", \"g\", \"SELECT\"),\n        Grant(\"TABLE\", \"c.s\", \"g\", \"SELECT\"),  # 階層が足りない\n        Grant(\"SCHEMA\", \"c.s.t\", \"g\", \"SELECT\"),\n        Grant(\"TABLE\", \"c.s.t\", \"g\", \"CREATE TABLE\"),  # 表には付与できない\n        Grant(\"TABLE\", \"c.s.t\", \"g\", \"DROP\"),\n        Grant(\"TABLE\", \"c.s.t`; DROP TABLE x; --\", \"g\", \"SELECT\"),\n        Grant(\"TABLE\", \"c.s.t\", \"g`; GRANT ALL PRIVILEGES ON CATALOG c TO `x\", \"SELECT\"),\n        Grant(\"TABLE\", \"c.s.t\", \"\", \"SELECT\"),\n        Grant(\"TABLE\", \"c.s.t\", \"g\", \"SELECT; DROP\"),\n        Grant(\"CATALOG\", \"c\", \"g\", \"ALL PRIVILEGES\"),\n    ],\n)\ndef test_invalid_grants_are_rejected(grant):\n    with pytest.raises(GrantError):\n        grant_sql(grant)\n\n\ndef test_all_privileges_requires_opt_in():\n    assert grant_sql(Grant(\"SCHEMA\", \"c.s\", \"admins\", \"all privileges\"), allow_all_privileges=True) == \"GRANT ALL PRIVILEGES ON SCHEMA `c`.`s` TO `admins`\"\n\n\ndef test_expand_and_with_usage_add_parent_privileges():\n    grants = with_usage(expand({\"TABLE\": {\"c.s.t\": {\"g\": [\"SELECT\"]}}, \"SCHEMA\": {\"c.gold\": {\"g\": [\"SELECT\"], \"h\": [\"SELECT\", \"MODIFY\"]}}}))\n    assert [grant_sql(g) for g in grants] == [\n        \"GRANT USE CATALOG ON CATALOG `c` TO `g`\",\n        \"GRANT USE CATALOG ON CATALOG `c` TO `h`\",\n        \"GRANT SELECT ON SCHEMA `c`.`gold` TO `g`\",\n        \"GRANT MODIFY ON SCHEMA `c`.`gold` TO `h`\",\n        \"GRANT SELECT ON SCHEMA `c`.`gold` TO `h`\",\n        \"GRANT USE SCHEMA ON SCHEMA `c`.`s` TO `g`\",\n        \"GRANT SELECT ON TABLE `c`.`s`.`t` TO `g`\",\n    ]\n    with pytest.raises(GrantError, match=\"一覧\"):\n        expand({\"SCHEMA\": {\"c.s\": {\"g\": \"SELECT\"}}})\n\n\ndef test_plan_is_a_minimal_diff_and_idempotent():\n    desired = expand({\"SCHEMA\": {\"c.gold\": {\"analysts\": [\"USE SCHEMA\", \"SELECT\"], \"bi\": [\"SELECT\"]}}})\n    current = from_show_grants(\n        \"schema\",\n        \"c.gold\",\n        [\n            {\"Principal\": \"analysts\", \"ActionType\": \"SELECT\", \"ObjectType\": \"SCHEMA\", \"ObjectKey\": \"c.gold\"},\n            {\"Principal\": \"Analysts\", \"ActionType\": \"USE_SCHEMA\", \"ObjectType\": \"SCHEMA\", \"ObjectKey\": \"C.Gold\"},  # 表記ゆれ\n            {\"Principal\": \"interns\", \"ActionType\": \"MODIFY\", \"ObjectType\": \"SCHEMA\", \"ObjectKey\": \"c.gold\"},\n            {\"Principal\": \"admins\", \"ActionType\": \"ALL PRIVILEGES\", \"ObjectType\": \"SCHEMA\", \"ObjectKey\": \"c.gold\"},\n            {\"Principal\": \"everyone\", \"ActionType\": \"SELECT\", \"ObjectType\": \"CATALOG\", \"ObjectKey\": \"c\"},  # 継承分は対象外\n        ],\n    )\n    plan = plan_grants(desired, current, protected_principals=[\"Admins\"])\n    assert plan.statements == [\"REVOKE MODIFY ON SCHEMA `c`.`gold` FROM `interns`\", \"GRANT SELECT ON SCHEMA `c`.`gold` TO `bi`\"]\n    assert plan_grants(desired, current, revoke_extra=False).statements == [\"GRANT SELECT ON SCHEMA `c`.`gold` TO `bi`\"]\n    applied = [g for g in current if g.principal != \"interns\"] + [Grant(\"SCHEMA\", \"c.gold\", \"bi\", \"SELECT\")]\n    assert plan_grants(desired, applied, protected_principals=[\"admins\"]).statements == []\n\n\ndef test_plan_does_not_touch_securables_outside_the_declaration():\n    desired = [Grant(\"SCHEMA\", \"c.gold\", \"g\", \"SELECT\")]\n    current = [Grant(\"SCHEMA\", \"c.silver\", \"someone\", \"SELECT\"), Grant(\"SCHEMA\", \"c.gold\", \"g\", \"SELECT\")]\n    assert plan_grants(desired, current).statements == []\n    assert normalize(Grant(\"schema\", \" c . gold \", \" g \", \"use  schema\")) == Grant(\"SCHEMA\", \"c.gold\", \"g\", \"USE SCHEMA\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T14:25:47.298Z",
+  "updatedAt": "2026-11-12T14:25:47.298Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "「誰に・何を・どの権限」を宣言し、GRANT / REVOKE 文を作る。対象の種類と権限の組み合わせを検査し、名前をバッククォートで囲み、上位の USE CATALOG / USE SCHEMA を補い、SHOW GRANTS の結果との差分だけを出す。",
+    "useCases": [
+      "Databricks の案件で、Unity Catalog の権限を宣言で管理が必要なとき。",
+      "「誰に・何を・どの権限」を宣言し、GRANT / REVOKE 文を作る。対象の種類と権限の組み合わせを検査し、名前をバッククォートで囲み、上位の USE CATALOG / USE SCHEMA を補い、SHOW GRANTS の結果との差分だけを出す。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "uc_grants.py",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "権限・ガバナンス",
+      "Unity Catalog",
+      "権限管理",
+      "GRANT",
+      "REVOKE",
+      "アクセス制御",
+      "ガバナンス",
+      "権限の棚卸し",
+      "SHOW GRANTS",
+      "unity-catalog",
+      "grants",
+      "governance",
+      "access-control",
+      "databricks"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Python 3.9 以上（Spark 不要）。"
+    ],
+    "exports": [
+      {
+        "file": "uc_grants.py",
+        "name": "GrantError",
+        "declaration": "class GrantError"
+      },
+      {
+        "file": "uc_grants.py",
+        "name": "Grant",
+        "declaration": "class Grant"
+      },
+      {
+        "file": "uc_grants.py",
+        "name": "_securable",
+        "declaration": "def _securable(...)"
+      },
+      {
+        "file": "uc_grants.py",
+        "name": "normalize",
+        "declaration": "def normalize(...)"
+      },
+      {
+        "file": "uc_grants.py",
+        "name": "_target",
+        "declaration": "def _target(...)"
+      },
+      {
+        "file": "uc_grants.py",
+        "name": "grant_sql",
+        "declaration": "def grant_sql(...)"
+      },
+      {
+        "file": "uc_grants.py",
+        "name": "revoke_sql",
+        "declaration": "def revoke_sql(...)"
+      },
+      {
+        "file": "uc_grants.py",
+        "name": "expand",
+        "declaration": "def expand(...)"
+      },
+      {
+        "file": "uc_grants.py",
+        "name": "with_usage",
+        "declaration": "def with_usage(...)"
+      },
+      {
+        "file": "uc_grants.py",
+        "name": "from_show_grants",
+        "declaration": "def from_show_grants(...)"
+      },
+      {
+        "file": "uc_grants.py",
+        "name": "GrantPlan",
+        "declaration": "class GrantPlan"
+      },
+      {
+        "file": "uc_grants.py",
+        "name": "statements",
+        "declaration": "def statements(...)"
+      },
+      {
+        "file": "uc_grants.py",
+        "name": "plan_grants",
+        "declaration": "def plan_grants(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル uc_grants.py を同じフォルダーへ配置する（ワークスペースのファイル、または Python パッケージとして）。",
+      "example.py を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_uc_grants.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "文を作るだけで、実行はしない（表示してレビューしてから spark.sql で実行する）。権限の一覧は主なものだけで、Databricks の更新で増えた権限は PRIVILEGES に追加する。所有者の変更・行フィルター・列マスク・外部ロケーションの権限は扱わない。",
+      "Python 3.13 で同梱の pytest を実行して確認済み（Spark 不要）。生成した文を Databricks で実行する確認は未実施。"
+    ],
+    "checks": [
+      "同梱のテストを pytest で実行する。",
+      "example.py の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/uc_grants.py",
+    "commit": null,
+    "sha256": "5a3da0947a1bd10920f1a77dbae784d2eea58b9981b73f0078b7411de8a9c908",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "uc_grants.py",
+      "path": "scripts/catalog/databricks-library/uc_grants.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "5f5ef5233c1d37ca199b4cea5b25365acb004c13fb7a9acfd14184c2280d7441",
+    "checkedAt": "2026-11-12T14:38:28.473Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T14:33:30.227Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（15 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T14:38:28.473Z"
+      }
+    ]
+  }
+}

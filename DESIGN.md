@@ -36,3 +36,11 @@ POST /api/previewは保存ファイルを実行せずesbuildでブラウザ用�
 - 検索: 3 文字以下の英数字は単語としてだけ一致させる。結果に `match.confidence`（high / medium / low）を付け、low には注意書きを返す。該当する部品がないときに、関係の薄い部品を採用させないため。
 - 代替案: PDF を直接生成する実装は、日本語フォントの埋め込みが必要で外部依存か大きな実装になるため見送り、印刷用 HTML とした。
 
+## Databricks の部品（ADR-005）
+
+- 状態: Accepted。Databricks のレイクハウスを構築する案件向けに、PySpark / SQL / YAML の部品を `scripts/catalog/databricks-library` に置く。
+- 方針: 変換は DataFrame を受け取って DataFrame を返す関数にし、クラスターなしでテストできるようにする。どの処理も同じ入力で再実行できること（バッチ ID での置き換え・MERGE・日付単位の上書き）、キーの NULL と重複を先に検出すること、名前は検査してから SQL に埋め込むことを共通の条件とする。
+- 検証: 同梱の pytest を、部品ごとに 1 つのフォルダーへ展開してローカルの PySpark + Delta Lake で実行する（`catalog:test-databricks`、CI の `databricks` ジョブ）。Asset Bundles の定義は公式の `databricks-bundles` の型で検査する。宣言型パイプラインは `dlt` モジュールを差し替えて、定義の内容と変換の結果を確かめる。
+- 限界: Databricks のワークスペースには接続していない。Unity Catalog・Auto Loader・サーバーレス・パイプラインの実行・CLI での検証は未確認で、各部品の `limitations` と検証記録の `environment` に明記する。
+- 代替案: Databricks Connect や無料版のワークスペースでの実行は、認証情報が必要で CI に載せられないため見送った。
+

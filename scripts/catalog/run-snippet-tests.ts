@@ -11,8 +11,9 @@ import { fingerprint } from "../../backend/src/catalog/analyze";
 
 const record = !process.argv.includes("--no-record");
 const store = new CatalogStore(join(projectRoot, "data/snippets"));
+// vitest で実行するテスト（*.test.ts）だけを対象にする。pytest のテストは run-databricks-tests.ts が実行する
 const targets = (await store.list()).filter((s) =>
-  s.files.some((f) => f.role === "test"),
+  s.files.some((f) => f.role === "test" && /\.test\.tsx?$/.test(f.name)),
 );
 if (!targets.length) throw Error("同梱テストを持つスニペットがありません");
 const root = await mkdtemp(resolve(projectRoot, ".snippet-test-"));

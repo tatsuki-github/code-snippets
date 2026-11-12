@@ -70,6 +70,34 @@ MCPのプロンプトに対応するクライアントでは、`implement_with_s
 
 HTML を作る部品（`invoiceHtml`・`mdSlides`・`landingPage`・`svgChart`）は入力をエスケープします。PDF にする場合は、利用先でブラウザの印刷か Playwright などの `page.pdf()` を使います。見た目（フォント・改ページ・実機での QR の読み取り）は利用先で確認してください。
 
+## Databricks の案件
+
+タグ `Databricks` の部品は、レイクハウスの構築に使う PySpark / SQL / 設定ファイルです（`scripts/catalog/databricks-library`）。`search_snippets` に `language: "python"` を付けると Python の実装だけに絞れます。
+
+| やりたいこと | 部品 | 検証した範囲 |
+|---|---|---|
+| ファイルの取り込み（Bronze）・Auto Loader | `bronze_ingest.py` | ローカルの Spark + Delta。Auto Loader は設定の内容だけ |
+| 整形・型変換（Silver） | `spark_clean.py` | ローカルの Spark |
+| データ品質の検査と隔離 | `dq_checks.py` | ローカルの Spark |
+| MERGE による増分反映・SCD Type 2 | `delta_merge.py` | ローカルの Spark + Delta |
+| Bronze → Silver → Gold の日次ジョブ | `lakehouse_job.py` | ローカルの Spark + Delta（通し） |
+| 宣言型パイプライン（DLT） | `dlt_pipeline.py` | 変換の中身と定義の内容だけ（dlt を差し替え） |
+| 表の保守（OPTIMIZE / VACUUM） | `delta_maintenance.py` | ローカルの Spark + Delta |
+| 権限の宣言と差分（Unity Catalog） | `uc_grants.py` | 文の生成だけ（Spark 不要） |
+| カタログ・スキーマ・行フィルター・列マスク | `uc_setup.sql` | 静的な検査だけ |
+| ジョブとパイプラインの配置（Asset Bundles） | `databricks.yml` | 公式の `databricks-bundles` の型での検査 |
+| テスト・検証・配置の CI | `ci-databricks.yml` | 静的な検査だけ |
+| 環境別の表名・パラメーター | `dbx_config.py` | Spark 不要 |
+| ローカルでのテスト環境 | `conftest.py` | ローカルの Spark + Delta |
+| アプリから SQL ウェアハウスへの問い合わせ | `databricksSql`（TypeScript） | fetch のモック |
+| 設計書 | `data-platform-design-template.md` | 静的な検査だけ |
+
+どの部品も、実際の Databricks ワークスペースでは実行していません。Unity Catalog・サーバーレス・Auto Loader・パイプラインの実行・`databricks bundle validate` は、利用先の開発環境で確認してください。各部品の `limitations` に、未確認の点を書いています。
+
+同梱のテストは pytest です（`role: test` の `test_*.py` と、Spark を使うものは `conftest.py`）。`get_snippet_files` の `filenames` に指定して取得し、実装と同じフォルダーに置いて `pytest` を実行します。`pip install pyspark delta-spark pytest` と Java 17 以上が必要で、版は利用する Databricks Runtime の系列に合わせます。`conventions` によるファイル名・テストランナーの変換は TypeScript 向けなので、Python の部品には使いません。
+
+機械学習（MLflow・Model Serving・Vector Search）と dbt の部品はありません。
+
 ## 別案件へ導入する最短の手順
 
 1. 利用先の指示・既存実装・依存を読み、入出力と受け入れ条件を決めます。`search_snippets({"query":"非rootのコンテナでPythonを実行したい","readiness":"ready","language":"typescript","runtime":"node"})` のように候補を探します。
@@ -124,6 +152,7 @@ Web画面の「AI向け導入ガイドをコピー」からも同じガイドを
 - Web画面の「AI向けの利用情報」または正本JSONで用途・依存・制約・ファイルroleを編集。
 - 新しいスニペットはdraftで保存可能。readyには用途・環境・手順・使用例・確認項目が必要。
 - `npm run catalog:verify`: 全実装と使用例の型チェックに成功した場合だけ、現在のコード・利用情報のハッシュに検証記録を付ける。
+- `npm run catalog:test-databricks`: Databricks の部品の同梱テスト（pytest）を、部品ごとに 1 つのフォルダーへ展開して実行し、成功した部品に `unit` の検証記録を残す。`pip install -r scripts/catalog/databricks-library/requirements-test.txt` と Java 17 以上が必要。使う Python は環境変数 `DATABRICKS_TEST_PYTHON` で指定できる。`--pure-only` は Spark を使わない部品だけを実行する。
 - `npm run check:integration`: MCPで取得した代表6件を新規Vite／Tailwind／Next.js／Nodeアプリに導入してビルド・挙動を確認する。外部パッケージのインストールが必要。
 - `npm run catalog:generate`: 正本からAI向け資料を再生成。
 - `npm run catalog:check`: 生成漏れ・余分な生成物があると失敗。

@@ -20,6 +20,7 @@ npm run check:snippets            # 全登録部品のスキーマ・型・構�
 npm run catalog:check             # 正本と生成物の一致
 npx playwright install chromium # 初回のみ
 npm run test:e2e                  # 管理画面の作成・編集・409競合・削除・検索・プレビュー
+npm run catalog:test-databricks -- --no-record # Databricks 部品の同梱テスト（要 pyspark / delta-spark / Java）
 npm run check:examples            # 代表4案件を独立した依存環境で型検査・テスト・ビルド
 npm run check:integration -- --no-record # MCP経由で新規Vite / Next.js / Node環境に導入
 npm run format:check              # 管理アプリと検証コードの書式
@@ -77,6 +78,17 @@ npm run catalog:check    # 正本との一致を確認
 コード以外の納品物を作る部品も収録しています（タグ `成果物・出力`、外部ライブラリなし、同梱テストつき）。Excel の書き出し（`xlsxWrite`）、請求書・見積書などの印刷用 HTML（`invoiceHtml`）、SVG グラフ（`svgChart`）、QR コード（`qrCode`）、Markdown からのスライド（`mdSlides`）、ランディングページ（`landingPage`）、SQL からの ER 図とテーブル定義書（`sqlToMermaid`）、コマンドラインツールの引数解析（`cliArgs`）です。文書のひな形として、提案書・要件定義書・基本設計書・テスト計画書・運用手順書も追加しました（タグ `template`）。
 
 `tests/biz-deliverables.test.ts` では、書き出した Excel を `xlsxRead` で読み戻し、QR コードを独立したデコーダーで読み取り、成果物の依頼文から目的の部品が検索の先頭に出ることを確認しています。検索結果には一致の確からしさ（`match.confidence`）が付き、該当する部品がない依頼は `low` と注意書きで分かります。
+
+## Databricks の案件向けの部品
+
+Databricks のレイクハウスを構築する案件向けに、PySpark / SQL / 設定ファイルの部品を収録しています（`scripts/catalog/databricks-library`、タグ `Databricks`）。取り込み（`bronze_ingest`）、整形（`spark_clean`）、データ品質（`dq_checks`）、MERGE と SCD Type 2（`delta_merge`）、Bronze → Silver → Gold の日次ジョブ（`lakehouse_job`）、宣言型パイプライン（`dlt_pipeline`）、表の保守（`delta_maintenance`）、Unity Catalog の権限と初期設定（`uc_grants`・`uc_setup.sql`）、Asset Bundles と CI（`databricks.yml`・`ci-databricks.yml`）、環境別の設定（`dbx_config`）、テスト雛形（`conftest.py`）です。アプリから SQL ウェアハウスへ問い合わせる TypeScript のクライアント（`databricksSql`）と、データ基盤設計書のテンプレートも追加しました。
+
+```bash
+pip install -r scripts/catalog/databricks-library/requirements-test.txt   # Java 17 以上が必要
+npm run catalog:test-databricks -- --no-record                            # 部品ごとに展開して pytest を実行
+```
+
+テストはローカルの PySpark + Delta Lake で実行します。実際の Databricks ワークスペースでは実行していないため、Unity Catalog・Auto Loader・パイプラインの実行・`databricks bundle validate` は利用先で確認してください。検証した範囲は [AI向け利用手順](docs/ai/README.md) の表にまとめています。
 
 ## 案件向けの定型機能
 

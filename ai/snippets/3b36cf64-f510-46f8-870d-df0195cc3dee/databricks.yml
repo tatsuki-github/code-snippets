@@ -1,0 +1,129 @@
+# Databricks Asset Bundles の定義（ジョブ・パイプライン・スキーマを、環境ごとに同じコードから配置する）。
+# 置き換える箇所: bundle.name / variables の既定値 / targets の workspace.host / 通知先 / サービスプリンシパル。
+# 確認: databricks bundle validate -t dev    配置: databricks bundle deploy -t dev    実行: databricks bundle run -t dev daily_sales
+bundle:
+  name: sales_lakehouse
+
+variables:
+  catalog:
+    description: 配置先の Unity Catalog のカタログ（環境ごとに分ける）
+  notify_email:
+    description: 失敗時の通知先
+    default: data-team@example.com
+  landing_root:
+    description: 取り込み元のボリューム
+    default: /Volumes/${var.catalog}/landing/files
+
+resources:
+  schemas:
+    sales:
+      catalog_name: ${var.catalog}
+      name: sales
+      comment: 受注・顧客（パイプラインが管理する bronze / silver / gold のテーブル）
+    ops:
+      catalog_name: ${var.catalog}
+      name: ops
+      comment: 隔離した行・チェックポイント・運用の記録
+
+  pipelines:
+    sales_pipeline:
+      name: sales_pipeline_${bundle.target}
+      catalog: ${var.catalog}
+      schema: ${resources.schemas.sales.name}
+      serverless: true
+      continuous: false
+      channel: CURRENT
+      libraries:
+        - file:
+            path: ./src/pipelines/dlt_pipeline.py
+      configuration:
+        pipeline.orders_path: ${var.landing_root}/orders
+        pipeline.customers_path: ${var.landing_root}/customers
+      notifications:
+        - email_recipients:
+            - ${var.notify_email}
+          alerts:
+            - on-update-failure
+            - on-flow-failure
+
+  jobs:
+    daily_sales:
+      name: daily_sales_${bundle.target}
+      description: 日次の取り込み → 整形 → 集計。同じ日付で再実行しても結果は変わらない。
+      max_concurrent_runs: 1 # 同じ表へ同時に書き込まない
+      timeout_seconds: 7200
+      schedule:
+        quartz_cron_expression: "0 0 6 * * ?" # 毎日 6:00
+        timezone_id: Asia/Tokyo
+        pause_status: PAUSED # 本番だけ targets で UNPAUSED にする
+      email_notifications:
+        on_failure:
+          - ${var.notify_email}
+      parameters:
+        - name: env
+          default: ${bundle.target}
+        - name: target_date
+          default: "" # 空なら、ジョブ側で前日（日本時間）を使う
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "2" # サーバーレスの実行環境
+            dependencies: []
+      tasks:
+        - task_key: refresh_pipeline
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.sales_pipeline.id}
+        - task_key: gold_export
+          depends_on:
+            - task_key: refresh_pipeline
+          environment_key: default
+          max_retries: 1
+          min_retry_interval_millis: 300000
+          spark_python_task:
+            python_file: ./src/jobs/gold_export.py
+            parameters:
+              - --env
+              - "{{job.parameters.env}}"
+              - --target_date
+              - "{{job.parameters.target_date}}"
+        - task_key: maintenance
+          depends_on:
+            - task_key: gold_export
+          run_if: ALL_DONE # 前段が失敗しても保守は行う
+          environment_key: default
+          spark_python_task:
+            python_file: ./src/jobs/maintenance.py
+            parameters:
+              - --env
+              - "{{job.parameters.env}}"
+
+targets:
+  dev:
+    mode: development # 資源の名前に利用者名が付き、スケジュールは停止される
+    default: true
+    workspace:
+      host: https://adb-0000000000000000.0.azuredatabricks.net
+    variables:
+      catalog: dev_sales
+
+  prod:
+    mode: production
+    workspace:
+      host: https://adb-1111111111111111.1.azuredatabricks.net
+      root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
+    run_as:
+      service_principal_name: 00000000-0000-0000-0000-000000000000 # 個人のアカウントで本番を動かさない
+    variables:
+      catalog: prod_sales
+    permissions:
+      - group_name: data-engineers
+        level: CAN_MANAGE
+      - group_name: analysts
+        level: CAN_VIEW
+    resources:
+      jobs:
+        daily_sales:
+          schedule:
+            quartz_cron_expression: "0 0 6 * * ?"
+            timezone_id: Asia/Tokyo
+            pause_status: UNPAUSED

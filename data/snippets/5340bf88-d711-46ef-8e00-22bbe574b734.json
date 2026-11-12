@@ -1,0 +1,191 @@
+{
+  "schemaVersion": 2,
+  "id": "5340bf88-d711-46ef-8e00-22bbe574b734",
+  "title": "Databricks SQL の問い合わせクライアント（Statement Execution API・名前つきパラメーター・完了待ち・分割結果）",
+  "description": "アプリや API サーバーから Databricks の SQL ウェアハウスへ問い合わせる。値を名前つきパラメーターで渡し、完了まで待ち、分割された結果をすべて読み、列の型に合わせて値を直す。時間切れでは実行を取り消す。gold 層の集計を管理画面や API で返す用途に使う。\n前提・注意: 実際の Databricks ワークスペースとの接続は未検証（API の仕様に基づき fetch のモックで検証）。結果は一括（INLINE・最大 25 MiB）で受け取るので、大きな結果は rowLimit で絞るか集計してから読む。表名・列名はパラメーターにできないため、固定の文字列だけを使う。BIGINT が安全な整数の範囲を超える場合と DECIMAL は文字列で返る。ウェアハウスが停止中だと起動を待つので、timeoutMs を余裕をもって決める。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 同梱の単体テスト（databricksSql.test.ts）で、要求の内容・完了待ち・分割結果・失敗/取り消し/時間切れ・再試行・不正な応答を fetch のモックで検証済み。実際のワークスペースへの接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "Databricks",
+    "sql-warehouse",
+    "statement-execution",
+    "lakehouse",
+    "analytics",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "databricksSql.ts",
+      "language": "typescript",
+      "code": "/**\n * Databricks SQL（SQL ウェアハウス）へ、アプリやバッチから問い合わせるクライアント（Statement Execution API 2.0）。\n * 名前つきパラメーター（:name）で値を渡し、完了まで待ち、分割された結果をすべて読み、型に合わせて値を直す。\n * 管理画面や API サーバーから gold 層の集計を読む用途。Web 標準 API（fetch）だけで動く（Node / Workers / Deno）。\n * 値は必ずパラメーターで渡す（SQL の文字列に連結しない）。表名や列名はパラメーターにできないので、固定の文字列だけを使う。\n * 結果は一括（INLINE・最大 25 MiB）で受け取る。大きな結果の取り出し（EXTERNAL_LINKS）・ストリーミングは扱わない。\n */\nexport type DbxSqlConfig = {\n  /** ワークスペースの URL（https://adb-xxxx.azuredatabricks.net など）。 */\n  host: string;\n  /** アクセストークン、またはトークンを返す関数（OAuth の更新に対応するため）。 */\n  token: string | (() => string | Promise<string>);\n  warehouseId: string;\n  catalog?: string;\n  schema?: string;\n  fetchImpl?: typeof fetch;\n  /** 待機の差し替え（テスト用）。 */\n  sleep?: (ms: number) => Promise<void>;\n};\nexport type SqlValue = string | number | boolean | Date | null;\nexport type SqlParams = Record<string, SqlValue | { value: SqlValue; type: string }>;\nexport type QueryOptions = {\n  /** 全体の制限時間（既定 120 秒）。超えたら取り消して例外にする。 */\n  timeoutMs?: number;\n  /** 返す行数の上限。超えた場合は truncated が true になる。 */\n  rowLimit?: number;\n  signal?: AbortSignal;\n};\nexport type Column = { name: string; type: string };\nexport type QueryResult<T = Record<string, unknown>> = { statementId: string; columns: Column[]; rows: T[]; truncated: boolean };\n\nexport class DatabricksSqlError extends Error {\n  constructor(\n    message: string,\n    readonly code: 'http' | 'failed' | 'canceled' | 'timeout' | 'config' | 'protocol',\n    readonly detail: { status?: number; errorCode?: string; statementId?: string } = {},\n  ) {\n    super(message);\n    this.name = 'DatabricksSqlError';\n  }\n}\n\nconst NAME = /^[A-Za-z_][A-Za-z0-9_]{0,254}$/;\nconst TERMINAL = new Set(['SUCCEEDED', 'FAILED', 'CANCELED', 'CLOSED']);\nconst INTEGER_TYPES = new Set(['BYTE', 'TINYINT', 'SHORT', 'SMALLINT', 'INT', 'INTEGER', 'LONG', 'BIGINT']);\n\nfunction baseUrl(host: string): string {\n  let url: URL;\n  try {\n    url = new URL(host);\n  } catch {\n    throw new DatabricksSqlError('host は https:// で始まる URL にしてください', 'config');\n  }\n  if (url.protocol !== 'https:' || url.username || url.password) throw new DatabricksSqlError('host は https:// の URL（認証情報なし）にしてください', 'config');\n  return url.origin;\n}\n\n/** パラメーターを API の形式にする。型を省略した場合は、値から決める（整数は BIGINT、小数は DOUBLE、Date は TIMESTAMP）。 */\nexport function toParameters(params: SqlParams = {}): { name: string; value: string | null; type: string }[] {\n  return Object.entries(params).map(([name, raw]) => {\n    if (!NAME.test(name)) throw new DatabricksSqlError(`パラメーター名が不正です: ${name}`, 'config');\n    const explicit = typeof raw === 'object' && raw !== null && !(raw instanceof Date);\n    const value = explicit ? raw.value : raw;\n    let type = explicit ? raw.type : undefined;\n    if (type !== undefined && !/^[A-Za-z]+(\\(\\d+(,\\s*\\d+)?\\))?$/.test(type)) throw new DatabricksSqlError(`パラメーターの型が不正です: ${type}`, 'config');\n    let text: string | null;\n    if (value === null) { text = null; type ??= 'STRING'; }\n    else if (value instanceof Date) {\n      if (Number.isNaN(value.getTime())) throw new DatabricksSqlError(`パラメーター ${name} の日時が不正です`, 'config');\n      text = value.toISOString(); type ??= 'TIMESTAMP';\n    } else if (typeof value === 'number') {\n      if (!Number.isFinite(value)) throw new DatabricksSqlError(`パラメーター ${name} が有限の数値ではありません`, 'config');\n      text = String(value); type ??= Number.isInteger(value) ? 'BIGINT' : 'DOUBLE';\n    } else if (typeof value === 'boolean') { text = String(value); type ??= 'BOOLEAN'; }\n    else if (typeof value === 'string') { text = value; type ??= 'STRING'; }\n    else throw new DatabricksSqlError(`パラメーター ${name} の値が未対応です`, 'config');\n    return { name, value: text, type };\n  });\n}\n\n/** 結果の文字列を、列の型に合わせて直す。BIGINT は安全な整数の範囲なら number、超える場合と DECIMAL は文字列のまま（桁落ちさせない）。 */\nexport function convertValue(value: string | null, type: string): unknown {\n  if (value === null) return null;\n  const t = type.toUpperCase();\n  if (INTEGER_TYPES.has(t)) { const n = Number(value); return Number.isSafeInteger(n) ? n : value; }\n  if (t === 'FLOAT' || t === 'DOUBLE') return value === 'NaN' ? NaN : value === 'Infinity' ? Infinity : value === '-Infinity' ? -Infinity : Number(value);\n  if (t === 'BOOLEAN') return value === 'true';\n  return value; // STRING / DECIMAL / DATE / TIMESTAMP / 複合型（JSON 文字列）はそのまま\n}\n\ntype StatementResponse = {\n  statement_id?: string;\n  status?: { state?: string; error?: { error_code?: string; message?: string } };\n  manifest?: { schema?: { columns?: { name?: string; type_name?: string; type_text?: string; position?: number }[] }; truncated?: boolean };\n  result?: Chunk;\n};\ntype Chunk = { data_array?: (string | null)[][]; next_chunk_internal_link?: string };\n\n/** SQL を実行し、すべての行を返す。失敗・取り消し・時間切れは DatabricksSqlError。 */\nexport async function query<T = Record<string, unknown>>(config: DbxSqlConfig, statement: string, params: SqlParams = {}, options: QueryOptions = {}): Promise<QueryResult<T>> {\n  const origin = baseUrl(config.host);\n  if (!config.warehouseId || !/^[A-Za-z0-9]+$/.test(config.warehouseId)) throw new DatabricksSqlError('warehouseId が不正です', 'config');\n  if (!statement.trim()) throw new DatabricksSqlError('statement が空です', 'config');\n  for (const [k, v] of [['catalog', config.catalog], ['schema', config.schema]] as const) if (v !== undefined && !NAME.test(v)) throw new DatabricksSqlError(`${k} が不正です: ${v}`, 'config');\n  if (options.rowLimit !== undefined && (!Number.isInteger(options.rowLimit) || options.rowLimit < 1)) throw new DatabricksSqlError('rowLimit は 1 以上の整数にしてください', 'config');\n  const timeoutMs = options.timeoutMs ?? 120_000;\n  const fetchImpl = config.fetchImpl ?? fetch;\n  const sleep = config.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));\n  const started = Date.now();\n  let statementId: string | undefined;\n\n  const call = async (method: 'GET' | 'POST', path: string, body?: unknown): Promise<unknown> => {\n    for (let attempt = 0; ; attempt++) {\n      const token = typeof config.token === 'function' ? await config.token() : config.token;\n      if (!token) throw new DatabricksSqlError('token が空です', 'config');\n      const response = await fetchImpl(origin + path, { method, headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body), signal: options.signal });\n      // 429 / 503 は一時的な混雑。POST（実行の開始）は、受け付けられていない場合だけ再試行する\n      if ((response.status === 429 || response.status === 503) && attempt < 4) {\n        const retryAfter = Number(response.headers.get('retry-after'));\n        await sleep(Math.min(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 500 * 2 ** attempt, 10_000));\n        continue;\n      }\n      const text = await response.text();\n      let json: unknown;\n      try { json = text ? JSON.parse(text) : {}; } catch { json = undefined; }\n      if (!response.ok) {\n        const e = (json ?? {}) as { error_code?: string; message?: string };\n        throw new DatabricksSqlError(`Databricks SQL の呼び出しに失敗しました（HTTP ${response.status}）${e.message ? `: ${e.message}` : ''}`, 'http', { status: response.status, errorCode: e.error_code, statementId });\n      }\n      if (json === undefined || typeof json !== 'object' || json === null) throw new DatabricksSqlError('応答を JSON として読めません', 'protocol', { statementId });\n      return json;\n    }\n  };\n  const cancel = async () => { if (statementId) await call('POST', `/api/2.0/sql/statements/${statementId}/cancel`).catch(() => undefined); };\n\n  try {\n    let res = (await call('POST', '/api/2.0/sql/statements', {\n      warehouse_id: config.warehouseId, statement, parameters: toParameters(params), catalog: config.catalog, schema: config.schema,\n      wait_timeout: '10s', on_wait_timeout: 'CONTINUE', disposition: 'INLINE', format: 'JSON_ARRAY', row_limit: options.rowLimit,\n    })) as StatementResponse;\n    statementId = res.statement_id;\n    if (!statementId || !/^[A-Za-z0-9-]+$/.test(statementId)) throw new DatabricksSqlError('statement_id がありません', 'protocol');\n    for (let wait = 500; !TERMINAL.has(res.status?.state ?? ''); wait = Math.min(wait * 2, 5_000)) {\n      if (Date.now() - started > timeoutMs) { await cancel(); throw new DatabricksSqlError(`${timeoutMs} ミリ秒以内に完了しませんでした（取り消しました）`, 'timeout', { statementId }); }\n      await sleep(wait);\n      res = (await call('GET', `/api/2.0/sql/statements/${statementId}`)) as StatementResponse;\n    }\n    const state = res.status?.state;\n    if (state !== 'SUCCEEDED') {\n      const e = res.status?.error;\n      throw new DatabricksSqlError(`SQL の実行が${state === 'FAILED' ? '失敗しました' : '取り消されました'}${e?.message ? `: ${e.message}` : ''}`, state === 'FAILED' ? 'failed' : 'canceled', { errorCode: e?.error_code, statementId });\n    }\n    const columns: Column[] = [...(res.manifest?.schema?.columns ?? [])].sort((a, b) => (a.position ?? 0) - (b.position ?? 0)).map((c) => ({ name: String(c.name), type: String(c.type_name ?? 'STRING') }));\n    const rows: T[] = [];\n    const seen = new Set<string>();\n    for (let chunk: Chunk | undefined = res.result; chunk; ) {\n      for (const row of chunk.data_array ?? []) rows.push(Object.fromEntries(columns.map((c, i) => [c.name, convertValue(row[i] ?? null, c.type)])) as T);\n      const next = chunk.next_chunk_internal_link;\n      if (!next) break;\n      // 次の分割のパスは、同じ実行のものだけをたどる（応答に書かれた任意の URL を呼ばない）\n      if (!next.startsWith(`/api/2.0/sql/statements/${statementId}/`) || seen.has(next)) throw new DatabricksSqlError('次の結果の場所が不正です', 'protocol', { statementId });\n      seen.add(next);\n      chunk = (await call('GET', next)) as Chunk;\n    }\n    return { statementId, columns, rows, truncated: res.manifest?.truncated === true };\n  } catch (error) {\n    if (options.signal?.aborted) await cancel(); // 呼び出し側が中止したら、ウェアハウス側の実行も止める\n    throw error;\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { DatabricksSqlError, query, type DbxSqlConfig } from './databricksSql';\n\nconst config: DbxSqlConfig = {\n  host: process.env.DATABRICKS_HOST!, // https://adb-xxxx.azuredatabricks.net\n  token: process.env.DATABRICKS_TOKEN!, // サービスプリンシパルの OAuth トークンを推奨（個人のトークンを本番で使わない）\n  warehouseId: process.env.DATABRICKS_WAREHOUSE_ID!,\n  catalog: 'prod_sales',\n  schema: 'gold',\n};\n\ntype DailySales = { order_date: string; shop: string; orders: number; amount: string }; // DECIMAL は文字列（桁落ちさせない）\n\nexport async function dailySales(from: string, to: string, shop: string | null) {\n  try {\n    // 値はすべてパラメーターで渡す。表名は固定の文字列だけを使う\n    const result = await query<DailySales>(\n      config,\n      'SELECT order_date, shop, orders, amount FROM daily_sales WHERE order_date BETWEEN :from AND :to AND (:shop IS NULL OR shop = :shop) ORDER BY order_date, shop',\n      { from: { value: from, type: 'DATE' }, to: { value: to, type: 'DATE' }, shop },\n      { timeoutMs: 30_000, rowLimit: 10_000 },\n    );\n    if (result.truncated) console.warn('結果が上限で切られました。期間を短くしてください');\n    return result.rows;\n  } catch (error) {\n    if (error instanceof DatabricksSqlError && error.code === 'timeout') return []; // 画面には「集計中」と出すなど\n    throw error;\n  }\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "databricksSql.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { convertValue, DatabricksSqlError, query, toParameters, type DbxSqlConfig, type SqlParams } from './databricksSql';\n\ntype Call = { method: string; path: string; body?: Record<string, unknown>; auth: string | null };\nfunction mock(responses: (Response | ((call: Call) => Response))[]) {\n  const calls: Call[] = [];\n  const sleeps: number[] = [];\n  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {\n    const url = new URL(String(input));\n    const call: Call = { method: init?.method ?? 'GET', path: url.pathname + url.search, body: init?.body ? JSON.parse(String(init.body)) : undefined, auth: new Headers(init?.headers).get('authorization') };\n    calls.push(call);\n    const next = responses.shift();\n    if (!next) throw new Error(`想定外の呼び出し: ${call.method} ${call.path}`);\n    return typeof next === 'function' ? next(call) : next;\n  }) as typeof fetch;\n  const config: DbxSqlConfig = { host: 'https://adb-1.2.azuredatabricks.net/', token: 'tok', warehouseId: 'abc123', catalog: 'prod_sales', schema: 'gold', fetchImpl, sleep: async (ms) => { sleeps.push(ms); } };\n  return { config, calls, sleeps };\n}\nconst json = (body: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(body), { status, headers });\nconst columns = [{ name: 'n', type_name: 'BIGINT', position: 1 }, { name: 'd', type_name: 'DATE', position: 0 }, { name: 'amount', type_name: 'DECIMAL', position: 2 }, { name: 'ok', type_name: 'BOOLEAN', position: 3 }];\nconst done = (data: (string | null)[][], extra: object = {}) => ({ statement_id: 'st-1', status: { state: 'SUCCEEDED' }, manifest: { schema: { columns }, truncated: false }, result: { data_array: data }, ...extra });\n\ndescribe('databricksSql', () => {\n  it('実行の要求: パラメーター・カタログ・一括取得の指定を送り、型に合わせて値を直す', async () => {\n    const m = mock([json(done([['2026-04-01', '12', '1234567.89', 'true'], ['2026-04-02', null, '9007199254740993.5', 'false']]))]);\n    const result = await query(m.config, 'SELECT d, n, amount, ok FROM t WHERE d >= :from AND shop = :shop', { from: { value: '2026-04-01', type: 'DATE' }, shop: \"熊本'; DROP TABLE t; --\" }, { rowLimit: 100 });\n    expect(m.calls).toHaveLength(1);\n    expect(m.calls[0]).toMatchObject({ method: 'POST', path: '/api/2.0/sql/statements', auth: 'Bearer tok' });\n    expect(m.calls[0]!.body).toEqual({\n      warehouse_id: 'abc123', statement: 'SELECT d, n, amount, ok FROM t WHERE d >= :from AND shop = :shop', catalog: 'prod_sales', schema: 'gold',\n      parameters: [{ name: 'from', value: '2026-04-01', type: 'DATE' }, { name: 'shop', value: \"熊本'; DROP TABLE t; --\", type: 'STRING' }], // 値は文に連結されない\n      wait_timeout: '10s', on_wait_timeout: 'CONTINUE', disposition: 'INLINE', format: 'JSON_ARRAY', row_limit: 100,\n    });\n    expect(result).toEqual({\n      statementId: 'st-1', truncated: false,\n      columns: [{ name: 'd', type: 'DATE' }, { name: 'n', type: 'BIGINT' }, { name: 'amount', type: 'DECIMAL' }, { name: 'ok', type: 'BOOLEAN' }], // position の順\n      rows: [{ d: '2026-04-01', n: 12, amount: '1234567.89', ok: true }, { d: '2026-04-02', n: null, amount: '9007199254740993.5', ok: false }],\n    });\n  });\n\n  it('完了まで待ち、分割された結果をすべて読む', async () => {\n    const pending = { statement_id: 'st-1', status: { state: 'PENDING' } };\n    const m = mock([\n      json(pending), json({ ...pending, status: { state: 'RUNNING' } }),\n      json(done([['2026-04-01', '1', '1', 'true']], { result: { data_array: [['2026-04-01', '1', '1', 'true']], next_chunk_internal_link: '/api/2.0/sql/statements/st-1/result/chunks/1' } })),\n      json({ data_array: [['2026-04-02', '2', '2', 'true']], next_chunk_internal_link: '/api/2.0/sql/statements/st-1/result/chunks/2' }),\n      json({ data_array: [['2026-04-03', '3', '3', 'true']] }),\n    ]);\n    const result = await query<{ n: number }>(m.config, 'SELECT 1');\n    expect(result.rows.map((r) => r.n)).toEqual([1, 2, 3]);\n    expect(m.calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /api/2.0/sql/statements', 'GET /api/2.0/sql/statements/st-1', 'GET /api/2.0/sql/statements/st-1', 'GET /api/2.0/sql/statements/st-1/result/chunks/1', 'GET /api/2.0/sql/statements/st-1/result/chunks/2']);\n    expect(m.sleeps).toEqual([500, 1000]); // 間隔を広げながら待つ\n  });\n\n  it('失敗・取り消し・時間切れ（取り消しを送る）', async () => {\n    const failed = mock([json({ statement_id: 'st-1', status: { state: 'FAILED', error: { error_code: 'BAD_REQUEST', message: 'TABLE_OR_VIEW_NOT_FOUND' } } })]);\n    await expect(query(failed.config, 'SELECT 1')).rejects.toMatchObject({ code: 'failed', detail: { errorCode: 'BAD_REQUEST', statementId: 'st-1' }, message: expect.stringContaining('TABLE_OR_VIEW_NOT_FOUND') });\n    await expect(query(mock([json({ statement_id: 'st-1', status: { state: 'CANCELED' } })]).config, 'SELECT 1')).rejects.toMatchObject({ code: 'canceled' });\n    const slow = mock([json({ statement_id: 'st-1', status: { state: 'RUNNING' } }), json({})]);\n    await expect(query(slow.config, 'SELECT 1', {}, { timeoutMs: -1 })).rejects.toMatchObject({ code: 'timeout' });\n    expect(slow.calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /api/2.0/sql/statements', 'POST /api/2.0/sql/statements/st-1/cancel']);\n  });\n\n  it('HTTP エラー: 429 / 503 は待って再試行し、それ以外は内容つきで例外にする', async () => {\n    const retry = mock([json({}, 429, { 'retry-after': '2' }), json({}, 503), json(done([]))]);\n    expect((await query(retry.config, 'SELECT 1')).rows).toEqual([]);\n    expect(retry.sleeps).toEqual([2000, 1000]);\n    const denied = mock([json({ error_code: 'PERMISSION_DENIED', message: 'no access' }, 403)]);\n    await expect(query(denied.config, 'SELECT 1')).rejects.toMatchObject({ code: 'http', detail: { status: 403, errorCode: 'PERMISSION_DENIED' } });\n    const always = mock(Array.from({ length: 5 }, () => json({}, 429)));\n    await expect(query(always.config, 'SELECT 1')).rejects.toMatchObject({ code: 'http', detail: { status: 429 } });\n    expect(always.calls).toHaveLength(5);\n    await expect(query(mock([new Response('<html>', { status: 200 })]).config, 'SELECT 1')).rejects.toMatchObject({ code: 'protocol' });\n    await expect(query(mock([json({ status: { state: 'SUCCEEDED' } })]).config, 'SELECT 1')).rejects.toMatchObject({ code: 'protocol' });\n  });\n\n  it('次の結果の場所は、同じ実行のパスだけをたどる', async () => {\n    for (const link of ['https://evil.example/steal', '/api/2.0/sql/statements/other/result/chunks/1', '/api/2.0/token/list']) {\n      const m = mock([json(done([], { result: { data_array: [], next_chunk_internal_link: link } }))]);\n      await expect(query(m.config, 'SELECT 1')).rejects.toMatchObject({ code: 'protocol' });\n      expect(m.calls).toHaveLength(1);\n    }\n    const loop = mock([json(done([], { result: { next_chunk_internal_link: '/api/2.0/sql/statements/st-1/result/chunks/1' } })), json({ next_chunk_internal_link: '/api/2.0/sql/statements/st-1/result/chunks/1' })]);\n    await expect(query(loop.config, 'SELECT 1')).rejects.toMatchObject({ code: 'protocol' });\n  });\n\n  it('トークンは毎回取得し、設定の誤りは呼び出す前に例外にする', async () => {\n    let n = 0;\n    const m = mock([json({ statement_id: 'st-1', status: { state: 'PENDING' } }), json(done([]))]);\n    await query({ ...m.config, token: async () => `tok-${++n}` }, 'SELECT 1');\n    expect(m.calls.map((c) => c.auth)).toEqual(['Bearer tok-1', 'Bearer tok-2']);\n    const bad: [Partial<DbxSqlConfig>, string][] = [[{ host: 'http://adb.example.com' }, 'SELECT 1'], [{ host: 'not a url' }, 'SELECT 1'], [{ host: 'https://user:pass@adb.example.com' }, 'SELECT 1'], [{ warehouseId: '' }, 'SELECT 1'], [{ warehouseId: 'a/b' }, 'SELECT 1'], [{ catalog: 'a.b' }, 'SELECT 1'], [{ schema: 'x; DROP' }, 'SELECT 1'], [{ token: '' }, 'SELECT 1'], [{}, '  ']];\n    for (const [patch, statement] of bad) {\n      const c = mock([]);\n      await expect(query({ ...c.config, ...patch }, statement)).rejects.toBeInstanceOf(DatabricksSqlError);\n      expect(c.calls).toHaveLength(0);\n    }\n    await expect(query(mock([]).config, 'SELECT 1', {}, { rowLimit: 0 })).rejects.toMatchObject({ code: 'config' });\n  });\n\n  it('パラメーターと値の変換', () => {\n    expect(toParameters({ a: 1, b: 1.5, c: true, d: null, e: 'x', f: new Date('2026-04-01T00:00:00Z'), g: { value: '12.30', type: 'DECIMAL(10,2)' }, h: { value: null, type: 'DATE' } })).toEqual([\n      { name: 'a', value: '1', type: 'BIGINT' }, { name: 'b', value: '1.5', type: 'DOUBLE' }, { name: 'c', value: 'true', type: 'BOOLEAN' }, { name: 'd', value: null, type: 'STRING' }, { name: 'e', value: 'x', type: 'STRING' },\n      { name: 'f', value: '2026-04-01T00:00:00.000Z', type: 'TIMESTAMP' }, { name: 'g', value: '12.30', type: 'DECIMAL(10,2)' }, { name: 'h', value: null, type: 'DATE' },\n    ]);\n    const invalid: SqlParams[] = [{ 'a b': 1 }, { a: NaN }, { a: new Date('x') }, { a: { value: 1, type: 'INT); DROP' } }, { a: {} as never }];\n    for (const params of invalid) expect(() => toParameters(params)).toThrow(DatabricksSqlError);\n    expect([convertValue('42', 'INT'), convertValue('9007199254740993', 'BIGINT'), convertValue('1.5', 'DOUBLE'), convertValue('NaN', 'DOUBLE'), convertValue('false', 'BOOLEAN'), convertValue('0.10', 'DECIMAL'), convertValue(null, 'INT'), convertValue('2026-04-01', 'DATE')]).toEqual([42, '9007199254740993', 1.5, NaN, false, '0.10', null, '2026-04-01']);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T14:25:51.590Z",
+  "updatedAt": "2026-11-12T14:32:34.173Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "アプリや API サーバーから Databricks の SQL ウェアハウスへ問い合わせる。値を名前つきパラメーターで渡し、完了まで待ち、分割された結果をすべて読み、列の型に合わせて値を直す。時間切れでは実行を取り消す。gold 層の集計を管理画面や API で返す用途に使う。",
+    "useCases": [
+      "Databricks SQL の問い合わせクライアント（Statement Execution API・名前つきパラメーター・完了待ち・分割結果）が必要な案件の実装で。",
+      "アプリや API サーバーから Databricks の SQL ウェアハウスへ問い合わせる。値を名前つきパラメーターで渡し、完了まで待ち、分割された結果をすべて読み、列の型に合わせて値を直す。時間切れでは実行を取り消す。gold 層の集計を管理画面や API で返す用途に使う。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "databricksSql",
+      "外部連携",
+      "Databricks",
+      "Databricks SQL",
+      "SQLウェアハウス",
+      "SQL Warehouse",
+      "データ基盤連携",
+      "レイクハウス",
+      "集計の取得",
+      "Statement Execution API",
+      "BI連携",
+      "Databricks",
+      "sql-warehouse",
+      "statement-execution",
+      "lakehouse",
+      "analytics"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "databricksSql.ts",
+        "name": "DbxSqlConfig",
+        "declaration": "export type DbxSqlConfig = {\n  /** ワークスペースの URL（https://adb-xxxx.azuredatabricks.net など）。 */\n  host: string;\n  /** アクセストークン、またはトークンを返す関数（OAuth の更新に対応するため）。 */\n  token: string | (() => string | Promise<string>);\n  warehouseId: string;\n  catalog?: string;\n  schema?: string;\n  fetchImpl?: typeof fetch;\n  /** 待機の差し替え（テスト用）。 */\n  sleep?: (ms: number) => Promise<void>;\n};"
+      },
+      {
+        "file": "databricksSql.ts",
+        "name": "SqlValue",
+        "declaration": "export type SqlValue = string | number | boolean | Date | null;"
+      },
+      {
+        "file": "databricksSql.ts",
+        "name": "SqlParams",
+        "declaration": "export type SqlParams = Record<string, SqlValue | { value: SqlValue; type: string }>;"
+      },
+      {
+        "file": "databricksSql.ts",
+        "name": "QueryOptions",
+        "declaration": "export type QueryOptions = {\n  /** 全体の制限時間（既定 120 秒）。超えたら取り消して例外にする。 */\n  timeoutMs?: number;\n  /** 返す行数の上限。超えた場合は truncated が true になる。 */\n  rowLimit?: number;\n  signal?: AbortSignal;\n};"
+      },
+      {
+        "file": "databricksSql.ts",
+        "name": "Column",
+        "declaration": "export type Column = { name: string; type: string };"
+      },
+      {
+        "file": "databricksSql.ts",
+        "name": "QueryResult",
+        "declaration": "export type QueryResult<T = Record<string, unknown>> = { statementId: string; columns: Column[]; rows: T[]; truncated: boolean };"
+      },
+      {
+        "file": "databricksSql.ts",
+        "name": "DatabricksSqlError",
+        "declaration": "export class DatabricksSqlError"
+      },
+      {
+        "file": "databricksSql.ts",
+        "name": "toParameters",
+        "declaration": "export function toParameters(params: SqlParams = {}): { name: string; value: string | null; type: string }[];"
+      },
+      {
+        "file": "databricksSql.ts",
+        "name": "convertValue",
+        "declaration": "export function convertValue(value: string | null, type: string): unknown;"
+      },
+      {
+        "file": "databricksSql.ts",
+        "name": "query",
+        "declaration": "export async function query<T = Record<string, unknown>>(config: DbxSqlConfig, statement: string, params: SqlParams = {}, options: QueryOptions = {}): Promise<QueryResult<T>>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル databricksSql.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "実際の Databricks ワークスペースとの接続は未検証（API の仕様に基づき fetch のモックで検証）。結果は一括（INLINE・最大 25 MiB）で受け取るので、大きな結果は rowLimit で絞るか集計してから読む。表名・列名はパラメーターにできないため、固定の文字列だけを使う。BIGINT が安全な整数の範囲を超える場合と DECIMAL は文字列で返る。ウェアハウスが停止中だと起動を待つので、timeoutMs を余裕をもって決める。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（databricksSql.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/databricksSql.ts",
+    "commit": null,
+    "sha256": "3dc7f769a280b5a6c9c8037c0bd17e9909169f0a31228ecade02f75acb9cf2f2",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "databricksSql.ts",
+      "path": "scripts/catalog/biz-library/databricksSql.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "a303898502e84ea53d94024216d7434e09c65478e23ec22df4d582db4c9bde1d",
+    "checkedAt": "2026-11-12T14:33:35.007Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T14:33:29.169Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-12T14:33:35.007Z"
+      }
+    ]
+  }
+}

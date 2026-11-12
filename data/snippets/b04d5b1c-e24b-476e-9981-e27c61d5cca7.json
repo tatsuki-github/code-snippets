@@ -1,0 +1,356 @@
+{
+  "schemaVersion": 2,
+  "id": "b04d5b1c-e24b-476e-9981-e27c61d5cca7",
+  "title": "Lakeflow 宣言型パイプライン（DLT）の雛形（Auto Loader・expectations・SCD Type 2・集計）",
+  "description": "宣言型パイプラインで、取り込み（Auto Loader）、検査つきの整形、不合格の隔離、変更データからの SCD Type 2、日次の集計を定義する雛形。変換の中身は関数に分けてあり、dlt モジュールを差し替えてローカルの PySpark でテストできる。\n前提・注意: dlt モジュール・Auto Loader・apply_changes は Databricks のパイプラインの中でしか動かない。テーブルの定義と変換の中身は代わりのモジュールで検証しているが、パイプラインとしての実行（依存の解決・チェックポイント・イベントログ）は未検証。新しい書き方（pyspark.pipelines）へ移す場合は、デコレーターの名前を読み替える。\n動作環境: Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。\n検証: ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 dlt を差し替えて、定義されるテーブル・検査・apply_changes の引数と、変換の結果を確認した。Databricks のパイプラインとしては未実行。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "Python",
+    "PySpark",
+    "Delta Lake"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "Databricks",
+    "データ基盤",
+    "変換・反映",
+    "dlt",
+    "lakeflow",
+    "declarative-pipelines",
+    "pyspark",
+    "auto-loader",
+    "expectations",
+    "scd2",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "dlt_pipeline.py",
+      "language": "python",
+      "code": "\"\"\"Lakeflow 宣言型パイプライン（旧 Delta Live Tables）の雛形: 取り込み → 検査つきの整形 → 履歴（SCD Type 2）→ 集計。\n\n- orders_bronze: Auto Loader で新しいファイルだけを取り込むストリーミングテーブル\n- orders_silver: 型を決め、検査に合格した行だけを通す（不合格の件数はパイプラインのイベントログに残る）\n- orders_quarantine: 不合格の行を捨てずに残す\n- customers_history: 変更データから SCD Type 2 の履歴を作る（apply_changes）\n- daily_sales: 日本時間の日付ごとの集計（マテリアライズドビュー）\n\nパイプラインのソースファイルとして登録する。設定はパイプラインの configuration で渡す:\n  pipeline.orders_path / pipeline.customers_path（取り込み元のフォルダー）\nbuild() に dlt モジュールと SparkSession を渡す形にしてあるので、変換の中身はローカルの PySpark でテストできる。\ndlt モジュール・Auto Loader・apply_changes そのものは Databricks 上でしか動かない。\n\"\"\"\nfrom __future__ import annotations\n\nfrom typing import Any, Callable\n\nfrom pyspark.sql import DataFrame\nfrom pyspark.sql import functions as F\n\nfrom dq_checks import Rule, between, expr, in_set, not_null, to_dlt_expectations\n\nORDER_RULES: list[Rule] = [\n    not_null(\"order_id\"),\n    not_null(\"customer_id\"),\n    between(\"amount\", low=0),\n    in_set(\"status\", [\"new\", \"paid\", \"shipped\", \"cancelled\"]),\n    expr(\"ordered_at_parsed\", \"ordered_at IS NOT NULL\"),\n    expr(\"has_shop\", \"shop_id IS NOT NULL\", severity=\"warn\"),  # 警告: 件数だけ記録して通す\n]\n\n\ndef autoloader(spark: Any, path: str, file_format: str = \"json\", schema_hints: str | None = None) -> DataFrame:\n    \"\"\"Auto Loader のストリーム。パイプライン内ではスキーマの保存先とチェックポイントは自動で管理される。\"\"\"\n    reader = spark.readStream.format(\"cloudFiles\").option(\"cloudFiles.format\", file_format).option(\"cloudFiles.inferColumnTypes\", \"false\").option(\"cloudFiles.schemaEvolutionMode\", \"rescue\")\n    if schema_hints:\n        reader = reader.option(\"cloudFiles.schemaHints\", schema_hints)\n    return reader.load(path)\n\n\ndef with_ingest_columns(df: DataFrame) -> DataFrame:\n    return df.select(\"*\", F.current_timestamp().alias(\"_ingested_at\"), F.col(\"_metadata.file_path\").alias(\"_source_file\"))\n\n\ndef shape_orders(df: DataFrame) -> DataFrame:\n    \"\"\"Bronze（すべて文字列）から Silver の型へ。変換できない値は NULL になり、検査で落ちる。\"\"\"\n    return df.select(\n        F.expr(\"try_cast(order_id AS BIGINT)\").alias(\"order_id\"),\n        F.expr(\"try_cast(customer_id AS BIGINT)\").alias(\"customer_id\"),\n        F.expr(\"try_cast(shop_id AS BIGINT)\").alias(\"shop_id\"),\n        F.expr(\"try_cast(regexp_replace(amount, '[,¥￥]', '') AS DECIMAL(12,0))\").alias(\"amount\"),\n        F.lower(F.trim(F.col(\"status\"))).alias(\"status\"),\n        F.expr(\"try_cast(ordered_at AS TIMESTAMP)\").alias(\"ordered_at\"),\n        F.col(\"_ingested_at\"),\n        F.col(\"_source_file\"),\n    ).withColumn(\"order_date\", F.to_date(F.from_utc_timestamp(F.col(\"ordered_at\"), \"Asia/Tokyo\")))  # 売上日は日本時間\n\n\ndef daily_sales(orders: DataFrame) -> DataFrame:\n    \"\"\"日・店舗ごとの売上（取り消しを除く）。\"\"\"\n    return (\n        orders.filter(\"status <> 'cancelled'\")\n        .groupBy(\"order_date\", \"shop_id\")\n        .agg(F.count(F.lit(1)).alias(\"orders\"), F.sum(\"amount\").alias(\"amount\"), F.countDistinct(\"customer_id\").alias(\"customers\"))\n    )\n\n\ndef build(dlt: Any, spark: Any, *, orders_path: str, customers_path: str, read_source: Callable[..., DataFrame] = autoloader) -> None:\n    \"\"\"パイプラインのテーブルを定義する。read_source を差し替えると、ローカルのファイルで試せる。\"\"\"\n    errors = to_dlt_expectations(ORDER_RULES, severity=\"error\")\n    warnings = to_dlt_expectations(ORDER_RULES, severity=\"warn\")\n    failed_any = \" OR \".join(f\"NOT ({c})\" for c in errors.values())\n\n    @dlt.table(name=\"orders_bronze\", comment=\"受注の生データ（取り込んだまま。値は直さない）\", table_properties={\"quality\": \"bronze\"})\n    def orders_bronze():\n        return with_ingest_columns(read_source(spark, orders_path, \"json\"))\n\n    @dlt.table(name=\"orders_silver\", comment=\"型を決め、検査に合格した受注\", table_properties={\"quality\": \"silver\"})\n    @dlt.expect_all_or_drop(errors)\n    @dlt.expect_all(warnings)\n    def orders_silver():\n        return shape_orders(dlt.read_stream(\"orders_bronze\"))\n\n    @dlt.table(name=\"orders_quarantine\", comment=\"検査に不合格だった受注（原因の調査用）\", table_properties={\"quality\": \"quarantine\"})\n    def orders_quarantine():\n        return shape_orders(dlt.read_stream(\"orders_bronze\")).filter(failed_any)\n\n    @dlt.table(name=\"customers_bronze\", comment=\"顧客の変更データ（op: I / U / D）\", table_properties={\"quality\": \"bronze\"})\n    def customers_bronze():\n        return with_ingest_columns(read_source(spark, customers_path, \"json\", \"updated_at TIMESTAMP\"))\n\n    dlt.create_streaming_table(name=\"customers_history\", comment=\"顧客の履歴（SCD Type 2）\", table_properties={\"quality\": \"silver\"})\n    dlt.apply_changes(\n        target=\"customers_history\",\n        source=\"customers_bronze\",\n        keys=[\"customer_id\"],\n        sequence_by=F.col(\"updated_at\"),\n        apply_as_deletes=F.expr(\"op = 'D'\"),\n        except_column_list=[\"op\", \"_ingested_at\", \"_source_file\", \"_rescued_data\"],\n        stored_as_scd_type=2,\n    )\n\n    @dlt.table(name=\"daily_sales\", comment=\"日・店舗ごとの売上（日本時間）\", table_properties={\"quality\": \"gold\"})\n    def daily_sales_table():\n        return daily_sales(dlt.read(\"orders_silver\"))\n\n\ntry:  # Databricks のパイプラインの中だけで定義する（ローカルのテストでは dlt がないので何もしない）\n    import dlt as _dlt\n    from pyspark.sql import SparkSession as _SparkSession\n\n    _spark = _SparkSession.getActiveSession()\n    if _spark is not None and _spark.conf.get(\"pipeline.orders_path\", None):\n        build(_dlt, _spark, orders_path=_spark.conf.get(\"pipeline.orders_path\"), customers_path=_spark.conf.get(\"pipeline.customers_path\"))\nexcept ImportError:\n    pass\n",
+      "role": "implementation"
+    },
+    {
+      "name": "dq_checks.py",
+      "language": "python",
+      "code": "\"\"\"データ品質の検査（PySpark）。ルールを宣言し、行ごとの合否・隔離・集計・しきい値での停止を行う。\n\n- ルールは SQL の条件式（成り立つべき条件）。評価結果が NULL の行は「不合格」として扱う\n  （`amount > 0` は amount が NULL のとき NULL になり、素通りさせると欠損を見逃すため）\n- severity='error' の不合格は隔離（quarantine）へ、'warn' は記録だけして通す\n- 同じルールを Lakeflow 宣言型パイプライン（DLT）の expectations にも渡せる（to_dlt_expectations）\nDatabricks（DBR 13 以上）とローカルの PySpark 3.4 以上で動く。\n\"\"\"\nfrom __future__ import annotations\n\nimport re\nfrom dataclasses import dataclass\nfrom typing import Iterable, Sequence\n\nfrom pyspark.sql import DataFrame\nfrom pyspark.sql import Window\nfrom pyspark.sql import functions as F\n\nFAILED_COL = \"_dq_failed\"\nWARN_COL = \"_dq_warnings\"\n_NAME = re.compile(r\"^[A-Za-z_][A-Za-z0-9_]{0,99}$\")\n_COL = re.compile(r\"^[A-Za-z_][A-Za-z0-9_]{0,254}$\")\n\n\nclass DataQualityError(Exception):\n    \"\"\"品質がしきい値を満たさない。summary に集計結果を持つ。\"\"\"\n\n    def __init__(self, message: str, summary: list[dict]):\n        super().__init__(message)\n        self.summary = summary\n\n\n@dataclass(frozen=True)\nclass Rule:\n    name: str\n    condition: str  # 成り立つべき条件（SQL）。unique_cols を指定した場合は使わない\n    severity: str = \"error\"  # 'error': 隔離する / 'warn': 記録だけ\n    unique_cols: tuple[str, ...] = ()\n\n    def __post_init__(self) -> None:\n        if not _NAME.match(self.name):\n            raise ValueError(f\"ルール名が不正です（英数字とアンダースコア）: {self.name!r}\")\n        if self.severity not in (\"error\", \"warn\"):\n            raise ValueError(f\"severity は error / warn のいずれかです: {self.severity!r}\")\n        if not self.unique_cols and not self.condition.strip():\n            raise ValueError(f\"条件が空です: {self.name}\")\n\n\ndef _col(name: str) -> str:\n    if not _COL.match(name):\n        raise ValueError(f\"列名が不正です: {name!r}\")\n    return f\"`{name}`\"\n\n\ndef _literal(value: object) -> str:\n    if isinstance(value, bool):\n        return \"true\" if value else \"false\"\n    if isinstance(value, (int, float)):\n        if value != value or value in (float(\"inf\"), float(\"-inf\")):\n            raise ValueError(\"NaN / 無限大は使えません\")\n        return repr(value)\n    if isinstance(value, str):\n        return \"'\" + value.replace(\"\\\\\", \"\\\\\\\\\").replace(\"'\", \"\\\\'\") + \"'\"\n    raise ValueError(f\"未対応の値です: {value!r}\")\n\n\ndef not_null(col: str, severity: str = \"error\") -> Rule:\n    return Rule(f\"{col}_not_null\", f\"{_col(col)} IS NOT NULL\", severity)\n\n\ndef not_blank(col: str, severity: str = \"error\") -> Rule:\n    \"\"\"NULL でも空文字（空白だけ）でもない。\"\"\"\n    return Rule(f\"{col}_not_blank\", f\"{_col(col)} IS NOT NULL AND length(trim({_col(col)})) > 0\", severity)\n\n\ndef in_set(col: str, values: Sequence[object], severity: str = \"error\") -> Rule:\n    if not values:\n        raise ValueError(\"values が空です\")\n    return Rule(f\"{col}_in_set\", f\"{_col(col)} IN ({', '.join(_literal(v) for v in values)})\", severity)\n\n\ndef between(col: str, low: object = None, high: object = None, severity: str = \"error\") -> Rule:\n    \"\"\"low 以上 high 以下（片方だけでもよい）。\"\"\"\n    if low is None and high is None:\n        raise ValueError(\"low か high のどちらかを指定してください\")\n    parts = ([f\"{_col(col)} >= {_literal(low)}\"] if low is not None else []) + ([f\"{_col(col)} <= {_literal(high)}\"] if high is not None else [])\n    return Rule(f\"{col}_in_range\", \" AND \".join(parts), severity)\n\n\ndef matches(col: str, pattern: str, severity: str = \"error\") -> Rule:\n    \"\"\"正規表現（Java の書式）に全体が一致する。\"\"\"\n    re.compile(pattern)  # 明らかな誤りを先に検出する（Java と完全に同じ書式ではない）\n    anchored = pattern if pattern.startswith(\"^\") else f\"^(?:{pattern})$\"\n    return Rule(f\"{col}_matches\", f\"{_col(col)} RLIKE {_literal(anchored)}\", severity)\n\n\ndef unique(cols: Sequence[str], severity: str = \"error\", name: str | None = None) -> Rule:\n    \"\"\"列の組が重複しない。重複した行は、すべて不合格にする（どれが正しいかは決められないため）。\"\"\"\n    if not cols:\n        raise ValueError(\"cols が空です\")\n    for c in cols:\n        _col(c)\n    return Rule(name or f\"{'_'.join(cols)}_unique\", \"\", severity, tuple(cols))\n\n\ndef expr(name: str, condition: str, severity: str = \"error\") -> Rule:\n    \"\"\"任意の SQL の条件式（例: 'shipped_at >= ordered_at'）。式は信頼できる設定から渡す（利用者の入力を入れない）。\"\"\"\n    return Rule(name, condition, severity)\n\n\ndef apply_rules(df: DataFrame, rules: Iterable[Rule]) -> DataFrame:\n    \"\"\"各行に、不合格だったルール名の配列（_dq_failed: error / _dq_warnings: warn）を付ける。\"\"\"\n    rules = list(rules)\n    names = [r.name for r in rules]\n    if len(set(names)) != len(names):\n        raise ValueError(f\"ルール名が重複しています: {sorted({n for n in names if names.count(n) > 1})}\")\n    for reserved in (FAILED_COL, WARN_COL):\n        if reserved in df.columns:\n            raise ValueError(f\"列 {reserved} は既にあります（apply_rules を 2 回かけていないか確認する）\")\n    out = df\n    flags: dict[str, list] = {\"error\": [], \"warn\": []}\n    temp: list[str] = []\n    for r in rules:\n        if r.unique_cols:\n            tmp = f\"_dq_cnt_{r.name}\"\n            # NULL を含むキーは一意とはみなさない（NULL 同士は等しくないので、別途 not_null で検査する）\n            out = out.withColumn(tmp, F.count(F.lit(1)).over(Window.partitionBy(*[F.col(c) for c in r.unique_cols])))\n            temp.append(tmp)\n            ok = F.col(tmp) == 1\n        else:\n            ok = F.coalesce(F.expr(r.condition).cast(\"boolean\"), F.lit(False))  # NULL は不合格\n        flags[r.severity].append(F.when(~ok, F.lit(r.name)))\n    empty = F.array().cast(\"array<string>\")\n    out = out.withColumn(FAILED_COL, F.array_compact(F.array(*flags[\"error\"])) if flags[\"error\"] else empty)\n    out = out.withColumn(WARN_COL, F.array_compact(F.array(*flags[\"warn\"])) if flags[\"warn\"] else empty)\n    return out.drop(*temp)\n\n\ndef split(checked: DataFrame) -> tuple[DataFrame, DataFrame]:\n    \"\"\"(合格の行, 隔離する行) に分ける。合格側からは検査用の _dq_failed を外す（_dq_warnings は残す）。\"\"\"\n    valid = checked.filter(F.size(F.col(FAILED_COL)) == 0).drop(FAILED_COL)\n    quarantine = checked.filter(F.size(F.col(FAILED_COL)) > 0)\n    return valid, quarantine\n\n\ndef summarize(checked: DataFrame, rules: Iterable[Rule]) -> list[dict]:\n    \"\"\"ルールごとの不合格の件数と割合を返す（1 回の集計で求める）。\"\"\"\n    rules = list(rules)\n    aggs = [F.count(F.lit(1)).alias(\"_total\")]\n    for r in rules:\n        source = FAILED_COL if r.severity == \"error\" else WARN_COL\n        aggs.append(F.sum(F.array_contains(F.col(source), r.name).cast(\"long\")).alias(r.name))\n    row = checked.agg(*aggs).collect()[0]\n    total = row[\"_total\"]\n    return [{\"rule\": r.name, \"severity\": r.severity, \"failed\": int(row[r.name] or 0), \"total\": int(total), \"ratio\": (int(row[r.name] or 0) / total) if total else 0.0} for r in rules]\n\n\ndef enforce(summary: list[dict], *, max_error_ratio: float = 0.0, max_warn_ratio: float | None = None, min_rows: int = 1) -> None:\n    \"\"\"しきい値を超えたら DataQualityError（ジョブを失敗させ、後続の層へ流さない）。\n\n    min_rows: 入力がこの件数に満たない場合も失敗にする（空の取り込みを「合格」にしないため）。\n    \"\"\"\n    if not 0 <= max_error_ratio <= 1 or (max_warn_ratio is not None and not 0 <= max_warn_ratio <= 1):\n        raise ValueError(\"割合は 0〜1 で指定してください\")\n    total = summary[0][\"total\"] if summary else 0\n    problems = []\n    if total < min_rows:\n        problems.append(f\"行数が {total} 件（最低 {min_rows} 件）\")\n    for s in summary:\n        limit = max_error_ratio if s[\"severity\"] == \"error\" else max_warn_ratio\n        if limit is not None and s[\"ratio\"] > limit:\n            problems.append(f\"{s['rule']}: {s['failed']}/{s['total']} 件（{s['ratio']:.2%} > {limit:.2%}）\")\n    if problems:\n        raise DataQualityError(\"データ品質の検査に失敗: \" + \" / \".join(problems), summary)\n\n\ndef to_dlt_expectations(rules: Iterable[Rule], severity: str | None = None) -> dict[str, str]:\n    \"\"\"ルールを DLT の expectations（{名前: 条件}）にする。unique は行単位の条件にできないので含めない。\n\n    NULL を不合格にするため、条件を coalesce(..., false) で包む。\n    \"\"\"\n    return {r.name: f\"coalesce(({r.condition}), false)\" for r in rules if not r.unique_cols and (severity is None or r.severity == severity)}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"dlt_pipeline の使い方（設定とテストの例）。\n\n1. dlt_pipeline.py と dq_checks.py を、パイプラインのソースと同じフォルダーに置く。\n2. パイプラインの定義（databricks.yml の resources.pipelines）で、ソースと設定を指定する:\n\n     libraries:\n       - file: { path: ../src/pipelines/dlt_pipeline.py }\n     configuration:\n       pipeline.orders_path: /Volumes/dev_sales/landing/orders\n       pipeline.customers_path: /Volumes/dev_sales/landing/customers\n     catalog: dev_sales\n     schema: sales          # テーブルはこのスキーマに作られる\n\n3. 検査の合否の件数は、パイプラインのイベントログ（event_log）で確認する。\n\n変換の中身は、ローカルの PySpark でテストできる（下の例）。\n\"\"\"\nfrom pyspark.sql import SparkSession\n\nfrom dlt_pipeline import daily_sales, shape_orders\n\nspark = SparkSession.builder.getOrCreate()\nbronze = spark.createDataFrame(\n    [(\"1\", \"10\", \"3\", \"1,200\", \" PAID \", \"2026-03-31 15:30:00\", None, \"a.json\")],\n    \"order_id string, customer_id string, shop_id string, amount string, status string, ordered_at string, _ingested_at timestamp, _source_file string\",\n)\nsilver = shape_orders(bronze)\nsilver.show()  # amount=1200, status='paid', order_date=2026-04-01（日本時間）\ndaily_sales(silver).show()\n",
+      "role": "example"
+    },
+    {
+      "name": "test_dlt_pipeline.py",
+      "language": "python",
+      "code": "import datetime\nfrom decimal import Decimal\n\nimport pytest\n\npytest.importorskip(\"pyspark\")\n\nimport dlt_pipeline  # noqa: E402\nfrom conftest import assert_df_equal  # noqa: E402\nfrom dq_checks import apply_rules  # noqa: E402\n\nBRONZE = \"order_id string, customer_id string, shop_id string, amount string, status string, ordered_at string, _ingested_at timestamp, _source_file string\"\nROWS = [\n    (\"1\", \"10\", \"3\", \"1,200\", \" PAID \", \"2026-03-31 15:30:00\", None, \"a.json\"),  # 日本時間では 4/1\n    (\"2\", \"10\", \"3\", \"¥800\", \"shipped\", \"2026-04-01 01:00:00\", None, \"a.json\"),\n    (\"3\", \"11\", None, \"500\", \"new\", \"2026-04-01 02:00:00\", None, \"a.json\"),  # 店舗なし → 警告だけ\n    (\"4\", \"12\", \"3\", \"900\", \"cancelled\", \"2026-04-01 03:00:00\", None, \"a.json\"),  # 集計から除く\n    (\"x\", \"12\", \"3\", \"100\", \"paid\", \"2026-04-01 03:00:00\", None, \"a.json\"),  # order_id が数値でない\n    (\"5\", \"12\", \"3\", \"-1\", \"paid\", \"2026-04-01 03:00:00\", None, \"a.json\"),  # 金額が負\n    (\"6\", \"12\", \"3\", \"100\", \"unknown\", \"2026-04-01 03:00:00\", None, \"a.json\"),  # 状態が不正\n    (\"7\", \"12\", \"3\", \"100\", \"paid\", \"yesterday\", None, \"a.json\"),  # 日時が不正\n]\n\n\nclass FakeDlt:\n    \"\"\"dlt モジュールの代わり。定義されたテーブル・検査・apply_changes を記録し、read / read_stream は登録済みの関数を呼ぶ。\"\"\"\n\n    def __init__(self):\n        self.tables, self.expectations, self.streaming_tables, self.changes = {}, {}, [], []\n\n    def table(self, name=None, **kwargs):\n        def decorate(fn):\n            self.tables[name or fn.__name__] = (fn, kwargs)\n            pending = getattr(fn, \"_expectations\", [])\n            self.expectations[name or fn.__name__] = pending\n            return fn\n\n        return decorate\n\n    def _expect(self, kind):\n        def outer(rules):\n            def decorate(fn):\n                fn._expectations = [*getattr(fn, \"_expectations\", []), (kind, dict(rules))]\n                return fn\n\n            return decorate\n\n        return outer\n\n    def expect_all(self, rules):\n        return self._expect(\"warn\")(rules)\n\n    def expect_all_or_drop(self, rules):\n        return self._expect(\"drop\")(rules)\n\n    def read(self, name):\n        return self._materialize(name)\n\n    read_stream = read\n\n    def _materialize(self, name):\n        fn, _ = self.tables[name]\n        df = fn()\n        for kind, rules in self.expectations[name]:\n            if kind == \"drop\":  # 実際のパイプラインと同じく、条件を満たさない行を落とす\n                for condition in rules.values():\n                    df = df.filter(condition)\n        return df\n\n    def create_streaming_table(self, **kwargs):\n        self.streaming_tables.append(kwargs)\n\n    def apply_changes(self, **kwargs):\n        self.changes.append(kwargs)\n\n\n@pytest.fixture()\ndef pipeline(spark):\n    fake = FakeDlt()\n    bronze = spark.createDataFrame(ROWS, BRONZE)\n    dlt_pipeline.build(fake, spark, orders_path=\"/landing/orders\", customers_path=\"/landing/customers\", read_source=lambda *_args: bronze.drop(\"_ingested_at\", \"_source_file\"))\n    # ローカルにはファイルのメタデータがないので、取り込み列の付与だけ差し替える\n    fake.tables[\"orders_bronze\"] = (lambda: bronze, fake.tables[\"orders_bronze\"][1])\n    return fake\n\n\ndef test_tables_expectations_and_scd2_are_declared(pipeline):\n    assert list(pipeline.tables) == [\"orders_bronze\", \"orders_silver\", \"orders_quarantine\", \"customers_bronze\", \"daily_sales\"]\n    assert {name: kwargs[\"table_properties\"][\"quality\"] for name, (_, kwargs) in pipeline.tables.items()} == {\"orders_bronze\": \"bronze\", \"orders_silver\": \"silver\", \"orders_quarantine\": \"quarantine\", \"customers_bronze\": \"bronze\", \"daily_sales\": \"gold\"}\n    kinds = {kind: sorted(rules) for kind, rules in pipeline.expectations[\"orders_silver\"]}\n    assert kinds == {\"warn\": [\"has_shop\"], \"drop\": [\"amount_in_range\", \"customer_id_not_null\", \"order_id_not_null\", \"ordered_at_parsed\", \"status_in_set\"]}\n    assert pipeline.streaming_tables == [{\"name\": \"customers_history\", \"comment\": \"顧客の履歴（SCD Type 2）\", \"table_properties\": {\"quality\": \"silver\"}}]\n    (change,) = pipeline.changes\n    assert change[\"target\"] == \"customers_history\" and change[\"source\"] == \"customers_bronze\" and change[\"keys\"] == [\"customer_id\"] and change[\"stored_as_scd_type\"] == 2\n    assert \"op\" in change[\"except_column_list\"]\n\n\ndef test_silver_keeps_only_valid_rows_and_quarantine_gets_the_rest(pipeline):\n    silver = pipeline.read(\"orders_silver\")\n    assert_df_equal(\n        silver,\n        [(1, 10, 3, Decimal(\"1200\"), \"paid\", datetime.date(2026, 4, 1)), (2, 10, 3, Decimal(\"800\"), \"shipped\", datetime.date(2026, 4, 1)), (3, 11, None, Decimal(\"500\"), \"new\", datetime.date(2026, 4, 1)), (4, 12, 3, Decimal(\"900\"), \"cancelled\", datetime.date(2026, 4, 1))],\n        columns=[\"order_id\", \"customer_id\", \"shop_id\", \"amount\", \"status\", \"order_date\"],\n    )\n    quarantine = pipeline.read(\"orders_quarantine\")\n    assert quarantine.count() == 4\n    assert silver.count() + quarantine.count() == len(ROWS)  # どの行も、どちらか一方に入る\n    # DLT の条件と、dq_checks.apply_rules の判定が一致する\n    checked = apply_rules(dlt_pipeline.shape_orders(pipeline.read(\"orders_bronze\")), dlt_pipeline.ORDER_RULES)\n    assert checked.filter(\"size(_dq_failed) = 0\").count() == silver.count()\n\n\ndef test_gold_aggregates_by_jst_date_and_shop(pipeline):\n    assert_df_equal(pipeline.read(\"daily_sales\"), [(datetime.date(2026, 4, 1), 3, 2, Decimal(\"2000\"), 1), (datetime.date(2026, 4, 1), None, 1, Decimal(\"500\"), 1)])\n\n\ndef test_module_import_does_not_define_pipeline_without_dlt():\n    assert not hasattr(dlt_pipeline, \"_dlt\")\n",
+      "role": "test"
+    },
+    {
+      "name": "conftest.py",
+      "language": "python",
+      "code": "\"\"\"PySpark + Delta Lake のテスト雛形（pytest）。\n\nDatabricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための fixture。\n- spark: セッション全体で 1 つの SparkSession（Delta 有効・UTC・シャッフル 1 分割・UI なし）\n- schema: テストごとの空のスキーマ（終了時に削除）。表名は f\"{schema}.orders\" のように作る\n- assert_df_equal: 列名・型・行（順不同）の比較。差分を見やすく表示する\n\n必要なもの: pip install pyspark delta-spark pytest（Java 17 以上）。初回は Delta の jar を Maven から取得する。\nUnity Catalog・Auto Loader・Lakeflow 宣言型パイプライン（DLT）・Photon はローカルにはないので、Databricks 上で別に確認する。\n\"\"\"\nfrom __future__ import annotations\n\nimport uuid\nfrom typing import Iterable, Sequence\n\nimport pytest\n\ntry:  # pyspark がない環境では、Spark を使うテストだけを skip する\n    from pyspark.sql import DataFrame, SparkSession\nexcept ImportError:  # pragma: no cover\n    DataFrame = SparkSession = None  # type: ignore[assignment,misc]\n\n\n@pytest.fixture(scope=\"session\")\ndef spark(tmp_path_factory: pytest.TempPathFactory):\n    pytest.importorskip(\"pyspark\")\n    delta = pytest.importorskip(\"delta\")\n    warehouse = tmp_path_factory.mktemp(\"warehouse\")\n    builder = (\n        SparkSession.builder.master(\"local[2]\")\n        .appName(\"unit-tests\")\n        .config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\n        .config(\"spark.sql.catalog.spark_catalog\", \"org.apache.spark.sql.delta.catalog.DeltaCatalog\")\n        .config(\"spark.sql.warehouse.dir\", str(warehouse))\n        .config(\"spark.sql.session.timeZone\", \"UTC\")  # Databricks の既定と同じ。日時の期待値がずれないようにする\n        .config(\"spark.sql.shuffle.partitions\", \"1\")\n        .config(\"spark.default.parallelism\", \"1\")\n        .config(\"spark.ui.enabled\", \"false\")\n        .config(\"spark.sql.ansi.enabled\", \"true\")  # Databricks（DBR 17 / Spark 4）と同じく、不正なキャストを例外にする\n        .config(\"spark.databricks.delta.snapshotPartitions\", \"1\")\n        .config(\"spark.driver.extraJavaOptions\", f\"-Dderby.system.home={warehouse}\")\n    )\n    session = delta.configure_spark_with_delta_pip(builder).getOrCreate()\n    session.sparkContext.setLogLevel(\"ERROR\")\n    yield session\n    session.stop()\n\n\n@pytest.fixture()\ndef schema(spark):\n    \"\"\"テストごとの空のスキーマ名を返す（並列実行や再実行で表が衝突しないようにする）。\"\"\"\n    name = f\"t_{uuid.uuid4().hex[:12]}\"\n    spark.sql(f\"CREATE SCHEMA {name}\")\n    yield name\n    spark.sql(f\"DROP SCHEMA IF EXISTS {name} CASCADE\")\n\n\ndef rows_of(df, columns: Sequence[str] | None = None) -> list[tuple]:\n    \"\"\"比較用に、行をタプルの一覧にして並べ替える（None を含んでも並べ替えられるようにする）。\"\"\"\n    cols = list(columns or df.columns)\n    rows = [tuple(r[c] for c in cols) for r in df.select(*cols).collect()]\n    return sorted(rows, key=lambda r: tuple((v is None, str(v)) for v in r))\n\n\ndef assert_df_equal(actual, expected: \"DataFrame | Iterable[tuple]\", *, columns: Sequence[str] | None = None, check_types: bool = True) -> None:\n    \"\"\"DataFrame を比較する（行の順序は問わない）。expected は DataFrame か、タプルの一覧。\n\n    columns を渡すと、その列だけを、その順で比べる（監査列など、比べたくない列を外す）。\n    \"\"\"\n    cols = list(columns or actual.columns)\n    missing = [c for c in cols if c not in actual.columns]\n    assert not missing, f\"actual に列がありません: {missing}（実際の列: {actual.columns}）\"\n    if DataFrame is not None and isinstance(expected, DataFrame):\n        assert [c for c in expected.columns if not columns or c in cols] == cols, f\"列が違います: actual={cols} expected={expected.columns}\"\n        if check_types:\n            a = {f.name: f.dataType.simpleString() for f in actual.schema.fields if f.name in cols}\n            e = {f.name: f.dataType.simpleString() for f in expected.schema.fields if f.name in cols}\n            assert a == e, f\"型が違います: actual={a} expected={e}\"\n        want = rows_of(expected, cols)\n    else:\n        want = sorted((tuple(r) for r in expected), key=lambda r: tuple((v is None, str(v)) for v in r))\n    got = rows_of(actual, cols)\n    if got != want:\n        only_actual = [r for r in got if r not in want]\n        only_expected = [r for r in want if r not in got]\n        raise AssertionError(f\"行が違います（列: {cols}）\\n actual だけ: {only_actual[:10]}\\n expected だけ: {only_expected[:10]}\\n 件数: actual={len(got)} expected={len(want)}\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T14:25:47.298Z",
+  "updatedAt": "2026-11-12T14:25:47.298Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "宣言型パイプラインで、取り込み（Auto Loader）、検査つきの整形、不合格の隔離、変更データからの SCD Type 2、日次の集計を定義する雛形。変換の中身は関数に分けてあり、dlt モジュールを差し替えてローカルの PySpark でテストできる。",
+    "useCases": [
+      "Databricks の案件で、Lakeflow 宣言型パイプラインが必要なとき。",
+      "宣言型パイプラインで、取り込み（Auto Loader）、検査つきの整形、不合格の隔離、変更データからの SCD Type 2、日次の集計を定義する雛形。変換の中身は関数に分けてあり、dlt モジュールを差し替えてローカルの PySpark でテストできる。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "dlt_pipeline.py",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "変換・反映",
+      "Delta Live Tables",
+      "DLT",
+      "Lakeflow",
+      "宣言型パイプライン",
+      "ストリーミングテーブル",
+      "マテリアライズドビュー",
+      "apply_changes",
+      "パイプライン",
+      "dlt",
+      "lakeflow",
+      "declarative-pipelines",
+      "pyspark",
+      "auto-loader",
+      "expectations",
+      "scd2"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "pyspark.sql",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install pyspark（Runtime と同じ系列の版）。"
+      },
+      {
+        "name": "dq_checks",
+        "range": null,
+        "kind": "builtin",
+        "notes": "同梱のファイル（dq_checks.py）。同じフォルダーに置く。"
+      },
+      {
+        "name": "dlt",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks の宣言型パイプラインの中だけで使える（pip では入らない）。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。",
+      "Databricks 上でしか動かない部分: dlt / Auto Loader / apply_changes。"
+    ],
+    "exports": [
+      {
+        "file": "dlt_pipeline.py",
+        "name": "autoloader",
+        "declaration": "def autoloader(...)"
+      },
+      {
+        "file": "dlt_pipeline.py",
+        "name": "with_ingest_columns",
+        "declaration": "def with_ingest_columns(...)"
+      },
+      {
+        "file": "dlt_pipeline.py",
+        "name": "shape_orders",
+        "declaration": "def shape_orders(...)"
+      },
+      {
+        "file": "dlt_pipeline.py",
+        "name": "daily_sales",
+        "declaration": "def daily_sales(...)"
+      },
+      {
+        "file": "dlt_pipeline.py",
+        "name": "build",
+        "declaration": "def build(...)"
+      },
+      {
+        "file": "dlt_pipeline.py",
+        "name": "orders_bronze",
+        "declaration": "def orders_bronze(...)"
+      },
+      {
+        "file": "dlt_pipeline.py",
+        "name": "orders_silver",
+        "declaration": "def orders_silver(...)"
+      },
+      {
+        "file": "dlt_pipeline.py",
+        "name": "orders_quarantine",
+        "declaration": "def orders_quarantine(...)"
+      },
+      {
+        "file": "dlt_pipeline.py",
+        "name": "customers_bronze",
+        "declaration": "def customers_bronze(...)"
+      },
+      {
+        "file": "dlt_pipeline.py",
+        "name": "daily_sales_table",
+        "declaration": "def daily_sales_table(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "DataQualityError",
+        "declaration": "class DataQualityError"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "Rule",
+        "declaration": "class Rule"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "__post_init__",
+        "declaration": "def __post_init__(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "_col",
+        "declaration": "def _col(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "_literal",
+        "declaration": "def _literal(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "not_null",
+        "declaration": "def not_null(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "not_blank",
+        "declaration": "def not_blank(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "in_set",
+        "declaration": "def in_set(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "between",
+        "declaration": "def between(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "matches",
+        "declaration": "def matches(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "unique",
+        "declaration": "def unique(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "expr",
+        "declaration": "def expr(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "apply_rules",
+        "declaration": "def apply_rules(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "split",
+        "declaration": "def split(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "summarize",
+        "declaration": "def summarize(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "enforce",
+        "declaration": "def enforce(...)"
+      },
+      {
+        "file": "dq_checks.py",
+        "name": "to_dlt_expectations",
+        "declaration": "def to_dlt_expectations(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル dlt_pipeline.py、dq_checks.py を同じフォルダーへ配置する（ワークスペースのファイル、または Python パッケージとして）。",
+      "example.py を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_dlt_pipeline.py と conftest.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "dlt モジュール・Auto Loader・apply_changes は Databricks のパイプラインの中でしか動かない。テーブルの定義と変換の中身は代わりのモジュールで検証しているが、パイプラインとしての実行（依存の解決・チェックポイント・イベントログ）は未検証。新しい書き方（pyspark.pipelines）へ移す場合は、デコレーターの名前を読み替える。",
+      "ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 dlt を差し替えて、定義されるテーブル・検査・apply_changes の引数と、変換の結果を確認した。Databricks のパイプラインとしては未実行。"
+    ],
+    "checks": [
+      "同梱のテストをローカルの PySpark + delta-spark で実行する（pip install pyspark delta-spark pytest）。",
+      "example.py の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/dlt_pipeline.py",
+    "commit": null,
+    "sha256": "fcbebb94c80e12ad2f1818863176058c366fbe79fc583e288e83cf5b7c2448e3",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "dlt_pipeline.py",
+      "path": "scripts/catalog/databricks-library/dlt_pipeline.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "dq_checks.py",
+      "path": "scripts/catalog/databricks-library/dq_checks.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "4f9f4d83f71ecc57b0e175a0cb67feae10715095d47e372e89fa54fc0d4fc1e4",
+    "checkedAt": "2026-11-12T14:38:28.462Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T14:33:29.829Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; PySpark 4.0.1; delta-spark 4.0.0（ローカル。Databricks 上では未実行）; 同梱テストを実装と同じフォルダーへ展開して実行（4 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T14:38:28.462Z"
+      }
+    ]
+  }
+}
