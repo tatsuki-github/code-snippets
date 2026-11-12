@@ -2,11 +2,12 @@
  * 同梱の pytest（role: test の test_*.py）を持つスニペットを、利用先と同じ形（1 つのフォルダーに実装とテスト）で展開して実行する。
  * 成功したスニペットには unit の検証記録を残す（--no-record で省略）。
  * Spark を使うテストには pyspark と delta-spark が必要（pip install pyspark delta-spark pytest pyyaml。Java 17 以上）。
- * Usage: tsx scripts/catalog/run-databricks-tests.ts [--no-record] [--pure-only]
+ * Usage: tsx scripts/catalog/run-databricks-tests.ts [--no-record] [--pure-only] [--jobs=2]
  *   DATABRICKS_TEST_PYTHON: 使用する Python（既定は python3）
  *   --pure-only: Spark を使わないスニペットだけを実行する（記録はしない）
+ *   --jobs=N: 同時に実行するスニペットの数（既定 2。Spark を 1 つずつ起動するので、CPU の数の半分が目安）
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { CatalogStore, projectRoot } from "../../backend/src/catalog/store";
@@ -46,40 +47,71 @@ if (!pureOnly && (!pyspark || !delta) && all.some(needsSpark))
     `${python} に pyspark / delta-spark がありません。インストールするか、--pure-only を付けてください`,
   );
 
+const jobsArg = process.argv.find((a) => a.startsWith("--jobs="));
+const jobs = Math.max(1, Math.min(8, Number(jobsArg?.split("=")[1] ?? 2) || 2));
 const root = await mkdtemp(resolve(projectRoot, ".snippet-test-"));
 const failed: string[] = [];
 const passed: { snippet: (typeof all)[number]; summary: string }[] = [];
-try {
-  for (const [i, s] of targets.entries()) {
-    const dir = join(root, String(i));
-    await mkdir(dir);
-    for (const f of s.files) await writeFile(join(dir, f.name), f.code);
-    const run = spawnSync(
-      python,
-      ["-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", dir, dir],
-      {
-        cwd: dir,
-        encoding: "utf8",
-        env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
-        maxBuffer: 64 * 1024 * 1024,
-      },
-    );
-    const summary =
-      (run.stdout ?? "")
-        .trim()
-        .split("\n")
-        .filter((l) => /\b(passed|failed|error|skipped)\b/.test(l))
-        .pop() ?? "";
-    const count = Number(/(\d+) passed/.exec(summary)?.[1] ?? 0);
-    if (run.status !== 0 || count === 0)
-      failed.push(
-        `${s.title}\n${(run.stdout ?? "").split("\n").slice(-40).join("\n")}\n${(run.stderr ?? "").split("\n").slice(-10).join("\n")}`,
+const runPytest = (dir: string) =>
+  new Promise<{ status: number | null; stdout: string; stderr: string }>(
+    (done) => {
+      const child = spawn(
+        python,
+        ["-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", dir, dir],
+        { cwd: dir, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } },
       );
-    else passed.push({ snippet: s, summary: summary.replace(/ in [\d.]+s.*$/, "") });
-    console.log(
-      `${run.status === 0 && count > 0 ? "ok  " : "FAIL"} ${s.title.slice(0, 60)} — ${summary}`,
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d));
+      child.stderr.on("data", (d) => (stderr += String(d).slice(0, 20000)));
+      child.on("close", (status) => done({ status, stdout, stderr }));
+      child.on("error", (error) =>
+        done({ status: 1, stdout, stderr: String(error) }),
+      );
+    },
+  );
+try {
+  if (targets.some(needsSpark)) {
+    // Delta の jar の取得（初回だけ）を、並列で走らせる前に済ませておく
+    const warm = probe(
+      "from pyspark.sql import SparkSession\nfrom delta import configure_spark_with_delta_pip\ns = configure_spark_with_delta_pip(SparkSession.builder.master('local[1]').config('spark.ui.enabled', 'false')).getOrCreate()\ns.stop()",
     );
+    if (warm.status !== 0)
+      throw Error(
+        `Spark を起動できません（Java 17 以上と、Maven への接続を確認する）\n${warm.stderr.split("\n").slice(-15).join("\n")}`,
+      );
   }
+  const queue = [...targets.entries()];
+  const worker = async () => {
+    for (let next = queue.shift(); next; next = queue.shift()) {
+      const [i, s] = next;
+      const dir = join(root, String(i));
+      await mkdir(dir);
+      for (const f of s.files) await writeFile(join(dir, f.name), f.code);
+      const run = await runPytest(dir);
+      const summary =
+        run.stdout
+          .trim()
+          .split("\n")
+          .filter((l) => /\b(passed|failed|error|skipped)\b/.test(l))
+          .pop() ?? "";
+      const count = Number(/(\d+) passed/.exec(summary)?.[1] ?? 0);
+      const ok = run.status === 0 && count > 0;
+      if (!ok)
+        failed.push(
+          `${s.title}\n${run.stdout.split("\n").slice(-40).join("\n")}\n${run.stderr.split("\n").slice(-10).join("\n")}`,
+        );
+      else
+        passed.push({
+          snippet: s,
+          summary: summary.replace(/ in [\d.]+s.*$/, ""),
+        });
+      console.log(
+        `${ok ? "ok  " : "FAIL"} ${s.title.slice(0, 60)} — ${summary}`,
+      );
+    }
+  };
+  await Promise.all(Array.from({ length: jobs }, worker));
   if (failed.length)
     throw Error(`同梱の pytest が失敗しました\n${failed.join("\n\n")}`);
   if (record) {

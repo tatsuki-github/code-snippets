@@ -1,0 +1,256 @@
+{
+  "schemaVersion": 2,
+  "id": "9c102c39-eecc-4e16-a643-5ef5ec1ecd42",
+  "title": "スキーマの安全な変更（差分の分類・型の拡張・危険な変更の停止・改名・データ契約の検査）",
+  "description": "Delta テーブルのスキーマを、あるべき定義へ近づける。差分を安全な変更（列の追加・型の拡張・NOT NULL の解除）と危険な変更（列の削除・型の変更・NOT NULL の追加）に分類し、安全なものだけを ALTER TABLE にして実行する。危険な変更が混ざっていれば何も実行しない。列の改名と、取り込むデータが取り決めたスキーマに合っているかの検査も行う。\n前提・注意: 型の拡張には Delta の型拡張の機能（Databricks Runtime 15.4 以上 / delta-spark 4）が、改名と削除には列マッピングが必要で、どちらも古い読み取り側からは読めなくなる。差分からは改名を判定できない（削除 + 追加に見える）ので、改名は明示的に呼ぶ。NOT NULL の追加と型の変更は自動では行わない。\n動作環境: Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。\n検証: ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 型の拡張・列の追加・改名・削除の後も値が保たれることを確認した。Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "Python",
+    "PySpark",
+    "Delta Lake"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "Databricks",
+    "データ基盤",
+    "配置・運用",
+    "delta-lake",
+    "schema-evolution",
+    "type-widening",
+    "column-mapping",
+    "data-contract",
+    "ddl",
+    "advanced",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "schema_evolution.py",
+      "language": "python",
+      "code": "\"\"\"Delta テーブルのスキーマを、あるべき定義へ安全に近づける（PySpark + Delta Lake）。\n\n- diff_schema: 現在のスキーマと、あるべきスキーマの差を「追加・型の拡張・NOT NULL の解除（安全）」と\n  「列の削除・型の変更・NOT NULL の追加（データを壊しうる）」に分類する。入れ子（struct）の中も見る\n- plan_changes: 安全な変更だけを ALTER TABLE 文にし、危険な変更は理由つきで止める\n- apply_schema: 計画を実行する（dry_run で文だけを確認できる）\n- check_contract: 取り込む DataFrame が、取り決めたスキーマ（データ契約）に合っているかを調べる\n列の改名は、差分からは「削除 + 追加」にしか見えない。改名は rename_column を明示的に呼ぶ（列マッピングを有効にする）。\nDatabricks（DBR 15.4 以上で型の拡張）と、ローカルの PySpark 3.5 以上 + delta-spark 4 で動く。\n\"\"\"\nfrom __future__ import annotations\n\nimport re\nfrom dataclasses import dataclass\nfrom typing import Any, Sequence\n\nfrom pyspark.sql import DataFrame, SparkSession\nfrom pyspark.sql import types as T\n\n_NAME = re.compile(r\"^`?[A-Za-z_][A-Za-z0-9_]*`?(\\.`?[A-Za-z_][A-Za-z0-9_]*`?){1,2}$\")\n_COL = re.compile(r\"^[A-Za-z_][A-Za-z0-9_]{0,254}$\")\n_INTEGRAL = [T.ByteType, T.ShortType, T.IntegerType, T.LongType]\nSAFE = (\"add_column\", \"widen_type\", \"drop_not_null\")\n\n\nclass SchemaError(ValueError):\n    \"\"\"スキーマの指定の誤り、または安全に適用できない変更。\"\"\"\n\n\n@dataclass(frozen=True)\nclass Change:\n    kind: str  # add_column / widen_type / drop_not_null / drop_column / change_type / add_not_null\n    path: str  # 列名。入れ子は 'address.city'\n    current: str | None\n    expected: str | None\n\n    @property\n    def safe(self) -> bool:\n        return self.kind in SAFE\n\n\ndef parse_schema(schema: \"str | T.StructType\") -> T.StructType:\n    \"\"\"DDL 文字列（'id BIGINT NOT NULL, name STRING'）か StructType を StructType にする（DDL の解析には SparkSession が必要）。\"\"\"\n    if isinstance(schema, T.StructType):\n        return schema\n    try:\n        return T.StructType.fromDDL(schema)  # type: ignore[attr-defined]\n    except AttributeError:  # PySpark 3.4 以前\n        return T._parse_datatype_string(schema)  # type: ignore[return-value]\n\n\ndef is_widening(current: T.DataType, expected: T.DataType) -> bool:\n    \"\"\"データを失わずに広げられる型の変更か（整数の桁上げ・float → double・decimal の桁の拡大）。\"\"\"\n    for i, t in enumerate(_INTEGRAL):\n        if isinstance(current, t):\n            return any(isinstance(expected, u) for u in _INTEGRAL[i + 1 :])\n    if isinstance(current, T.FloatType):\n        return isinstance(expected, T.DoubleType)\n    if isinstance(current, T.DecimalType) and isinstance(expected, T.DecimalType):\n        grows = expected.precision > current.precision or expected.scale > current.scale\n        return grows and expected.scale >= current.scale and expected.precision - expected.scale >= current.precision - current.scale\n    return False\n\n\ndef diff_schema(current: \"str | T.StructType\", expected: \"str | T.StructType\", *, _prefix: str = \"\") -> list[Change]:\n    \"\"\"current を expected にするために必要な変更の一覧。列の順序の違いは無視する。大文字と小文字は区別しない。\"\"\"\n    cur, exp = parse_schema(current), parse_schema(expected)\n    changes: list[Change] = []\n    cur_by = {f.name.lower(): f for f in cur.fields}\n    exp_by = {f.name.lower(): f for f in exp.fields}\n    for f in exp.fields:\n        path = f\"{_prefix}{f.name}\"\n        c = cur_by.get(f.name.lower())\n        if c is None:\n            if not f.nullable:\n                changes.append(Change(\"add_not_null\", path, None, f\"{f.dataType.simpleString()} NOT NULL\"))  # 既存の行に入れる値がない\n            else:\n                changes.append(Change(\"add_column\", path, None, f.dataType.simpleString()))\n            continue\n        if isinstance(c.dataType, T.StructType) and isinstance(f.dataType, T.StructType):\n            changes += diff_schema(c.dataType, f.dataType, _prefix=f\"{path}.\")\n        elif c.dataType != f.dataType:\n            kind = \"widen_type\" if is_widening(c.dataType, f.dataType) else \"change_type\"\n            changes.append(Change(kind, path, c.dataType.simpleString(), f.dataType.simpleString()))\n        if c.nullable and not f.nullable:\n            changes.append(Change(\"add_not_null\", path, \"NULL 可\", \"NOT NULL\"))\n        elif not c.nullable and f.nullable:\n            changes.append(Change(\"drop_not_null\", path, \"NOT NULL\", \"NULL 可\"))\n    for f in cur.fields:\n        if f.name.lower() not in exp_by:\n            changes.append(Change(\"drop_column\", f\"{_prefix}{f.name}\", f.dataType.simpleString(), None))\n    return changes\n\n\ndef _table(table: str) -> str:\n    if not isinstance(table, str) or not _NAME.match(table):\n        raise SchemaError(f\"表名が不正です（schema.table か catalog.schema.table）: {table!r}\")\n    return table\n\n\ndef _path(path: str) -> str:\n    parts = path.split(\".\")\n    for p in parts:\n        if not _COL.match(p):\n            raise SchemaError(f\"列名が不正です: {path!r}\")\n    return \".\".join(f\"`{p}`\" for p in parts)\n\n\ndef plan_changes(table: str, changes: Sequence[Change], *, allow_drop: bool = False) -> dict[str, Any]:\n    \"\"\"変更を ALTER TABLE 文にする。\n\n    戻り値: {'statements': 実行する文, 'blocked': [{'change', 'reason'}]}。\n    allow_drop=True なら、列の削除も文にする（列マッピングを有効にする文を先に入れる。古い読み取り側は読めなくなる）。\n    型の変更と NOT NULL の追加は、常に止める（データの確認と、表の作り直しが必要）。\n    \"\"\"\n    _table(table)\n    statements: list[str] = []\n    blocked: list[dict[str, Any]] = []\n    adds = [c for c in changes if c.kind == \"add_column\"]\n    if adds:\n        statements.append(f\"ALTER TABLE {table} ADD COLUMNS ({', '.join(f'{_path(c.path)} {c.expected}' for c in adds)})\")\n    widens = [c for c in changes if c.kind == \"widen_type\"]\n    if widens:\n        statements.append(f\"ALTER TABLE {table} SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')\")\n        statements += [f\"ALTER TABLE {table} ALTER COLUMN {_path(c.path)} TYPE {c.expected}\" for c in widens]\n    statements += [f\"ALTER TABLE {table} ALTER COLUMN {_path(c.path)} DROP NOT NULL\" for c in changes if c.kind == \"drop_not_null\"]\n    drops = [c for c in changes if c.kind == \"drop_column\"]\n    if drops and allow_drop:\n        statements.append(f\"ALTER TABLE {table} SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name', 'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')\")\n        statements += [f\"ALTER TABLE {table} DROP COLUMN {_path(c.path)}\" for c in drops]\n    else:\n        blocked += [{\"change\": c, \"reason\": \"列の削除はデータを失う。改名の場合は rename_column を使い、本当に削除する場合は allow_drop=True にする\"} for c in drops]\n    blocked += [{\"change\": c, \"reason\": f\"{c.current} から {c.expected} への変更は、値を失うか失敗しうる。新しい列を追加して値を移すか、表を作り直す\"} for c in changes if c.kind == \"change_type\"]\n    for c in changes:\n        if c.kind == \"add_not_null\":\n            reason = \"NOT NULL の列は追加できない（既存の行に入れる値がない）。NULL 可で追加して値を埋めてから制約を付ける\" if c.current is None else \"NULL の行がないことを確認してから、ALTER COLUMN ... SET NOT NULL を手動で実行する\"\n            blocked.append({\"change\": c, \"reason\": reason})\n    return {\"statements\": statements, \"blocked\": blocked}\n\n\ndef apply_schema(spark: SparkSession, table: str, expected: \"str | T.StructType\", *, allow_drop: bool = False, dry_run: bool = False, strict: bool = True) -> dict[str, Any]:\n    \"\"\"表のスキーマを expected に近づける。\n\n    strict=True（既定）: 止められた変更が 1 つでもあれば、何も実行せずに SchemaError（半端に適用しない）。\n    strict=False: 安全な変更だけを実行し、止めた変更を 'blocked' で返す。\n    戻り値: {'statements', 'blocked', 'executed'}。\n    \"\"\"\n    plan = plan_changes(table, diff_schema(spark.table(_table(table)).schema, expected), allow_drop=allow_drop)\n    result = {\"statements\": plan[\"statements\"], \"blocked\": [{\"kind\": b[\"change\"].kind, \"path\": b[\"change\"].path, \"reason\": b[\"reason\"]} for b in plan[\"blocked\"]], \"executed\": False}\n    if plan[\"blocked\"] and strict:\n        details = \" / \".join(f\"{b['path']}（{b['kind']}）: {b['reason']}\" for b in result[\"blocked\"])\n        raise SchemaError(f\"安全に適用できない変更があります: {details}\")\n    if not dry_run:\n        for statement in plan[\"statements\"]:\n            spark.sql(statement)\n        result[\"executed\"] = True\n    return result\n\n\ndef rename_column(spark: SparkSession, table: str, old: str, new: str) -> list[str]:\n    \"\"\"列の名前を変える（データは書き換えない）。列マッピングを有効にするので、古い読み取り側は読めなくなる。実行した文を返す。\"\"\"\n    statements = [\n        f\"ALTER TABLE {_table(table)} SET TBLPROPERTIES ('delta.columnMapping.mode' = 'name', 'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5')\",\n        f\"ALTER TABLE {table} RENAME COLUMN {_path(old)} TO {_path(new).split('.')[-1]}\",\n    ]\n    if new.lower() in [c.lower() for c in spark.table(table).columns]:\n        raise SchemaError(f\"列 {new} は既にあります\")\n    for statement in statements:\n        spark.sql(statement)\n    return statements\n\n\ndef check_contract(df: DataFrame, expected: \"str | T.StructType\", *, allow_extra: bool = True) -> list[str]:\n    \"\"\"DataFrame が取り決めたスキーマに合っているかを調べ、違反の一覧を返す（空なら合格）。\n\n    列の不足・型の違いは違反。余分な列は allow_extra=False のときだけ違反。\n    NOT NULL と取り決めた列に NULL があるかどうかは、ここでは調べない（dq_checks の not_null で検査する）。\n    \"\"\"\n    problems: list[str] = []\n    for c in diff_schema(df.schema, expected):\n        if c.kind in (\"add_column\", \"add_not_null\") and c.current is None:\n            problems.append(f\"列がありません: {c.path}（{c.expected}）\")\n        elif c.kind in (\"change_type\", \"widen_type\"):\n            problems.append(f\"型が違います: {c.path} は {c.current}（取り決めは {c.expected}）\")\n        elif c.kind == \"drop_column\" and not allow_extra:\n            problems.append(f\"取り決めにない列があります: {c.path}（{c.current}）\")\n    return problems\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"schema_evolution の使用例: 配置のたびに、表のスキーマを定義へ合わせる。\"\"\"\nfrom pyspark.sql import SparkSession\n\nfrom schema_evolution import SchemaError, apply_schema, check_contract, rename_column\n\nspark = SparkSession.builder.getOrCreate()\nTABLE = \"dev_sales.silver.orders\"\nEXPECTED = \"\"\"\n    order_id BIGINT NOT NULL,\n    customer_id BIGINT,\n    amount DECIMAL(14,0),       -- DECIMAL(12,0) から広げる（安全）\n    status STRING,\n    ordered_at TIMESTAMP,\n    coupon_code STRING          -- 追加する列\n\"\"\"\n\n# まず、実行される文と止められる変更を確認する\nplan = apply_schema(spark, TABLE, EXPECTED, dry_run=True, strict=False)\nprint(plan[\"statements\"])   # ['ALTER TABLE ... ADD COLUMNS (`coupon_code` string)', \"ALTER TABLE ... SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')\", ...]\nprint(plan[\"blocked\"])      # 列の削除・型の変更などがあれば、理由つきで出る\n\ntry:\n    apply_schema(spark, TABLE, EXPECTED)  # 危険な変更が含まれていれば、何も実行せずに例外\nexcept SchemaError as error:\n    print(error)\n\n# 改名は明示的に行う（差分からは「削除 + 追加」に見えるため）\nrename_column(spark, TABLE, \"ordered_at\", \"ordered_at_utc\")\n\n# 取り込みの前に、届いたデータが取り決めたスキーマに合っているかを確かめる\nincoming = spark.table(\"dev_sales.bronze.orders\")\nproblems = check_contract(incoming, \"order_id STRING, amount STRING, ordered_at STRING\")\nif problems:\n    raise ValueError(f\"取り込み元のスキーマが変わっています: {problems}\")\n",
+      "role": "example"
+    },
+    {
+      "name": "test_schema_evolution.py",
+      "language": "python",
+      "code": "import pytest\n\npytest.importorskip(\"pyspark\")\npytest.importorskip(\"delta\")\n\nfrom pyspark.sql import types as T  # noqa: E402\n\nfrom conftest import assert_df_equal  # noqa: E402\nfrom schema_evolution import Change, SchemaError, apply_schema, check_contract, diff_schema, is_widening, plan_changes, rename_column  # noqa: E402\n\n\ndef kinds(changes):\n    return sorted((c.kind, c.path) for c in changes)\n\n\ndef test_diff_classifies_safe_and_breaking_changes(spark):  # DDL 文字列の解析に SparkSession が必要\n    current = \"id INT NOT NULL, name STRING, amount DECIMAL(12,0), score FLOAT, old STRING, address STRUCT<city: STRING, zip: STRING>, at DATE\"\n    expected = \"ID BIGINT, name STRING NOT NULL, amount DECIMAL(14,2), score DOUBLE, address STRUCT<city: STRING, pref: STRING>, at STRING, added INT, required INT NOT NULL\"\n    changes = diff_schema(current, expected)\n    assert kinds(changes) == [\n        (\"add_column\", \"added\"), (\"add_column\", \"address.pref\"), (\"add_not_null\", \"name\"), (\"add_not_null\", \"required\"),\n        (\"change_type\", \"at\"), (\"drop_column\", \"address.zip\"), (\"drop_column\", \"old\"), (\"drop_not_null\", \"ID\"),\n        (\"widen_type\", \"ID\"), (\"widen_type\", \"amount\"), (\"widen_type\", \"score\"),\n    ]\n    assert [c.safe for c in changes if c.path == \"ID\"] == [True, True]\n    assert diff_schema(\"a INT, b STRING\", \"B STRING, A INT\") == []  # 順序と大文字小文字の違いは無視する\n    assert diff_schema(T.StructType([T.StructField(\"a\", T.IntegerType())]), \"a INT\") == []\n\n\ndef test_is_widening_rules():\n    D = T.DecimalType\n    yes = [(T.ByteType(), T.LongType()), (T.IntegerType(), T.LongType()), (T.ShortType(), T.IntegerType()), (T.FloatType(), T.DoubleType()), (D(10, 2), D(12, 2)), (D(10, 2), D(12, 4)), (D(10, 0), D(11, 0))]\n    no = [(T.LongType(), T.IntegerType()), (T.IntegerType(), T.IntegerType()), (T.DoubleType(), T.FloatType()), (T.IntegerType(), T.StringType()), (T.StringType(), T.IntegerType()), (D(10, 2), D(10, 4)), (D(10, 2), D(12, 0)), (D(10, 2), D(9, 2)), (T.IntegerType(), T.DoubleType()), (T.DateType(), T.TimestampType())]\n    assert all(is_widening(a, b) for a, b in yes) and not any(is_widening(a, b) for a, b in no)\n\n\ndef test_plan_emits_statements_for_safe_changes_and_blocks_the_rest(spark):\n    changes = diff_schema(\"id INT NOT NULL, old STRING, at DATE, s STRUCT<a: INT>\", \"id BIGINT, at STRING, added INT, s STRUCT<a: INT, b: STRING>, req INT NOT NULL\")\n    plan = plan_changes(\"c.s.t\", changes)\n    assert plan[\"statements\"] == [\n        \"ALTER TABLE c.s.t ADD COLUMNS (`added` int, `s`.`b` string)\",\n        \"ALTER TABLE c.s.t SET TBLPROPERTIES ('delta.enableTypeWidening' = 'true')\",\n        \"ALTER TABLE c.s.t ALTER COLUMN `id` TYPE bigint\",\n        \"ALTER TABLE c.s.t ALTER COLUMN `id` DROP NOT NULL\",\n    ]\n    assert sorted((b[\"change\"].kind, b[\"change\"].path) for b in plan[\"blocked\"]) == [(\"add_not_null\", \"req\"), (\"change_type\", \"at\"), (\"drop_column\", \"old\")]\n    dropped = plan_changes(\"s.t\", [Change(\"drop_column\", \"old\", \"string\", None)], allow_drop=True)\n    assert dropped[\"blocked\"] == [] and dropped[\"statements\"][-1] == \"ALTER TABLE s.t DROP COLUMN `old`\" and \"columnMapping.mode\" in dropped[\"statements\"][0]\n    for table in [\"t\", \"s.t; DROP TABLE x\", \"a.b.c.d\", \"\"]:\n        with pytest.raises(SchemaError):\n            plan_changes(table, [])\n    with pytest.raises(SchemaError):\n        plan_changes(\"s.t\", [Change(\"add_column\", \"bad name\", None, \"int\")])\n\n\ndef test_apply_safe_changes_keeps_data(spark, schema):\n    table = f\"{schema}.orders\"\n    spark.sql(f\"CREATE TABLE {table} (id INT NOT NULL, amount DECIMAL(12,0), s STRUCT<a: INT>) USING delta\")\n    spark.sql(f\"INSERT INTO {table} VALUES (1, 100, named_struct('a', 1)), (2147483647, 999999999999, NULL)\")\n    expected = \"id BIGINT, amount DECIMAL(14,2), s STRUCT<a: INT, b: STRING>, coupon STRING\"\n    dry = apply_schema(spark, table, expected, dry_run=True)\n    assert not dry[\"executed\"] and len(dry[\"statements\"]) == 5 and spark.table(table).schema.simpleString() == \"struct<id:int,amount:decimal(12,0),s:struct<a:int>>\"\n    done = apply_schema(spark, table, expected)\n    assert done[\"executed\"] and done[\"blocked\"] == []\n    assert spark.table(table).schema.simpleString() == \"struct<id:bigint,amount:decimal(14,2),s:struct<a:int,b:string>,coupon:string>\"\n    spark.sql(f\"INSERT INTO {table} VALUES (3000000000, 1.25, named_struct('a', 2, 'b', 'x'), 'SPRING')\")  # 広げた型に入る値\n    rows = sorted((r[\"id\"], str(r[\"amount\"]), r[\"coupon\"]) for r in spark.table(table).collect())\n    assert rows == [(1, \"100.00\", None), (2147483647, \"999999999999.00\", None), (3000000000, \"1.25\", \"SPRING\")]\n    assert apply_schema(spark, table, expected)[\"statements\"] == []  # 2 回目は何もしない\n\n\ndef test_apply_is_all_or_nothing_when_a_change_is_blocked(spark, schema):\n    table = f\"{schema}.t\"\n    spark.sql(f\"CREATE TABLE {table} (id INT, old STRING, at DATE) USING delta\")\n    expected = \"id INT, at STRING, added INT\"\n    with pytest.raises(SchemaError, match=\"at（change_type）\"):\n        apply_schema(spark, table, expected)\n    assert spark.table(table).columns == [\"id\", \"old\", \"at\"]  # 追加も行われていない\n    partial = apply_schema(spark, table, expected, strict=False)\n    assert spark.table(table).columns == [\"id\", \"old\", \"at\", \"added\"]\n    assert sorted((b[\"kind\"], b[\"path\"]) for b in partial[\"blocked\"]) == [(\"change_type\", \"at\"), (\"drop_column\", \"old\")]\n    apply_schema(spark, table, \"id INT, at DATE, added INT\", allow_drop=True)  # 明示すれば削除できる\n    assert spark.table(table).columns == [\"id\", \"at\", \"added\"]\n\n\ndef test_rename_keeps_values_and_contract_check(spark, schema):\n    table = f\"{schema}.t\"\n    spark.sql(f\"CREATE TABLE {table} (id INT, ordered_at STRING) USING delta\")\n    spark.sql(f\"INSERT INTO {table} VALUES (1, '2026-04-01')\")\n    assert len(rename_column(spark, table, \"ordered_at\", \"ordered_at_utc\")) == 2\n    assert_df_equal(spark.table(table), [(1, \"2026-04-01\")])\n    assert spark.table(table).columns == [\"id\", \"ordered_at_utc\"]\n    with pytest.raises(SchemaError, match=\"既にあります\"):\n        rename_column(spark, table, \"ordered_at_utc\", \"ID\")\n    with pytest.raises(SchemaError):\n        rename_column(spark, table, \"id\", \"bad name\")\n    df = spark.createDataFrame([(1, \"x\", 1.5)], \"id int, name string, extra double\")\n    assert check_contract(df, \"id INT, name STRING\") == []\n    assert check_contract(df, \"id BIGINT, name STRING, at TIMESTAMP NOT NULL\", allow_extra=False) == [\"型が違います: id は int（取り決めは bigint）\", \"列がありません: at（timestamp NOT NULL）\", \"取り決めにない列があります: extra（double）\"]\n",
+      "role": "test"
+    },
+    {
+      "name": "conftest.py",
+      "language": "python",
+      "code": "\"\"\"PySpark + Delta Lake のテスト雛形（pytest）。\n\nDatabricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための fixture。\n- spark: セッション全体で 1 つの SparkSession（Delta 有効・UTC・シャッフル 1 分割・UI なし）\n- schema: テストごとの空のスキーマ（終了時に削除）。表名は f\"{schema}.orders\" のように作る\n- assert_df_equal: 列名・型・行（順不同）の比較。差分を見やすく表示する\n\n必要なもの: pip install pyspark delta-spark pytest（Java 17 以上）。初回は Delta の jar を Maven から取得する。\nUnity Catalog・Auto Loader・Lakeflow 宣言型パイプライン（DLT）・Photon はローカルにはないので、Databricks 上で別に確認する。\n\"\"\"\nfrom __future__ import annotations\n\nimport uuid\nfrom typing import Iterable, Sequence\n\nimport pytest\n\ntry:  # pyspark がない環境では、Spark を使うテストだけを skip する\n    from pyspark.sql import DataFrame, SparkSession\nexcept ImportError:  # pragma: no cover\n    DataFrame = SparkSession = None  # type: ignore[assignment,misc]\n\n\n@pytest.fixture(scope=\"session\")\ndef spark(tmp_path_factory: pytest.TempPathFactory):\n    pytest.importorskip(\"pyspark\")\n    delta = pytest.importorskip(\"delta\")\n    warehouse = tmp_path_factory.mktemp(\"warehouse\")\n    builder = (\n        SparkSession.builder.master(\"local[2]\")\n        .appName(\"unit-tests\")\n        .config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\n        .config(\"spark.sql.catalog.spark_catalog\", \"org.apache.spark.sql.delta.catalog.DeltaCatalog\")\n        .config(\"spark.sql.warehouse.dir\", str(warehouse))\n        .config(\"spark.sql.session.timeZone\", \"UTC\")  # Databricks の既定と同じ。日時の期待値がずれないようにする\n        .config(\"spark.sql.shuffle.partitions\", \"1\")\n        .config(\"spark.default.parallelism\", \"1\")\n        .config(\"spark.ui.enabled\", \"false\")\n        .config(\"spark.sql.ansi.enabled\", \"true\")  # Databricks（DBR 17 / Spark 4）と同じく、不正なキャストを例外にする\n        .config(\"spark.databricks.delta.snapshotPartitions\", \"1\")\n        .config(\"spark.driver.extraJavaOptions\", f\"-Dderby.system.home={warehouse}\")\n    )\n    session = delta.configure_spark_with_delta_pip(builder).getOrCreate()\n    session.sparkContext.setLogLevel(\"ERROR\")\n    yield session\n    session.stop()\n\n\n@pytest.fixture()\ndef schema(spark):\n    \"\"\"テストごとの空のスキーマ名を返す（並列実行や再実行で表が衝突しないようにする）。\"\"\"\n    name = f\"t_{uuid.uuid4().hex[:12]}\"\n    spark.sql(f\"CREATE SCHEMA {name}\")\n    yield name\n    spark.sql(f\"DROP SCHEMA IF EXISTS {name} CASCADE\")\n\n\ndef rows_of(df, columns: Sequence[str] | None = None) -> list[tuple]:\n    \"\"\"比較用に、行をタプルの一覧にして並べ替える（None を含んでも並べ替えられるようにする）。\"\"\"\n    cols = list(columns or df.columns)\n    rows = [tuple(r[c] for c in cols) for r in df.select(*cols).collect()]\n    return sorted(rows, key=lambda r: tuple((v is None, str(v)) for v in r))\n\n\ndef assert_df_equal(actual, expected: \"DataFrame | Iterable[tuple]\", *, columns: Sequence[str] | None = None, check_types: bool = True) -> None:\n    \"\"\"DataFrame を比較する（行の順序は問わない）。expected は DataFrame か、タプルの一覧。\n\n    columns を渡すと、その列だけを、その順で比べる（監査列など、比べたくない列を外す）。\n    \"\"\"\n    cols = list(columns or actual.columns)\n    missing = [c for c in cols if c not in actual.columns]\n    assert not missing, f\"actual に列がありません: {missing}（実際の列: {actual.columns}）\"\n    if DataFrame is not None and isinstance(expected, DataFrame):\n        assert [c for c in expected.columns if not columns or c in cols] == cols, f\"列が違います: actual={cols} expected={expected.columns}\"\n        if check_types:\n            a = {f.name: f.dataType.simpleString() for f in actual.schema.fields if f.name in cols}\n            e = {f.name: f.dataType.simpleString() for f in expected.schema.fields if f.name in cols}\n            assert a == e, f\"型が違います: actual={a} expected={e}\"\n        want = rows_of(expected, cols)\n    else:\n        want = sorted((tuple(r) for r in expected), key=lambda r: tuple((v is None, str(v)) for v in r))\n    got = rows_of(actual, cols)\n    if got != want:\n        only_actual = [r for r in got if r not in want]\n        only_expected = [r for r in want if r not in got]\n        raise AssertionError(f\"行が違います（列: {cols}）\\n actual だけ: {only_actual[:10]}\\n expected だけ: {only_expected[:10]}\\n 件数: actual={len(got)} expected={len(want)}\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T19:21:13.110Z",
+  "updatedAt": "2026-11-12T19:21:13.110Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Delta テーブルのスキーマを、あるべき定義へ近づける。差分を安全な変更（列の追加・型の拡張・NOT NULL の解除）と危険な変更（列の削除・型の変更・NOT NULL の追加）に分類し、安全なものだけを ALTER TABLE にして実行する。危険な変更が混ざっていれば何も実行しない。列の改名と、取り込むデータが取り決めたスキーマに合っているかの検査も行う。",
+    "useCases": [
+      "Databricks の案件で、スキーマの安全な変更が必要なとき。",
+      "Delta テーブルのスキーマを、あるべき定義へ近づける。差分を安全な変更（列の追加・型の拡張・NOT NULL の解除）と危険な変更（列の削除・型の変更・NOT NULL の追加）に分類し、安全なものだけを ALTER TABLE にして実行する。危険な変更が混ざっていれば何も実行しない。列の改名と、取り込むデータが取り決めたスキーマに合っているかの検査も行う。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "schema_evolution.py",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "配置・運用",
+      "スキーマ変更",
+      "スキーマ進化",
+      "schema evolution",
+      "列の追加",
+      "型の変更",
+      "型の拡張",
+      "type widening",
+      "列の改名",
+      "データ契約",
+      "data contract",
+      "マイグレーション",
+      "DDL",
+      "高度",
+      "delta-lake",
+      "schema-evolution",
+      "type-widening",
+      "column-mapping",
+      "data-contract",
+      "ddl",
+      "advanced"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "pyspark.sql",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install pyspark（Runtime と同じ系列の版）。"
+      }
+    ],
+    "requirements": [
+      "Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。"
+    ],
+    "exports": [
+      {
+        "file": "schema_evolution.py",
+        "name": "SchemaError",
+        "declaration": "class SchemaError"
+      },
+      {
+        "file": "schema_evolution.py",
+        "name": "Change",
+        "declaration": "class Change"
+      },
+      {
+        "file": "schema_evolution.py",
+        "name": "safe",
+        "declaration": "def safe(...)"
+      },
+      {
+        "file": "schema_evolution.py",
+        "name": "parse_schema",
+        "declaration": "def parse_schema(...)"
+      },
+      {
+        "file": "schema_evolution.py",
+        "name": "is_widening",
+        "declaration": "def is_widening(...)"
+      },
+      {
+        "file": "schema_evolution.py",
+        "name": "diff_schema",
+        "declaration": "def diff_schema(...)"
+      },
+      {
+        "file": "schema_evolution.py",
+        "name": "_table",
+        "declaration": "def _table(...)"
+      },
+      {
+        "file": "schema_evolution.py",
+        "name": "_path",
+        "declaration": "def _path(...)"
+      },
+      {
+        "file": "schema_evolution.py",
+        "name": "plan_changes",
+        "declaration": "def plan_changes(...)"
+      },
+      {
+        "file": "schema_evolution.py",
+        "name": "apply_schema",
+        "declaration": "def apply_schema(...)"
+      },
+      {
+        "file": "schema_evolution.py",
+        "name": "rename_column",
+        "declaration": "def rename_column(...)"
+      },
+      {
+        "file": "schema_evolution.py",
+        "name": "check_contract",
+        "declaration": "def check_contract(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル schema_evolution.py を同じフォルダーへ配置する（ワークスペースのファイル、または Python パッケージとして）。",
+      "example.py を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_schema_evolution.py と conftest.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "型の拡張には Delta の型拡張の機能（Databricks Runtime 15.4 以上 / delta-spark 4）が、改名と削除には列マッピングが必要で、どちらも古い読み取り側からは読めなくなる。差分からは改名を判定できない（削除 + 追加に見える）ので、改名は明示的に呼ぶ。NOT NULL の追加と型の変更は自動では行わない。",
+      "ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 型の拡張・列の追加・改名・削除の後も値が保たれることを確認した。Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。"
+    ],
+    "checks": [
+      "同梱のテストをローカルの PySpark + delta-spark で実行する（pip install pyspark delta-spark pytest）。",
+      "example.py の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/schema_evolution.py",
+    "commit": null,
+    "sha256": "0e56a2c718ef28b8cdd19872530e8a0216c335a8aef9cd2af8f79a68934f740b",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "schema_evolution.py",
+      "path": "scripts/catalog/databricks-library/schema_evolution.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "50e85f4e03ff5464a35fbe2bce96aac3c41dfd50e8c4fa4a355ec12b7d600364",
+    "checkedAt": "2026-11-12T19:38:31.105Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T19:30:54.171Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; PySpark 4.0.1; delta-spark 4.0.0（ローカル。Databricks 上では未実行）; 同梱テストを実装と同じフォルダーへ展開して実行（6 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T19:38:31.105Z"
+      }
+    ]
+  }
+}

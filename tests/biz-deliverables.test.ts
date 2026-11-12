@@ -559,6 +559,14 @@ describe("検索の精度: 短い英数字と確からしさ", () => {
           note: LOW_CONFIDENCE_NOTE,
         });
     }
+    // 製品名（英数字の語）が一致していなければ、一般的な語が当たっていても low
+    expect(
+      top("Kubernetes の機能を拡張").every(
+        (r) =>
+          r.match.confidence === "low" ||
+          /kubernetes/i.test(r.title + r.purpose + r.tags.join(" ")),
+      ),
+    ).toBe(true);
     // 2 語のうち 1 語が説明文に出てくるだけの部品は high にしない
     const slack = top("Slack bot");
     expect(

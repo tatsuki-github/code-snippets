@@ -60,12 +60,13 @@ export type MatchConfidence = "high" | "medium" | "low";
 /**
  * 一致の確からしさ。high: 全語が一致し、その 6 割以上が名前・別名・タグに当たっている。
  * medium: 全語が説明文で一致、または分割した語の大半が一致して名前・タグにも当たっている。
- * low: 一部の語だけ・コード中の文字列だけの一致（専用の部品がない可能性が高い）。
+ * low: 一部の語だけ・コード中の文字列だけの一致、または英数字の語（製品名・技術名）が一致しない（専用の部品がない可能性が高い）。
  */
 function confidenceOf(
   mode: string,
   exact: boolean,
   scores: number[],
+  tokens: string[],
 ): MatchConfidence {
   if (mode === "filter" || exact) return "high";
   const best = Math.max(0, ...scores);
@@ -79,6 +80,13 @@ function confidenceOf(
       : best >= 2
         ? "medium"
         : "low";
+  // 英数字の語（Chrome・Terraform などの製品名・技術名）が一致していなければ、他の一般的な語（機能・拡張など）が
+  // 当たっていても low にする。依頼の中心になる語が抜けた部品を薦めないため
+  const missesName = tokens.some(
+    (token, index) =>
+      scores[index] === 0 && /^[a-z0-9][a-z0-9.+#-]*$/.test(token),
+  );
+  if (missesName) return "low";
   if (
     mode === "segmented" &&
     coverage >= 2 / 3 &&
@@ -186,7 +194,7 @@ export function rankSnippets(
       ...entry,
       exact,
       mode,
-      confidence: confidenceOf(mode, exact, scores),
+      confidence: confidenceOf(mode, exact, scores, tokens),
       totalTerms: tokens.length,
       score: scores.reduce<number>(
         (sum, value, index) => sum + value * (value >= 2 ? weights[index] : 1),

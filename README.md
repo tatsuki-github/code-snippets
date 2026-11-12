@@ -83,6 +83,8 @@ npm run catalog:check    # 正本との一致を確認
 
 Databricks のレイクハウスを構築する案件向けに、PySpark / SQL / 設定ファイルの部品を収録しています（`scripts/catalog/databricks-library`、タグ `Databricks`）。取り込み（`bronze_ingest`）、整形（`spark_clean`）、データ品質（`dq_checks`）、MERGE と SCD Type 2（`delta_merge`）、Bronze → Silver → Gold の日次ジョブ（`lakehouse_job`）、宣言型パイプライン（`dlt_pipeline`）、表の保守（`delta_maintenance`）、Unity Catalog の権限と初期設定（`uc_grants`・`uc_setup.sql`）、Asset Bundles と CI（`databricks.yml`・`ci-databricks.yml`）、環境別の設定（`dbx_config`）、テスト雛形（`conftest.py`）です。アプリから SQL ウェアハウスへ問い合わせる TypeScript のクライアント（`databricksSql`）と、データ基盤設計書のテンプレートも追加しました。
 
+難度の高い案件向け（タグ `advanced`）には、遅れて届いた変更や訂正を含む SCD Type 2（`scd2_history`）、Change Data Feed による増分処理（`cdf_incremental`）、ストリームからの upsert（`stream_merge`）、移行での新旧データの突き合わせ（`table_reconcile`）、スキーマの安全な変更（`schema_evolution`）、複数の表の巻き戻し（`delta_recovery`）、競合の再試行・排他・再開できるバックフィル（`job_control`）、リークのない学習データの作成（`point_in_time_join`）、性能の診断（`perf_diagnose`）、個人情報の削除依頼（`pii_erasure`）、費用と運用の監視クエリ（`system_tables_monitoring.sql`）、移行計画書と本番移行前チェックリストがあります。
+
 ```bash
 pip install -r scripts/catalog/databricks-library/requirements-test.txt   # Java 17 以上が必要
 npm run catalog:test-databricks -- --no-record                            # 部品ごとに展開して pytest を実行

@@ -1,0 +1,264 @@
+{
+  "schemaVersion": 2,
+  "id": "728c4103-cdff-4237-a7dd-529e3fc39382",
+  "title": "変更データフィード（CDF）による増分処理（変わった行だけの伝播・集計の差分更新・処理済みの版の管理）",
+  "description": "上流の Delta テーブルで変わった行だけを読み、下流へ反映する。処理済みの版を管理表に持ち、期間内の変更をキーごとの最終状態にまとめて MERGE し、集計表は変更分の足し引きだけで更新する。同じ版の範囲を二重に足さないよう冪等にし、変更データが残っていない場合は検出して全件の作り直しへ切り替えられる。\n前提・注意: 足し引きで更新できるのは合計と件数だけ（平均は合計 ÷ 件数で求める。最大・最小・重複を除いた件数は更新できない）。変更データは VACUUM の保持期間を過ぎると読めなくなるので、止めていた期間が長いと全件の作り直しが必要になる。上流の表でフィードを有効にする必要がある（有効にした後の版から読める）。\n動作環境: Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。\n検証: ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 差分だけの集計が全件の計算と一致すること・二重に反映されないこと・変更データの欠落の検出を確認した。Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "Python",
+    "PySpark",
+    "Delta Lake"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "Databricks",
+    "データ基盤",
+    "変換・反映",
+    "pyspark",
+    "delta-lake",
+    "change-data-feed",
+    "cdf",
+    "incremental",
+    "aggregation",
+    "advanced",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "cdf_incremental.py",
+      "language": "python",
+      "code": "\"\"\"変更データフィード（Change Data Feed）を使った増分処理（PySpark + Delta Lake）。\n\n上流の表で変わった行だけを読み、下流へ反映する。全件の作り直しをやめて、処理時間と費用を抑えるための部品。\n- 進み具合の管理: 「どの版まで処理したか」を管理表に持つ（利用側の名前ごと）\n- net_changes: 期間内の変更を、キーごとの最終状態（追加・更新 / 削除）にまとめる\n- propagate: まとめた変更を下流の表へ MERGE する（再実行しても結果は変わらない）\n- aggregate_deltas / apply_aggregate_deltas: 集計表を、変更分の足し引きだけで更新する（合計・件数）\n- 変更データが残っていない（VACUUM 済み・フィードを有効にする前）場合は CdfGapError。その場合は全件を作り直す\n足し引きによる集計の更新は、同じ変更を 2 回足すと数字がずれる。Delta の冪等な書き込み（txnAppId / txnVersion）で、\n同じ版の範囲を二重に反映しないようにしている。\nDatabricks（DBR 13 以上）と、ローカルの PySpark 3.5 以上 + delta-spark 3 以上で動く。\n\"\"\"\nfrom __future__ import annotations\n\nimport re\nfrom typing import Callable, Mapping, Sequence\n\nfrom delta.tables import DeltaTable\nfrom pyspark.sql import DataFrame, SparkSession\nfrom pyspark.sql import Window\nfrom pyspark.sql import functions as F\n\n_COL = re.compile(r\"^[A-Za-z_][A-Za-z0-9_]{0,254}$\")\n_NAME = re.compile(r\"^[A-Za-z0-9_.:-]{1,100}$\")\nCDF_COLS = (\"_change_type\", \"_commit_version\", \"_commit_timestamp\")\n\n\nclass CdfError(ValueError):\n    \"\"\"設定・入力の誤り。\"\"\"\n\n\nclass CdfGapError(Exception):\n    \"\"\"必要な版の変更データが残っていない。全件の作り直し（フルリフレッシュ）が必要。\"\"\"\n\n\ndef _q(name: str) -> str:\n    if not _COL.match(name):\n        raise CdfError(f\"列名が不正です: {name!r}\")\n    return f\"`{name}`\"\n\n\ndef enable_cdf(spark: SparkSession, table: str) -> None:\n    \"\"\"表の変更データフィードを有効にする（有効にした後の版から読める）。\"\"\"\n    spark.sql(f\"ALTER TABLE {table} SET TBLPROPERTIES (delta.enableChangeDataFeed = true)\")\n\n\ndef latest_version(spark: SparkSession, table: str) -> int:\n    return int(DeltaTable.forName(spark, table).history(1).select(\"version\").collect()[0][0])\n\n\ndef get_checkpoint(spark: SparkSession, state_table: str, consumer: str, source: str) -> int | None:\n    \"\"\"consumer が source を、どの版まで処理したか（未処理なら None）。\"\"\"\n    if not _NAME.match(consumer):\n        raise CdfError(f\"consumer の名前が不正です: {consumer!r}\")\n    if not spark.catalog.tableExists(state_table):\n        return None\n    rows = spark.table(state_table).filter((F.col(\"consumer\") == consumer) & (F.col(\"source\") == source)).select(\"version\").collect()\n    return int(rows[0][0]) if rows else None\n\n\ndef set_checkpoint(spark: SparkSession, state_table: str, consumer: str, source: str, version: int) -> None:\n    \"\"\"処理済みの版を記録する（後戻りはさせない）。\"\"\"\n    if not _NAME.match(consumer):\n        raise CdfError(f\"consumer の名前が不正です: {consumer!r}\")\n    row = spark.createDataFrame([(consumer, source, int(version))], \"consumer string, source string, version long\").withColumn(\"updated_at\", F.current_timestamp())\n    if not spark.catalog.tableExists(state_table):\n        row.write.format(\"delta\").saveAsTable(state_table)\n        return\n    (\n        DeltaTable.forName(spark, state_table).alias(\"t\")\n        .merge(row.alias(\"s\"), \"t.consumer = s.consumer AND t.source = s.source\")\n        .whenMatchedUpdate(condition=\"s.version > t.version\", set={\"version\": \"s.version\", \"updated_at\": \"s.updated_at\"})\n        .whenNotMatchedInsertAll()\n        .execute()\n    )\n\n\ndef read_changes(spark: SparkSession, source: str, start_version: int, end_version: int | None = None) -> DataFrame:\n    \"\"\"start_version から end_version（省略時は最新）までの変更を読む。変更データが残っていなければ CdfGapError。\"\"\"\n    end = latest_version(spark, source) if end_version is None else int(end_version)\n    if start_version > end:\n        raise CdfError(f\"開始の版（{start_version}）が終了の版（{end}）より後です\")\n    reader = spark.read.option(\"readChangeFeed\", \"true\").option(\"startingVersion\", int(start_version)).option(\"endingVersion\", end)\n    try:\n        df = reader.table(source)\n        # 変更データが残っているかどうかは、実行するまで分からない。1 行だけ読んで、ここで確かめる\n        df.select(F.lit(1)).limit(1).collect()\n        return df\n    except Exception as error:  # noqa: BLE001\n        text = str(error)\n        if \"DELTA_MISSING_CHANGE_DATA\" in text or \"change data was not recorded\" in text or \"DELTA_CHANGE_DATA_FILE_NOT_FOUND\" in text or \"VersionNotFound\" in type(error).__name__ or \"DELTA_VERSION_NOT_FOUND\" in text:\n            raise CdfGapError(f\"{source} の版 {start_version}〜{end} の変更データが残っていません（全件を作り直す）: {text[:200]}\") from error\n        raise\n\n\ndef net_changes(changes: DataFrame, keys: Sequence[str]) -> DataFrame:\n    \"\"\"変更を、キーごとの最終状態にまとめる。列 _op が 'upsert' か 'delete'（_commit_version は最後の変更の版）。\n\n    期間内に追加されて削除された行は 'delete' として残る（下流に行がなければ何も起きない）。\n    \"\"\"\n    for k in keys:\n        if k not in changes.columns:\n            raise CdfError(f\"キーの列がありません: {k}\")\n        _q(k)\n    missing = [c for c in CDF_COLS if c not in changes.columns]\n    if missing:\n        raise CdfError(f\"変更データの列がありません（readChangeFeed で読んだ DataFrame を渡す）: {missing}\")\n    # 同じ版の中では、更新前（preimage）・削除より、更新後（postimage）・追加を後に並べる\n    rank = F.when(F.col(\"_change_type\").isin(\"insert\", \"update_postimage\"), 1).otherwise(0)\n    w = Window.partitionBy(*[F.col(k) for k in keys]).orderBy(F.col(\"_commit_version\").desc(), rank.desc())\n    last = changes.filter(F.col(\"_change_type\") != \"update_preimage\").withColumn(\"_rn\", F.row_number().over(w)).filter(\"_rn = 1\").drop(\"_rn\")\n    return last.withColumn(\"_op\", F.when(F.col(\"_change_type\") == \"delete\", \"delete\").otherwise(\"upsert\")).drop(\"_change_type\", \"_commit_timestamp\")\n\n\ndef propagate(\n    spark: SparkSession,\n    source: str,\n    target: str,\n    keys: Sequence[str],\n    *,\n    consumer: str,\n    state_table: str,\n    transform: Callable[[DataFrame], DataFrame] | None = None,\n    first_version: int = 0,\n) -> dict[str, int | str]:\n    \"\"\"source で変わった行だけを target へ反映する。\n\n    transform: 下流の形へ直す関数（列の追加・変換。キーの列と _op は残すこと）。\n    first_version: 初回に読み始める版（フィードを有効にした版）。それ以前のデータは、先に全件を取り込んでおく。\n    戻り値: {'status', 'from', 'to', 'upserted', 'deleted'}。status は 'applied' / 'up_to_date'。\n    反映 → 処理済みの版の記録、の順に行う。途中で失敗して再実行しても、同じ変更をもう一度反映するだけで結果は変わらない。\n    \"\"\"\n    last = get_checkpoint(spark, state_table, consumer, source)\n    start = first_version if last is None else last + 1\n    end = latest_version(spark, source)\n    if start > end:\n        return {\"status\": \"up_to_date\", \"from\": start, \"to\": end, \"upserted\": 0, \"deleted\": 0}\n    net = net_changes(read_changes(spark, source, start, end), keys)\n    if transform is not None:\n        net = transform(net)\n        if \"_op\" not in net.columns or any(k not in net.columns for k in keys):\n            raise CdfError(\"transform の結果に、キーの列と _op を残してください\")\n    data_cols = [c for c in net.columns if c not in (\"_op\", \"_commit_version\")]\n    for c in data_cols:\n        _q(c)\n    if not spark.catalog.tableExists(target):\n        net.filter(\"_op = 'upsert'\").select(*data_cols).write.format(\"delta\").saveAsTable(target)\n        m = DeltaTable.forName(spark, target).history(1).select(\"operationMetrics\").collect()[0][0] or {}\n        result = {\"upserted\": int(m.get(\"numOutputRows\", 0)), \"deleted\": 0}\n    else:\n        table = DeltaTable.forName(spark, target)\n        unknown = [c for c in data_cols if c not in table.toDF().columns]\n        if unknown:\n            raise CdfError(f\"表 {target} にない列があります: {unknown}（先に ALTER TABLE で追加するか、transform で外す）\")\n        compare = [c for c in data_cols if c not in keys]\n        changed = \" OR \".join(f\"NOT (t.{_q(c)} <=> s.{_q(c)})\" for c in compare) or \"false\"\n        values = {c: f\"s.{_q(c)}\" for c in data_cols}\n        (\n            table.alias(\"t\")\n            .merge(net.alias(\"s\"), \" AND \".join(f\"t.{_q(k)} = s.{_q(k)}\" for k in keys))\n            .whenMatchedDelete(condition=\"s._op = 'delete'\")\n            .whenMatchedUpdate(condition=f\"s._op = 'upsert' AND ({changed})\", set=values)\n            .whenNotMatchedInsert(condition=\"s._op = 'upsert'\", values=values)\n            .execute()\n        )\n        m = table.history(1).select(\"operationMetrics\").collect()[0][0] or {}\n        result = {\"upserted\": int(m.get(\"numTargetRowsInserted\", 0)) + int(m.get(\"numTargetRowsUpdated\", 0)), \"deleted\": int(m.get(\"numTargetRowsDeleted\", 0))}\n    set_checkpoint(spark, state_table, consumer, source, end)\n    return {\"status\": \"applied\", \"from\": start, \"to\": end, **result}\n\n\ndef aggregate_deltas(changes: DataFrame, group_cols: Sequence[str], measures: Mapping[str, str]) -> DataFrame:\n    \"\"\"変更データから、集計の増減を求める。追加・更新後は足し、削除・更新前は引く。\n\n    measures: {出力の列名: 集計する式}。式は行ごとの値（例: {'amount': 'amount', 'orders': '1'}）。合計と件数だけを扱える\n    （平均は合計 ÷ 件数で求める。最大・最小・重複を除いた件数は、足し引きでは更新できない）。\n    \"\"\"\n    for c in list(group_cols) + list(measures):\n        _q(c)\n    if not group_cols or not measures:\n        raise CdfError(\"group_cols と measures を指定してください\")\n    sign = F.when(F.col(\"_change_type\").isin(\"insert\", \"update_postimage\"), 1).otherwise(-1)\n    aggs = [F.sum(F.coalesce(F.expr(e), F.lit(0)) * sign).alias(name) for name, e in measures.items()]\n    deltas = changes.groupBy(*group_cols).agg(*aggs)\n    nonzero = F.lit(False)\n    for name in measures:\n        nonzero = nonzero | (F.col(name) != 0)\n    return deltas.filter(nonzero)  # 差し引きゼロのグループは書き込まない\n\n\ndef apply_aggregate_deltas(spark: SparkSession, deltas: DataFrame, target: str, group_cols: Sequence[str], measures: Sequence[str], *, consumer: str, version: int) -> None:\n    \"\"\"集計表に増減を足し込む。consumer と version の組で冪等にする（同じ版の範囲を 2 回流しても、1 回だけ反映される）。\n\n    すべての値が 0 になった行は残す（消したい場合は、別に DELETE する）。\n    \"\"\"\n    if not _NAME.match(consumer):\n        raise CdfError(f\"consumer の名前が不正です: {consumer!r}\")\n    if not spark.catalog.tableExists(target):\n        raise CdfError(f\"集計表がありません: {target}（先に全件から作る）\")\n    values = {c: f\"s.{_q(c)}\" for c in [*group_cols, *measures]}\n    spark.conf.set(\"spark.databricks.delta.write.txnAppId\", f\"cdf:{consumer}\")\n    spark.conf.set(\"spark.databricks.delta.write.txnVersion\", str(int(version)))\n    try:\n        (\n            DeltaTable.forName(spark, target).alias(\"t\")\n            .merge(deltas.alias(\"s\"), \" AND \".join(f\"t.{_q(c)} <=> s.{_q(c)}\" for c in group_cols))\n            .whenMatchedUpdate(set={m: f\"coalesce(t.{_q(m)}, 0) + s.{_q(m)}\" for m in measures})\n            .whenNotMatchedInsert(values=values)\n            .execute()\n        )\n    finally:\n        spark.conf.unset(\"spark.databricks.delta.write.txnAppId\")\n        spark.conf.unset(\"spark.databricks.delta.write.txnVersion\")\n\n\ndef refresh_aggregate(\n    spark: SparkSession,\n    source: str,\n    target: str,\n    group_cols: Sequence[str],\n    measures: Mapping[str, str],\n    *,\n    consumer: str,\n    state_table: str,\n    first_version: int = 0,\n) -> dict[str, int | str]:\n    \"\"\"集計表を、source の変更分だけで更新する。変更データが残っていなければ CdfGapError（呼び出し側で全件から作り直す）。\"\"\"\n    last = get_checkpoint(spark, state_table, consumer, source)\n    start = first_version if last is None else last + 1\n    end = latest_version(spark, source)\n    if start > end:\n        return {\"status\": \"up_to_date\", \"from\": start, \"to\": end}\n    deltas = aggregate_deltas(read_changes(spark, source, start, end), group_cols, measures)\n    apply_aggregate_deltas(spark, deltas, target, group_cols, list(measures), consumer=consumer, version=end)\n    set_checkpoint(spark, state_table, consumer, source, end)\n    return {\"status\": \"applied\", \"from\": start, \"to\": end}\n\n\ndef full_refresh_aggregate(spark: SparkSession, source: str, target: str, group_cols: Sequence[str], measures: Mapping[str, str], *, consumer: str, state_table: str) -> dict[str, int | str]:\n    \"\"\"集計表を全件から作り直し、処理済みの版を「いま読んだ版」にそろえる（初回と、CdfGapError の後に使う）。\"\"\"\n    version = latest_version(spark, source)\n    snapshot = spark.read.option(\"versionAsOf\", version).table(source)  # 読んだ版を固定する（集計の途中で上流が進んでも、ずれない）\n    snapshot.groupBy(*group_cols).agg(*[F.sum(F.coalesce(F.expr(e), F.lit(0))).alias(name) for name, e in measures.items()]).write.format(\"delta\").mode(\"overwrite\").option(\"overwriteSchema\", \"true\").saveAsTable(target)\n    set_checkpoint(spark, state_table, consumer, source, version)\n    return {\"status\": \"rebuilt\", \"from\": 0, \"to\": version}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"cdf_incremental の使用例: Silver で変わった行だけを、下流の表と集計表へ反映する。\"\"\"\nfrom pyspark.sql import SparkSession\nfrom pyspark.sql import functions as F\n\nfrom cdf_incremental import CdfGapError, enable_cdf, full_refresh_aggregate, propagate, refresh_aggregate\n\nspark = SparkSession.builder.getOrCreate()\nSOURCE, STATE = \"dev_sales.silver.orders\", \"dev_sales.ops.cdf_checkpoints\"\nenable_cdf(spark, SOURCE)  # 最初に 1 回だけ（新しく作る表は、TBLPROPERTIES で最初から有効にしておく）\n\n# 1) 行の伝播: 変わった受注だけを、検索用の表へ反映する（削除も伝わる）\nresult = propagate(\n    spark, SOURCE, \"dev_sales.gold.orders_search\", keys=[\"order_id\"],\n    consumer=\"orders_search\", state_table=STATE,\n    transform=lambda df: df.withColumn(\"amount_with_tax\", (F.col(\"amount\") * 1.1).cast(\"decimal(12,0)\")).drop(\"_ingested_at\", \"_source_file\", \"_batch_id\"),\n)\nprint(result)  # {'status': 'applied', 'from': 12, 'to': 15, 'upserted': 230, 'deleted': 4}\n\n# 2) 集計の更新: 日・店舗ごとの合計と件数を、変更分の足し引きだけで更新する\nGROUP, MEASURES = [\"order_date\", \"shop\"], {\"amount\": \"amount\", \"orders\": \"1\"}\ntry:\n    print(refresh_aggregate(spark, SOURCE, \"dev_sales.gold.daily_sales_inc\", GROUP, MEASURES, consumer=\"daily_sales_inc\", state_table=STATE))\nexcept CdfGapError:\n    # 変更データが残っていない（長く止めていた・VACUUM 済み）→ 全件から作り直す\n    print(full_refresh_aggregate(spark, SOURCE, \"dev_sales.gold.daily_sales_inc\", GROUP, MEASURES, consumer=\"daily_sales_inc\", state_table=STATE))\n",
+      "role": "example"
+    },
+    {
+      "name": "test_cdf_incremental.py",
+      "language": "python",
+      "code": "import pytest\n\npytest.importorskip(\"pyspark\")\npytest.importorskip(\"delta\")\n\nfrom pyspark.sql import functions as F  # noqa: E402\n\nfrom cdf_incremental import CdfError, CdfGapError, aggregate_deltas, apply_aggregate_deltas, enable_cdf, full_refresh_aggregate, get_checkpoint, latest_version, net_changes, propagate, read_changes, refresh_aggregate, set_checkpoint  # noqa: E402\nfrom conftest import assert_df_equal  # noqa: E402\n\nGROUP, MEASURES = [\"d\", \"shop\"], {\"amount\": \"amount\", \"orders\": \"1\"}\n\n\n@pytest.fixture()\ndef src(spark, schema):\n    table = f\"{schema}.orders\"\n    spark.sql(f\"CREATE TABLE {table} (id INT, d STRING, shop STRING, amount BIGINT) USING delta TBLPROPERTIES (delta.enableChangeDataFeed = true)\")\n    spark.sql(f\"INSERT INTO {table} VALUES (1, '04-01', 'a', 100), (2, '04-01', 'a', 200), (3, '04-01', 'b', 300)\")  # 版 1\n    return table\n\n\ndef expected_aggregate(spark, table):\n    return [(r[\"d\"], r[\"shop\"], r[\"amount\"], r[\"orders\"]) for r in spark.table(table).groupBy(\"d\", \"shop\").agg(F.sum(\"amount\").alias(\"amount\"), F.count(F.lit(1)).alias(\"orders\")).collect()]\n\n\ndef test_net_changes_collapses_a_range_to_the_final_state_per_key(spark, src):\n    spark.sql(f\"UPDATE {src} SET amount = 150 WHERE id = 1\")  # 2\n    spark.sql(f\"UPDATE {src} SET amount = 175, shop = 'b' WHERE id = 1\")  # 3\n    spark.sql(f\"DELETE FROM {src} WHERE id = 2\")  # 4\n    spark.sql(f\"INSERT INTO {src} VALUES (4, '04-02', 'a', 400), (5, '04-02', 'a', 500)\")  # 5\n    spark.sql(f\"DELETE FROM {src} WHERE id = 5\")  # 6: 期間内に追加して削除\n    spark.sql(f\"DELETE FROM {src} WHERE id = 3\")  # 7\n    spark.sql(f\"INSERT INTO {src} VALUES (3, '04-03', 'c', 333)\")  # 8: 削除後に再登録\n    net = net_changes(read_changes(spark, src, 2), [\"id\"])\n    assert_df_equal(net, [(1, \"04-01\", \"b\", 175, 3, \"upsert\"), (2, \"04-01\", \"a\", 200, 4, \"delete\"), (3, \"04-03\", \"c\", 333, 8, \"upsert\"), (4, \"04-02\", \"a\", 400, 5, \"upsert\"), (5, \"04-02\", \"a\", 500, 6, \"delete\")])\n    assert net_changes(read_changes(spark, src, 2, 3), [\"id\"]).count() == 1  # 範囲を区切れる\n    with pytest.raises(CdfError):\n        net_changes(spark.table(src), [\"id\"])\n    with pytest.raises(CdfError):\n        net_changes(read_changes(spark, src, 2), [\"missing\"])\n\n\ndef test_propagate_applies_only_changes_and_is_resumable(spark, schema, src):\n    target, state = f\"{schema}.search\", f\"{schema}.state\"\n    kw = dict(keys=[\"id\"], consumer=\"search\", state_table=state, transform=lambda df: df.withColumn(\"amount_x2\", F.col(\"amount\") * 2))\n    assert propagate(spark, src, target, **kw) == {\"status\": \"applied\", \"from\": 0, \"to\": 1, \"upserted\": 3, \"deleted\": 0}\n    assert propagate(spark, src, target, **kw) == {\"status\": \"up_to_date\", \"from\": 2, \"to\": 1, \"upserted\": 0, \"deleted\": 0}\n    spark.sql(f\"UPDATE {src} SET amount = 150 WHERE id = 1\")\n    spark.sql(f\"DELETE FROM {src} WHERE id = 2\")\n    spark.sql(f\"INSERT INTO {src} VALUES (4, '04-02', 'a', 400)\")\n    spark.sql(f\"UPDATE {src} SET shop = shop WHERE id = 3\")  # 値が変わらない更新\n    before = latest_version(spark, target)\n    assert propagate(spark, src, target, **kw) == {\"status\": \"applied\", \"from\": 2, \"to\": 5, \"upserted\": 2, \"deleted\": 1}\n    assert_df_equal(spark.table(target), [(1, \"04-01\", \"a\", 150, 300), (3, \"04-01\", \"b\", 300, 600), (4, \"04-02\", \"a\", 400, 800)])\n    assert latest_version(spark, target) == before + 1\n    # 処理済みの版の記録に失敗して、同じ範囲をもう一度流しても結果は変わらない\n    spark.sql(f\"UPDATE {state} SET version = 1 WHERE consumer = 'search'\")\n    assert propagate(spark, src, target, **kw) == {\"status\": \"applied\", \"from\": 2, \"to\": 5, \"upserted\": 0, \"deleted\": 0}\n    assert spark.table(target).count() == 3\n    # 利用側ごとに進み具合を持つ\n    assert get_checkpoint(spark, state, \"search\", src) == 5 and get_checkpoint(spark, state, \"other\", src) is None\n    set_checkpoint(spark, state, \"search\", src, 3)  # 後戻りはしない\n    assert get_checkpoint(spark, state, \"search\", src) == 5\n    with pytest.raises(CdfError):\n        propagate(spark, src, target, keys=[\"id\"], consumer=\"bad name!\", state_table=state)\n    with pytest.raises(CdfError, match=\"_op\"):\n        propagate(spark, src, target, keys=[\"id\"], consumer=\"c2\", state_table=state, transform=lambda df: df.drop(\"_op\"))\n    with pytest.raises(CdfError, match=\"にない列\"):\n        propagate(spark, src, target, keys=[\"id\"], consumer=\"c3\", state_table=state, transform=lambda df: df.withColumn(\"zzz\", F.lit(1)))\n\n\ndef test_incremental_aggregate_equals_full_recompute(spark, schema, src):\n    target, state = f\"{schema}.daily\", f\"{schema}.state\"\n    kw = dict(consumer=\"daily\", state_table=state)\n    assert full_refresh_aggregate(spark, src, target, GROUP, MEASURES, **kw) == {\"status\": \"rebuilt\", \"from\": 0, \"to\": 1}\n    statements = [\n        f\"UPDATE {src} SET amount = 150 WHERE id = 1\",  # 金額の変更\n        f\"UPDATE {src} SET shop = 'b' WHERE id = 2\",  # グループの移動（a から引いて b に足す）\n        f\"DELETE FROM {src} WHERE id = 3\",\n        f\"INSERT INTO {src} VALUES (4, '04-02', 'a', 400), (5, '04-02', 'a', NULL)\",  # NULL の金額は 0 として扱う\n        f\"UPDATE {src} SET amount = amount WHERE id = 4\",  # 変わらない更新（増減ゼロ）\n    ]\n    for i, statement in enumerate(statements):\n        spark.sql(statement)\n        if i % 2 == 1:  # 2 つの変更をまとめて反映する回と、1 つずつの回を混ぜる\n            assert refresh_aggregate(spark, src, target, GROUP, MEASURES, **kw)[\"status\"] == \"applied\"\n    refresh_aggregate(spark, src, target, GROUP, MEASURES, **kw)\n    got = sorted((r[\"d\"], r[\"shop\"], r[\"amount\"], r[\"orders\"]) for r in spark.table(target).filter(\"orders <> 0\").collect())\n    assert got == sorted(expected_aggregate(spark, src)) == [(\"04-01\", \"a\", 150, 1), (\"04-01\", \"b\", 200, 1), (\"04-02\", \"a\", 400, 2)]\n    assert refresh_aggregate(spark, src, target, GROUP, MEASURES, **kw)[\"status\"] == \"up_to_date\"\n\n\ndef test_aggregate_deltas_are_applied_exactly_once(spark, schema, src):\n    target, state = f\"{schema}.daily\", f\"{schema}.state\"\n    full_refresh_aggregate(spark, src, target, GROUP, MEASURES, consumer=\"daily\", state_table=state)\n    spark.sql(f\"INSERT INTO {src} VALUES (9, '04-01', 'a', 1000)\")\n    end = latest_version(spark, src)\n    deltas = aggregate_deltas(read_changes(spark, src, 2, end), GROUP, MEASURES)\n    assert_df_equal(deltas, [(\"04-01\", \"a\", 1000, 1)])\n    for _ in range(3):  # 同じ版の範囲を何度流しても、1 回だけ足される（記録の前に失敗して再実行した場合）\n        apply_aggregate_deltas(spark, deltas, target, GROUP, list(MEASURES), consumer=\"daily\", version=end)\n    assert_df_equal(spark.table(target), [(\"04-01\", \"a\", 1300, 3), (\"04-01\", \"b\", 300, 1)])\n    # 別の利用側は、別に数える\n    apply_aggregate_deltas(spark, deltas, target, GROUP, list(MEASURES), consumer=\"other\", version=end)\n    assert spark.table(target).filter(\"shop = 'a'\").collect()[0][\"amount\"] == 2300\n    with pytest.raises(CdfError):\n        apply_aggregate_deltas(spark, deltas, f\"{schema}.missing\", GROUP, list(MEASURES), consumer=\"daily\", version=end)\n    with pytest.raises(CdfError):\n        aggregate_deltas(read_changes(spark, src, 1), [], MEASURES)\n    with pytest.raises(CdfError):\n        aggregate_deltas(read_changes(spark, src, 1), [\"d; DROP\"], MEASURES)\n\n\ndef test_gap_is_reported_so_the_caller_can_rebuild(spark, schema):\n    table, target, state = f\"{schema}.plain\", f\"{schema}.daily\", f\"{schema}.state\"\n    spark.sql(f\"CREATE TABLE {table} (id INT, d STRING, shop STRING, amount BIGINT) USING delta\")  # フィードなし\n    spark.sql(f\"INSERT INTO {table} VALUES (1, '04-01', 'a', 100)\")\n    with pytest.raises(CdfGapError, match=\"全件を作り直す\"):\n        read_changes(spark, table, 0).count()\n    enable_cdf(spark, table)  # 版 2 で有効にする\n    spark.sql(f\"INSERT INTO {table} VALUES (2, '04-01', 'a', 50)\")  # 版 3\n    with pytest.raises(CdfGapError):\n        refresh_aggregate(spark, table, target, GROUP, MEASURES, consumer=\"daily\", state_table=state)  # 版 0 からは読めない\n    assert full_refresh_aggregate(spark, table, target, GROUP, MEASURES, consumer=\"daily\", state_table=state)[\"to\"] == 3\n    spark.sql(f\"INSERT INTO {table} VALUES (3, '04-01', 'a', 25)\")\n    assert refresh_aggregate(spark, table, target, GROUP, MEASURES, consumer=\"daily\", state_table=state) == {\"status\": \"applied\", \"from\": 4, \"to\": 4}\n    assert_df_equal(spark.table(target), [(\"04-01\", \"a\", 175, 3)])\n    with pytest.raises(CdfError, match=\"より後\"):\n        read_changes(spark, table, 99)\n",
+      "role": "test"
+    },
+    {
+      "name": "conftest.py",
+      "language": "python",
+      "code": "\"\"\"PySpark + Delta Lake のテスト雛形（pytest）。\n\nDatabricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための fixture。\n- spark: セッション全体で 1 つの SparkSession（Delta 有効・UTC・シャッフル 1 分割・UI なし）\n- schema: テストごとの空のスキーマ（終了時に削除）。表名は f\"{schema}.orders\" のように作る\n- assert_df_equal: 列名・型・行（順不同）の比較。差分を見やすく表示する\n\n必要なもの: pip install pyspark delta-spark pytest（Java 17 以上）。初回は Delta の jar を Maven から取得する。\nUnity Catalog・Auto Loader・Lakeflow 宣言型パイプライン（DLT）・Photon はローカルにはないので、Databricks 上で別に確認する。\n\"\"\"\nfrom __future__ import annotations\n\nimport uuid\nfrom typing import Iterable, Sequence\n\nimport pytest\n\ntry:  # pyspark がない環境では、Spark を使うテストだけを skip する\n    from pyspark.sql import DataFrame, SparkSession\nexcept ImportError:  # pragma: no cover\n    DataFrame = SparkSession = None  # type: ignore[assignment,misc]\n\n\n@pytest.fixture(scope=\"session\")\ndef spark(tmp_path_factory: pytest.TempPathFactory):\n    pytest.importorskip(\"pyspark\")\n    delta = pytest.importorskip(\"delta\")\n    warehouse = tmp_path_factory.mktemp(\"warehouse\")\n    builder = (\n        SparkSession.builder.master(\"local[2]\")\n        .appName(\"unit-tests\")\n        .config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\n        .config(\"spark.sql.catalog.spark_catalog\", \"org.apache.spark.sql.delta.catalog.DeltaCatalog\")\n        .config(\"spark.sql.warehouse.dir\", str(warehouse))\n        .config(\"spark.sql.session.timeZone\", \"UTC\")  # Databricks の既定と同じ。日時の期待値がずれないようにする\n        .config(\"spark.sql.shuffle.partitions\", \"1\")\n        .config(\"spark.default.parallelism\", \"1\")\n        .config(\"spark.ui.enabled\", \"false\")\n        .config(\"spark.sql.ansi.enabled\", \"true\")  # Databricks（DBR 17 / Spark 4）と同じく、不正なキャストを例外にする\n        .config(\"spark.databricks.delta.snapshotPartitions\", \"1\")\n        .config(\"spark.driver.extraJavaOptions\", f\"-Dderby.system.home={warehouse}\")\n    )\n    session = delta.configure_spark_with_delta_pip(builder).getOrCreate()\n    session.sparkContext.setLogLevel(\"ERROR\")\n    yield session\n    session.stop()\n\n\n@pytest.fixture()\ndef schema(spark):\n    \"\"\"テストごとの空のスキーマ名を返す（並列実行や再実行で表が衝突しないようにする）。\"\"\"\n    name = f\"t_{uuid.uuid4().hex[:12]}\"\n    spark.sql(f\"CREATE SCHEMA {name}\")\n    yield name\n    spark.sql(f\"DROP SCHEMA IF EXISTS {name} CASCADE\")\n\n\ndef rows_of(df, columns: Sequence[str] | None = None) -> list[tuple]:\n    \"\"\"比較用に、行をタプルの一覧にして並べ替える（None を含んでも並べ替えられるようにする）。\"\"\"\n    cols = list(columns or df.columns)\n    rows = [tuple(r[c] for c in cols) for r in df.select(*cols).collect()]\n    return sorted(rows, key=lambda r: tuple((v is None, str(v)) for v in r))\n\n\ndef assert_df_equal(actual, expected: \"DataFrame | Iterable[tuple]\", *, columns: Sequence[str] | None = None, check_types: bool = True) -> None:\n    \"\"\"DataFrame を比較する（行の順序は問わない）。expected は DataFrame か、タプルの一覧。\n\n    columns を渡すと、その列だけを、その順で比べる（監査列など、比べたくない列を外す）。\n    \"\"\"\n    cols = list(columns or actual.columns)\n    missing = [c for c in cols if c not in actual.columns]\n    assert not missing, f\"actual に列がありません: {missing}（実際の列: {actual.columns}）\"\n    if DataFrame is not None and isinstance(expected, DataFrame):\n        assert [c for c in expected.columns if not columns or c in cols] == cols, f\"列が違います: actual={cols} expected={expected.columns}\"\n        if check_types:\n            a = {f.name: f.dataType.simpleString() for f in actual.schema.fields if f.name in cols}\n            e = {f.name: f.dataType.simpleString() for f in expected.schema.fields if f.name in cols}\n            assert a == e, f\"型が違います: actual={a} expected={e}\"\n        want = rows_of(expected, cols)\n    else:\n        want = sorted((tuple(r) for r in expected), key=lambda r: tuple((v is None, str(v)) for v in r))\n    got = rows_of(actual, cols)\n    if got != want:\n        only_actual = [r for r in got if r not in want]\n        only_expected = [r for r in want if r not in got]\n        raise AssertionError(f\"行が違います（列: {cols}）\\n actual だけ: {only_actual[:10]}\\n expected だけ: {only_expected[:10]}\\n 件数: actual={len(got)} expected={len(want)}\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T19:21:13.110Z",
+  "updatedAt": "2026-11-12T19:21:13.110Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "上流の Delta テーブルで変わった行だけを読み、下流へ反映する。処理済みの版を管理表に持ち、期間内の変更をキーごとの最終状態にまとめて MERGE し、集計表は変更分の足し引きだけで更新する。同じ版の範囲を二重に足さないよう冪等にし、変更データが残っていない場合は検出して全件の作り直しへ切り替えられる。",
+    "useCases": [
+      "Databricks の案件で、変更データフィードが必要なとき。",
+      "上流の Delta テーブルで変わった行だけを読み、下流へ反映する。処理済みの版を管理表に持ち、期間内の変更をキーごとの最終状態にまとめて MERGE し、集計表は変更分の足し引きだけで更新する。同じ版の範囲を二重に足さないよう冪等にし、変更データが残っていない場合は検出して全件の作り直しへ切り替えられる。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "cdf_incremental.py",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "変換・反映",
+      "Change Data Feed",
+      "CDF",
+      "変更データフィード",
+      "増分処理",
+      "差分更新",
+      "増分集計",
+      "インクリメンタル",
+      "フルリフレッシュ",
+      "処理時間の短縮",
+      "コスト削減",
+      "高度",
+      "pyspark",
+      "delta-lake",
+      "change-data-feed",
+      "cdf",
+      "incremental",
+      "aggregation",
+      "advanced"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "delta.tables",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install delta-spark（pyspark の版に対応するもの）。"
+      },
+      {
+        "name": "pyspark.sql",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install pyspark（Runtime と同じ系列の版）。"
+      }
+    ],
+    "requirements": [
+      "Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。"
+    ],
+    "exports": [
+      {
+        "file": "cdf_incremental.py",
+        "name": "CdfError",
+        "declaration": "class CdfError"
+      },
+      {
+        "file": "cdf_incremental.py",
+        "name": "CdfGapError",
+        "declaration": "class CdfGapError"
+      },
+      {
+        "file": "cdf_incremental.py",
+        "name": "_q",
+        "declaration": "def _q(...)"
+      },
+      {
+        "file": "cdf_incremental.py",
+        "name": "enable_cdf",
+        "declaration": "def enable_cdf(...)"
+      },
+      {
+        "file": "cdf_incremental.py",
+        "name": "latest_version",
+        "declaration": "def latest_version(...)"
+      },
+      {
+        "file": "cdf_incremental.py",
+        "name": "get_checkpoint",
+        "declaration": "def get_checkpoint(...)"
+      },
+      {
+        "file": "cdf_incremental.py",
+        "name": "set_checkpoint",
+        "declaration": "def set_checkpoint(...)"
+      },
+      {
+        "file": "cdf_incremental.py",
+        "name": "read_changes",
+        "declaration": "def read_changes(...)"
+      },
+      {
+        "file": "cdf_incremental.py",
+        "name": "net_changes",
+        "declaration": "def net_changes(...)"
+      },
+      {
+        "file": "cdf_incremental.py",
+        "name": "propagate",
+        "declaration": "def propagate(...)"
+      },
+      {
+        "file": "cdf_incremental.py",
+        "name": "aggregate_deltas",
+        "declaration": "def aggregate_deltas(...)"
+      },
+      {
+        "file": "cdf_incremental.py",
+        "name": "apply_aggregate_deltas",
+        "declaration": "def apply_aggregate_deltas(...)"
+      },
+      {
+        "file": "cdf_incremental.py",
+        "name": "refresh_aggregate",
+        "declaration": "def refresh_aggregate(...)"
+      },
+      {
+        "file": "cdf_incremental.py",
+        "name": "full_refresh_aggregate",
+        "declaration": "def full_refresh_aggregate(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル cdf_incremental.py を同じフォルダーへ配置する（ワークスペースのファイル、または Python パッケージとして）。",
+      "example.py を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_cdf_incremental.py と conftest.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "足し引きで更新できるのは合計と件数だけ（平均は合計 ÷ 件数で求める。最大・最小・重複を除いた件数は更新できない）。変更データは VACUUM の保持期間を過ぎると読めなくなるので、止めていた期間が長いと全件の作り直しが必要になる。上流の表でフィードを有効にする必要がある（有効にした後の版から読める）。",
+      "ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 差分だけの集計が全件の計算と一致すること・二重に反映されないこと・変更データの欠落の検出を確認した。Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。"
+    ],
+    "checks": [
+      "同梱のテストをローカルの PySpark + delta-spark で実行する（pip install pyspark delta-spark pytest）。",
+      "example.py の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/cdf_incremental.py",
+    "commit": null,
+    "sha256": "145b255a1a65e36f6c9729e96b4de5651ee6fb03e3b8ff26c0f954a2b7a17a2e",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "cdf_incremental.py",
+      "path": "scripts/catalog/databricks-library/cdf_incremental.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "8da6993a8c9b5f6564a71766db295cca329852ee5679608a561d01bf07df9a58",
+    "checkedAt": "2026-11-12T19:38:31.098Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T19:30:53.852Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; PySpark 4.0.1; delta-spark 4.0.0（ローカル。Databricks 上では未実行）; 同梱テストを実装と同じフォルダーへ展開して実行（5 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T19:38:31.098Z"
+      }
+    ]
+  }
+}

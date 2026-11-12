@@ -1,0 +1,171 @@
+{
+  "schemaVersion": 2,
+  "id": "8f01d876-f794-44dd-aed8-40007d34437c",
+  "title": "システムテーブルによる費用と運用の監視クエリ（製品別・ジョブ別・タグ別の費用、失敗率、遅い問い合わせ、下流の表）",
+  "description": "Databricks のシステムテーブルから、日別・製品別の費用、費用の大きいジョブ、タグ別の費用、ジョブの失敗率と実行時間、遅い問い合わせ、ある表を参照している下流の表を調べる SQL。ダッシュボードやアラートの元にする。\n前提・注意: Databricks では未実行。システムテーブルの列名は公開されている定義に基づくが、更新で増減するので、使う前に DESCRIBE TABLE で確かめる。金額は定価での概算で、契約の割引は反映されない。システムスキーマの有効化と SELECT 権限が必要。\n動作環境: Unity Catalog が有効な Databricks のワークスペース（SQL ウェアハウス）。\n検証: 同梱の pytest で、読み取り専用であること・期間の絞り込み・単価の結合条件を静的に確認し、Spark の SQL の構文解析に通ることを確認済み。システムテーブルがないため、実行と列名の確認は未実施。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "SQL",
+    "Unity Catalog"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "sql",
+    "Databricks",
+    "データ基盤",
+    "性能・費用",
+    "system-tables",
+    "cost",
+    "finops",
+    "monitoring",
+    "sql",
+    "observability",
+    "advanced",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "system_tables_monitoring.sql",
+      "language": "sql",
+      "code": "-- Databricks のシステムテーブルを使った、費用と運用の監視クエリ集。\n-- 前提: Unity Catalog でシステムスキーマ（system.billing / system.lakeflow / system.query / system.access）が有効で、\n--       実行する人に SELECT 権限があること。SQL ウェアハウスで実行する。\n-- 金額は定価（list price）での概算。契約の割引は反映されない。\n-- :days などの :name はパラメーター（SQL エディターの入力欄、または Statement Execution API の parameters で渡す）。\n-- システムテーブルの列は Databricks の更新で増減する。使う前に DESCRIBE TABLE で列を確かめる。\n\n-- 1. 日別・製品別の費用（直近 :days 日）\nSELECT\n  u.usage_date,\n  u.billing_origin_product AS product,\n  SUM(u.usage_quantity) AS dbus,\n  ROUND(SUM(u.usage_quantity * p.pricing.default), 0) AS list_cost\nFROM system.billing.usage AS u\nJOIN system.billing.list_prices AS p\n  ON u.sku_name = p.sku_name\n  AND u.cloud = p.cloud\n  AND u.usage_unit = p.usage_unit\n  AND u.usage_end_time >= p.price_start_time\n  AND (p.price_end_time IS NULL OR u.usage_end_time < p.price_end_time)\nWHERE u.usage_date >= date_sub(current_date(), :days)\nGROUP BY u.usage_date, u.billing_origin_product\nORDER BY u.usage_date DESC, list_cost DESC;\n\n-- 2. 費用の大きいジョブ（直近 :days 日・上位 20 件）\nWITH job_names AS (\n  SELECT workspace_id, job_id, name\n  FROM (\n    SELECT workspace_id, job_id, name, ROW_NUMBER() OVER (PARTITION BY workspace_id, job_id ORDER BY change_time DESC) AS rn\n    FROM system.lakeflow.jobs\n  ) AS latest\n  WHERE rn = 1\n)\nSELECT\n  u.workspace_id,\n  u.usage_metadata.job_id AS job_id,\n  j.name AS job_name,\n  SUM(u.usage_quantity) AS dbus,\n  ROUND(SUM(u.usage_quantity * p.pricing.default), 0) AS list_cost\nFROM system.billing.usage AS u\nJOIN system.billing.list_prices AS p\n  ON u.sku_name = p.sku_name\n  AND u.cloud = p.cloud\n  AND u.usage_unit = p.usage_unit\n  AND u.usage_end_time >= p.price_start_time\n  AND (p.price_end_time IS NULL OR u.usage_end_time < p.price_end_time)\nLEFT JOIN job_names AS j\n  ON u.workspace_id = j.workspace_id AND u.usage_metadata.job_id = j.job_id\nWHERE u.usage_date >= date_sub(current_date(), :days)\n  AND u.usage_metadata.job_id IS NOT NULL\nGROUP BY u.workspace_id, u.usage_metadata.job_id, j.name\nORDER BY list_cost DESC\nLIMIT 20;\n\n-- 3. タグ別の費用（案件・環境ごとの内訳。タグのない利用は '(タグなし)'）\nSELECT\n  COALESCE(u.custom_tags['project'], '(タグなし)') AS project,\n  COALESCE(u.custom_tags['env'], '(タグなし)') AS env,\n  ROUND(SUM(u.usage_quantity * p.pricing.default), 0) AS list_cost\nFROM system.billing.usage AS u\nJOIN system.billing.list_prices AS p\n  ON u.sku_name = p.sku_name\n  AND u.cloud = p.cloud\n  AND u.usage_unit = p.usage_unit\n  AND u.usage_end_time >= p.price_start_time\n  AND (p.price_end_time IS NULL OR u.usage_end_time < p.price_end_time)\nWHERE u.usage_date >= date_sub(current_date(), :days)\nGROUP BY ALL\nORDER BY list_cost DESC;\n\n-- 4. ジョブの失敗率と実行時間（直近 :days 日。失敗の多い順）\nWITH runs AS (\n  SELECT\n    workspace_id,\n    job_id,\n    run_id,\n    MIN(period_start_time) AS started_at,\n    MAX(period_end_time) AS ended_at,\n    MAX_BY(result_state, period_end_time) AS result_state\n  FROM system.lakeflow.job_run_timeline\n  WHERE period_start_time >= date_sub(current_date(), :days)\n  GROUP BY workspace_id, job_id, run_id\n)\nSELECT\n  workspace_id,\n  job_id,\n  COUNT(*) AS runs,\n  SUM(CASE WHEN result_state IN ('FAILED', 'ERROR', 'TIMED_OUT') THEN 1 ELSE 0 END) AS failed_runs,\n  ROUND(AVG(CASE WHEN result_state IN ('FAILED', 'ERROR', 'TIMED_OUT') THEN 1.0 ELSE 0.0 END), 3) AS failure_rate,\n  ROUND(AVG(timestampdiff(SECOND, started_at, ended_at)) / 60, 1) AS avg_minutes,\n  ROUND(MAX(timestampdiff(SECOND, started_at, ended_at)) / 60, 1) AS max_minutes\nFROM runs\nWHERE result_state IS NOT NULL\nGROUP BY workspace_id, job_id\nHAVING COUNT(*) >= 3\nORDER BY failure_rate DESC, runs DESC;\n\n-- 5. 遅い問い合わせ（SQL ウェアハウス。直近 :days 日で :min_seconds 秒以上かかったもの）\nSELECT\n  start_time,\n  executed_by,\n  compute.warehouse_id AS warehouse_id,\n  ROUND(total_duration_ms / 1000, 1) AS seconds,\n  read_rows,\n  ROUND(read_bytes / 1024 / 1024 / 1024, 2) AS read_gb,\n  produced_rows,\n  LEFT(statement_text, 200) AS statement_head\nFROM system.query.history\nWHERE start_time >= date_sub(current_date(), :days)\n  AND execution_status = 'FINISHED'\n  AND total_duration_ms >= :min_seconds * 1000\nORDER BY total_duration_ms DESC\nLIMIT 50;\n\n-- 6. ある表を参照している下流の表（変更の影響範囲の確認）\nSELECT\n  target_table_full_name AS downstream_table,\n  entity_type,\n  MAX(event_time) AS last_seen\nFROM system.access.table_lineage\nWHERE source_table_full_name = :table_full_name\n  AND target_table_full_name IS NOT NULL\n  AND event_time >= date_sub(current_date(), 90)\nGROUP BY target_table_full_name, entity_type\nORDER BY last_seen DESC;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.sql",
+      "language": "sql",
+      "code": "-- system_tables_monitoring.sql の使い方。\n-- 1) SQL エディターで、必要なクエリを貼り付けて実行する。:days などは入力欄に値を入れる（例: days = 30）。\n-- 2) ダッシュボードやアラートにする場合は、クエリを保存してスケジュールを付ける。\n--    例: 「4. ジョブの失敗率」を毎朝実行し、failure_rate > 0.2 の行があれば通知する。\n-- 3) 最初に、列が自分の環境にあるかを確かめる:\nDESCRIBE TABLE system.billing.usage;\nDESCRIBE TABLE system.lakeflow.job_run_timeline;\n\n-- 日次の費用が前日の 1.5 倍を超えた日を探す（アラートの条件の例）\nWITH daily AS (\n  SELECT u.usage_date, SUM(u.usage_quantity * p.pricing.default) AS list_cost\n  FROM system.billing.usage AS u\n  JOIN system.billing.list_prices AS p\n    ON u.sku_name = p.sku_name AND u.cloud = p.cloud AND u.usage_unit = p.usage_unit\n    AND u.usage_end_time >= p.price_start_time AND (p.price_end_time IS NULL OR u.usage_end_time < p.price_end_time)\n  WHERE u.usage_date >= date_sub(current_date(), 14)\n  GROUP BY u.usage_date\n)\nSELECT usage_date, list_cost, ratio_to_previous_day\nFROM (\n  SELECT usage_date, ROUND(list_cost, 0) AS list_cost, ROUND(list_cost / LAG(list_cost) OVER (ORDER BY usage_date), 2) AS ratio_to_previous_day\n  FROM daily\n) AS with_ratio\nWHERE ratio_to_previous_day > 1.5\nORDER BY usage_date DESC;\n",
+      "role": "example"
+    },
+    {
+      "name": "test_system_tables_monitoring.py",
+      "language": "python",
+      "code": "\"\"\"system_tables_monitoring.sql の検査（システムテーブルはローカルにないので、実行はしない。構文の解析までを行う）。\"\"\"\nimport pathlib\nimport re\n\nimport pytest\n\nHERE = pathlib.Path(__file__).parent\nSQL = (HERE / \"system_tables_monitoring.sql\").read_text(encoding=\"utf-8\")\nSTATEMENTS = [s.strip() for s in re.sub(r\"--[^\\n]*\", \"\", SQL).split(\";\") if s.strip()]\n\n\ndef test_every_statement_is_a_read_only_query():\n    assert len(STATEMENTS) == 6\n    titles = re.findall(r\"^-- (\\d)\\. \", SQL, flags=re.M)\n    assert titles == [\"1\", \"2\", \"3\", \"4\", \"5\", \"6\"]\n    for s in STATEMENTS:\n        assert re.match(r\"^(SELECT|WITH)\\b\", s), s[:40]\n        assert not re.search(r\"\\b(INSERT|UPDATE|DELETE|MERGE|DROP|ALTER|CREATE|GRANT|TRUNCATE)\\b\", s, flags=re.I), s[:40]\n        assert s.count(\"(\") == s.count(\")\") and s.count(\"'\") % 2 == 0, s[:40]\n\n\ndef test_only_system_tables_are_read_and_time_ranges_are_bounded():\n    tables = set(re.findall(r\"\\b(?:FROM|JOIN)\\s+(system\\.[a-z_]+\\.[a-z_]+)\", SQL))\n    assert tables == {\"system.billing.usage\", \"system.billing.list_prices\", \"system.lakeflow.jobs\", \"system.lakeflow.job_run_timeline\", \"system.query.history\", \"system.access.table_lineage\"}\n    referenced = set(re.findall(r\"\\b(?:FROM|JOIN)\\s+([a-z_]+(?:\\.[a-z_]+)*)\", SQL))\n    assert {t for t in referenced if \".\" in t} == tables  # システムテーブル以外の表を読まない（CTE の名前は除く）\n    for s in STATEMENTS:\n        if \"system.lakeflow.jobs\\n\" in s and \"job_run_timeline\" not in s and \"billing\" not in s:\n            continue\n        assert re.search(r\"date_sub\\(current_date\\(\\), (:days|\\d+)\\)\", s), f\"期間の絞り込みがありません: {s[:60]}\"  # 全期間を走査しない\n\n\ndef test_parameters_are_named_and_prices_are_joined_by_validity_period():\n    assert set(re.findall(r\"(?<![:\\w]):([a-z_]+)\\b\", SQL.replace(\"::\", \"\"))) - {\"name\"} == {\"days\", \"min_seconds\", \"table_full_name\"}\n    assert \"'{{\" not in SQL and \"${\" not in SQL  # 文字列の埋め込みを使わない\n    price_joins = [s for s in STATEMENTS if \"system.billing.list_prices\" in s]\n    assert len(price_joins) == 3\n    for s in price_joins:\n        for condition in [\"u.sku_name = p.sku_name\", \"u.cloud = p.cloud\", \"u.usage_unit = p.usage_unit\", \"u.usage_end_time >= p.price_start_time\", \"p.price_end_time IS NULL OR u.usage_end_time < p.price_end_time\"]:\n            assert condition in s, condition  # 単価は、利用した時点で有効だったものを使う（期間を見ないと行が重複する）\n\n\ndef test_statements_parse_with_spark_sql(spark):\n    \"\"\"Spark の SQL の構文解析に通ること（表がなくても解析はできる。列名の正しさまでは確かめられない）。\"\"\"\n    pytest.importorskip(\"pyspark\")\n    parser = spark._jsparkSession.sessionState().sqlParser()\n    example = (HERE / \"example.sql\").read_text(encoding=\"utf-8\") if (HERE / \"example.sql\").exists() else (HERE / \"system_tables_monitoring.example.sql\").read_text(encoding=\"utf-8\")\n    extra = [s.strip() for s in re.sub(r\"--[^\\n]*\", \"\", example).split(\";\") if s.strip()]\n    assert len(extra) == 3\n    for statement in [*STATEMENTS, *extra]:\n        parser.parsePlan(statement)\n    with pytest.raises(Exception):\n        parser.parsePlan(\"SELECT * FROM (\")  # 解析が効いていることの確認\n",
+      "role": "test"
+    },
+    {
+      "name": "conftest.py",
+      "language": "python",
+      "code": "\"\"\"PySpark + Delta Lake のテスト雛形（pytest）。\n\nDatabricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための fixture。\n- spark: セッション全体で 1 つの SparkSession（Delta 有効・UTC・シャッフル 1 分割・UI なし）\n- schema: テストごとの空のスキーマ（終了時に削除）。表名は f\"{schema}.orders\" のように作る\n- assert_df_equal: 列名・型・行（順不同）の比較。差分を見やすく表示する\n\n必要なもの: pip install pyspark delta-spark pytest（Java 17 以上）。初回は Delta の jar を Maven から取得する。\nUnity Catalog・Auto Loader・Lakeflow 宣言型パイプライン（DLT）・Photon はローカルにはないので、Databricks 上で別に確認する。\n\"\"\"\nfrom __future__ import annotations\n\nimport uuid\nfrom typing import Iterable, Sequence\n\nimport pytest\n\ntry:  # pyspark がない環境では、Spark を使うテストだけを skip する\n    from pyspark.sql import DataFrame, SparkSession\nexcept ImportError:  # pragma: no cover\n    DataFrame = SparkSession = None  # type: ignore[assignment,misc]\n\n\n@pytest.fixture(scope=\"session\")\ndef spark(tmp_path_factory: pytest.TempPathFactory):\n    pytest.importorskip(\"pyspark\")\n    delta = pytest.importorskip(\"delta\")\n    warehouse = tmp_path_factory.mktemp(\"warehouse\")\n    builder = (\n        SparkSession.builder.master(\"local[2]\")\n        .appName(\"unit-tests\")\n        .config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\n        .config(\"spark.sql.catalog.spark_catalog\", \"org.apache.spark.sql.delta.catalog.DeltaCatalog\")\n        .config(\"spark.sql.warehouse.dir\", str(warehouse))\n        .config(\"spark.sql.session.timeZone\", \"UTC\")  # Databricks の既定と同じ。日時の期待値がずれないようにする\n        .config(\"spark.sql.shuffle.partitions\", \"1\")\n        .config(\"spark.default.parallelism\", \"1\")\n        .config(\"spark.ui.enabled\", \"false\")\n        .config(\"spark.sql.ansi.enabled\", \"true\")  # Databricks（DBR 17 / Spark 4）と同じく、不正なキャストを例外にする\n        .config(\"spark.databricks.delta.snapshotPartitions\", \"1\")\n        .config(\"spark.driver.extraJavaOptions\", f\"-Dderby.system.home={warehouse}\")\n    )\n    session = delta.configure_spark_with_delta_pip(builder).getOrCreate()\n    session.sparkContext.setLogLevel(\"ERROR\")\n    yield session\n    session.stop()\n\n\n@pytest.fixture()\ndef schema(spark):\n    \"\"\"テストごとの空のスキーマ名を返す（並列実行や再実行で表が衝突しないようにする）。\"\"\"\n    name = f\"t_{uuid.uuid4().hex[:12]}\"\n    spark.sql(f\"CREATE SCHEMA {name}\")\n    yield name\n    spark.sql(f\"DROP SCHEMA IF EXISTS {name} CASCADE\")\n\n\ndef rows_of(df, columns: Sequence[str] | None = None) -> list[tuple]:\n    \"\"\"比較用に、行をタプルの一覧にして並べ替える（None を含んでも並べ替えられるようにする）。\"\"\"\n    cols = list(columns or df.columns)\n    rows = [tuple(r[c] for c in cols) for r in df.select(*cols).collect()]\n    return sorted(rows, key=lambda r: tuple((v is None, str(v)) for v in r))\n\n\ndef assert_df_equal(actual, expected: \"DataFrame | Iterable[tuple]\", *, columns: Sequence[str] | None = None, check_types: bool = True) -> None:\n    \"\"\"DataFrame を比較する（行の順序は問わない）。expected は DataFrame か、タプルの一覧。\n\n    columns を渡すと、その列だけを、その順で比べる（監査列など、比べたくない列を外す）。\n    \"\"\"\n    cols = list(columns or actual.columns)\n    missing = [c for c in cols if c not in actual.columns]\n    assert not missing, f\"actual に列がありません: {missing}（実際の列: {actual.columns}）\"\n    if DataFrame is not None and isinstance(expected, DataFrame):\n        assert [c for c in expected.columns if not columns or c in cols] == cols, f\"列が違います: actual={cols} expected={expected.columns}\"\n        if check_types:\n            a = {f.name: f.dataType.simpleString() for f in actual.schema.fields if f.name in cols}\n            e = {f.name: f.dataType.simpleString() for f in expected.schema.fields if f.name in cols}\n            assert a == e, f\"型が違います: actual={a} expected={e}\"\n        want = rows_of(expected, cols)\n    else:\n        want = sorted((tuple(r) for r in expected), key=lambda r: tuple((v is None, str(v)) for v in r))\n    got = rows_of(actual, cols)\n    if got != want:\n        only_actual = [r for r in got if r not in want]\n        only_expected = [r for r in want if r not in got]\n        raise AssertionError(f\"行が違います（列: {cols}）\\n actual だけ: {only_actual[:10]}\\n expected だけ: {only_expected[:10]}\\n 件数: actual={len(got)} expected={len(want)}\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T19:21:13.110Z",
+  "updatedAt": "2026-11-12T19:21:46.858Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Databricks のシステムテーブルから、日別・製品別の費用、費用の大きいジョブ、タグ別の費用、ジョブの失敗率と実行時間、遅い問い合わせ、ある表を参照している下流の表を調べる SQL。ダッシュボードやアラートの元にする。",
+    "useCases": [
+      "Databricks の案件で、システムテーブルによる費用と運用の監視クエリが必要なとき。",
+      "Databricks のシステムテーブルから、日別・製品別の費用、費用の大きいジョブ、タグ別の費用、ジョブの失敗率と実行時間、遅い問い合わせ、ある表を参照している下流の表を調べる SQL。ダッシュボードやアラートの元にする。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "system_tables_monitoring.sql",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "性能・費用",
+      "コスト管理",
+      "費用の可視化",
+      "コスト最適化",
+      "FinOps",
+      "DBU",
+      "課金",
+      "システムテーブル",
+      "system.billing",
+      "ジョブの監視",
+      "失敗率",
+      "リネージ",
+      "影響範囲",
+      "遅いクエリ",
+      "高度",
+      "system-tables",
+      "cost",
+      "finops",
+      "monitoring",
+      "sql",
+      "observability",
+      "advanced"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Unity Catalog が有効な Databricks のワークスペース（SQL ウェアハウス）。",
+      "Databricks 上でしか動かない部分: すべて（システムテーブルの問い合わせ）。"
+    ],
+    "exports": [
+      {
+        "file": "system_tables_monitoring.sql",
+        "name": "system_tables_monitoring",
+        "declaration": "# system_tables_monitoring.sql"
+      }
+    ],
+    "exampleFiles": [
+      "example.sql"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル system_tables_monitoring.sql を同じフォルダーへ配置する。",
+      "example.sql を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_system_tables_monitoring.py と conftest.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "Databricks では未実行。システムテーブルの列名は公開されている定義に基づくが、更新で増減するので、使う前に DESCRIBE TABLE で確かめる。金額は定価での概算で、契約の割引は反映されない。システムスキーマの有効化と SELECT 権限が必要。",
+      "同梱の pytest で、読み取り専用であること・期間の絞り込み・単価の結合条件を静的に確認し、Spark の SQL の構文解析に通ることを確認済み。システムテーブルがないため、実行と列名の確認は未実施。"
+    ],
+    "checks": [
+      "同梱のテストをローカルの PySpark + delta-spark で実行する（pip install pyspark delta-spark pytest）。",
+      "example.sql の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/system_tables_monitoring.sql",
+    "commit": null,
+    "sha256": "4a35bcc485e4106f8f276b278b2964b093083b1a4886855f77a157a305cbf8f0",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "system_tables_monitoring.sql",
+      "path": "scripts/catalog/databricks-library/system_tables_monitoring.sql",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "145218377c55410114b45ced8375ca53a2df6945f40c2f1ddf268571f924e645",
+    "checkedAt": "2026-11-12T19:38:31.095Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T19:30:54.052Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; PySpark 4.0.1; delta-spark 4.0.0（ローカル。Databricks 上では未実行）; 同梱テストを実装と同じフォルダーへ展開して実行（4 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T19:38:31.095Z"
+      }
+    ]
+  }
+}

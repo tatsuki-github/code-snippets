@@ -1,8 +1,8 @@
 # Unity Catalog の初期設定 SQL（カタログ・層ごとのスキーマ・ボリューム・権限・行フィルター・列マスク）
 
 ID: 2b5ee645-3f31-4fdc-b9a4-458d49eb4db0
-Revision: 2
-Fingerprint: 346f1cb37e0522cc95e2f09c25fd9a5d22acdb1f40f4734f89b49edb15a8cc79
+Revision: 3
+Fingerprint: 205bb44593ae90fb7b084ba29ea9b7f4f4426cbe41039fa7258e747b878c2f63
 
 ## 用途
 カタログ、層ごとのスキーマ（bronze / silver / gold / ops / landing）、ボリューム、グループへの権限、担当地域の行フィルター、メールアドレスの列マスクを作る SQL。繰り返し実行できる。
@@ -16,7 +16,7 @@ Fingerprint: 346f1cb37e0522cc95e2f09c25fd9a5d22acdb1f40f4734f89b49edb15a8cc79
 ## 環境と依存
 Runtime: universal; SSR: compatible
 
-- Unity Catalog が有効な Databricks のワークスペース。
+- Unity Catalog が有効な Databricks のワークスペース（SQL ウェアハウス）。
 - Databricks 上でしか動かない部分: すべて（Unity Catalog の SQL）。
 
 ## 配置する実装

@@ -29,7 +29,7 @@ MCPクライアントの設定画面で、以下のstdioサーバーを追加し
 ## 使うツール
 
 - `search_snippets` で用途・別名・タグから検索します。日本語の依頼文をそのまま渡せます。`readiness` で再利用可能な `ready` または参考実装の `draft`、`language` で実装言語、`runtime` で実行環境を指定できます。`language: "typescript"` はTSXも含みます。`match.mode` が `segmented` または `partial` の場合は、`reasons` と用途を確認して採用を決めます。
-- 検索結果の `match.confidence` は一致の確からしさです。`high` は全語が一致し、その 6 割以上が名前・別名・タグに当たっている場合、`medium` は全語が説明文で一致、または分割した語の大半が一致した場合、`low` は一部の語だけ・コード中の文字列だけの一致です。`low` には `match.note` が付きます。該当する部品がない可能性が高いので、`purpose` が依頼と合わなければ採用せず、利用先で実装してください。3 文字以下の英数字（`er`・`qr`・`cli`・`s3` など）は、単語として現れる場合だけ一致とみなします。
+- 検索結果の `match.confidence` は一致の確からしさです。`high` は全語が一致し、その 6 割以上が名前・別名・タグに当たっている場合、`medium` は全語が説明文で一致、または分割した語の大半が一致した場合、`low` は一部の語だけ・コード中の文字列だけの一致、または依頼文の英数字の語（Chrome・Terraform などの製品名・技術名）が一致しない場合です。`low` には `match.note` が付きます。該当する部品がない可能性が高いので、`purpose` が依頼と合わなければ採用せず、利用先で実装してください。3 文字以下の英数字（`er`・`qr`・`cli`・`s3` など）は、単語として現れる場合だけ一致とみなします。
 - `get_integration_bundle` は最大10件の導入条件、依存の照合、配置の衝突、利用記録の雛形を返します。`format: "compact"` でガイド全文を省略しても、`manifest` に適さない場面、環境、変更時に維持する条件、検証項目と検証記録の状態が残ります。省略時の `full` では従来のMarkdownガイドも返ります。
 - `get_snippet` で個別の詳細、公開シンボル、検証記録とファイル一覧を確認できます。
 - `get_snippet_files` はIDと `fingerprint` を受け取り、実装とガイド指定の使用例を一括取得します。`filenames` で取得するファイルを指定できます。
@@ -92,11 +92,28 @@ HTML を作る部品（`invoiceHtml`・`mdSlides`・`landingPage`・`svgChart`�
 | アプリから SQL ウェアハウスへの問い合わせ | `databricksSql`（TypeScript） | fetch のモック |
 | 設計書 | `data-platform-design-template.md` | 静的な検査だけ |
 
+難度の高い案件向けの部品（タグ `advanced`）:
+
+| 課題 | 部品 | 検証した範囲 |
+|---|---|---|
+| 遅れて届いた変更・過去の訂正・削除と再登録を含む SCD Type 2 | `scd2_history.py` | ローカルの Spark + Delta（順不同でも同じ結果になること） |
+| 変わった行だけの伝播と、集計の差分更新（Change Data Feed） | `cdf_incremental.py` | ローカルの Spark + Delta（全件の計算との一致・二重反映なし） |
+| ストリームからの upsert と冪等な追記 | `stream_merge.py` | ローカルの Spark + Delta（失敗後の再実行で重複しないこと） |
+| 移行での新旧データの突き合わせ | `table_reconcile.py` | ローカルの Spark |
+| スキーマの安全な変更・改名・データ契約 | `schema_evolution.py` | ローカルの Spark + Delta |
+| 複数の表の巻き戻し・版の差分・クローン | `delta_recovery.py` | ローカルの Spark + Delta |
+| 競合の再試行・排他・再開できるバックフィル | `job_control.py` | ローカルの Spark + Delta（4 スレッドの同時取得） |
+| リークのない学習データ（point-in-time join） | `point_in_time_join.py` | ローカルの Spark（素朴な実装との一致） |
+| 性能の診断（偏り・実行計画・区切り方） | `perf_diagnose.py` | ローカルの Spark（実際の実行計画） |
+| 個人情報の削除依頼と仮名化 | `pii_erasure.py` | ローカルの Spark + Delta（REORG の実行は除く） |
+| 費用と運用の監視 | `system_tables_monitoring.sql` | 静的な検査と構文解析だけ |
+| 移行計画・本番移行前の確認 | `databricks-migration-plan-template.md`・`databricks-production-readiness-checklist.md` | 静的な検査だけ |
+
 どの部品も、実際の Databricks ワークスペースでは実行していません。Unity Catalog・サーバーレス・Auto Loader・パイプラインの実行・`databricks bundle validate` は、利用先の開発環境で確認してください。各部品の `limitations` に、未確認の点を書いています。
 
 同梱のテストは pytest です（`role: test` の `test_*.py` と、Spark を使うものは `conftest.py`）。`get_snippet_files` の `filenames` に指定して取得し、実装と同じフォルダーに置いて `pytest` を実行します。`pip install pyspark delta-spark pytest` と Java 17 以上が必要で、版は利用する Databricks Runtime の系列に合わせます。`conventions` によるファイル名・テストランナーの変換は TypeScript 向けなので、Python の部品には使いません。
 
-機械学習（MLflow・Model Serving・Vector Search）と dbt の部品はありません。
+機械学習は学習データの作成（`point_in_time_join.py`）までで、モデルの学習・登録・配信（MLflow・Model Serving）、Vector Search、dbt の部品はありません。
 
 ## 別案件へ導入する最短の手順
 

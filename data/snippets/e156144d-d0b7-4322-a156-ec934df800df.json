@@ -1,0 +1,240 @@
+{
+  "schemaVersion": 2,
+  "id": "e156144d-d0b7-4322-a156-ec934df800df",
+  "title": "Delta テーブルの巻き戻しと調査（複数の表の一括復元・版の差分・検証用のクローン）",
+  "description": "複数の表を更新する処理が途中で失敗したら、始める前の版へすべて戻す。表を指定の版へ戻す前に戻せるかを確かめ、2 つの版の間で追加・削除・変更された行を調べ、本番の表のシャロークローンで検証用の表を作る。\n前提・注意: 戻す操作は、その間に他のジョブが行った書き込みも取り消す。同じ表へ書くジョブが他にないことを確かめてから使う。下流へ流れたデータ・外部への送信は取り消せない。VACUUM で消えた版には戻せない。シャロークローンは元の表のファイルを参照するので、元の表の VACUUM で読めなくなることがある。ディープクローンはローカルでは使えないため扱わない。\n動作環境: Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。\n検証: ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "Python",
+    "PySpark",
+    "Delta Lake"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "Databricks",
+    "データ基盤",
+    "配置・運用",
+    "delta-lake",
+    "restore",
+    "time-travel",
+    "rollback",
+    "clone",
+    "recovery",
+    "advanced",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "delta_recovery.py",
+      "language": "python",
+      "code": "\"\"\"Delta テーブルの巻き戻しと調査（PySpark + Delta Lake）。\n\n- rollback_on_failure: 複数の表を更新する処理が途中で失敗したら、始める前の版へすべて戻す\n  （Delta のトランザクションは 1 つの表の中だけ。「Silver は更新したが Gold は失敗した」状態を残さないため）\n- restore_table: 表を指定の版へ戻す（戻せるかを先に確かめ、dry_run で影響を確認できる）\n- diff_versions: 2 つの版の間で、追加・削除・変更された行を調べる（誤った更新の調査）\n- clone_for_test: 本番の表のシャロークローンを作り、データをコピーせずに検証用の表を用意する\n- history_summary: 版ごとの操作と件数を一覧にする\n戻す操作は、その間に他のジョブが行った書き込みも取り消す。同じ表へ書くジョブが他にないことを確かめてから使う。\nDatabricks（DBR 13 以上）と、ローカルの PySpark 3.5 以上 + delta-spark で動く。\n\"\"\"\nfrom __future__ import annotations\n\nimport re\nfrom contextlib import contextmanager\nfrom typing import Any, Iterator, Sequence\n\nfrom delta.tables import DeltaTable\nfrom pyspark.sql import DataFrame, SparkSession\nfrom pyspark.sql import functions as F\n\n_NAME = re.compile(r\"^`?[A-Za-z_][A-Za-z0-9_]*`?(\\.`?[A-Za-z_][A-Za-z0-9_]*`?){1,2}$\")\n_COL = re.compile(r\"^[A-Za-z_][A-Za-z0-9_]{0,254}$\")\n\n\nclass RecoveryError(ValueError):\n    \"\"\"指定の誤り、または戻せない状態。\"\"\"\n\n\ndef _table(table: str) -> str:\n    if not isinstance(table, str) or not _NAME.match(table):\n        raise RecoveryError(f\"表名が不正です（schema.table か catalog.schema.table）: {table!r}\")\n    return table\n\n\ndef current_version(spark: SparkSession, table: str) -> int:\n    return int(DeltaTable.forName(spark, _table(table)).history(1).select(\"version\").collect()[0][0])\n\n\ndef history_summary(spark: SparkSession, table: str, limit: int = 20) -> list[dict[str, Any]]:\n    \"\"\"新しい順に、版・日時・操作・件数（書き込み / 更新 / 削除）・付けたメモを返す。\"\"\"\n    rows = DeltaTable.forName(spark, _table(table)).history(int(limit)).select(\"version\", \"timestamp\", \"operation\", \"operationMetrics\", \"userMetadata\").collect()\n    pick = lambda m, *names: next((int(m[n]) for n in names if n in m and str(m[n]).isdigit()), 0)  # noqa: E731\n    return [\n        {\n            \"version\": int(r[\"version\"]), \"timestamp\": r[\"timestamp\"], \"operation\": r[\"operation\"], \"note\": r[\"userMetadata\"],\n            \"rows_written\": pick(r[\"operationMetrics\"] or {}, \"numOutputRows\", \"numTargetRowsInserted\"),\n            \"rows_updated\": pick(r[\"operationMetrics\"] or {}, \"numTargetRowsUpdated\", \"numUpdatedRows\"),\n            \"rows_deleted\": pick(r[\"operationMetrics\"] or {}, \"numTargetRowsDeleted\", \"numDeletedRows\"),\n        }\n        for r in rows\n    ]\n\n\ndef restore_table(spark: SparkSession, table: str, version: int, *, dry_run: bool = False) -> dict[str, Any]:\n    \"\"\"表を version の状態へ戻す（戻す操作も新しい版として記録されるので、戻したこと自体も取り消せる）。\n\n    その版のファイルが VACUUM で消えている場合は、戻せない（RecoveryError）。\n    戻り値: {'table', 'from_version', 'to_version', 'restored', 'rows_before', 'rows_after'}。\n    \"\"\"\n    now = current_version(spark, table)\n    if not isinstance(version, int) or version < 0 or version > now:\n        raise RecoveryError(f\"版の指定が不正です: {version}（現在は {now}）\")\n    try:\n        rows_after = spark.read.option(\"versionAsOf\", version).table(table).count()  # その版をまだ読めるかを確かめる\n    except Exception as error:  # noqa: BLE001\n        raise RecoveryError(f\"{table} の版 {version} は読めません（VACUUM で消えているか、保持期間を過ぎている）: {str(error)[:200]}\") from error\n    result = {\"table\": table, \"from_version\": now, \"to_version\": version, \"restored\": False, \"rows_before\": spark.table(table).count(), \"rows_after\": rows_after}\n    if dry_run or version == now:\n        return result\n    spark.sql(f\"RESTORE TABLE {table} TO VERSION AS OF {version}\")\n    result[\"restored\"] = True\n    return result\n\n\n@contextmanager\ndef rollback_on_failure(spark: SparkSession, tables: Sequence[str]) -> Iterator[dict[str, int | None]]:\n    \"\"\"with の中で例外が起きたら、tables を始める前の版へ戻してから、例外を投げ直す。\n\n    始める前に存在しなかった表は、失敗時に削除する（中途半端に作られた表を残さない）。\n    戻すのに失敗した表があれば、元の例外に加えてその内容を RecoveryError で伝える。\n    成功した場合は何もしない。with の中の処理は、tables 以外へ書き込まないこと（外部への送信なども取り消せない）。\n    \"\"\"\n    before: dict[str, int | None] = {t: (current_version(spark, t) if spark.catalog.tableExists(_table(t)) else None) for t in tables}\n    try:\n        yield before\n    except BaseException as error:\n        failures = []\n        for table, version in before.items():\n            try:\n                if version is None:\n                    spark.sql(f\"DROP TABLE IF EXISTS {table}\")\n                elif current_version(spark, table) != version:\n                    spark.sql(f\"RESTORE TABLE {table} TO VERSION AS OF {version}\")\n            except Exception as restore_error:  # noqa: BLE001 - 残りの表も戻す\n                failures.append(f\"{table}: {type(restore_error).__name__}: {str(restore_error)[:200]}\")\n        if failures:\n            raise RecoveryError(f\"巻き戻しに失敗した表があります（手動で確認する）: {failures}。元の失敗: {type(error).__name__}: {error}\") from error\n        raise\n\n\ndef diff_versions(spark: SparkSession, table: str, from_version: int, to_version: int, keys: Sequence[str]) -> DataFrame:\n    \"\"\"2 つの版を比べ、違いのある行を返す。列 _change が 'added' / 'removed' / 'changed'。\n\n    'changed' の行は新しい版の値を持ち、_changed_columns に変わった列名が入る。'removed' の行は古い版の値を持つ。\n    \"\"\"\n    for k in keys:\n        if not _COL.match(k):\n            raise RecoveryError(f\"列名が不正です: {k!r}\")\n    if not keys:\n        raise RecoveryError(\"keys を指定してください\")\n    old = spark.read.option(\"versionAsOf\", int(from_version)).table(_table(table))\n    new = spark.read.option(\"versionAsOf\", int(to_version)).table(table)\n    common = [c for c in new.columns if c in old.columns and c not in keys]\n    o = old.select(*[F.col(c).alias(f\"_o_{c}\") for c in old.columns], F.lit(True).alias(\"_in_o\"))\n    n = new.select(\"*\", F.lit(True).alias(\"_in_n\"))\n    joined = n.join(o, [F.col(k).eqNullSafe(F.col(f\"_o_{k}\")) for k in keys], \"full_outer\")\n    changed_cols = F.array_compact(F.array(*[F.when(~F.col(c).eqNullSafe(F.col(f\"_o_{c}\")), F.lit(c)) for c in common])) if common else F.array().cast(\"array<string>\")\n    change = F.when(F.col(\"_in_o\").isNull(), \"added\").when(F.col(\"_in_n\").isNull(), \"removed\").when(F.size(changed_cols) > 0, \"changed\")\n    out_cols = [F.when(F.col(\"_in_n\").isNull(), F.col(f\"_o_{c}\")).otherwise(F.col(c)).alias(c) if c in old.columns else F.col(c) for c in new.columns]\n    return joined.select(*out_cols, change.alias(\"_change\"), F.when(change == \"changed\", changed_cols).alias(\"_changed_columns\")).filter(F.col(\"_change\").isNotNull())\n\n\ndef clone_for_test(spark: SparkSession, source: str, target: str, *, version: int | None = None, replace: bool = False) -> None:\n    \"\"\"source のシャロークローンを target に作る（データのファイルはコピーせず、参照するだけ。すぐ作れて容量も増えない）。\n\n    クローンへの書き込みは、元の表に影響しない。元の表で VACUUM が走ると、クローンが参照するファイルが消えることがある\n    ので、長く使う検証には向かない（Databricks ではディープクローンを使う）。\n    \"\"\"\n    if spark.catalog.tableExists(_table(target)) and not replace:\n        raise RecoveryError(f\"表が既にあります: {target}（置き換える場合は replace=True）\")\n    at = f\" VERSION AS OF {int(version)}\" if version is not None else \"\"\n    _table(source)\n    if replace:\n        # 中身のある表をクローンで置き換えることはできない環境があるので、削除してから作り直す（検証用の表なので、一瞬なくなってよい）\n        spark.sql(f\"DROP TABLE IF EXISTS {target}\")\n    spark.sql(f\"CREATE TABLE {target} SHALLOW CLONE {source}{at}\")\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"delta_recovery の使用例。\"\"\"\nfrom pyspark.sql import SparkSession\n\nfrom delta_recovery import clone_for_test, diff_versions, history_summary, restore_table, rollback_on_failure\n\nspark = SparkSession.builder.getOrCreate()\nSILVER, GOLD = \"prod_sales.silver.orders\", \"prod_sales.gold.daily_sales\"\n\n# 1) 複数の表を「全部成功か、全部元どおりか」にする\nwith rollback_on_failure(spark, [SILVER, GOLD]):\n    spark.sql(f\"UPDATE {SILVER} SET status = 'shipped' WHERE order_date = '2026-04-01' AND status = 'paid'\")\n    spark.sql(f\"INSERT OVERWRITE {GOLD} SELECT order_date, shop, count(*), sum(amount) FROM {SILVER} GROUP BY order_date, shop\")\n    # ここで例外が起きると、SILVER も GOLD も始める前の版に戻る\n\n# 2) 誤った更新の調査と巻き戻し\nfor h in history_summary(spark, SILVER, limit=5):\n    print(h[\"version\"], h[\"timestamp\"], h[\"operation\"], h[\"rows_updated\"], h[\"rows_deleted\"])\nchanges = diff_versions(spark, SILVER, from_version=41, to_version=42, keys=[\"order_id\"])\nchanges.groupBy(\"_change\").count().show()          # 追加・削除・変更の件数\nprint(restore_table(spark, SILVER, 41, dry_run=True))  # 戻した場合の件数を先に確認する\nrestore_table(spark, SILVER, 41)\n\n# 3) 本番のデータで検証する（データはコピーしない）\nclone_for_test(spark, SILVER, \"dev_sales.sandbox.orders_clone\", replace=True)\n",
+      "role": "example"
+    },
+    {
+      "name": "test_delta_recovery.py",
+      "language": "python",
+      "code": "import pytest\n\npytest.importorskip(\"pyspark\")\npytest.importorskip(\"delta\")\n\nfrom conftest import assert_df_equal  # noqa: E402\nfrom delta_recovery import RecoveryError, clone_for_test, current_version, diff_versions, history_summary, restore_table, rollback_on_failure  # noqa: E402\n\n\n@pytest.fixture()\ndef tables(spark, schema):\n    silver, gold = f\"{schema}.silver\", f\"{schema}.gold\"\n    spark.sql(f\"CREATE TABLE {silver} (id INT, status STRING, amount INT) USING delta\")\n    spark.sql(f\"INSERT INTO {silver} VALUES (1, 'new', 100), (2, 'new', 200), (3, 'paid', 300)\")\n    spark.sql(f\"CREATE TABLE {gold} (status STRING, total BIGINT) USING delta\")\n    spark.sql(f\"INSERT INTO {gold} VALUES ('new', 300), ('paid', 300)\")\n    return silver, gold\n\n\ndef test_failure_restores_every_table_and_drops_new_ones(spark, schema, tables):\n    silver, gold = tables\n    created = f\"{schema}.created\"\n    with pytest.raises(RuntimeError, match=\"boom\"):\n        with rollback_on_failure(spark, [silver, gold, created]) as before:\n            assert before == {silver: 1, gold: 1, created: None}\n            spark.sql(f\"UPDATE {silver} SET status = 'shipped'\")\n            spark.sql(f\"DELETE FROM {silver} WHERE id = 1\")\n            spark.sql(f\"INSERT OVERWRITE {gold} VALUES ('shipped', 500)\")\n            spark.sql(f\"CREATE TABLE {created} (x INT) USING delta\")\n            raise RuntimeError(\"boom\")\n    assert_df_equal(spark.table(silver), [(1, \"new\", 100), (2, \"new\", 200), (3, \"paid\", 300)])\n    assert_df_equal(spark.table(gold), [(\"new\", 300), (\"paid\", 300)])\n    assert not spark.catalog.tableExists(created)\n    assert history_summary(spark, silver, 1)[0][\"operation\"] == \"RESTORE\"\n\n\ndef test_success_and_untouched_tables_are_left_alone(spark, tables):\n    silver, gold = tables\n    with rollback_on_failure(spark, [silver, gold]):\n        spark.sql(f\"UPDATE {silver} SET status = 'paid' WHERE id = 1\")\n    assert current_version(spark, silver) == 2 and current_version(spark, gold) == 1\n    with pytest.raises(ValueError):\n        with rollback_on_failure(spark, [silver, gold]):\n            spark.sql(f\"UPDATE {silver} SET amount = 0\")\n            raise ValueError(\"x\")\n    assert current_version(spark, gold) == 1  # 変わっていない表には RESTORE を記録しない\n    assert spark.table(silver).filter(\"amount = 0\").count() == 0 and spark.table(silver).filter(\"status = 'paid'\").count() == 2\n    with pytest.raises(RecoveryError):\n        with rollback_on_failure(spark, [\"bad name; DROP\"]):\n            pass\n\n\ndef test_restore_validates_and_supports_dry_run(spark, tables):\n    silver, _ = tables\n    spark.sql(f\"DELETE FROM {silver} WHERE id > 1\")  # 版 2\n    assert restore_table(spark, silver, 1, dry_run=True) == {\"table\": silver, \"from_version\": 2, \"to_version\": 1, \"restored\": False, \"rows_before\": 1, \"rows_after\": 3}\n    assert spark.table(silver).count() == 1\n    assert restore_table(spark, silver, 1)[\"restored\"] is True and spark.table(silver).count() == 3\n    assert restore_table(spark, silver, current_version(spark, silver))[\"restored\"] is False  # 現在の版なら何もしない\n    for bad in [-1, 99, \"1\", 1.5]:\n        with pytest.raises(RecoveryError):\n            restore_table(spark, silver, bad)\n\n\ndef test_diff_versions_shows_added_removed_and_changed_rows(spark, tables):\n    silver, _ = tables\n    spark.sql(f\"UPDATE {silver} SET status = 'paid', amount = 150 WHERE id = 1\")  # 2\n    spark.sql(f\"DELETE FROM {silver} WHERE id = 2\")  # 3\n    spark.sql(f\"INSERT INTO {silver} VALUES (4, 'new', 400)\")  # 4\n    spark.sql(f\"UPDATE {silver} SET status = status WHERE id = 3\")  # 5: 変わらない更新\n    diff = diff_versions(spark, silver, 1, 5, [\"id\"])\n    rows = sorted((r[\"id\"], r[\"status\"], r[\"amount\"], r[\"_change\"], r[\"_changed_columns\"]) for r in diff.collect())\n    assert rows == [(1, \"paid\", 150, \"changed\", [\"status\", \"amount\"]), (2, \"new\", 200, \"removed\", None), (4, \"new\", 400, \"added\", None)]\n    assert diff_versions(spark, silver, 5, 5, [\"id\"]).count() == 0\n    assert sorted(r[\"_change\"] for r in diff_versions(spark, silver, 5, 1, [\"id\"]).collect()) == [\"added\", \"changed\", \"removed\"]  # 逆向き\n    for keys in [[], [\"id; DROP\"]]:\n        with pytest.raises(RecoveryError):\n            diff_versions(spark, silver, 1, 2, keys)\n    summary = history_summary(spark, silver, 10)\n    assert [h[\"version\"] for h in summary] == [5, 4, 3, 2, 1, 0]\n    assert {h[\"version\"]: (h[\"rows_written\"], h[\"rows_updated\"], h[\"rows_deleted\"]) for h in summary}[3] == (0, 0, 1)\n\n\ndef test_clone_is_independent_of_the_source(spark, schema, tables):\n    silver, _ = tables\n    clone = f\"{schema}.clone\"\n    spark.sql(f\"DELETE FROM {silver} WHERE id = 3\")  # 版 2\n    clone_for_test(spark, silver, clone, version=1)\n    assert spark.table(clone).count() == 3  # 指定した版の内容\n    spark.sql(f\"UPDATE {clone} SET amount = 0\")\n    assert spark.table(silver).filter(\"amount = 0\").count() == 0  # 元の表は変わらない\n    with pytest.raises(RecoveryError, match=\"既にあります\"):\n        clone_for_test(spark, silver, clone)\n    clone_for_test(spark, silver, clone, replace=True)\n    assert spark.table(clone).count() == 2\n",
+      "role": "test"
+    },
+    {
+      "name": "conftest.py",
+      "language": "python",
+      "code": "\"\"\"PySpark + Delta Lake のテスト雛形（pytest）。\n\nDatabricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための fixture。\n- spark: セッション全体で 1 つの SparkSession（Delta 有効・UTC・シャッフル 1 分割・UI なし）\n- schema: テストごとの空のスキーマ（終了時に削除）。表名は f\"{schema}.orders\" のように作る\n- assert_df_equal: 列名・型・行（順不同）の比較。差分を見やすく表示する\n\n必要なもの: pip install pyspark delta-spark pytest（Java 17 以上）。初回は Delta の jar を Maven から取得する。\nUnity Catalog・Auto Loader・Lakeflow 宣言型パイプライン（DLT）・Photon はローカルにはないので、Databricks 上で別に確認する。\n\"\"\"\nfrom __future__ import annotations\n\nimport uuid\nfrom typing import Iterable, Sequence\n\nimport pytest\n\ntry:  # pyspark がない環境では、Spark を使うテストだけを skip する\n    from pyspark.sql import DataFrame, SparkSession\nexcept ImportError:  # pragma: no cover\n    DataFrame = SparkSession = None  # type: ignore[assignment,misc]\n\n\n@pytest.fixture(scope=\"session\")\ndef spark(tmp_path_factory: pytest.TempPathFactory):\n    pytest.importorskip(\"pyspark\")\n    delta = pytest.importorskip(\"delta\")\n    warehouse = tmp_path_factory.mktemp(\"warehouse\")\n    builder = (\n        SparkSession.builder.master(\"local[2]\")\n        .appName(\"unit-tests\")\n        .config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\n        .config(\"spark.sql.catalog.spark_catalog\", \"org.apache.spark.sql.delta.catalog.DeltaCatalog\")\n        .config(\"spark.sql.warehouse.dir\", str(warehouse))\n        .config(\"spark.sql.session.timeZone\", \"UTC\")  # Databricks の既定と同じ。日時の期待値がずれないようにする\n        .config(\"spark.sql.shuffle.partitions\", \"1\")\n        .config(\"spark.default.parallelism\", \"1\")\n        .config(\"spark.ui.enabled\", \"false\")\n        .config(\"spark.sql.ansi.enabled\", \"true\")  # Databricks（DBR 17 / Spark 4）と同じく、不正なキャストを例外にする\n        .config(\"spark.databricks.delta.snapshotPartitions\", \"1\")\n        .config(\"spark.driver.extraJavaOptions\", f\"-Dderby.system.home={warehouse}\")\n    )\n    session = delta.configure_spark_with_delta_pip(builder).getOrCreate()\n    session.sparkContext.setLogLevel(\"ERROR\")\n    yield session\n    session.stop()\n\n\n@pytest.fixture()\ndef schema(spark):\n    \"\"\"テストごとの空のスキーマ名を返す（並列実行や再実行で表が衝突しないようにする）。\"\"\"\n    name = f\"t_{uuid.uuid4().hex[:12]}\"\n    spark.sql(f\"CREATE SCHEMA {name}\")\n    yield name\n    spark.sql(f\"DROP SCHEMA IF EXISTS {name} CASCADE\")\n\n\ndef rows_of(df, columns: Sequence[str] | None = None) -> list[tuple]:\n    \"\"\"比較用に、行をタプルの一覧にして並べ替える（None を含んでも並べ替えられるようにする）。\"\"\"\n    cols = list(columns or df.columns)\n    rows = [tuple(r[c] for c in cols) for r in df.select(*cols).collect()]\n    return sorted(rows, key=lambda r: tuple((v is None, str(v)) for v in r))\n\n\ndef assert_df_equal(actual, expected: \"DataFrame | Iterable[tuple]\", *, columns: Sequence[str] | None = None, check_types: bool = True) -> None:\n    \"\"\"DataFrame を比較する（行の順序は問わない）。expected は DataFrame か、タプルの一覧。\n\n    columns を渡すと、その列だけを、その順で比べる（監査列など、比べたくない列を外す）。\n    \"\"\"\n    cols = list(columns or actual.columns)\n    missing = [c for c in cols if c not in actual.columns]\n    assert not missing, f\"actual に列がありません: {missing}（実際の列: {actual.columns}）\"\n    if DataFrame is not None and isinstance(expected, DataFrame):\n        assert [c for c in expected.columns if not columns or c in cols] == cols, f\"列が違います: actual={cols} expected={expected.columns}\"\n        if check_types:\n            a = {f.name: f.dataType.simpleString() for f in actual.schema.fields if f.name in cols}\n            e = {f.name: f.dataType.simpleString() for f in expected.schema.fields if f.name in cols}\n            assert a == e, f\"型が違います: actual={a} expected={e}\"\n        want = rows_of(expected, cols)\n    else:\n        want = sorted((tuple(r) for r in expected), key=lambda r: tuple((v is None, str(v)) for v in r))\n    got = rows_of(actual, cols)\n    if got != want:\n        only_actual = [r for r in got if r not in want]\n        only_expected = [r for r in want if r not in got]\n        raise AssertionError(f\"行が違います（列: {cols}）\\n actual だけ: {only_actual[:10]}\\n expected だけ: {only_expected[:10]}\\n 件数: actual={len(got)} expected={len(want)}\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T19:21:13.110Z",
+  "updatedAt": "2026-11-12T19:21:13.110Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "複数の表を更新する処理が途中で失敗したら、始める前の版へすべて戻す。表を指定の版へ戻す前に戻せるかを確かめ、2 つの版の間で追加・削除・変更された行を調べ、本番の表のシャロークローンで検証用の表を作る。",
+    "useCases": [
+      "Databricks の案件で、Delta テーブルの巻き戻しと調査が必要なとき。",
+      "複数の表を更新する処理が途中で失敗したら、始める前の版へすべて戻す。表を指定の版へ戻す前に戻せるかを確かめ、2 つの版の間で追加・削除・変更された行を調べ、本番の表のシャロークローンで検証用の表を作る。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "delta_recovery.py",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "配置・運用",
+      "ロールバック",
+      "巻き戻し",
+      "RESTORE",
+      "タイムトラベル",
+      "復旧",
+      "障害対応",
+      "誤更新の調査",
+      "クローン",
+      "SHALLOW CLONE",
+      "複数表の整合性",
+      "高度",
+      "delta-lake",
+      "restore",
+      "time-travel",
+      "rollback",
+      "clone",
+      "recovery",
+      "advanced"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "contextlib",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "delta.tables",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install delta-spark（pyspark の版に対応するもの）。"
+      },
+      {
+        "name": "pyspark.sql",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install pyspark（Runtime と同じ系列の版）。"
+      }
+    ],
+    "requirements": [
+      "Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。"
+    ],
+    "exports": [
+      {
+        "file": "delta_recovery.py",
+        "name": "RecoveryError",
+        "declaration": "class RecoveryError"
+      },
+      {
+        "file": "delta_recovery.py",
+        "name": "_table",
+        "declaration": "def _table(...)"
+      },
+      {
+        "file": "delta_recovery.py",
+        "name": "current_version",
+        "declaration": "def current_version(...)"
+      },
+      {
+        "file": "delta_recovery.py",
+        "name": "history_summary",
+        "declaration": "def history_summary(...)"
+      },
+      {
+        "file": "delta_recovery.py",
+        "name": "restore_table",
+        "declaration": "def restore_table(...)"
+      },
+      {
+        "file": "delta_recovery.py",
+        "name": "rollback_on_failure",
+        "declaration": "def rollback_on_failure(...)"
+      },
+      {
+        "file": "delta_recovery.py",
+        "name": "diff_versions",
+        "declaration": "def diff_versions(...)"
+      },
+      {
+        "file": "delta_recovery.py",
+        "name": "clone_for_test",
+        "declaration": "def clone_for_test(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル delta_recovery.py を同じフォルダーへ配置する（ワークスペースのファイル、または Python パッケージとして）。",
+      "example.py を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_delta_recovery.py と conftest.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "戻す操作は、その間に他のジョブが行った書き込みも取り消す。同じ表へ書くジョブが他にないことを確かめてから使う。下流へ流れたデータ・外部への送信は取り消せない。VACUUM で消えた版には戻せない。シャロークローンは元の表のファイルを参照するので、元の表の VACUUM で読めなくなることがある。ディープクローンはローカルでは使えないため扱わない。",
+      "ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。"
+    ],
+    "checks": [
+      "同梱のテストをローカルの PySpark + delta-spark で実行する（pip install pyspark delta-spark pytest）。",
+      "example.py の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/delta_recovery.py",
+    "commit": null,
+    "sha256": "faaa767783655d67bddaf0b1b585f7a3dc8ad5b01056fec61850bff5d6f9d070",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "delta_recovery.py",
+      "path": "scripts/catalog/databricks-library/delta_recovery.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "efe9d846e26bdbb3ac003ad1b9a34c1d62f8cfecb9525d1ca4955e9d12efa4c5",
+    "checkedAt": "2026-11-12T19:38:31.140Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T19:30:54.622Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; PySpark 4.0.1; delta-spark 4.0.0（ローカル。Databricks 上では未実行）; 同梱テストを実装と同じフォルダーへ展開して実行（5 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T19:38:31.140Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,245 @@
+{
+  "schemaVersion": 2,
+  "id": "2c0a9886-b7ef-46c8-ad6b-99f44232ea7e",
+  "title": "Spark の性能診断（キーの偏り・偏りに強い結合・実行計画の問題点・表の区切り方の見直し）",
+  "description": "処理が遅い原因を調べる。結合や集計のキーの偏りを数え、偏ったキーを散らして結合し、実行計画から直積・等号以外の結合・Python の UDF・1 区画への集中・区切りの絞り込み漏れを見つけ、表の大きさとファイル数から区切り方の見直し点を出す。\n前提・注意: 実行計画の判定は文字列の照合なので、Photon やサーバーレスでは演算子の名前が違い、見つけられないことがある。AQE（適応的クエリ実行）が偏りを自動で処理できる場合は、ソルティングは不要。偏りの集計は全件を数えるので、大きな表では標本（sample）にかける。区切り方の助言は目安で、実際の問い合わせの絞り込み方で判断する。\n動作環境: Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。\n検証: ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 実際の実行計画（直積・等号以外の結合・UDF・区切りの絞り込み漏れ）で検出を確認し、ソルティングの結果が通常の結合と一致することを確認した。Photon の計画と Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "Python",
+    "PySpark",
+    "Delta Lake"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "Databricks",
+    "データ基盤",
+    "性能・費用",
+    "pyspark",
+    "performance",
+    "skew",
+    "salting",
+    "explain",
+    "partitioning",
+    "liquid-clustering",
+    "advanced",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "perf_diagnose.py",
+      "language": "python",
+      "code": "\"\"\"Spark の処理が遅いときの診断と対処（PySpark）: キーの偏り、偏りに強い結合、実行計画の問題点、表の区切り方の見直し。\n\n- key_skew: 結合・集計のキーが、特定の値に偏っていないかを調べる（一部のタスクだけが終わらない原因）\n- salted_join: 偏ったキーを複数に散らして結合する（結果は通常の結合と同じ）\n- analyze_plan / plan_findings: 実行計画から、直積・全件の走査・区切りの絞り込み漏れなどを見つける\n- layout_advice: 表の大きさとファイル数から、パーティションやクラスタリングの見直し点を出す\nどれも「調べる」ための部品。まず AQE（適応的クエリ実行）と統計情報が有効かを確かめ、それでも遅い箇所に使う。\nDatabricks（DBR 13 以上）とローカルの PySpark 3.5 以上で動く。Photon・サーバーレスでは、計画の表記が異なることがある。\n\"\"\"\nfrom __future__ import annotations\n\nimport contextlib\nimport io\nimport re\nfrom typing import Any, Mapping, Sequence\n\nfrom pyspark.sql import DataFrame\nfrom pyspark.sql import functions as F\n\n_COL = re.compile(r\"^[A-Za-z_][A-Za-z0-9_]{0,254}$\")\nGB = 1024**3\n\n\nclass DiagnoseError(ValueError):\n    \"\"\"指定の誤り。\"\"\"\n\n\ndef _cols(df: DataFrame, cols: Sequence[str]) -> None:\n    if not cols:\n        raise DiagnoseError(\"列を指定してください\")\n    for c in cols:\n        if not _COL.match(c) or c not in df.columns:\n            raise DiagnoseError(f\"列がありません、または名前が不正です: {c!r}\")\n\n\ndef key_skew(df: DataFrame, keys: Sequence[str], *, top: int = 10, share_threshold: float = 0.2) -> dict[str, Any]:\n    \"\"\"キーごとの行数の偏りを調べる。\n\n    戻り値: {'rows', 'distinct_keys', 'null_keys', 'top': [{'key', 'rows', 'share'}], 'max_share', 'skewed'}。\n    skewed は、最も多いキー（NULL を含む）の割合が share_threshold を超えたとき True。\n    NULL のキーは結合では一致しないが、集計や並べ替えでは 1 か所に集まるので、偏りとして数える。\n    \"\"\"\n    _cols(df, keys)\n    if top < 1 or not 0 < share_threshold <= 1:\n        raise DiagnoseError(\"top は 1 以上、share_threshold は 0〜1 にしてください\")\n    counts = df.groupBy(*keys).count()\n    null_key = F.lit(False)\n    for k in keys:\n        null_key = null_key | F.col(k).isNull()\n    summary = counts.agg(F.sum(\"count\").alias(\"rows\"), F.count(F.lit(1)).alias(\"distinct\"), F.sum(F.when(null_key, F.col(\"count\")).otherwise(0)).alias(\"nulls\")).collect()[0]\n    rows = int(summary[\"rows\"] or 0)\n    head = counts.orderBy(F.col(\"count\").desc(), *[F.col(k).asc_nulls_last() for k in keys]).limit(top).collect()\n    top_rows = [{\"key\": {k: r[k] for k in keys}, \"rows\": int(r[\"count\"]), \"share\": (r[\"count\"] / rows) if rows else 0.0} for r in head]\n    max_share = top_rows[0][\"share\"] if top_rows else 0.0\n    return {\"rows\": rows, \"distinct_keys\": int(summary[\"distinct\"] or 0), \"null_keys\": int(summary[\"nulls\"] or 0), \"top\": top_rows, \"max_share\": max_share, \"skewed\": max_share > share_threshold}\n\n\ndef salted_join(left: DataFrame, right: DataFrame, keys: Sequence[str], *, buckets: int = 16, how: str = \"inner\") -> DataFrame:\n    \"\"\"偏ったキーを buckets 個に散らして結合する。left が大きく偏った側、right が小さい側（buckets 倍に増やす）。\n\n    結果は left.join(right, keys, how) と同じ。how は inner / left だけ（右側を複製するので、right / full は正しくならない）。\n    right が十分小さいなら、こちらではなくブロードキャスト結合（F.broadcast(right)）を使う。\n    \"\"\"\n    _cols(left, keys)\n    _cols(right, keys)\n    if how not in (\"inner\", \"left\"):\n        raise DiagnoseError(\"how は inner か left にしてください\")\n    if not isinstance(buckets, int) or buckets < 2 or buckets > 1000:\n        raise DiagnoseError(\"buckets は 2〜1000 の整数にしてください\")\n    for name in (\"_salt\",):\n        if name in left.columns or name in right.columns:\n            raise DiagnoseError(f\"列名 {name} は使えません\")\n    salted_left = left.withColumn(\"_salt\", (F.rand(seed=17) * buckets).cast(\"int\"))\n    salted_right = right.withColumn(\"_salt\", F.explode(F.sequence(F.lit(0), F.lit(buckets - 1))))\n    return salted_left.join(salted_right, [*keys, \"_salt\"], how).drop(\"_salt\")\n\n\ndef plan_text(df: DataFrame) -> str:\n    \"\"\"DataFrame の実行計画を文字列で返す（explain の出力を受け取る。Spark Connect でも動く）。\"\"\"\n    buffer = io.StringIO()\n    with contextlib.redirect_stdout(buffer):\n        df.explain(mode=\"formatted\")\n    return buffer.getvalue()\n\n\ndef analyze_plan(plan: str, *, partitioned_tables: Sequence[str] = ()) -> list[dict[str, str]]:\n    \"\"\"実行計画（explain の formatted 形式）から、遅さの原因になりやすい点を見つける。戻り値は [{'issue', 'detail', 'advice'}]。\n\n    partitioned_tables: パーティションで区切られている表の名前（'schema.table' など、計画の Scan の行に現れる形）。\n    渡した表の読み取りに、区切りの列での絞り込みがなければ指摘する（計画からは、表が区切られているかどうかは分からないため）。\n    \"\"\"\n    findings: list[dict[str, str]] = []\n    add = lambda issue, detail, advice: findings.append({\"issue\": issue, \"detail\": detail, \"advice\": advice})  # noqa: E731\n    if re.search(r\"\\bCartesianProduct\\b\", plan):\n        add(\"cartesian_product\", \"結合条件のない結合（直積）があります\", \"結合条件の書き漏れ・列名の誤りを確認する。意図した直積なら、片方を小さくしてからにする\")\n    if re.search(r\"\\bBroadcastNestedLoopJoin\\b\", plan):\n        add(\"nested_loop_join\", \"等号以外の条件（範囲・OR・不等号）での結合があります\", \"等号で結べるキーを条件に加える。範囲の結合は、区間を区切る列（日付など）で先に絞る\")\n    joins = len(re.findall(r\"^\\(\\d+\\) SortMergeJoin\\b|\\+- \\*?\\(?\\d*\\)? ?SortMergeJoin\\b|\\bSortMergeJoin\\b\", plan, flags=re.M))\n    if joins >= 4:\n        add(\"many_shuffle_joins\", f\"並べ替えを伴う結合が {joins} 回あります\", \"小さい表はブロードキャストにする（統計情報を更新する / F.broadcast）。同じキーでの結合はまとめる\")\n    if partitioned_tables:\n        # 計画を「(番号) 演算子」のブロックに分け、対象の表の Scan に PartitionFilters があるかを見る\n        for block in re.split(r\"\\n(?=\\(\\d+\\) )\", plan):\n            header = block.split(\"\\n\", 1)[0]\n            if not re.match(r\"\\(\\d+\\) (Scan|FileScan|BatchScan|PhotonScan)\", header):\n                continue\n            for table in partitioned_tables:\n                if re.search(rf\"(?<!\\w){re.escape(table)}(?!\\w)\", header) and not re.search(r\"PartitionFilters: \\[[^\\]]\", block):\n                    add(\"no_partition_pruning\", f\"{table} を、区切り（パーティション）で絞り込まずに読んでいます\", \"WHERE に区切りの列を入れる。列に関数をかけていないか（to_date(ts) など）を確認する\")\n    if re.search(r\"\\bBatchEvalPython\\b|\\bArrowEvalPython\\b|\\bPythonUDF\\b\", plan):\n        add(\"python_udf\", \"Python の UDF が使われています\", \"組み込みの関数（pyspark.sql.functions）で書き直す。必要なら pandas UDF にする\")\n    if re.search(r\"\\bCollectLimit\\b|\\bTakeOrderedAndProject\\b\", plan) is None and re.search(r\"\\bSort\\b[^\\n]*\\bglobal\\b|\\bSort \\[[^\\]]*\\], true\", plan):\n        add(\"global_sort\", \"全体の並べ替えがあります\", \"書き込みの前の orderBy は、必要な場合だけにする（区切りごとの並べ替えで足りないかを確認する）\")\n    if re.search(r\"Exchange SinglePartition|Arguments: SinglePartition\\b\", plan):\n        add(\"single_partition\", \"すべての行を 1 つの区画に集める処理があります\", \"partitionBy のないウィンドウ関数・全体の集計・coalesce(1) を確認する\")\n    return findings\n\n\ndef plan_findings(df: DataFrame, *, partitioned_tables: Sequence[str] = ()) -> list[dict[str, str]]:\n    \"\"\"DataFrame の実行計画を取り出して analyze_plan にかける。\"\"\"\n    return analyze_plan(plan_text(df), partitioned_tables=partitioned_tables)\n\n\ndef layout_advice(detail: Mapping[str, Any], *, partition_count: int | None = None) -> list[str]:\n    \"\"\"DESCRIBE DETAIL の結果（sizeInBytes / numFiles / partitionColumns / clusteringColumns）から、区切り方の見直し点を出す。\n\n    partition_count: 区切りの値の種類の数（SELECT count(DISTINCT 区切りの列) の結果）。分かれば渡す。\n    \"\"\"\n    size, files = int(detail.get(\"sizeInBytes\") or 0), int(detail.get(\"numFiles\") or 0)\n    partitions = list(detail.get(\"partitionColumns\") or [])\n    clustering = list(detail.get(\"clusteringColumns\") or [])\n    advice: list[str] = []\n    if partitions and clustering:\n        advice.append(\"パーティションとリキッドクラスタリングは併用できません。どちらかにする\")\n    if partitions and size < 1024 * GB:\n        advice.append(f\"表が {size / GB:.1f} GB と小さいのに、{', '.join(partitions)} で区切られています。1 TB 未満の表は区切らず、リキッドクラスタリング（CLUSTER BY）を検討する\")\n    if partitions and partition_count:\n        per_partition = size / partition_count\n        if per_partition < GB:\n            advice.append(f\"区切り 1 つあたり {per_partition / 1024**2:.0f} MB しかありません（{partition_count} 個）。区切りが細かすぎる（1 GB 以上を目安に、粒度を粗くする）\")\n    if files and size / files < 16 * 1024**2 and files >= 100:\n        advice.append(f\"平均 {size / files / 1024**2:.1f} MB の小さなファイルが {files} 個あります。OPTIMIZE で統合する（書き込みの回数や区切りの細かさも見直す）\")\n    if not partitions and not clustering and size >= 100 * GB:\n        advice.append(f\"表が {size / GB:.0f} GB あり、区切りもクラスタリングもありません。よく絞り込む列で CLUSTER BY する\")\n    return advice\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"perf_diagnose の使用例: 終わらない結合を調べて直す。\"\"\"\nfrom pyspark.sql import SparkSession\n\nfrom perf_diagnose import key_skew, layout_advice, plan_findings, salted_join\n\nspark = SparkSession.builder.getOrCreate()\nevents = spark.table(\"prod_sales.silver.events\")          # 20 億行\ncustomers = spark.table(\"prod_sales.silver.customers\")    # 500 万行\n\n# 1) 結合キーの偏りを調べる\nskew = key_skew(events, [\"customer_id\"])\nprint(skew[\"max_share\"], skew[\"top\"][:3])  # 例: 0.41 … 1 つの顧客（未ログインを表す 0 など）が 4 割を占めている\n\n# 2) 実行計画の問題点\njoined = events.join(customers, \"customer_id\")\nfor finding in plan_findings(joined):\n    print(finding[\"issue\"], \"-\", finding[\"detail\"], \"→\", finding[\"advice\"])\n\n# 3) 偏りへの対処: 偏ったキーを 32 個に散らして結合する（結果は同じ）\nif skew[\"skewed\"]:\n    joined = salted_join(events, customers, [\"customer_id\"], buckets=32)\n\n# 4) 表の区切り方の見直し\ndetail = spark.sql(\"DESCRIBE DETAIL prod_sales.silver.events\").collect()[0].asDict()\ndays = spark.table(\"prod_sales.silver.events\").select(\"event_date\").distinct().count()\nfor line in layout_advice(detail, partition_count=days):\n    print(line)\n",
+      "role": "example"
+    },
+    {
+      "name": "test_perf_diagnose.py",
+      "language": "python",
+      "code": "import pytest\n\npytest.importorskip(\"pyspark\")\n\nfrom pyspark.sql import functions as F  # noqa: E402\n\nfrom conftest import assert_df_equal  # noqa: E402\nfrom perf_diagnose import DiagnoseError, analyze_plan, key_skew, layout_advice, plan_findings, plan_text, salted_join  # noqa: E402\n\nGB = 1024**3\n\n\ndef test_key_skew_reports_the_heaviest_keys(spark):\n    rows = [(0, \"x\")] * 60 + [(1, \"x\")] * 20 + [(None, \"x\")] * 10 + [(k, \"x\") for k in range(2, 12)]\n    skew = key_skew(spark.createDataFrame(rows, \"id int, v string\"), [\"id\"], top=3)\n    assert (skew[\"rows\"], skew[\"distinct_keys\"], skew[\"null_keys\"], skew[\"skewed\"]) == (100, 13, 10, True)\n    assert skew[\"top\"] == [{\"key\": {\"id\": 0}, \"rows\": 60, \"share\": 0.6}, {\"key\": {\"id\": 1}, \"rows\": 20, \"share\": 0.2}, {\"key\": {\"id\": None}, \"rows\": 10, \"share\": 0.1}]\n    even = key_skew(spark.range(1000).withColumn(\"k\", F.col(\"id\") % 100), [\"k\"])\n    assert even[\"skewed\"] is False and even[\"max_share\"] == 0.01\n    assert key_skew(spark.createDataFrame([], \"id int\"), [\"id\"]) == {\"rows\": 0, \"distinct_keys\": 0, \"null_keys\": 0, \"top\": [], \"max_share\": 0.0, \"skewed\": False}\n    for kwargs in [dict(keys=[]), dict(keys=[\"missing\"]), dict(keys=[\"id\"], top=0), dict(keys=[\"id\"], share_threshold=0)]:\n        with pytest.raises(DiagnoseError):\n            key_skew(spark.createDataFrame([(1,)], \"id int\"), **kwargs)\n\n\ndef test_salted_join_gives_the_same_result_as_a_plain_join(spark):\n    left = spark.createDataFrame([(0, i) for i in range(500)] + [(k, 1000 + k) for k in range(1, 30)] + [(99, -1), (None, -2)], \"id int, n int\")\n    right = spark.createDataFrame([(k, f\"name{k}\") for k in range(0, 20)] + [(None, \"null\")], \"id int, name string\")\n    for how in (\"inner\", \"left\"):\n        expected = left.join(right, [\"id\"], how)\n        got = salted_join(left, right, [\"id\"], buckets=8, how=how)\n        assert got.columns == expected.columns\n        assert_df_equal(got, expected)\n    assert salted_join(left, right, [\"id\"], how=\"left\").count() == left.count()\n    for kwargs in [dict(how=\"full\"), dict(how=\"right\"), dict(buckets=1), dict(buckets=2.5)]:\n        with pytest.raises(DiagnoseError):\n            salted_join(left, right, [\"id\"], **kwargs)\n    with pytest.raises(DiagnoseError):\n        salted_join(left.withColumn(\"_salt\", F.lit(1)), right, [\"id\"])\n    with pytest.raises(DiagnoseError):\n        salted_join(left, right, [\"nope\"])\n\n\ndef test_plan_findings_on_real_plans(spark):\n    spark.conf.set(\"spark.sql.autoBroadcastJoinThreshold\", \"-1\")\n    try:\n        a, b = spark.range(100).withColumnRenamed(\"id\", \"a\"), spark.range(100).withColumnRenamed(\"id\", \"b\")\n        issues = lambda df: sorted(f[\"issue\"] for f in plan_findings(df))  # noqa: E731\n        assert issues(a.crossJoin(b)) == [\"cartesian_product\"]\n        assert \"nested_loop_join\" in issues(a.join(F.broadcast(b), F.col(\"a\") < F.col(\"b\")))\n        assert issues(a.join(b, F.col(\"a\") == F.col(\"b\"))) == []\n        udf = F.udf(lambda x: x + 1, \"long\")\n        assert \"python_udf\" in issues(a.select(udf(\"a\")))\n        assert \"single_partition\" in issues(a.repartition(4).withColumn(\"rn\", F.row_number().over(__import__(\"pyspark\").sql.Window.orderBy(\"a\"))))\n        many = a\n        for i in range(4):\n            many = many.join(spark.range(100).withColumnRenamed(\"id\", f\"k{i}\"), F.col(\"a\") == F.col(f\"k{i}\"))\n        assert \"many_shuffle_joins\" in issues(many)\n        text = plan_text(a.join(b, F.col(\"a\") == F.col(\"b\")))\n        assert \"SortMergeJoin\" in text and \"== Physical Plan ==\" in text\n    finally:\n        spark.conf.unset(\"spark.sql.autoBroadcastJoinThreshold\")\n\n\ndef test_partition_pruning_is_detected_on_a_partitioned_table(spark, schema):\n    pytest.importorskip(\"delta\")\n    table = f\"{schema}.events\"\n    spark.range(100).withColumn(\"d\", (F.col(\"id\") % 5).cast(\"string\")).write.format(\"delta\").partitionBy(\"d\").saveAsTable(table)\n    pruned = [f[\"issue\"] for f in plan_findings(spark.table(table).filter(\"d = '1'\"), partitioned_tables=[table])]\n    unpruned = plan_findings(spark.table(table).filter(\"id = 1\"), partitioned_tables=[table])\n    assert \"no_partition_pruning\" not in pruned and [f[\"issue\"] for f in unpruned] == [\"no_partition_pruning\"] and table in unpruned[0][\"detail\"]\n    assert plan_findings(spark.table(table).filter(\"id = 1\")) == []  # 表を指定しなければ、指摘しない\n    assert plan_findings(spark.table(table).filter(\"id = 1\"), partitioned_tables=[\"other.table\"]) == []\n\n\ndef test_analyze_plan_on_text_and_layout_advice():\n    assert analyze_plan(\"\") == []\n    assert [f[\"issue\"] for f in analyze_plan(\"+- CartesianProduct\\n   :- Exchange SinglePartition, ENSURE_REQUIREMENTS\")] == [\"cartesian_product\", \"single_partition\"]\n    scan = \"(1) Scan parquet spark_catalog.s.events\\nOutput [1]: [id#1L]\\nPushedFilters: [IsNotNull(id)]\\n(2) Filter\\nInput [1]: [id#1L]\"\n    assert [f[\"issue\"] for f in analyze_plan(scan, partitioned_tables=[\"s.events\"])] == [\"no_partition_pruning\"]\n    assert analyze_plan(scan.replace(\"PushedFilters: [IsNotNull(id)]\", \"PartitionFilters: [(d#2 = 1)]\"), partitioned_tables=[\"s.events\"]) == []\n    assert analyze_plan(scan, partitioned_tables=[\"s.events_archive\", \"s.event\", \"vents\"]) == []  # 名前の一部だけの一致では指摘しない\n    assert len(analyze_plan(scan, partitioned_tables=[\"events\", \"spark_catalog.s.events\"])) == 2  # 表名だけ・カタログつきでも指定できる\n    assert all(set(f) == {\"issue\", \"detail\", \"advice\"} for f in analyze_plan(\"BroadcastNestedLoopJoin BuildRight, Inner\\nBatchEvalPython [f(a)]\"))\n    small_partitioned = layout_advice({\"sizeInBytes\": 20 * GB, \"numFiles\": 4000, \"partitionColumns\": [\"order_date\"]}, partition_count=2000)\n    assert len(small_partitioned) == 3 and \"リキッドクラスタリング\" in small_partitioned[0] and \"細かすぎる\" in small_partitioned[1] and \"小さなファイル\" in small_partitioned[2]\n    assert layout_advice({\"sizeInBytes\": 500 * GB, \"numFiles\": 4000, \"partitionColumns\": [], \"clusteringColumns\": []}) == [\"表が 500 GB あり、区切りもクラスタリングもありません。よく絞り込む列で CLUSTER BY する\"]\n    assert layout_advice({\"sizeInBytes\": 500 * GB, \"numFiles\": 4000, \"clusteringColumns\": [\"customer_id\"]}) == []\n    assert layout_advice({\"sizeInBytes\": 2000 * GB, \"numFiles\": 20000, \"partitionColumns\": [\"d\"]}, partition_count=365) == []\n    assert \"併用できません\" in layout_advice({\"sizeInBytes\": 2000 * GB, \"numFiles\": 100, \"partitionColumns\": [\"d\"], \"clusteringColumns\": [\"c\"]})[0]\n    assert layout_advice({}) == []\n",
+      "role": "test"
+    },
+    {
+      "name": "conftest.py",
+      "language": "python",
+      "code": "\"\"\"PySpark + Delta Lake のテスト雛形（pytest）。\n\nDatabricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための fixture。\n- spark: セッション全体で 1 つの SparkSession（Delta 有効・UTC・シャッフル 1 分割・UI なし）\n- schema: テストごとの空のスキーマ（終了時に削除）。表名は f\"{schema}.orders\" のように作る\n- assert_df_equal: 列名・型・行（順不同）の比較。差分を見やすく表示する\n\n必要なもの: pip install pyspark delta-spark pytest（Java 17 以上）。初回は Delta の jar を Maven から取得する。\nUnity Catalog・Auto Loader・Lakeflow 宣言型パイプライン（DLT）・Photon はローカルにはないので、Databricks 上で別に確認する。\n\"\"\"\nfrom __future__ import annotations\n\nimport uuid\nfrom typing import Iterable, Sequence\n\nimport pytest\n\ntry:  # pyspark がない環境では、Spark を使うテストだけを skip する\n    from pyspark.sql import DataFrame, SparkSession\nexcept ImportError:  # pragma: no cover\n    DataFrame = SparkSession = None  # type: ignore[assignment,misc]\n\n\n@pytest.fixture(scope=\"session\")\ndef spark(tmp_path_factory: pytest.TempPathFactory):\n    pytest.importorskip(\"pyspark\")\n    delta = pytest.importorskip(\"delta\")\n    warehouse = tmp_path_factory.mktemp(\"warehouse\")\n    builder = (\n        SparkSession.builder.master(\"local[2]\")\n        .appName(\"unit-tests\")\n        .config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\n        .config(\"spark.sql.catalog.spark_catalog\", \"org.apache.spark.sql.delta.catalog.DeltaCatalog\")\n        .config(\"spark.sql.warehouse.dir\", str(warehouse))\n        .config(\"spark.sql.session.timeZone\", \"UTC\")  # Databricks の既定と同じ。日時の期待値がずれないようにする\n        .config(\"spark.sql.shuffle.partitions\", \"1\")\n        .config(\"spark.default.parallelism\", \"1\")\n        .config(\"spark.ui.enabled\", \"false\")\n        .config(\"spark.sql.ansi.enabled\", \"true\")  # Databricks（DBR 17 / Spark 4）と同じく、不正なキャストを例外にする\n        .config(\"spark.databricks.delta.snapshotPartitions\", \"1\")\n        .config(\"spark.driver.extraJavaOptions\", f\"-Dderby.system.home={warehouse}\")\n    )\n    session = delta.configure_spark_with_delta_pip(builder).getOrCreate()\n    session.sparkContext.setLogLevel(\"ERROR\")\n    yield session\n    session.stop()\n\n\n@pytest.fixture()\ndef schema(spark):\n    \"\"\"テストごとの空のスキーマ名を返す（並列実行や再実行で表が衝突しないようにする）。\"\"\"\n    name = f\"t_{uuid.uuid4().hex[:12]}\"\n    spark.sql(f\"CREATE SCHEMA {name}\")\n    yield name\n    spark.sql(f\"DROP SCHEMA IF EXISTS {name} CASCADE\")\n\n\ndef rows_of(df, columns: Sequence[str] | None = None) -> list[tuple]:\n    \"\"\"比較用に、行をタプルの一覧にして並べ替える（None を含んでも並べ替えられるようにする）。\"\"\"\n    cols = list(columns or df.columns)\n    rows = [tuple(r[c] for c in cols) for r in df.select(*cols).collect()]\n    return sorted(rows, key=lambda r: tuple((v is None, str(v)) for v in r))\n\n\ndef assert_df_equal(actual, expected: \"DataFrame | Iterable[tuple]\", *, columns: Sequence[str] | None = None, check_types: bool = True) -> None:\n    \"\"\"DataFrame を比較する（行の順序は問わない）。expected は DataFrame か、タプルの一覧。\n\n    columns を渡すと、その列だけを、その順で比べる（監査列など、比べたくない列を外す）。\n    \"\"\"\n    cols = list(columns or actual.columns)\n    missing = [c for c in cols if c not in actual.columns]\n    assert not missing, f\"actual に列がありません: {missing}（実際の列: {actual.columns}）\"\n    if DataFrame is not None and isinstance(expected, DataFrame):\n        assert [c for c in expected.columns if not columns or c in cols] == cols, f\"列が違います: actual={cols} expected={expected.columns}\"\n        if check_types:\n            a = {f.name: f.dataType.simpleString() for f in actual.schema.fields if f.name in cols}\n            e = {f.name: f.dataType.simpleString() for f in expected.schema.fields if f.name in cols}\n            assert a == e, f\"型が違います: actual={a} expected={e}\"\n        want = rows_of(expected, cols)\n    else:\n        want = sorted((tuple(r) for r in expected), key=lambda r: tuple((v is None, str(v)) for v in r))\n    got = rows_of(actual, cols)\n    if got != want:\n        only_actual = [r for r in got if r not in want]\n        only_expected = [r for r in want if r not in got]\n        raise AssertionError(f\"行が違います（列: {cols}）\\n actual だけ: {only_actual[:10]}\\n expected だけ: {only_expected[:10]}\\n 件数: actual={len(got)} expected={len(want)}\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T19:21:13.110Z",
+  "updatedAt": "2026-11-12T19:21:13.110Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "処理が遅い原因を調べる。結合や集計のキーの偏りを数え、偏ったキーを散らして結合し、実行計画から直積・等号以外の結合・Python の UDF・1 区画への集中・区切りの絞り込み漏れを見つけ、表の大きさとファイル数から区切り方の見直し点を出す。",
+    "useCases": [
+      "Databricks の案件で、Spark の性能診断が必要なとき。",
+      "処理が遅い原因を調べる。結合や集計のキーの偏りを数え、偏ったキーを散らして結合し、実行計画から直積・等号以外の結合・Python の UDF・1 区画への集中・区切りの絞り込み漏れを見つけ、表の大きさとファイル数から区切り方の見直し点を出す。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "perf_diagnose.py",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "性能・費用",
+      "パフォーマンスチューニング",
+      "性能改善",
+      "性能問題",
+      "遅い",
+      "データスキュー",
+      "スキュー",
+      "偏り",
+      "ソルティング",
+      "実行計画",
+      "EXPLAIN",
+      "パーティション設計",
+      "リキッドクラスタリング",
+      "チューニング",
+      "高度",
+      "pyspark",
+      "performance",
+      "skew",
+      "salting",
+      "explain",
+      "partitioning",
+      "liquid-clustering",
+      "advanced"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "contextlib",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "io",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "pyspark.sql",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install pyspark（Runtime と同じ系列の版）。"
+      }
+    ],
+    "requirements": [
+      "Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。"
+    ],
+    "exports": [
+      {
+        "file": "perf_diagnose.py",
+        "name": "DiagnoseError",
+        "declaration": "class DiagnoseError"
+      },
+      {
+        "file": "perf_diagnose.py",
+        "name": "_cols",
+        "declaration": "def _cols(...)"
+      },
+      {
+        "file": "perf_diagnose.py",
+        "name": "key_skew",
+        "declaration": "def key_skew(...)"
+      },
+      {
+        "file": "perf_diagnose.py",
+        "name": "salted_join",
+        "declaration": "def salted_join(...)"
+      },
+      {
+        "file": "perf_diagnose.py",
+        "name": "plan_text",
+        "declaration": "def plan_text(...)"
+      },
+      {
+        "file": "perf_diagnose.py",
+        "name": "analyze_plan",
+        "declaration": "def analyze_plan(...)"
+      },
+      {
+        "file": "perf_diagnose.py",
+        "name": "plan_findings",
+        "declaration": "def plan_findings(...)"
+      },
+      {
+        "file": "perf_diagnose.py",
+        "name": "layout_advice",
+        "declaration": "def layout_advice(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル perf_diagnose.py を同じフォルダーへ配置する（ワークスペースのファイル、または Python パッケージとして）。",
+      "example.py を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_perf_diagnose.py と conftest.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "実行計画の判定は文字列の照合なので、Photon やサーバーレスでは演算子の名前が違い、見つけられないことがある。AQE（適応的クエリ実行）が偏りを自動で処理できる場合は、ソルティングは不要。偏りの集計は全件を数えるので、大きな表では標本（sample）にかける。区切り方の助言は目安で、実際の問い合わせの絞り込み方で判断する。",
+      "ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 実際の実行計画（直積・等号以外の結合・UDF・区切りの絞り込み漏れ）で検出を確認し、ソルティングの結果が通常の結合と一致することを確認した。Photon の計画と Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。"
+    ],
+    "checks": [
+      "同梱のテストをローカルの PySpark + delta-spark で実行する（pip install pyspark delta-spark pytest）。",
+      "example.py の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/perf_diagnose.py",
+    "commit": null,
+    "sha256": "0d6b8047d07f5dd931fb09b82c3b6c09040a1bdcf553b07b6fa78ca7db32ea97",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "perf_diagnose.py",
+      "path": "scripts/catalog/databricks-library/perf_diagnose.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "52f8ab7aad8194c8f6e7915c7df1c8edf00d7a1f2eccba3178044d3a58371051",
+    "checkedAt": "2026-11-12T19:38:31.086Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T19:30:53.420Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; PySpark 4.0.1; delta-spark 4.0.0（ローカル。Databricks 上では未実行）; 同梱テストを実装と同じフォルダーへ展開して実行（5 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T19:38:31.086Z"
+      }
+    ]
+  }
+}

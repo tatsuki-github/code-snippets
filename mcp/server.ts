@@ -23,7 +23,7 @@ const target = z.object({
 const id = z.string().uuid();
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
 const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-const instructions = '再利用部品を探し、利用先の実装とテストに組み込むためのカタログです。検索時に言語・実行環境・readinessを指定できます。採用前にget_integration_bundleで依存・制約・配置・検証項目を確認し、manifestのfingerprintを使ってget_snippet_filesで実装・使用例・テストを取得してください。部品の組み合わせはsearch_recipes / get_recipeで案件の構成例を参照できます。検証済み・テスト同梱の部品はverifiedOnly / hasTestsで絞れます。コード以外の成果物（Excel・帳票HTML/PDF・グラフ・QRコード・スライド・ランディングページ・ER図・CLI・提案書や設計書などの文書テンプレート）も収録しています。Databricksの案件向けには、PySpark / Delta Lake / Unity Catalog / Asset Bundlesの部品（タグ Databricks、同梱テストはpytest）があります。検索結果のmatch.confidenceがlowの場合は該当する部品がない可能性が高いので、無理に採用しないでください。';
+const instructions = '再利用部品を探し、利用先の実装とテストに組み込むためのカタログです。検索時に言語・実行環境・readinessを指定できます。採用前にget_integration_bundleで依存・制約・配置・検証項目を確認し、manifestのfingerprintを使ってget_snippet_filesで実装・使用例・テストを取得してください。部品の組み合わせはsearch_recipes / get_recipeで案件の構成例を参照できます。検証済み・テスト同梱の部品はverifiedOnly / hasTestsで絞れます。コード以外の成果物（Excel・帳票HTML/PDF・グラフ・QRコード・スライド・ランディングページ・ER図・CLI・提案書や設計書などの文書テンプレート）も収録しています。Databricksの案件向けには、PySpark / Delta Lake / Unity Catalog / Asset Bundlesの部品（タグ Databricks、同梱テストはpytest）があります。遅延データを含むSCD2・Change Data Feed・ストリーミング・移行の突き合わせ・スキーマ変更・復旧・バックフィル・性能診断・個人情報の削除など難度の高い課題の部品はタグ advanced です。検索結果のmatch.confidenceがlowの場合は該当する部品がない可能性が高いので、無理に採用しないでください。';
 
 async function resultOf(read: () => Promise<unknown>, overLimit: string) {
   try {
@@ -41,7 +41,7 @@ function promptOf(lines: string[]) {
 }
 
 export function createServer(directory?: string) {
-  const server = new McpServer({ name: 'code-snippets', version: '2.3.0' }, { instructions });
+  const server = new McpServer({ name: 'code-snippets', version: '2.4.0' }, { instructions });
   const service = new CatalogService(new CatalogStore(directory));
 
   server.registerTool('search_snippets', {

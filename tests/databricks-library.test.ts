@@ -10,10 +10,13 @@ const read = (f: string) => readFileSync(join(dir, f), 'utf8');
 const snippets = await new CatalogStore(join(projectRoot, 'data/snippets')).list();
 const library = snippets.filter((s) => String(s.source?.path ?? '').startsWith('scripts/catalog/databricks-library/'));
 const mainOf = (id: string) => snippets.find((s) => s.id === id)!.files[0]!.name;
-const MAINS = ['conftest.py', 'dbx_config.py', 'bronze_ingest.py', 'spark_clean.py', 'dq_checks.py', 'delta_merge.py', 'lakehouse_job.py', 'dlt_pipeline.py', 'delta_maintenance.py', 'uc_grants.py', 'uc_setup.sql', 'databricks.yml', 'ci-databricks.yml'];
+const BASIC = ['conftest.py', 'dbx_config.py', 'bronze_ingest.py', 'spark_clean.py', 'dq_checks.py', 'delta_merge.py', 'lakehouse_job.py', 'dlt_pipeline.py', 'delta_maintenance.py', 'uc_grants.py', 'uc_setup.sql', 'databricks.yml', 'ci-databricks.yml'];
+// 難度の高い案件向け（遅延データ・増分処理・ストリーム・移行の検証・スキーマ変更・復旧・排他とバックフィル・ML・性能・個人情報・費用）
+const ADVANCED = ['scd2_history.py', 'cdf_incremental.py', 'stream_merge.py', 'table_reconcile.py', 'schema_evolution.py', 'delta_recovery.py', 'job_control.py', 'point_in_time_join.py', 'perf_diagnose.py', 'pii_erasure.py', 'system_tables_monitoring.sql'];
+const MAINS = [...BASIC, ...ADVANCED];
 
 describe('Databricks の部品がカタログに登録されている', () => {
-  it('13 件すべてが ready で、同梱テストと検証記録（型/構文 + 単体）を持つ', () => {
+  it('24 件すべてが ready で、同梱テストと検証記録（型/構文 + 単体）を持つ', () => {
     expect(library.map((s) => s.files[0]!.name).sort()).toEqual([...MAINS].sort());
     for (const s of library) {
       const name = s.files[0]!.name;
@@ -56,7 +59,7 @@ describe('Databricks の部品がカタログに登録されている', () => {
     for (const s of library) {
       const limitations = s.reuse.limitations.join('\n');
       const name = s.files[0]!.name;
-      if (/dlt_pipeline|uc_setup|databricks\.yml|ci-databricks|bronze_ingest/.test(name)) expect(limitations, name).toMatch(/未実行|Databricks 上だけで動く|未検証/);
+      if (/dlt_pipeline|uc_setup|databricks\.yml|ci-databricks|bronze_ingest|system_tables|pii_erasure/.test(name)) expect(limitations, name).toMatch(/未実行|Databricks 上だけで動く|未検証/);
       expect(limitations, name).toMatch(/確認済み|検査済み|確認した/);
       expect(s.description, name).toContain('動作環境:');
     }
@@ -87,6 +90,28 @@ describe('Databricks の依頼文から部品が見つかる', () => {
     ['データ基盤設計書', 'data-platform-design-template.md'],
     ['Databricks SQL', 'databricksSql.ts'],
     ['SQLウェアハウスに問い合わせ', 'databricksSql.ts'],
+    // 難度の高い案件
+    ['遅れて届いたデータ SCD', 'scd2_history.py'],
+    ['履歴の訂正', 'scd2_history.py'],
+    ['Change Data Feed', 'cdf_incremental.py'],
+    ['増分集計', 'cdf_incremental.py'],
+    ['Structured Streaming', 'stream_merge.py'],
+    ['foreachBatch', 'stream_merge.py'],
+    ['データ突合', 'table_reconcile.py'],
+    ['DWH移行 検証', 'table_reconcile.py'],
+    ['スキーマ変更', 'schema_evolution.py'],
+    ['データ契約', 'schema_evolution.py'],
+    ['ロールバック', 'delta_recovery.py'],
+    ['誤更新の調査', 'delta_recovery.py'],
+    ['ConcurrentAppendException', 'job_control.py'],
+    ['特徴量 リーク', 'point_in_time_join.py'],
+    ['パフォーマンスチューニング', 'perf_diagnose.py'],
+    ['データスキュー', 'perf_diagnose.py'],
+    ['個人情報 削除依頼', 'pii_erasure.py'],
+    ['コスト最適化', 'system_tables_monitoring.sql'],
+    ['リネージ', 'system_tables_monitoring.sql'],
+    ['移行計画書', 'databricks-migration-plan-template.md'],
+    ['本番移行前チェック', 'databricks-production-readiness-checklist.md'],
   ];
   it.each(cases)('%s → %s', (query, file) => {
     const [first] = search(snippets, query, { limit: 3 });
@@ -104,6 +129,47 @@ describe('Databricks の依頼文から部品が見つかる', () => {
     expect(search(snippets, 'メダリオンアーキテクチャ', { limit: 5 }).map((r) => mainOf(r.id))).toContain('lakehouse_job.py');
     // language で Python に絞れる
     expect(search(snippets, 'Databricks', { language: 'python', limit: 20 }).every((r) => mainOf(r.id).endsWith('.py'))).toBe(true);
+  });
+});
+
+describe('難度の高い案件向けの部品', () => {
+  it('advanced のタグで絞り込め、バックフィルと排他の依頼でも上位に出る', () => {
+    const advanced = library.filter((s) => s.tags.includes('advanced')).map((s) => s.files[0]!.name).sort();
+    expect(advanced).toEqual([...ADVANCED].sort());
+    for (const [query, file] of [['バックフィル', 'job_control.py'], ['排他制御', 'job_control.py'], ['GDPR', 'pii_erasure.py'], ['仮名化', 'pii_erasure.py']] as const) {
+      expect(search(snippets, query, { limit: 3 }).map((r) => mainOf(r.id)), query).toContain(file);
+    }
+    const top = search(snippets, 'Databricks 高度', { limit: 12 }).map((r) => mainOf(r.id));
+    expect(top.filter((f) => ADVANCED.includes(f)).length).toBeGreaterThanOrEqual(10);
+  });
+
+  it('移行計画書と本番移行前チェックリストの形式', () => {
+    const doc = (f: string) => readFileSync(join(projectRoot, 'scripts/catalog/scaffold-library', f), 'utf8');
+    const plan = doc('databricks-migration-plan-template.md');
+    expect([...plan.matchAll(/^## (\d+)\. /gm)].map((m) => Number(m[1]))).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    for (const word of ['棚卸し', '波', '突き合わせ', '並行稼働', '切り戻し', '合格の基準', '過去分']) expect(plan, word).toContain(word);
+    const checklist = doc('databricks-production-readiness-checklist.md');
+    const items = checklist.split('\n').filter((l) => /^- \[ \] /.test(l));
+    expect(items.length).toBeGreaterThanOrEqual(45);
+    expect(new Set(items).size).toBe(items.length);
+    expect(checklist.split('\n').filter((l) => /^- \[(?! \] )/.test(l))).toEqual([]);
+    expect([...checklist.matchAll(/^## (\d+)\. /gm)].map((m) => Number(m[1]))).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    for (const f of ['databricks-migration-plan-template.md', 'databricks-production-readiness-checklist.md']) {
+      const lines = doc(f).split('\n');
+      let columns = 0;
+      lines.forEach((line, i) => {
+        if (/^\|/.test(line)) {
+          const n = line.split('|').length;
+          if (columns === 0) columns = n;
+          expect(n, `${f}:${i + 1}`).toBe(columns);
+        } else columns = 0;
+        expect((line.match(/〔/g) ?? []).length, `${f}:${i + 1}`).toBe((line.match(/〕/g) ?? []).length);
+      });
+      // 使い方で案内している部品が、カタログに実在する
+      for (const m of doc(f.replace('.md', '.example.md')).matchAll(/\b(table_reconcile|job_control|delta_recovery|dq_checks|perf_diagnose|pii_erasure|system_tables_monitoring)\b/g)) {
+        expect(MAINS.some((x) => x.startsWith(m[1]!)), m[1]).toBe(true);
+      }
+    }
   });
 });
 

@@ -1,0 +1,253 @@
+{
+  "schemaVersion": 2,
+  "id": "e9bd3650-5028-4607-a00e-9bd7b66e252a",
+  "title": "個人情報の削除依頼への対応と仮名化（複数の表からの削除・検証・物理削除の文・鍵つきハッシュ）",
+  "description": "登録した表すべてから対象者の行を削除するか、個人を特定する列だけを消し、表ごとの件数を記録する。現在の版に残っていないことを検証し、古い版のファイルを物理的に消すための文を作り、列を鍵つきのハッシュへ置き換える。\n前提・注意: DELETE しただけでは古い版のファイルにデータが残り、VACUUM の保持期間（既定 7 日）を過ぎるまでタイムトラベルで読める。上流の表を登録し忘れると、作り直しで下流へ戻ってくる。バックアップ・外部へ連携済みのデータ・ログは対象外。REORG ... APPLY (PURGE) はローカルの組み合わせでは実行できなかったため、文の形だけを確認した。法的な要件は利用先で確認する（法務の助言ではない）。\n動作環境: Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。\n検証: ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 削除・列の消去・再実行・検証・VACUUM と、鍵つきハッシュの値を確認した。REORG の実行と Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "Python",
+    "PySpark",
+    "Delta Lake"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "Databricks",
+    "データ基盤",
+    "権限・ガバナンス",
+    "delta-lake",
+    "pii",
+    "gdpr",
+    "erasure",
+    "pseudonymization",
+    "privacy",
+    "advanced",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "pii_erasure.py",
+      "language": "python",
+      "code": "\"\"\"個人情報の削除依頼への対応と仮名化（PySpark + Delta Lake）。\n\n- erase_subjects: 登録した表すべてから、対象者の行を削除する（または個人を特定する列だけを消す）。\n  表ごとの件数を記録の表へ残す（対象者の ID はハッシュで残し、平文では持たない）\n- verify_erased: 現在の版に、対象者の行が残っていないことを確かめる\n- purge_statements: 古い版のファイルに残ったデータを物理的に消すための文（REORG ... PURGE と VACUUM）を作る\n- pseudonymize: 列を鍵つきのハッシュに置き換える（結合や集計には使えるが、元の値には戻せない）\nDELETE しただけでは、古い版のファイルにデータが残る（タイムトラベルで読める）。物理的に消えるのは、VACUUM の保持期間を過ぎてから。\n上流（Bronze）から消さないと、作り直しのたびに下流へ戻ってくる。登録には、Bronze から Gold までの表をすべて入れる。\n法的な要件（期限・例外・証跡の残し方）は、利用先で確認する（法務の助言ではない）。\nDatabricks（DBR 13 以上）と、ローカルの PySpark 3.5 以上 + delta-spark で動く。\n\"\"\"\nfrom __future__ import annotations\n\nimport re\nfrom dataclasses import dataclass, field\nfrom typing import Any, Mapping, Sequence\n\nfrom delta.tables import DeltaTable\nfrom pyspark.sql import DataFrame, SparkSession\nfrom pyspark.sql import functions as F\n\n_NAME = re.compile(r\"^`?[A-Za-z_][A-Za-z0-9_]*`?(\\.`?[A-Za-z_][A-Za-z0-9_]*`?){1,2}$\")\n_COL = re.compile(r\"^[A-Za-z_][A-Za-z0-9_]{0,254}$\")\n_REQUEST = re.compile(r\"^[A-Za-z0-9_.:-]{1,100}$\")\nMIN_RETENTION_HOURS = 168\n\n\nclass ErasureError(ValueError):\n    \"\"\"登録・指定の誤り。\"\"\"\n\n\n@dataclass(frozen=True)\nclass Target:\n    \"\"\"削除の対象になる表。\"\"\"\n\n    table: str\n    subject_col: str  # 対象者の ID を持つ列\n    mode: str = \"delete\"  # 'delete': 行ごと削除 / 'anonymize': 行は残し、anonymize の列だけを消す（集計を保ちたい表）\n    anonymize: Mapping[str, Any] = field(default_factory=dict)  # {列名: 置き換える値（None なら NULL）}\n\n    def __post_init__(self) -> None:\n        if not isinstance(self.table, str) or not _NAME.match(self.table):\n            raise ErasureError(f\"表名が不正です: {self.table!r}\")\n        if not _COL.match(self.subject_col):\n            raise ErasureError(f\"列名が不正です: {self.subject_col!r}\")\n        if self.mode not in (\"delete\", \"anonymize\"):\n            raise ErasureError(f\"mode は delete / anonymize のいずれかです: {self.mode!r}\")\n        if self.mode == \"anonymize\" and not self.anonymize:\n            raise ErasureError(f\"{self.table}: anonymize に、消す列を指定してください\")\n        if self.mode == \"delete\" and self.anonymize:\n            raise ErasureError(f\"{self.table}: mode='delete' のときは anonymize を指定しません\")\n        for c, v in self.anonymize.items():\n            if not _COL.match(c):\n                raise ErasureError(f\"列名が不正です: {c!r}\")\n            if v is not None and not isinstance(v, (str, int, float, bool)):\n                raise ErasureError(f\"{self.table}.{c}: 置き換える値は文字列・数値・真偽値・None にしてください\")\n\n\ndef _ids(spark: SparkSession, subject_ids: \"Sequence[Any] | DataFrame\") -> DataFrame:\n    \"\"\"対象者の ID を、列 _subject の DataFrame にする（文字列にそろえ、重複と NULL を除く）。\"\"\"\n    if isinstance(subject_ids, DataFrame):\n        if len(subject_ids.columns) != 1:\n            raise ErasureError(\"対象者の DataFrame は、ID の列 1 つだけにしてください\")\n        df = subject_ids.select(F.col(subject_ids.columns[0]).cast(\"string\").alias(\"_subject\"))\n    else:\n        values = [str(v) for v in subject_ids if v is not None]\n        if not values:\n            raise ErasureError(\"対象者の ID が空です\")\n        df = spark.createDataFrame([(v,) for v in values], \"_subject string\")\n    return df.filter(F.col(\"_subject\").isNotNull()).distinct()\n\n\ndef _literal(value: Any) -> str:\n    if value is None:\n        return \"NULL\"\n    if isinstance(value, bool):\n        return \"true\" if value else \"false\"\n    if isinstance(value, (int, float)):\n        return repr(value)\n    return \"'\" + str(value).replace(\"\\\\\", \"\\\\\\\\\").replace(\"'\", \"\\\\'\") + \"'\"\n\n\ndef find_subjects(spark: SparkSession, targets: Sequence[Target], subject_ids: \"Sequence[Any] | DataFrame\") -> dict[str, int]:\n    \"\"\"表ごとに、対象者の行が何行あるかを返す（削除の前の確認と、削除の後の検証に使う）。\"\"\"\n    ids = _ids(spark, subject_ids)\n    out: dict[str, int] = {}\n    for t in targets:\n        df = spark.table(t.table)\n        if t.subject_col not in df.columns:\n            raise ErasureError(f\"{t.table} に列 {t.subject_col} がありません\")\n        matched = df.join(ids, df[t.subject_col].cast(\"string\") == ids[\"_subject\"], \"left_semi\")\n        if t.mode == \"anonymize\":\n            # 既に消してある行は数えない（指定の値になっていない列が 1 つでもある行だけ）\n            remaining = F.lit(False)\n            for c, v in t.anonymize.items():\n                remaining = remaining | (F.col(c).isNotNull() if v is None else ~F.col(c).eqNullSafe(F.lit(v)))\n            matched = matched.filter(remaining)\n        out[t.table] = matched.count()\n    return out\n\n\ndef erase_subjects(\n    spark: SparkSession,\n    targets: Sequence[Target],\n    subject_ids: \"Sequence[Any] | DataFrame\",\n    *,\n    request_id: str,\n    log_table: str | None = None,\n    dry_run: bool = False,\n) -> dict[str, Any]:\n    \"\"\"登録した表すべてから、対象者のデータを消す。\n\n    戻り値: {'request_id', 'subjects', 'tables': {表: 件数}, 'executed'}。dry_run では件数だけを返す。\n    log_table を渡すと、依頼ごと・表ごとの件数を追記する（対象者の ID は残さない。人数だけ）。\n    同じ依頼をもう一度実行しても、消す行がなければ何も起きない（記録は追記される）。\n    1 つの表で失敗したら、そこで例外にする（どの表まで終わったかは、記録の表で分かる）。\n    \"\"\"\n    if not _REQUEST.match(request_id):\n        raise ErasureError(f\"request_id が不正です: {request_id!r}\")\n    if not targets:\n        raise ErasureError(\"対象の表が登録されていません\")\n    names = [t.table.lower() for t in targets]\n    if len(set(names)) != len(names):\n        raise ErasureError(\"同じ表が 2 回登録されています\")\n    ids = _ids(spark, subject_ids)\n    subjects = ids.count()\n    if subjects == 0:\n        raise ErasureError(\"対象者の ID が空です\")\n    counts = find_subjects(spark, targets, ids.select(\"_subject\"))\n    result = {\"request_id\": request_id, \"subjects\": subjects, \"tables\": counts, \"executed\": False}\n    if dry_run:\n        return result\n    for t in targets:\n        if counts[t.table] == 0:\n            continue\n        merge = DeltaTable.forName(spark, t.table).alias(\"t\").merge(ids.alias(\"s\"), f\"CAST(t.`{t.subject_col}` AS STRING) = s._subject\")\n        if t.mode == \"delete\":\n            merge.whenMatchedDelete().execute()\n        else:\n            merge.whenMatchedUpdate(set={c: _literal(v) for c, v in t.anonymize.items()}).execute()\n        if log_table:\n            row = spark.createDataFrame([(request_id, t.table, t.mode, counts[t.table], subjects)], \"request_id string, table_name string, action string, rows long, subjects long\")\n            row.withColumn(\"executed_at\", F.current_timestamp()).write.format(\"delta\").mode(\"append\").saveAsTable(log_table)\n    result[\"executed\"] = True\n    return result\n\n\ndef verify_erased(spark: SparkSession, targets: Sequence[Target], subject_ids: \"Sequence[Any] | DataFrame\") -> dict[str, int]:\n    \"\"\"対象者のデータが残っている表と件数を返す（空なら、現在の版には残っていない）。古い版のファイルは別（purge_statements）。\"\"\"\n    return {table: n for table, n in find_subjects(spark, targets, subject_ids).items() if n}\n\n\ndef purge_statements(targets: Sequence[Target], *, retention_hours: int = MIN_RETENTION_HOURS) -> list[str]:\n    \"\"\"古い版のファイルに残ったデータを、物理的に消すための文を返す（表ごとに REORG と VACUUM）。\n\n    REORG ... APPLY (PURGE): 削除の印（削除ベクトル）だけで消してある行を、ファイルを書き直して取り除く。\n    VACUUM: 保持期間より古い、参照されなくなったファイルを消す。保持期間（既定 7 日）を過ぎるまでは、\n    タイムトラベルで読める。期限のある削除依頼では、DELETE から VACUUM までの日数を見込んで実行する。\n    \"\"\"\n    if retention_hours < MIN_RETENTION_HOURS:\n        raise ErasureError(f\"retention_hours は {MIN_RETENTION_HOURS}（7 日）以上にしてください（短くすると、実行中の読み取りが失敗しうる）\")\n    statements = []\n    for t in targets:\n        statements += [f\"REORG TABLE {t.table} APPLY (PURGE)\", f\"VACUUM {t.table} RETAIN {int(retention_hours)} HOURS\"]\n    return statements\n\n\ndef pseudonymize(df: DataFrame, columns: Sequence[str], *, secret: str) -> DataFrame:\n    \"\"\"列を、鍵つきのハッシュ（SHA-256 の 16 進文字列）に置き換える。同じ値は同じ結果になるので、結合と集計に使える。\n\n    secret: 16 文字以上の秘密の値（Databricks のシークレットから取得する。コードやノートブックに書かない）。\n    鍵なしのハッシュは、電話番号や会員番号のように取りうる値が少ないと、総当たりで元の値が分かる。\n    NULL は NULL のまま。鍵を変えると結果も変わる（鍵を失うと、同じ値かどうかを比べられなくなる）。\n    \"\"\"\n    if not isinstance(secret, str) or len(secret) < 16:\n        raise ErasureError(\"secret は 16 文字以上にしてください\")\n    for c in columns:\n        if not _COL.match(c) or c not in df.columns:\n            raise ErasureError(f\"列がありません、または名前が不正です: {c!r}\")\n    if not columns:\n        raise ErasureError(\"columns を指定してください\")\n    out = df\n    for c in columns:\n        # 値の前後に鍵を置く（HMAC の代わり。長さ拡張で別の値のハッシュを作られないようにする）\n        out = out.withColumn(c, F.when(F.col(c).isNotNull(), F.sha2(F.concat(F.lit(secret), F.lit(\"|\"), F.col(c).cast(\"string\"), F.lit(\"|\"), F.lit(secret)), 256)))\n    return out\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"pii_erasure の使用例: 削除依頼を、取り込みから集計までのすべての表に反映する。\"\"\"\nfrom pyspark.sql import SparkSession\n\nfrom pii_erasure import Target, erase_subjects, pseudonymize, purge_statements, verify_erased\n\nspark = SparkSession.builder.getOrCreate()\n\n# 個人のデータを持つ表を、上流から下流まですべて登録する（1 か所で管理し、表を増やしたら必ず足す）\nTARGETS = [\n    Target(\"prod_sales.bronze.customers\", \"customer_id\"),\n    Target(\"prod_sales.silver.customers_history\", \"customer_id\"),\n    Target(\"prod_sales.silver.inquiries\", \"customer_id\"),\n    # 受注は売上の集計に必要なので行は残し、個人を特定できる列だけを消す\n    Target(\"prod_sales.silver.orders\", \"customer_id\", mode=\"anonymize\", anonymize={\"shipping_name\": None, \"shipping_address\": None, \"phone\": None, \"customer_id\": -1}),\n]\nsubjects = [\"100234\", \"100871\"]\n\nprint(erase_subjects(spark, TARGETS, subjects, request_id=\"REQ-2026-0412\", dry_run=True))  # 先に件数を確認する\nresult = erase_subjects(spark, TARGETS, subjects, request_id=\"REQ-2026-0412\", log_table=\"prod_sales.ops.erasure_log\")\nassert verify_erased(spark, TARGETS, subjects) == {}, \"現在の版に残っている表があります\"\n\n# 古い版のファイルを物理的に消す（保持期間を過ぎてから消える。週次の保守ジョブで実行してもよい）\nfor statement in purge_statements(TARGETS):\n    spark.sql(statement)\n\n# 分析用には、最初から仮名化した表を渡す\nsecret = dbutils.secrets.get(\"pii\", \"pseudonym-key\")  # noqa: F821 - Databricks のノートブックで実行する\npseudonymize(spark.table(\"prod_sales.silver.customers\"), [\"email\", \"phone\"], secret=secret).write.mode(\"overwrite\").saveAsTable(\"prod_sales.gold.customers_pseudonymized\")\n",
+      "role": "example"
+    },
+    {
+      "name": "test_pii_erasure.py",
+      "language": "python",
+      "code": "import pytest\n\npytest.importorskip(\"pyspark\")\npytest.importorskip(\"delta\")\n\nfrom conftest import assert_df_equal  # noqa: E402\nfrom pii_erasure import ErasureError, Target, erase_subjects, find_subjects, pseudonymize, purge_statements, verify_erased  # noqa: E402\n\n\n@pytest.fixture()\ndef targets(spark, schema):\n    customers, orders, inquiries = f\"{schema}.customers\", f\"{schema}.orders\", f\"{schema}.inquiries\"\n    spark.sql(f\"CREATE TABLE {customers} (customer_id BIGINT, name STRING, email STRING) USING delta\")\n    spark.sql(f\"INSERT INTO {customers} VALUES (1, '山田', 'a@example.com'), (2, '佐藤', 'b@example.com'), (3, '鈴木', 'c@example.com')\")\n    spark.sql(f\"CREATE TABLE {orders} (order_id INT, customer_id BIGINT, shipping_name STRING, phone STRING, amount INT) USING delta\")\n    spark.sql(f\"INSERT INTO {orders} VALUES (10, 1, '山田', '090', 100), (11, 1, '山田', '090', 200), (12, 2, '佐藤', '080', 300), (13, NULL, NULL, NULL, 400)\")\n    spark.sql(f\"CREATE TABLE {inquiries} (id INT, customer_id STRING, body STRING) USING delta\")  # ID が文字列の表\n    spark.sql(f\"INSERT INTO {inquiries} VALUES (1, '1', 'x'), (2, '3', 'y')\")\n    return [\n        Target(customers, \"customer_id\"),\n        Target(orders, \"customer_id\", mode=\"anonymize\", anonymize={\"shipping_name\": None, \"phone\": None, \"customer_id\": -1}),\n        Target(inquiries, \"customer_id\"),\n    ]\n\n\ndef test_erase_deletes_or_anonymizes_across_tables(spark, schema, targets):\n    customers, orders, inquiries = [t.table for t in targets]\n    log = f\"{schema}.erasure_log\"\n    dry = erase_subjects(spark, targets, [1, 3, 999], request_id=\"REQ-1\", dry_run=True)\n    assert dry == {\"request_id\": \"REQ-1\", \"subjects\": 3, \"tables\": {customers: 2, orders: 2, inquiries: 2}, \"executed\": False}\n    assert spark.table(customers).count() == 3\n    done = erase_subjects(spark, targets, [1, 3, 999], request_id=\"REQ-1\", log_table=log)\n    assert done[\"executed\"] is True\n    assert_df_equal(spark.table(customers), [(2, \"佐藤\", \"b@example.com\")])\n    # 受注は行と金額を残し、個人を特定できる列だけを消す。他の顧客と、顧客なしの行には触れない\n    assert_df_equal(spark.table(orders), [(10, -1, None, None, 100), (11, -1, None, None, 200), (12, 2, \"佐藤\", \"080\", 300), (13, None, None, None, 400)])\n    assert spark.table(inquiries).count() == 0\n    assert verify_erased(spark, targets, [1, 3, 999]) == {}\n    assert_df_equal(spark.table(log), [(\"REQ-1\", customers, \"delete\", 2, 3), (\"REQ-1\", orders, \"anonymize\", 2, 3), (\"REQ-1\", inquiries, \"delete\", 2, 3)], columns=[\"request_id\", \"table_name\", \"action\", \"rows\", \"subjects\"])\n    assert \"1\" not in [str(v) for r in spark.table(log).collect() for v in (r[\"request_id\"], r[\"table_name\"])]  # 対象者の ID は記録に残さない\n    # 同じ依頼をもう一度流しても、何も変わらない\n    versions = {t.table: spark.sql(f\"DESCRIBE HISTORY {t.table}\").count() for t in targets}\n    again = erase_subjects(spark, targets, [1, 3, 999], request_id=\"REQ-1\", log_table=log)\n    assert again[\"tables\"] == {customers: 0, orders: 0, inquiries: 0}\n    assert {t.table: spark.sql(f\"DESCRIBE HISTORY {t.table}\").count() for t in targets} == versions\n    assert spark.table(log).count() == 3\n\n\ndef test_subject_ids_as_dataframe_and_verification_finds_leftovers(spark, targets):\n    customers, orders, inquiries = [t.table for t in targets]\n    ids = spark.createDataFrame([(2,), (2,), (None,)], \"id bigint\")\n    assert find_subjects(spark, targets, ids) == {customers: 1, orders: 1, inquiries: 0}\n    erase_subjects(spark, targets[:1], ids, request_id=\"REQ-2\")  # 登録が 1 つ足りない場合\n    assert verify_erased(spark, targets, ids) == {orders: 1}  # 残っている表が分かる\n    # 削除しても、古い版には残っている（物理的に消すには purge が必要）\n    assert spark.read.option(\"versionAsOf\", 1).table(customers).filter(\"customer_id = 2\").count() == 1\n    assert purge_statements(targets[:2]) == [\n        f\"REORG TABLE {customers} APPLY (PURGE)\", f\"VACUUM {customers} RETAIN 168 HOURS\",\n        f\"REORG TABLE {orders} APPLY (PURGE)\", f\"VACUUM {orders} RETAIN 168 HOURS\",\n    ]\n    # VACUUM は実行して確かめる。REORG ... APPLY (PURGE) は、ローカルの delta-spark 4.0.0 と PySpark 4.0.1 の組み合わせでは\n    # 実行時エラー（内部の API の不一致）になるため、文の形だけを確かめる\n    for statement in purge_statements(targets[:1], retention_hours=240):\n        if statement.startswith(\"VACUUM\"):\n            spark.sql(statement)\n    assert spark.table(customers).count() == 2\n    with pytest.raises(ErasureError):\n        purge_statements(targets, retention_hours=0)\n\n\ndef test_invalid_registry_and_requests_are_rejected(spark, targets):\n    for kwargs in [\n        dict(table=\"t\", subject_col=\"id\"), dict(table=\"s.t; DROP\", subject_col=\"id\"), dict(table=\"s.t\", subject_col=\"a b\"), dict(table=\"s.t\", subject_col=\"id\", mode=\"hide\"),\n        dict(table=\"s.t\", subject_col=\"id\", mode=\"anonymize\"), dict(table=\"s.t\", subject_col=\"id\", anonymize={\"x\": None}),\n        dict(table=\"s.t\", subject_col=\"id\", mode=\"anonymize\", anonymize={\"bad col\": None}), dict(table=\"s.t\", subject_col=\"id\", mode=\"anonymize\", anonymize={\"x\": [1]}),\n    ]:\n        with pytest.raises(ErasureError):\n            Target(**kwargs)\n    for kwargs in [dict(subject_ids=[1], request_id=\"bad id!\"), dict(subject_ids=[], request_id=\"R\"), dict(subject_ids=[None], request_id=\"R\")]:\n        with pytest.raises(ErasureError):\n            erase_subjects(spark, targets, **kwargs)\n    with pytest.raises(ErasureError, match=\"登録されていません\"):\n        erase_subjects(spark, [], [1], request_id=\"R\")\n    with pytest.raises(ErasureError, match=\"2 回\"):\n        erase_subjects(spark, [targets[0], targets[0]], [1], request_id=\"R\")\n    with pytest.raises(ErasureError, match=\"列 nope\"):\n        erase_subjects(spark, [Target(targets[0].table, \"nope\")], [1], request_id=\"R\")\n    with pytest.raises(ErasureError, match=\"1 つだけ\"):\n        erase_subjects(spark, targets, spark.createDataFrame([(1, 2)], \"a int, b int\"), request_id=\"R\")\n    assert spark.table(targets[0].table).count() == 3  # 失敗しても変わらない\n    # 値に引用符が入っていても、文が壊れない\n    quoted = Target(targets[1].table, \"customer_id\", mode=\"anonymize\", anonymize={\"shipping_name\": \"削除済み' OR '1'='1\"})\n    erase_subjects(spark, [quoted], [2], request_id=\"R\")\n    assert spark.table(targets[1].table).filter(\"customer_id = 2\").collect()[0][\"shipping_name\"] == \"削除済み' OR '1'='1\"\n    assert spark.table(targets[1].table).filter(\"shipping_name LIKE '削除済み%'\").count() == 1\n\n\ndef test_pseudonymize_is_keyed_stable_and_null_safe(spark):\n    df = spark.createDataFrame([(1, \"a@example.com\", \"090\"), (2, \"a@example.com\", None), (3, \"b@example.com\", \"090\")], \"id int, email string, phone string\")\n    key = \"k\" * 32\n    out = {r[\"id\"]: (r[\"email\"], r[\"phone\"]) for r in pseudonymize(df, [\"email\", \"phone\"], secret=key).collect()}\n    assert out[1][0] == out[2][0] != out[3][0] and out[1][1] == out[3][1] and out[2][1] is None  # 同じ値は同じ結果、NULL は NULL\n    assert all(len(v) == 64 and v != \"a@example.com\" for v in (out[1][0], out[1][1]))\n    assert out[1][0] != out[1][1]\n    other = {r[\"id\"]: r[\"email\"] for r in pseudonymize(df, [\"email\"], secret=\"x\" * 32).collect()}\n    assert other[1] != out[1][0]  # 鍵が違えば結果も違う\n    import hashlib\n\n    assert out[1][0] != hashlib.sha256(b\"a@example.com\").hexdigest()  # 鍵なしのハッシュとは一致しない\n    assert out[1][0] == hashlib.sha256(f\"{key}|a@example.com|{key}\".encode()).hexdigest()\n    for kwargs in [dict(columns=[\"email\"], secret=\"short\"), dict(columns=[\"missing\"], secret=key), dict(columns=[], secret=key)]:\n        with pytest.raises(ErasureError):\n            pseudonymize(df, **kwargs)\n",
+      "role": "test"
+    },
+    {
+      "name": "conftest.py",
+      "language": "python",
+      "code": "\"\"\"PySpark + Delta Lake のテスト雛形（pytest）。\n\nDatabricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための fixture。\n- spark: セッション全体で 1 つの SparkSession（Delta 有効・UTC・シャッフル 1 分割・UI なし）\n- schema: テストごとの空のスキーマ（終了時に削除）。表名は f\"{schema}.orders\" のように作る\n- assert_df_equal: 列名・型・行（順不同）の比較。差分を見やすく表示する\n\n必要なもの: pip install pyspark delta-spark pytest（Java 17 以上）。初回は Delta の jar を Maven から取得する。\nUnity Catalog・Auto Loader・Lakeflow 宣言型パイプライン（DLT）・Photon はローカルにはないので、Databricks 上で別に確認する。\n\"\"\"\nfrom __future__ import annotations\n\nimport uuid\nfrom typing import Iterable, Sequence\n\nimport pytest\n\ntry:  # pyspark がない環境では、Spark を使うテストだけを skip する\n    from pyspark.sql import DataFrame, SparkSession\nexcept ImportError:  # pragma: no cover\n    DataFrame = SparkSession = None  # type: ignore[assignment,misc]\n\n\n@pytest.fixture(scope=\"session\")\ndef spark(tmp_path_factory: pytest.TempPathFactory):\n    pytest.importorskip(\"pyspark\")\n    delta = pytest.importorskip(\"delta\")\n    warehouse = tmp_path_factory.mktemp(\"warehouse\")\n    builder = (\n        SparkSession.builder.master(\"local[2]\")\n        .appName(\"unit-tests\")\n        .config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\n        .config(\"spark.sql.catalog.spark_catalog\", \"org.apache.spark.sql.delta.catalog.DeltaCatalog\")\n        .config(\"spark.sql.warehouse.dir\", str(warehouse))\n        .config(\"spark.sql.session.timeZone\", \"UTC\")  # Databricks の既定と同じ。日時の期待値がずれないようにする\n        .config(\"spark.sql.shuffle.partitions\", \"1\")\n        .config(\"spark.default.parallelism\", \"1\")\n        .config(\"spark.ui.enabled\", \"false\")\n        .config(\"spark.sql.ansi.enabled\", \"true\")  # Databricks（DBR 17 / Spark 4）と同じく、不正なキャストを例外にする\n        .config(\"spark.databricks.delta.snapshotPartitions\", \"1\")\n        .config(\"spark.driver.extraJavaOptions\", f\"-Dderby.system.home={warehouse}\")\n    )\n    session = delta.configure_spark_with_delta_pip(builder).getOrCreate()\n    session.sparkContext.setLogLevel(\"ERROR\")\n    yield session\n    session.stop()\n\n\n@pytest.fixture()\ndef schema(spark):\n    \"\"\"テストごとの空のスキーマ名を返す（並列実行や再実行で表が衝突しないようにする）。\"\"\"\n    name = f\"t_{uuid.uuid4().hex[:12]}\"\n    spark.sql(f\"CREATE SCHEMA {name}\")\n    yield name\n    spark.sql(f\"DROP SCHEMA IF EXISTS {name} CASCADE\")\n\n\ndef rows_of(df, columns: Sequence[str] | None = None) -> list[tuple]:\n    \"\"\"比較用に、行をタプルの一覧にして並べ替える（None を含んでも並べ替えられるようにする）。\"\"\"\n    cols = list(columns or df.columns)\n    rows = [tuple(r[c] for c in cols) for r in df.select(*cols).collect()]\n    return sorted(rows, key=lambda r: tuple((v is None, str(v)) for v in r))\n\n\ndef assert_df_equal(actual, expected: \"DataFrame | Iterable[tuple]\", *, columns: Sequence[str] | None = None, check_types: bool = True) -> None:\n    \"\"\"DataFrame を比較する（行の順序は問わない）。expected は DataFrame か、タプルの一覧。\n\n    columns を渡すと、その列だけを、その順で比べる（監査列など、比べたくない列を外す）。\n    \"\"\"\n    cols = list(columns or actual.columns)\n    missing = [c for c in cols if c not in actual.columns]\n    assert not missing, f\"actual に列がありません: {missing}（実際の列: {actual.columns}）\"\n    if DataFrame is not None and isinstance(expected, DataFrame):\n        assert [c for c in expected.columns if not columns or c in cols] == cols, f\"列が違います: actual={cols} expected={expected.columns}\"\n        if check_types:\n            a = {f.name: f.dataType.simpleString() for f in actual.schema.fields if f.name in cols}\n            e = {f.name: f.dataType.simpleString() for f in expected.schema.fields if f.name in cols}\n            assert a == e, f\"型が違います: actual={a} expected={e}\"\n        want = rows_of(expected, cols)\n    else:\n        want = sorted((tuple(r) for r in expected), key=lambda r: tuple((v is None, str(v)) for v in r))\n    got = rows_of(actual, cols)\n    if got != want:\n        only_actual = [r for r in got if r not in want]\n        only_expected = [r for r in want if r not in got]\n        raise AssertionError(f\"行が違います（列: {cols}）\\n actual だけ: {only_actual[:10]}\\n expected だけ: {only_expected[:10]}\\n 件数: actual={len(got)} expected={len(want)}\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T19:21:13.110Z",
+  "updatedAt": "2026-11-12T19:21:13.110Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "登録した表すべてから対象者の行を削除するか、個人を特定する列だけを消し、表ごとの件数を記録する。現在の版に残っていないことを検証し、古い版のファイルを物理的に消すための文を作り、列を鍵つきのハッシュへ置き換える。",
+    "useCases": [
+      "Databricks の案件で、個人情報の削除依頼への対応と仮名化が必要なとき。",
+      "登録した表すべてから対象者の行を削除するか、個人を特定する列だけを消し、表ごとの件数を記録する。現在の版に残っていないことを検証し、古い版のファイルを物理的に消すための文を作り、列を鍵つきのハッシュへ置き換える。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "pii_erasure.py",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "権限・ガバナンス",
+      "個人情報",
+      "個人情報保護",
+      "削除依頼",
+      "削除権",
+      "忘れられる権利",
+      "GDPR",
+      "仮名化",
+      "匿名化",
+      "マスキング",
+      "ハッシュ化",
+      "PII",
+      "物理削除",
+      "高度",
+      "delta-lake",
+      "pii",
+      "gdpr",
+      "erasure",
+      "pseudonymization",
+      "privacy",
+      "advanced"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "delta.tables",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install delta-spark（pyspark の版に対応するもの）。"
+      },
+      {
+        "name": "pyspark.sql",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install pyspark（Runtime と同じ系列の版）。"
+      }
+    ],
+    "requirements": [
+      "Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。",
+      "Databricks 上でしか動かない部分: REORG TABLE ... APPLY (PURGE) の実行確認。"
+    ],
+    "exports": [
+      {
+        "file": "pii_erasure.py",
+        "name": "ErasureError",
+        "declaration": "class ErasureError"
+      },
+      {
+        "file": "pii_erasure.py",
+        "name": "Target",
+        "declaration": "class Target"
+      },
+      {
+        "file": "pii_erasure.py",
+        "name": "__post_init__",
+        "declaration": "def __post_init__(...)"
+      },
+      {
+        "file": "pii_erasure.py",
+        "name": "_ids",
+        "declaration": "def _ids(...)"
+      },
+      {
+        "file": "pii_erasure.py",
+        "name": "_literal",
+        "declaration": "def _literal(...)"
+      },
+      {
+        "file": "pii_erasure.py",
+        "name": "find_subjects",
+        "declaration": "def find_subjects(...)"
+      },
+      {
+        "file": "pii_erasure.py",
+        "name": "erase_subjects",
+        "declaration": "def erase_subjects(...)"
+      },
+      {
+        "file": "pii_erasure.py",
+        "name": "verify_erased",
+        "declaration": "def verify_erased(...)"
+      },
+      {
+        "file": "pii_erasure.py",
+        "name": "purge_statements",
+        "declaration": "def purge_statements(...)"
+      },
+      {
+        "file": "pii_erasure.py",
+        "name": "pseudonymize",
+        "declaration": "def pseudonymize(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル pii_erasure.py を同じフォルダーへ配置する（ワークスペースのファイル、または Python パッケージとして）。",
+      "example.py を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_pii_erasure.py と conftest.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "DELETE しただけでは古い版のファイルにデータが残り、VACUUM の保持期間（既定 7 日）を過ぎるまでタイムトラベルで読める。上流の表を登録し忘れると、作り直しで下流へ戻ってくる。バックアップ・外部へ連携済みのデータ・ログは対象外。REORG ... APPLY (PURGE) はローカルの組み合わせでは実行できなかったため、文の形だけを確認した。法的な要件は利用先で確認する（法務の助言ではない）。",
+      "ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 削除・列の消去・再実行・検証・VACUUM と、鍵つきハッシュの値を確認した。REORG の実行と Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。"
+    ],
+    "checks": [
+      "同梱のテストをローカルの PySpark + delta-spark で実行する（pip install pyspark delta-spark pytest）。",
+      "example.py の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/pii_erasure.py",
+    "commit": null,
+    "sha256": "ec03ff9d0a23868d5d13f6097cd2c8146ee9bfe6a1edf486b7bd8ce25535ecf2",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "pii_erasure.py",
+      "path": "scripts/catalog/databricks-library/pii_erasure.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "56df7ac0933516355027074ee71e9f89eaf3583e31019f93eb75216c339b30f0",
+    "checkedAt": "2026-11-12T19:38:31.143Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T19:30:54.670Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; PySpark 4.0.1; delta-spark 4.0.0（ローカル。Databricks 上では未実行）; 同梱テストを実装と同じフォルダーへ展開して実行（4 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T19:38:31.143Z"
+      }
+    ]
+  }
+}

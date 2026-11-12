@@ -1,0 +1,236 @@
+{
+  "schemaVersion": 2,
+  "id": "c703f6a6-ca0e-456c-a7bc-e4222a07f1db",
+  "title": "新旧の表の突き合わせ（移行の検証: 行ごとの比較・許容誤差・集計での比較・報告書）",
+  "description": "DWH からの移行や作り直しで、新旧のデータが一致することを確かめる。キーで突き合わせて片方だけの行・値が違う行・列ごとの不一致の件数と見本を出し、数値と日時の許容誤差や空白・空文字の同一視を指定できる。全件を持ってこられない場合のために、列ごとの集計と、同じ集計を移行元で実行する SQL も作る。\n前提・注意: キーが重複している場合は、行の突き合わせを行わない（重複の件数だけを返す）。行ごとの比較は全外部結合なので、大きな表は日付などで区切って実行する。集計での比較は一致の必要条件であり、行の入れ替わりのような差は見つけられない。文字列の最小・最大は、データベースの照合順序によって結果が違うことがある。\n動作環境: Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。\n検証: ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 生成した集計の SQL は Spark で実行して確認した。移行元のデータベースでの実行と Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "Python",
+    "PySpark",
+    "Delta Lake"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "Databricks",
+    "データ基盤",
+    "移行・検証",
+    "pyspark",
+    "migration",
+    "reconciliation",
+    "data-validation",
+    "dwh",
+    "advanced",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "table_reconcile.py",
+      "language": "python",
+      "code": "\"\"\"2 つの表の突き合わせ（PySpark）。DWH からの移行・作り直し・並行稼働で、新旧のデータが一致することを確かめる。\n\n- reconcile: キーで突き合わせ、片方にしかない行・値が違う行・列ごとの不一致の件数・見本を返す\n  （数値と日時の許容誤差、文字列の前後の空白と空文字 / NULL の同一視を指定できる）\n- column_profile: 件数・NULL の数・重複を除いた数・合計・最小・最大を列ごとに求める（行単位で比べられないときの比較用）\n- profile_query: 同じ集計を移行元のデータベースで実行するための SQL を作る（標準的な SQL）\n- compare_profiles: 2 つの集計結果を比べる\n- to_markdown: 結果を報告書（Markdown）にする\nDatabricks（DBR 13 以上）とローカルの PySpark 3.5 以上で動く。\n\"\"\"\nfrom __future__ import annotations\n\nimport re\nfrom typing import Any, Mapping, Sequence\n\nfrom pyspark.sql import DataFrame\nfrom pyspark.sql import functions as F\nfrom pyspark.sql import types as T\n\n_COL = re.compile(r\"^[A-Za-z_][A-Za-z0-9_]{0,254}$\")\n_TABLE = re.compile(r\"^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*){0,2}$\")\n\n\nclass ReconcileError(ValueError):\n    \"\"\"突き合わせの設定・入力の誤り。\"\"\"\n\n\ndef _check(df: DataFrame, cols: Sequence[str], what: str) -> None:\n    for c in cols:\n        if not _COL.match(c):\n            raise ReconcileError(f\"列名が不正です: {c!r}\")\n        if c not in df.columns:\n            raise ReconcileError(f\"{what}に列がありません: {c}\")\n\n\ndef _duplicates(df: DataFrame, keys: Sequence[str]) -> tuple[int, int]:\n    row = df.agg(F.count(F.lit(1)).alias(\"n\"), F.countDistinct(F.struct(*[F.col(k) for k in keys])).alias(\"d\")).collect()[0]\n    return int(row[\"n\"]), int(row[\"n\"]) - int(row[\"d\"])\n\n\ndef reconcile(\n    source: DataFrame,\n    target: DataFrame,\n    keys: Sequence[str],\n    *,\n    compare_cols: Sequence[str] | None = None,\n    tolerance: Mapping[str, float] | None = None,\n    trim_strings: bool = False,\n    empty_as_null: bool = False,\n    sample: int = 20,\n) -> dict[str, Any]:\n    \"\"\"source（移行元・正とする側）と target（移行先）をキーで突き合わせる。\n\n    compare_cols: 比べる列（省略時は、両方にあるキー以外の列すべて）。\n    tolerance: {列名: 許容する差}。数値は絶対値の差、timestamp は秒数の差がこの値以下なら一致とみなす。\n    trim_strings / empty_as_null: 文字列の前後の空白を無視する / 空文字と NULL を同じとみなす\n      （固定長の CHAR や、空文字を NULL として持つデータベースからの移行で使う）。\n    戻り値の 'passed' は、片方だけの行・不一致・キーの重複がすべて 0 のとき True。\n    キーが重複していると行が掛け合わされて件数が狂うので、重複がある場合は突き合わせを行わずに結果を返す。\n    \"\"\"\n    if not keys:\n        raise ReconcileError(\"keys を指定してください\")\n    _check(source, keys, \"source\")\n    _check(target, keys, \"target\")\n    cols = list(compare_cols) if compare_cols is not None else [c for c in source.columns if c in target.columns and c not in keys]\n    _check(source, cols, \"source\")\n    _check(target, cols, \"target\")\n    tolerance = dict(tolerance or {})\n    unknown = [c for c in tolerance if c not in cols]\n    if unknown:\n        raise ReconcileError(f\"tolerance に、比べない列が指定されています: {unknown}\")\n    if any(v < 0 for v in tolerance.values()):\n        raise ReconcileError(\"tolerance は 0 以上にしてください\")\n    if sample < 0 or sample > 1000:\n        raise ReconcileError(\"sample は 0〜1000 にしてください\")\n\n    source_rows, source_dup = _duplicates(source, keys)\n    target_rows, target_dup = _duplicates(target, keys)\n    result: dict[str, Any] = {\n        \"keys\": list(keys), \"compared_columns\": cols, \"source_rows\": source_rows, \"target_rows\": target_rows,\n        \"duplicate_keys_source\": source_dup, \"duplicate_keys_target\": target_dup,\n        \"only_in_source\": 0, \"only_in_target\": 0, \"matched_rows\": 0, \"mismatched_rows\": 0, \"column_mismatches\": {}, \"samples\": [],\n        \"only_in_source_columns\": sorted(c for c in source.columns if c not in target.columns), \"only_in_target_columns\": sorted(c for c in target.columns if c not in source.columns),\n        \"passed\": False,\n    }\n    if source_dup or target_dup:\n        result[\"note\"] = \"キーが重複しているため、行の突き合わせは行っていません\"\n        return result\n\n    s = source.select(*[F.col(k).alias(f\"_s_{k}\") for k in keys], *[F.col(c).alias(f\"_s_{c}\") for c in cols], F.lit(True).alias(\"_in_s\"))\n    t = target.select(*[F.col(k).alias(f\"_t_{k}\") for k in keys], *[F.col(c).alias(f\"_t_{c}\") for c in cols], F.lit(True).alias(\"_in_t\"))\n    joined = s.join(t, [F.col(f\"_s_{k}\").eqNullSafe(F.col(f\"_t_{k}\")) for k in keys], \"full_outer\")\n    both = F.col(\"_in_s\").isNotNull() & F.col(\"_in_t\").isNotNull()\n\n    def differs(c: str):\n        a, b = F.col(f\"_s_{c}\"), F.col(f\"_t_{c}\")\n        ta, tb = source.schema[c].dataType, target.schema[c].dataType\n        if isinstance(ta, T.StringType) and isinstance(tb, T.StringType):\n            if trim_strings:\n                a, b = F.trim(a), F.trim(b)\n            if empty_as_null:\n                a, b = F.when(a == \"\", None).otherwise(a), F.when(b == \"\", None).otherwise(b)\n        if c in tolerance:\n            if isinstance(ta, (T.TimestampType, T.TimestampNTZType)) and isinstance(tb, (T.TimestampType, T.TimestampNTZType)):\n                delta = F.abs(a.cast(\"double\") - b.cast(\"double\"))\n            elif isinstance(ta, T.NumericType) and isinstance(tb, T.NumericType):\n                delta = F.abs(a.cast(\"double\") - b.cast(\"double\"))\n            else:\n                raise ReconcileError(f\"tolerance は数値か timestamp の列に指定してください: {c}\")\n            return ~(a.isNull() & b.isNull()) & F.coalesce(delta > F.lit(float(tolerance[c])), F.lit(True))\n        if ta != tb:\n            if isinstance(ta, T.NumericType) and isinstance(tb, T.NumericType):\n                # 数値同士は、型（桁数・整数と小数）が違っても値で比べる。float / double が混ざる場合は double にそろえる\n                common = \"double\" if isinstance(ta, (T.FloatType, T.DoubleType)) or isinstance(tb, (T.FloatType, T.DoubleType)) else \"decimal(38,10)\"\n                a, b = a.cast(common), b.cast(common)\n            else:  # それ以外は文字列にして比べる（日付と日時、数値と文字列の違いは不一致になる）\n                a, b = a.cast(\"string\"), b.cast(\"string\")\n        return ~a.eqNullSafe(b)\n\n    flags = {c: (both & differs(c)) for c in cols}\n    any_diff = F.lit(False)\n    for f in flags.values():\n        any_diff = any_diff | f\n    row = joined.agg(\n        F.sum(F.col(\"_in_t\").isNull().cast(\"long\")).alias(\"only_s\"),\n        F.sum(F.col(\"_in_s\").isNull().cast(\"long\")).alias(\"only_t\"),\n        F.sum(both.cast(\"long\")).alias(\"matched\"),\n        F.sum(any_diff.cast(\"long\")).alias(\"mismatched\"),\n        *[F.sum(f.cast(\"long\")).alias(f\"_d_{c}\") for c, f in flags.items()],\n    ).collect()[0]\n    result.update(\n        only_in_source=int(row[\"only_s\"] or 0), only_in_target=int(row[\"only_t\"] or 0), matched_rows=int(row[\"matched\"] or 0), mismatched_rows=int(row[\"mismatched\"] or 0),\n        column_mismatches={c: int(row[f\"_d_{c}\"] or 0) for c in cols if int(row[f\"_d_{c}\"] or 0)},\n    )\n    if sample:\n        key_of = lambda r, side: {k: r[f\"_{side}_{k}\"] for k in keys}  # noqa: E731\n        for r in joined.filter(F.col(\"_in_t\").isNull()).limit(sample).collect():\n            result[\"samples\"].append({\"kind\": \"only_in_source\", \"key\": key_of(r, \"s\")})\n        for r in joined.filter(F.col(\"_in_s\").isNull()).limit(sample).collect():\n            result[\"samples\"].append({\"kind\": \"only_in_target\", \"key\": key_of(r, \"t\")})\n        if cols:\n            marked = joined.filter(any_diff).select(\"*\", *[f.alias(f\"_d_{c}\") for c, f in flags.items()]).limit(sample).collect()\n            for r in marked:\n                result[\"samples\"].append({\"kind\": \"mismatch\", \"key\": key_of(r, \"s\"), \"columns\": {c: {\"source\": r[f\"_s_{c}\"], \"target\": r[f\"_t_{c}\"]} for c in cols if r[f\"_d_{c}\"]}})\n    result[\"passed\"] = not (result[\"only_in_source\"] or result[\"only_in_target\"] or result[\"mismatched_rows\"])\n    return result\n\n\ndef column_profile(df: DataFrame, columns: Sequence[str] | None = None) -> dict[str, dict[str, Any]]:\n    \"\"\"列ごとの集計（行数・NULL の数・重複を除いた数・数値は合計/最小/最大、それ以外は最小/最大の文字列）を 1 回で求める。\n\n    行単位で比べられない場合（移行元が別のデータベースで、全件を持ってこられない）に、同じ集計を両側で取って比べる。\n    \"\"\"\n    cols = list(columns) if columns is not None else df.columns\n    _check(df, cols, \"DataFrame\")\n    aggs = [F.count(F.lit(1)).alias(\"_rows\")]\n    for c in cols:\n        col, numeric = F.col(c), isinstance(df.schema[c].dataType, T.NumericType)\n        aggs += [F.sum(col.isNull().cast(\"long\")).alias(f\"{c}__nulls\"), F.countDistinct(col).alias(f\"{c}__distinct\")]\n        if numeric:\n            aggs += [F.sum(col.cast(\"decimal(38,6)\")).alias(f\"{c}__sum\"), F.min(col).alias(f\"{c}__min\"), F.max(col).alias(f\"{c}__max\")]\n        else:\n            aggs += [F.min(col.cast(\"string\")).alias(f\"{c}__min\"), F.max(col.cast(\"string\")).alias(f\"{c}__max\")]\n    row = df.agg(*aggs).collect()[0].asDict()\n    out: dict[str, dict[str, Any]] = {\"_table\": {\"rows\": int(row[\"_rows\"])}}\n    for c in cols:\n        out[c] = {k.split(\"__\", 1)[1]: v for k, v in row.items() if k.startswith(f\"{c}__\")}\n        out[c][\"nulls\"] = int(out[c][\"nulls\"] or 0)\n    return out\n\n\ndef profile_query(table: str, numeric_cols: Sequence[str], other_cols: Sequence[str] = ()) -> str:\n    \"\"\"column_profile と同じ集計を、移行元のデータベースで実行するための SQL を作る（標準的な SQL。1 行が返る）。\n\n    結果の列名は '<列>__nulls' などで、column_profile の結果と同じ名前になる。結果を dict にして compare_profiles に渡す。\n    \"\"\"\n    if not _TABLE.match(table):\n        raise ReconcileError(f\"表名が不正です: {table!r}\")\n    parts = [\"COUNT(*) AS _rows\"]\n    for c in [*numeric_cols, *other_cols]:\n        if not _COL.match(c):\n            raise ReconcileError(f\"列名が不正です: {c!r}\")\n        parts += [f\"SUM(CASE WHEN {c} IS NULL THEN 1 ELSE 0 END) AS {c}__nulls\", f\"COUNT(DISTINCT {c}) AS {c}__distinct\"]\n        parts += [f\"SUM({c}) AS {c}__sum\", f\"MIN({c}) AS {c}__min\", f\"MAX({c}) AS {c}__max\"] if c in numeric_cols else [f\"MIN(CAST({c} AS VARCHAR(4000))) AS {c}__min\", f\"MAX(CAST({c} AS VARCHAR(4000))) AS {c}__max\"]\n    return \"SELECT\\n  \" + \",\\n  \".join(parts) + f\"\\nFROM {table}\"\n\n\ndef profile_from_row(row: Mapping[str, Any]) -> dict[str, dict[str, Any]]:\n    \"\"\"profile_query の結果（1 行）を、column_profile と同じ形にする。\"\"\"\n    out: dict[str, dict[str, Any]] = {\"_table\": {\"rows\": int(row[\"_rows\"])}}\n    for name, value in row.items():\n        if \"__\" in name:\n            col, metric = name.split(\"__\", 1)\n            out.setdefault(col, {})[metric] = value\n    return out\n\n\ndef compare_profiles(source: Mapping[str, Mapping[str, Any]], target: Mapping[str, Mapping[str, Any]], *, tolerance: float = 0.0, ignore: Sequence[str] = ()) -> list[dict[str, Any]]:\n    \"\"\"2 つの集計結果の違いを返す（空なら一致）。数値は tolerance 以内の差を一致とみなす。\n\n    ignore: 比べない指標（例: ['min', 'max']。文字列の並び順がデータベースによって違う場合など）。\n    \"\"\"\n    diffs: list[dict[str, Any]] = []\n    for col in sorted(set(source) | set(target)):\n        a, b = source.get(col), target.get(col)\n        if a is None or b is None:\n            diffs.append({\"column\": col, \"metric\": \"(列)\", \"source\": \"あり\" if a is not None else \"なし\", \"target\": \"あり\" if b is not None else \"なし\"})\n            continue\n        for metric in sorted(set(a) | set(b)):\n            if metric in ignore:\n                continue\n            x, y = a.get(metric), b.get(metric)\n            try:\n                same = (x is None and y is None) or (x is not None and y is not None and abs(float(x) - float(y)) <= tolerance)\n            except (TypeError, ValueError):\n                same = str(x) == str(y)\n            if not same:\n                diffs.append({\"column\": col, \"metric\": metric, \"source\": x, \"target\": y})\n    return diffs\n\n\ndef to_markdown(result: Mapping[str, Any], *, title: str = \"データ突合の結果\") -> str:\n    \"\"\"reconcile の結果を、報告書（Markdown）にする。\"\"\"\n    cell = lambda v: str(v).replace(\"|\", \"\\\\|\").replace(\"\\n\", \" \")  # noqa: E731\n    lines = [\n        f\"# {title}\", \"\", f\"判定: **{'一致' if result['passed'] else '不一致'}**\", \"\",\n        \"| 項目 | 件数 |\", \"|---|---:|\",\n        f\"| 移行元の行数 | {result['source_rows']} |\", f\"| 移行先の行数 | {result['target_rows']} |\",\n        f\"| 移行元だけにある行 | {result['only_in_source']} |\", f\"| 移行先だけにある行 | {result['only_in_target']} |\",\n        f\"| 両方にある行 | {result['matched_rows']} |\", f\"| 値が違う行 | {result['mismatched_rows']} |\",\n        f\"| キーの重複（移行元 / 移行先） | {result['duplicate_keys_source']} / {result['duplicate_keys_target']} |\",\n    ]\n    if result.get(\"note\"):\n        lines += [\"\", f\"注意: {result['note']}\"]\n    if result[\"column_mismatches\"]:\n        lines += [\"\", \"## 列ごとの不一致\", \"\", \"| 列 | 件数 |\", \"|---|---:|\", *[f\"| {cell(c)} | {n} |\" for c, n in sorted(result[\"column_mismatches\"].items(), key=lambda x: -x[1])]]\n    for label, key in ((\"移行元だけにある列\", \"only_in_source_columns\"), (\"移行先だけにある列\", \"only_in_target_columns\")):\n        if result.get(key):\n            lines += [\"\", f\"{label}: {', '.join(result[key])}\"]\n    if result[\"samples\"]:\n        lines += [\"\", \"## 見本\", \"\", \"| 種類 | キー | 列 | 移行元 | 移行先 |\", \"|---|---|---|---|---|\"]\n        for s in result[\"samples\"]:\n            key = \", \".join(f\"{k}={v}\" for k, v in s[\"key\"].items())\n            if s[\"kind\"] == \"mismatch\":\n                lines += [f\"| 値が違う | {cell(key)} | {cell(c)} | {cell(v['source'])} | {cell(v['target'])} |\" for c, v in s[\"columns\"].items()]\n            else:\n                lines.append(f\"| {'移行元だけ' if s['kind'] == 'only_in_source' else '移行先だけ'} | {cell(key)} | | | |\")\n    return \"\\n\".join(lines) + \"\\n\"\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"table_reconcile の使用例: DWH からの移行で、新旧の表が一致することを確かめる。\"\"\"\nfrom pyspark.sql import SparkSession\n\nfrom table_reconcile import column_profile, compare_profiles, profile_from_row, profile_query, reconcile, to_markdown\n\nspark = SparkSession.builder.getOrCreate()\n\n# A) 行単位の突き合わせ（移行元を JDBC / フェデレーションで読める場合）\nlegacy = spark.table(\"legacy_dwh.sales.orders\").filter(\"order_date = '2026-04-01'\")\nmigrated = spark.table(\"prod_sales.silver.orders\").filter(\"order_date = '2026-04-01'\")\nresult = reconcile(\n    legacy, migrated, keys=[\"order_id\"],\n    tolerance={\"amount\": 0.005, \"ordered_at\": 1},   # 金額は 0.005 未満の丸め差、日時は 1 秒以内を一致とみなす\n    trim_strings=True, empty_as_null=True,          # 移行元は固定長の文字列で、空文字を NULL として持つ\n)\nprint(to_markdown(result, title=\"受注（2026-04-01）の突合\"))\nif not result[\"passed\"]:\n    raise RuntimeError(\"新旧のデータが一致しません\")\n\n# B) 集計での比較（移行元の全件を持ってこられない場合）\nsql = profile_query(\"sales.orders\", numeric_cols=[\"amount\"], other_cols=[\"status\", \"order_date\"])\nprint(sql)  # これを移行元のデータベースで実行し、結果の 1 行を dict にする\nlegacy_row = {\"_rows\": 50000, \"amount__nulls\": 0, \"amount__distinct\": 4211, \"amount__sum\": 123456789, \"amount__min\": 0, \"amount__max\": 980000, \"status__nulls\": 0, \"status__distinct\": 4, \"status__min\": \"cancelled\", \"status__max\": \"shipped\", \"order_date__nulls\": 0, \"order_date__distinct\": 30, \"order_date__min\": \"2026-04-01\", \"order_date__max\": \"2026-04-30\"}\ndiffs = compare_profiles(profile_from_row(legacy_row), column_profile(spark.table(\"prod_sales.silver.orders\"), [\"amount\", \"status\", \"order_date\"]), tolerance=0.5)\nprint(diffs)  # [] なら一致\n",
+      "role": "example"
+    },
+    {
+      "name": "test_table_reconcile.py",
+      "language": "python",
+      "code": "import datetime\nfrom decimal import Decimal\n\nimport pytest\n\npytest.importorskip(\"pyspark\")\n\nfrom table_reconcile import ReconcileError, column_profile, compare_profiles, profile_from_row, profile_query, reconcile, to_markdown  # noqa: E402\n\nT = datetime.datetime\nSCHEMA = \"id int, name string, amount decimal(12,2), at timestamp, note string\"\n\n\n@pytest.fixture()\ndef pair(spark):\n    source = spark.createDataFrame(\n        [(1, \"山田\", Decimal(\"100.00\"), T(2026, 4, 1, 9), \"a\"), (2, \"佐藤  \", Decimal(\"200.00\"), T(2026, 4, 1, 9), \"\"), (3, \"鈴木\", Decimal(\"300.00\"), T(2026, 4, 1, 9), None), (4, \"高橋\", Decimal(\"400.00\"), None, \"x\"), (5, \"消えた\", Decimal(\"1.00\"), None, None)],\n        SCHEMA,\n    )\n    target = spark.createDataFrame(\n        [(1, \"山田\", Decimal(\"100.00\"), T(2026, 4, 1, 9), \"a\"), (2, \"佐藤\", Decimal(\"200.004\"), T(2026, 4, 1, 9, 0, 1), None), (3, \"鈴木\", Decimal(\"303.00\"), T(2026, 4, 1, 9), None), (4, \"高橋\", Decimal(\"400.00\"), T(2026, 4, 1, 9), \"x\"), (6, \"増えた\", Decimal(\"1.00\"), None, None)],\n        \"id int, name string, amount decimal(12,3), at timestamp, note string\",\n    )\n    return source, target\n\n\ndef test_strict_comparison_reports_every_difference(pair):\n    r = reconcile(*pair, keys=[\"id\"])\n    assert (r[\"source_rows\"], r[\"target_rows\"], r[\"only_in_source\"], r[\"only_in_target\"], r[\"matched_rows\"], r[\"mismatched_rows\"]) == (5, 5, 1, 1, 4, 3)\n    assert r[\"column_mismatches\"] == {\"name\": 1, \"amount\": 2, \"at\": 2, \"note\": 1}\n    assert r[\"passed\"] is False and r[\"compared_columns\"] == [\"name\", \"amount\", \"at\", \"note\"]\n    kinds = sorted(s[\"kind\"] for s in r[\"samples\"])\n    assert kinds == [\"mismatch\", \"mismatch\", \"mismatch\", \"only_in_source\", \"only_in_target\"]\n    by_key = {s[\"key\"][\"id\"]: s for s in r[\"samples\"]}\n    assert by_key[3][\"columns\"] == {\"amount\": {\"source\": Decimal(\"300.00\"), \"target\": Decimal(\"303.000\")}}\n    assert by_key[4][\"columns\"] == {\"at\": {\"source\": None, \"target\": T(2026, 4, 1, 9)}}  # NULL と値は不一致\n    assert by_key[5][\"kind\"] == \"only_in_source\" and by_key[6][\"kind\"] == \"only_in_target\"\n\n\ndef test_tolerance_and_string_normalisation(pair):\n    r = reconcile(*pair, keys=[\"id\"], tolerance={\"amount\": 0.005, \"at\": 1}, trim_strings=True, empty_as_null=True)\n    assert r[\"column_mismatches\"] == {\"amount\": 1, \"at\": 1} and r[\"mismatched_rows\"] == 2  # 3 の金額と、4 の日時（NULL）は残る\n    assert reconcile(*pair, keys=[\"id\"], compare_cols=[\"name\"], trim_strings=True)[\"column_mismatches\"] == {}\n    source, target = pair\n    same = reconcile(source.filter(\"id = 1\"), target.filter(\"id = 1\"), keys=[\"id\"])\n    assert same[\"passed\"] is True and same[\"samples\"] == [] and same[\"matched_rows\"] == 1  # decimal(12,2) と decimal(12,3) でも値が同じなら一致\n    with pytest.raises(ReconcileError, match=\"数値か timestamp\"):\n        reconcile(*pair, keys=[\"id\"], tolerance={\"name\": 1})\n    with pytest.raises(ReconcileError):\n        reconcile(*pair, keys=[\"id\"], tolerance={\"amount\": -1})\n    with pytest.raises(ReconcileError, match=\"比べない列\"):\n        reconcile(*pair, keys=[\"id\"], compare_cols=[\"name\"], tolerance={\"amount\": 1})\n\n\ndef test_duplicate_keys_composite_keys_and_schema_differences(spark):\n    a = spark.createDataFrame([(\"s1\", 1, 10, \"x\"), (\"s1\", 2, 20, \"x\"), (\"s2\", 1, 30, \"x\"), (None, 1, 40, \"x\")], \"shop string, no int, v int, only_a string\")\n    b = spark.createDataFrame([(\"s1\", 1, 10), (\"s1\", 2, 21), (\"s2\", 1, 30), (None, 1, 40)], \"shop string, no int, v long\")\n    r = reconcile(a, b, keys=[\"shop\", \"no\"])\n    assert (r[\"matched_rows\"], r[\"mismatched_rows\"], r[\"only_in_source\"], r[\"only_in_target\"]) == (4, 1, 0, 0)  # NULL のキー同士も対応づける\n    assert r[\"only_in_source_columns\"] == [\"only_a\"] and r[\"compared_columns\"] == [\"v\"]\n    dup = reconcile(a.union(a.filter(\"no = 2\")), b, keys=[\"shop\", \"no\"])\n    assert dup[\"duplicate_keys_source\"] == 1 and dup[\"passed\"] is False and \"重複\" in dup[\"note\"] and dup[\"matched_rows\"] == 0\n    for kwargs in [dict(keys=[]), dict(keys=[\"missing\"]), dict(keys=[\"shop\"], compare_cols=[\"only_a\"]), dict(keys=[\"shop\", \"no\"], sample=-1), dict(keys=[\"shop; DROP\"])]:\n        with pytest.raises(ReconcileError):\n            reconcile(a, b, **kwargs)\n\n\ndef test_profiles_can_be_compared_across_systems(spark, pair):\n    source, _ = pair\n    profile = column_profile(source, [\"amount\", \"name\", \"at\"])\n    assert profile[\"_table\"] == {\"rows\": 5}\n    assert profile[\"amount\"] == {\"nulls\": 0, \"distinct\": 5, \"sum\": Decimal(\"1001.000000\"), \"min\": Decimal(\"1.00\"), \"max\": Decimal(\"400.00\")}\n    assert profile[\"at\"][\"nulls\"] == 2 and profile[\"at\"][\"distinct\"] == 1 and profile[\"name\"][\"distinct\"] == 5\n    sql = profile_query(\"sales.orders\", [\"amount\"], [\"name\"])\n    assert sql.startswith(\"SELECT\\n  COUNT(*) AS _rows,\\n  SUM(CASE WHEN amount IS NULL THEN 1 ELSE 0 END) AS amount__nulls\")\n    assert \"SUM(amount) AS amount__sum\" in sql and \"MIN(CAST(name AS VARCHAR(4000))) AS name__min\" in sql and sql.endswith(\"FROM sales.orders\")\n    # 生成した SQL は Spark でも実行でき、column_profile と同じ結果になる\n    source.createOrReplaceTempView(\"reconcile_src\")\n    row = spark.sql(profile_query(\"reconcile_src\", [\"amount\"], [\"name\"]).replace(\"VARCHAR(4000)\", \"STRING\")).collect()[0].asDict()\n    assert compare_profiles(profile_from_row(row), column_profile(source, [\"amount\", \"name\"])) == []\n    changed = profile_from_row({**row, \"amount__sum\": Decimal(\"1001.40\"), \"name__distinct\": 4})\n    assert compare_profiles(changed, column_profile(source, [\"amount\", \"name\"]), tolerance=0.5) == [{\"column\": \"name\", \"metric\": \"distinct\", \"source\": 4, \"target\": 5}]\n    assert compare_profiles({\"_table\": {\"rows\": 1}, \"a\": {\"nulls\": 0}}, {\"_table\": {\"rows\": 2}}) == [{\"column\": \"_table\", \"metric\": \"rows\", \"source\": 1, \"target\": 2}, {\"column\": \"a\", \"metric\": \"(列)\", \"source\": \"あり\", \"target\": \"なし\"}]\n    assert compare_profiles({\"a\": {\"min\": \"A\", \"nulls\": 0}}, {\"a\": {\"min\": \"a\", \"nulls\": 0}}, ignore=[\"min\"]) == []\n    for bad in [(\"t; DROP\", [\"a\"], []), (\"t\", [\"a b\"], []), (\"a.b.c.d\", [\"a\"], [])]:\n        with pytest.raises(ReconcileError):\n            profile_query(*bad)\n\n\ndef test_markdown_report(pair):\n    md = to_markdown(reconcile(*pair, keys=[\"id\"]), title=\"受注 | 突合\")\n    assert md.startswith(\"# 受注 | 突合\\n\\n判定: **不一致**\")\n    assert \"| 移行元だけにある行 | 1 |\" in md and \"| amount | 2 |\" in md and \"| 値が違う | id=3 | amount | 300.00 | 303.000 |\" in md and \"| 移行先だけ | id=6 | | | |\" in md\n    for block in md.split(\"\\n\\n\"):\n        rows = [line for line in block.split(\"\\n\") if line.startswith(\"|\")]\n        assert len({len(re_split(line)) for line in rows}) <= 1  # 表の列数がそろっている\n    source, target = pair\n    assert \"判定: **一致**\" in to_markdown(reconcile(source.filter(\"id = 1\"), target.filter(\"id = 1\"), keys=[\"id\"]))\n\n\ndef re_split(line):\n    import re\n\n    return re.split(r\"(?<!\\\\)\\|\", line)\n",
+      "role": "test"
+    },
+    {
+      "name": "conftest.py",
+      "language": "python",
+      "code": "\"\"\"PySpark + Delta Lake のテスト雛形（pytest）。\n\nDatabricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための fixture。\n- spark: セッション全体で 1 つの SparkSession（Delta 有効・UTC・シャッフル 1 分割・UI なし）\n- schema: テストごとの空のスキーマ（終了時に削除）。表名は f\"{schema}.orders\" のように作る\n- assert_df_equal: 列名・型・行（順不同）の比較。差分を見やすく表示する\n\n必要なもの: pip install pyspark delta-spark pytest（Java 17 以上）。初回は Delta の jar を Maven から取得する。\nUnity Catalog・Auto Loader・Lakeflow 宣言型パイプライン（DLT）・Photon はローカルにはないので、Databricks 上で別に確認する。\n\"\"\"\nfrom __future__ import annotations\n\nimport uuid\nfrom typing import Iterable, Sequence\n\nimport pytest\n\ntry:  # pyspark がない環境では、Spark を使うテストだけを skip する\n    from pyspark.sql import DataFrame, SparkSession\nexcept ImportError:  # pragma: no cover\n    DataFrame = SparkSession = None  # type: ignore[assignment,misc]\n\n\n@pytest.fixture(scope=\"session\")\ndef spark(tmp_path_factory: pytest.TempPathFactory):\n    pytest.importorskip(\"pyspark\")\n    delta = pytest.importorskip(\"delta\")\n    warehouse = tmp_path_factory.mktemp(\"warehouse\")\n    builder = (\n        SparkSession.builder.master(\"local[2]\")\n        .appName(\"unit-tests\")\n        .config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\n        .config(\"spark.sql.catalog.spark_catalog\", \"org.apache.spark.sql.delta.catalog.DeltaCatalog\")\n        .config(\"spark.sql.warehouse.dir\", str(warehouse))\n        .config(\"spark.sql.session.timeZone\", \"UTC\")  # Databricks の既定と同じ。日時の期待値がずれないようにする\n        .config(\"spark.sql.shuffle.partitions\", \"1\")\n        .config(\"spark.default.parallelism\", \"1\")\n        .config(\"spark.ui.enabled\", \"false\")\n        .config(\"spark.sql.ansi.enabled\", \"true\")  # Databricks（DBR 17 / Spark 4）と同じく、不正なキャストを例外にする\n        .config(\"spark.databricks.delta.snapshotPartitions\", \"1\")\n        .config(\"spark.driver.extraJavaOptions\", f\"-Dderby.system.home={warehouse}\")\n    )\n    session = delta.configure_spark_with_delta_pip(builder).getOrCreate()\n    session.sparkContext.setLogLevel(\"ERROR\")\n    yield session\n    session.stop()\n\n\n@pytest.fixture()\ndef schema(spark):\n    \"\"\"テストごとの空のスキーマ名を返す（並列実行や再実行で表が衝突しないようにする）。\"\"\"\n    name = f\"t_{uuid.uuid4().hex[:12]}\"\n    spark.sql(f\"CREATE SCHEMA {name}\")\n    yield name\n    spark.sql(f\"DROP SCHEMA IF EXISTS {name} CASCADE\")\n\n\ndef rows_of(df, columns: Sequence[str] | None = None) -> list[tuple]:\n    \"\"\"比較用に、行をタプルの一覧にして並べ替える（None を含んでも並べ替えられるようにする）。\"\"\"\n    cols = list(columns or df.columns)\n    rows = [tuple(r[c] for c in cols) for r in df.select(*cols).collect()]\n    return sorted(rows, key=lambda r: tuple((v is None, str(v)) for v in r))\n\n\ndef assert_df_equal(actual, expected: \"DataFrame | Iterable[tuple]\", *, columns: Sequence[str] | None = None, check_types: bool = True) -> None:\n    \"\"\"DataFrame を比較する（行の順序は問わない）。expected は DataFrame か、タプルの一覧。\n\n    columns を渡すと、その列だけを、その順で比べる（監査列など、比べたくない列を外す）。\n    \"\"\"\n    cols = list(columns or actual.columns)\n    missing = [c for c in cols if c not in actual.columns]\n    assert not missing, f\"actual に列がありません: {missing}（実際の列: {actual.columns}）\"\n    if DataFrame is not None and isinstance(expected, DataFrame):\n        assert [c for c in expected.columns if not columns or c in cols] == cols, f\"列が違います: actual={cols} expected={expected.columns}\"\n        if check_types:\n            a = {f.name: f.dataType.simpleString() for f in actual.schema.fields if f.name in cols}\n            e = {f.name: f.dataType.simpleString() for f in expected.schema.fields if f.name in cols}\n            assert a == e, f\"型が違います: actual={a} expected={e}\"\n        want = rows_of(expected, cols)\n    else:\n        want = sorted((tuple(r) for r in expected), key=lambda r: tuple((v is None, str(v)) for v in r))\n    got = rows_of(actual, cols)\n    if got != want:\n        only_actual = [r for r in got if r not in want]\n        only_expected = [r for r in want if r not in got]\n        raise AssertionError(f\"行が違います（列: {cols}）\\n actual だけ: {only_actual[:10]}\\n expected だけ: {only_expected[:10]}\\n 件数: actual={len(got)} expected={len(want)}\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T19:21:13.110Z",
+  "updatedAt": "2026-11-12T19:21:13.110Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "DWH からの移行や作り直しで、新旧のデータが一致することを確かめる。キーで突き合わせて片方だけの行・値が違う行・列ごとの不一致の件数と見本を出し、数値と日時の許容誤差や空白・空文字の同一視を指定できる。全件を持ってこられない場合のために、列ごとの集計と、同じ集計を移行元で実行する SQL も作る。",
+    "useCases": [
+      "Databricks の案件で、新旧の表の突き合わせが必要なとき。",
+      "DWH からの移行や作り直しで、新旧のデータが一致することを確かめる。キーで突き合わせて片方だけの行・値が違う行・列ごとの不一致の件数と見本を出し、数値と日時の許容誤差や空白・空文字の同一視を指定できる。全件を持ってこられない場合のために、列ごとの集計と、同じ集計を移行元で実行する SQL も作る。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "table_reconcile.py",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "移行・検証",
+      "データ突合",
+      "突き合わせ",
+      "新旧比較",
+      "移行検証",
+      "DWH移行",
+      "データ移行",
+      "並行稼働",
+      "リコンサイル",
+      "データ比較",
+      "差分検出",
+      "高度",
+      "pyspark",
+      "migration",
+      "reconciliation",
+      "data-validation",
+      "dwh",
+      "advanced"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "pyspark.sql",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install pyspark（Runtime と同じ系列の版）。"
+      }
+    ],
+    "requirements": [
+      "Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。"
+    ],
+    "exports": [
+      {
+        "file": "table_reconcile.py",
+        "name": "ReconcileError",
+        "declaration": "class ReconcileError"
+      },
+      {
+        "file": "table_reconcile.py",
+        "name": "_check",
+        "declaration": "def _check(...)"
+      },
+      {
+        "file": "table_reconcile.py",
+        "name": "_duplicates",
+        "declaration": "def _duplicates(...)"
+      },
+      {
+        "file": "table_reconcile.py",
+        "name": "reconcile",
+        "declaration": "def reconcile(...)"
+      },
+      {
+        "file": "table_reconcile.py",
+        "name": "differs",
+        "declaration": "def differs(...)"
+      },
+      {
+        "file": "table_reconcile.py",
+        "name": "column_profile",
+        "declaration": "def column_profile(...)"
+      },
+      {
+        "file": "table_reconcile.py",
+        "name": "profile_query",
+        "declaration": "def profile_query(...)"
+      },
+      {
+        "file": "table_reconcile.py",
+        "name": "profile_from_row",
+        "declaration": "def profile_from_row(...)"
+      },
+      {
+        "file": "table_reconcile.py",
+        "name": "compare_profiles",
+        "declaration": "def compare_profiles(...)"
+      },
+      {
+        "file": "table_reconcile.py",
+        "name": "to_markdown",
+        "declaration": "def to_markdown(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル table_reconcile.py を同じフォルダーへ配置する（ワークスペースのファイル、または Python パッケージとして）。",
+      "example.py を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_table_reconcile.py と conftest.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "キーが重複している場合は、行の突き合わせを行わない（重複の件数だけを返す）。行ごとの比較は全外部結合なので、大きな表は日付などで区切って実行する。集計での比較は一致の必要条件であり、行の入れ替わりのような差は見つけられない。文字列の最小・最大は、データベースの照合順序によって結果が違うことがある。",
+      "ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 生成した集計の SQL は Spark で実行して確認した。移行元のデータベースでの実行と Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。"
+    ],
+    "checks": [
+      "同梱のテストをローカルの PySpark + delta-spark で実行する（pip install pyspark delta-spark pytest）。",
+      "example.py の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/table_reconcile.py",
+    "commit": null,
+    "sha256": "4eaa2f4bbdf1a7e649536151d5fe38858b64df9ef6f7a17d44a8535054e4b1db",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "table_reconcile.py",
+      "path": "scripts/catalog/databricks-library/table_reconcile.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "3035db05ed3b0405630083dcc70fa4371bd143b390a9fff9ceab2eefe4f48167",
+    "checkedAt": "2026-11-12T19:38:31.129Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T19:30:54.444Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; PySpark 4.0.1; delta-spark 4.0.0（ローカル。Databricks 上では未実行）; 同梱テストを実装と同じフォルダーへ展開して実行（5 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T19:38:31.129Z"
+      }
+    ]
+  }
+}

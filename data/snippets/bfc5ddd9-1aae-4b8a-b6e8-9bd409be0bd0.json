@@ -1,0 +1,288 @@
+{
+  "schemaVersion": 2,
+  "id": "bfc5ddd9-1aae-4b8a-b6e8-9bd409be0bd0",
+  "title": "Structured Streaming から Delta への upsert（foreachBatch・冪等な追記・重複の除去・終了の待ち合わせ）",
+  "description": "ストリームをマイクロバッチごとに Delta テーブルへ upsert する。同じバッチが再度流れても結果が変わらないようにし、1 つのバッチから複数の表へ書く追記をアプリ ID とバッチ ID で冪等にし、再送されたイベントをウォーターマークの範囲で除き、ストリームの失敗を例外として伝える。\n前提・注意: 表より古い変更が後から届いた場合は、そのまま上書きされる（順序を守るには、バッチの前処理で新しい行だけに絞る）。チェックポイントを消してやり直すとバッチ ID が 0 に戻るので、追記のアプリ ID も変える。進捗の入力行数は、1 つのバッチで入力を複数回読むと実際より多く出るため、返さない。常時起動のストリームの監視・再起動は扱わない。\n動作環境: Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。\n検証: ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 書き込み後・記録前の失敗を再現し、再起動後に重複しないことを確認した（ファイルのストリーム）。Kafka などの取り込み元と Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "Python",
+    "PySpark",
+    "Delta Lake"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "Databricks",
+    "データ基盤",
+    "ストリーミング",
+    "pyspark",
+    "structured-streaming",
+    "foreachbatch",
+    "delta-lake",
+    "exactly-once",
+    "watermark",
+    "advanced",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "stream_merge.py",
+      "language": "python",
+      "code": "\"\"\"Structured Streaming から Delta Lake への書き込み（PySpark）: マイクロバッチごとの upsert、複数の表への冪等な追記、重複の除去。\n\nストリームは「少なくとも 1 回」処理される。バッチの書き込み後・チェックポイントの記録前に落ちると、同じバッチがもう一度流れる。\n- upsert_stream: マイクロバッチごとに、キーの最新 1 行へまとめて MERGE する。値が変わったときだけ更新するので、\n  同じバッチが再度流れても結果は変わらない\n- append_batch: 追記は、アプリ ID とバッチ ID で冪等にする（Delta の txnAppId / txnVersion）。1 つのバッチから\n  複数の表へ書く場合に、途中で落ちても二重に入らない\n- dedupe_events: イベント ID の重複を、ウォーターマークの範囲内で除く（状態を際限なく持たない）\n- run_to_completion: たまっている分を処理して終了を待ち、失敗を例外として伝える\nDatabricks（DBR 13.3 以上）と、ローカルの PySpark 3.5 以上 + delta-spark で動く。\n\"\"\"\nfrom __future__ import annotations\n\nimport re\nfrom typing import Any, Callable, Sequence\n\nfrom pyspark.sql import DataFrame\n\nfrom delta_merge import upsert\n\n_APP = re.compile(r\"^[A-Za-z0-9_.:-]{1,100}$\")\n\n\nclass StreamError(ValueError):\n    \"\"\"ストリームの設定の誤り。\"\"\"\n\n\ndef append_batch(batch: DataFrame, target: str, *, app_id: str, batch_id: int, merge_schema: bool = False) -> None:\n    \"\"\"マイクロバッチを表へ追記する。同じ app_id と batch_id の書き込みは、2 回目以降は何もしない。\n\n    app_id は「ストリーム × 書き込み先」ごとに変える（同じ app_id を別の表やストリームで使い回さない）。\n    チェックポイントを消してやり直すと batch_id が 0 に戻るので、そのときは app_id も変える。\n    \"\"\"\n    if not _APP.match(app_id):\n        raise StreamError(f\"app_id が不正です（英数字と _ . : - で 100 文字以内）: {app_id!r}\")\n    if not isinstance(batch_id, int) or batch_id < 0:\n        raise StreamError(f\"batch_id が不正です: {batch_id!r}\")\n    writer = batch.write.format(\"delta\").mode(\"append\").option(\"txnAppId\", app_id).option(\"txnVersion\", batch_id)\n    if merge_schema:\n        writer = writer.option(\"mergeSchema\", \"true\")\n    writer.saveAsTable(target)\n\n\ndef upsert_stream(\n    stream: DataFrame,\n    target: str,\n    keys: Sequence[str],\n    checkpoint: str,\n    *,\n    order_by: Sequence[str] | str,\n    delete_when: str | None = None,\n    drop_cols: Sequence[str] = (),\n    ignore_changes_in: Sequence[str] = (),\n    partition_by: Sequence[str] = (),\n    available_now: bool = True,\n    before_merge: Callable[[DataFrame, int], DataFrame] | None = None,\n    after_merge: Callable[[DataFrame, int, dict], None] | None = None,\n    query_name: str | None = None,\n):\n    \"\"\"ストリームを、キーで upsert しながら Delta の表へ書く。戻り値は StreamingQuery。\n\n    order_by: 同じキーが 1 つのバッチに複数あるとき、最新を決める列（イベントの日時・連番）。必須\n      （ストリームでは同じキーの変更が続けて届くので、決め方がないと結果が実行のたびに変わる）。\n    before_merge: バッチごとの前処理（整形・検査）。(batch, batch_id) を受け取り、MERGE する DataFrame を返す。\n    after_merge: MERGE の後に呼ぶ処理（件数の記録・別の表への追記など）。(batch, batch_id, metrics) を受け取る。\n      ここで別の表へ追記するときは append_batch を使う（再実行で二重に入らないように）。\n    表より古い変更が後から届いても、そのまま上書きされる。順序を守る必要がある場合は、ignore の条件ではなく\n    before_merge で「表の値より新しい行だけ」に絞る。\n    \"\"\"\n    if not stream.isStreaming:\n        raise StreamError(\"ストリーミングの DataFrame を渡してください\")\n    if not checkpoint.strip():\n        raise StreamError(\"checkpoint を指定してください\")\n    if not order_by:\n        raise StreamError(\"order_by を指定してください（同じキーの最新を決める列）\")\n    for c in keys:\n        if c not in stream.columns:\n            raise StreamError(f\"キーの列がありません: {c}\")\n\n    def process(batch: DataFrame, batch_id: int) -> None:\n        spark = batch.sparkSession\n        df = before_merge(batch, batch_id) if before_merge else batch\n        metrics = upsert(spark, df, target, keys, order_by=order_by, delete_when=delete_when, drop_cols=drop_cols, ignore_changes_in=ignore_changes_in, partition_by=partition_by)\n        if after_merge:\n            after_merge(df, batch_id, metrics)\n\n    writer = stream.writeStream.foreachBatch(process).option(\"checkpointLocation\", checkpoint)\n    if query_name:\n        writer = writer.queryName(query_name)\n    writer = writer.trigger(availableNow=True) if available_now else writer.trigger(processingTime=\"1 minute\")\n    return writer.start()\n\n\ndef dedupe_events(stream: DataFrame, id_cols: Sequence[str], event_time: str, *, delay: str = \"1 hour\") -> DataFrame:\n    \"\"\"イベント ID の重複を除く（同じイベントが再送される取り込み元向け）。\n\n    delay: どれだけ遅れた再送まで重複として検出するか。これより遅れて届いたイベントは、重複かどうかを判定できない\n    （状態を捨てているため）。長くするほど、保持する状態が増える。\n    \"\"\"\n    if not stream.isStreaming:\n        raise StreamError(\"ストリーミングの DataFrame を渡してください\")\n    if not re.match(r\"^\\d+ (second|minute|hour|day)s?$\", delay):\n        raise StreamError(f\"delay の書式が不正です（例: '10 minutes'）: {delay!r}\")\n    missing = [c for c in [*id_cols, event_time] if c not in stream.columns]\n    if missing or not id_cols:\n        raise StreamError(f\"列がありません: {missing or 'id_cols が空'}\")\n    return stream.withWatermark(event_time, delay).dropDuplicatesWithinWatermark(list(id_cols))\n\n\ndef run_to_completion(query: Any, *, timeout_seconds: float | None = None) -> dict[str, Any]:\n    \"\"\"ストリームの終了を待つ（availableNow のストリーム向け）。失敗していれば、その例外を投げる。\n\n    戻り値: {'batches', 'last_batch_id'}（データのあったバッチの数と、最後のバッチ ID）。\n    行数は返さない（1 つのバッチの中で入力を複数回読むと、進捗の numInputRows が実際より多く数えられるため）。\n    件数が必要な場合は、upsert_stream の after_merge で受け取る metrics を記録する。\n    timeout_seconds を過ぎても終わらなければ、止めてから TimeoutError。\n    \"\"\"\n    finished = query.awaitTermination(timeout_seconds) if timeout_seconds is not None else query.awaitTermination() or True\n    if finished is False:\n        query.stop()\n        raise TimeoutError(f\"ストリームが {timeout_seconds} 秒以内に終わりませんでした（止めました）\")\n    error = query.exception()\n    if error is not None:\n        raise error\n    progress = list(query.recentProgress)\n    return {\"batches\": len([p for p in progress if p[\"numInputRows\"] > 0]), \"last_batch_id\": progress[-1][\"batchId\"] if progress else None}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "delta_merge.py",
+      "language": "python",
+      "code": "\"\"\"Delta Lake への増分反映（PySpark）: 重複の除去、MERGE による upsert（削除つき）、SCD Type 2 の履歴管理。\n\n- upsert: キーで一致する行は「値が変わったときだけ」更新し、なければ追加、削除の印がある行は削除する\n- scd2_merge: 変更のたびに古い版を閉じ（valid_to / is_current）、新しい版を追加する。再実行しても結果は変わらない\n- どちらも、キーが NULL の行・キーが重複した入力を先に検出する（MERGE が黙って行を増やすのを防ぐ）\nDatabricks（DBR 13 以上）と、ローカルの PySpark 3.5 以上 + delta-spark で動く。\n同じ表へ同時に書き込むジョブは 1 つにする（複数から書く場合は、失敗時の再試行を呼び出し側で行う）。\n\"\"\"\nfrom __future__ import annotations\n\nimport re\nfrom typing import Any, Sequence\n\nfrom delta.tables import DeltaTable\nfrom pyspark.sql import DataFrame, SparkSession\nfrom pyspark.sql import Window\nfrom pyspark.sql import functions as F\n\n_COL = re.compile(r\"^[A-Za-z_][A-Za-z0-9_]{0,254}$\")\nSCD_COLS = (\"valid_from\", \"valid_to\", \"is_current\", \"row_hash\")\n\n\nclass MergeError(ValueError):\n    \"\"\"入力か対象の表が、安全に反映できる状態ではない。\"\"\"\n\n\ndef _q(name: str) -> str:\n    if not _COL.match(name):\n        raise MergeError(f\"列名が不正です: {name!r}\")\n    return f\"`{name}`\"\n\n\ndef _check_columns(df: DataFrame, cols: Sequence[str], what: str) -> None:\n    if not cols:\n        raise MergeError(f\"{what}が空です\")\n    missing = [c for c in cols if c not in df.columns]\n    if missing:\n        raise MergeError(f\"{what}の列が入力にありません: {missing}\")\n    for c in cols:\n        _q(c)\n\n\ndef dedupe_latest(df: DataFrame, keys: Sequence[str], order_by: Sequence[str] | str, *, descending: bool = True) -> DataFrame:\n    \"\"\"キーごとに、order_by が最も新しい 1 行だけを残す（同じ順位の行は、全列の値で決めて結果を安定させる）。\"\"\"\n    order = [order_by] if isinstance(order_by, str) else list(order_by)\n    _check_columns(df, keys, \"キー\")\n    _check_columns(df, order, \"並び順\")\n    direction = (lambda c: F.col(c).desc_nulls_last()) if descending else (lambda c: F.col(c).asc_nulls_last())\n    tie_break = [F.col(f\"`{c}`\").asc_nulls_last() for c in sorted(df.columns) if c not in keys and c not in order and df.schema[c].dataType.typeName() not in (\"map\", \"variant\")]\n    w = Window.partitionBy(*[F.col(k) for k in keys]).orderBy(*[direction(c) for c in order], *tie_break)\n    return df.withColumn(\"_rn\", F.row_number().over(w)).filter(F.col(\"_rn\") == 1).drop(\"_rn\")\n\n\ndef check_keys(df: DataFrame, keys: Sequence[str]) -> None:\n    \"\"\"キーに NULL がなく、重複もないことを確かめる（1 回の集計）。問題があれば MergeError。\"\"\"\n    _check_columns(df, keys, \"キー\")\n    null_key = F.lit(False)\n    for k in keys:\n        null_key = null_key | F.col(k).isNull()\n    row = df.agg(F.count(F.lit(1)).alias(\"n\"), F.sum(null_key.cast(\"long\")).alias(\"nulls\"), F.countDistinct(*[F.col(k) for k in keys]).alias(\"distinct\")).collect()[0]\n    nulls = int(row[\"nulls\"] or 0)\n    if nulls:\n        raise MergeError(f\"キー {list(keys)} が NULL の行が {nulls} 件あります（NULL は一致しないため、実行のたびに行が増える）\")\n    if int(row[\"distinct\"]) != int(row[\"n\"]):\n        raise MergeError(f\"キー {list(keys)} が重複しています（{int(row['n']) - int(row['distinct'])} 件）。order_by を指定して最新の 1 行にするか、入力を確認する\")\n\n\ndef _last_metrics(spark: SparkSession, target: str) -> dict[str, int]:\n    metrics = DeltaTable.forName(spark, target).history(1).select(\"operationMetrics\").collect()[0][0] or {}\n    return {k: int(v) for k, v in metrics.items() if str(v).lstrip(\"-\").isdigit()}\n\n\ndef upsert(\n    spark: SparkSession,\n    source: DataFrame,\n    target: str,\n    keys: Sequence[str],\n    *,\n    order_by: Sequence[str] | str | None = None,\n    delete_when: str | None = None,\n    drop_cols: Sequence[str] = (),\n    ignore_changes_in: Sequence[str] = (),\n    create_if_missing: bool = True,\n    partition_by: Sequence[str] = (),\n) -> dict[str, int]:\n    \"\"\"source を target（Delta の表名）へ反映する。\n\n    order_by: 同じキーが複数ある入力（変更履歴など）から、最新の 1 行を選ぶ列。省略時は重複を許さない。\n    delete_when: 削除を表す条件（入力側の列で書く。例: \"op = 'D'\"）。一致する行があれば削除し、なければ何もしない。\n    drop_cols: 表には保存しない入力の列（op など）。\n    ignore_changes_in: 変更の判定に使わない列（取り込み日時など）。これらだけが違う場合は更新しない。\n    戻り値: {'inserted', 'updated', 'deleted'}（Delta の履歴から取得）。\n    \"\"\"\n    _check_columns(source, keys, \"キー\")\n    src = dedupe_latest(source, keys, order_by) if order_by else source\n    check_keys(src, keys)\n    data_cols = [c for c in src.columns if c not in set(drop_cols)]\n    for c in data_cols:\n        _q(c)\n    if delete_when is not None and not delete_when.strip():\n        raise MergeError(\"delete_when が空です\")\n    deleted = F.coalesce(F.expr(delete_when).cast(\"boolean\"), F.lit(False)) if delete_when else F.lit(False)\n    src = src.withColumn(\"_is_delete\", deleted)\n\n    if not spark.catalog.tableExists(target):\n        if not create_if_missing:\n            raise MergeError(f\"表がありません: {target}\")\n        writer = src.filter(~F.col(\"_is_delete\")).select(*data_cols).write.format(\"delta\")\n        if partition_by:\n            writer = writer.partitionBy(*partition_by)\n        writer.saveAsTable(target)\n        return {\"inserted\": _last_metrics(spark, target).get(\"numOutputRows\", 0), \"updated\": 0, \"deleted\": 0}\n\n    table = DeltaTable.forName(spark, target)\n    target_cols = table.toDF().columns\n    unknown = [c for c in data_cols if c not in target_cols]\n    if unknown:\n        raise MergeError(f\"表 {target} にない列が入力にあります: {unknown}（先に ALTER TABLE ... ADD COLUMNS で追加するか、drop_cols に入れる）\")\n    compare = [c for c in data_cols if c not in keys and c not in set(ignore_changes_in)]\n    changed = \" OR \".join(f\"NOT (t.{_q(c)} <=> s.{_q(c)})\" for c in compare) or \"false\"\n    assignments = {c: f\"s.{_q(c)}\" for c in data_cols}\n    (\n        table.alias(\"t\")\n        .merge(src.alias(\"s\"), \" AND \".join(f\"t.{_q(k)} = s.{_q(k)}\" for k in keys))\n        .whenMatchedDelete(condition=\"s._is_delete\")\n        .whenMatchedUpdate(condition=f\"NOT s._is_delete AND ({changed})\", set=assignments)\n        .whenNotMatchedInsert(condition=\"NOT s._is_delete\", values=assignments)\n        .execute()\n    )\n    m = _last_metrics(spark, target)\n    return {\"inserted\": m.get(\"numTargetRowsInserted\", 0), \"updated\": m.get(\"numTargetRowsUpdated\", 0), \"deleted\": m.get(\"numTargetRowsDeleted\", 0)}\n\n\ndef scd2_merge(\n    spark: SparkSession,\n    source: DataFrame,\n    target: str,\n    keys: Sequence[str],\n    *,\n    effective_col: str,\n    tracked_cols: Sequence[str] | None = None,\n    snapshot: bool = False,\n    as_of: Any = None,\n) -> dict[str, int]:\n    \"\"\"SCD Type 2: 属性が変わったら、現在の版を閉じて新しい版を追加する。\n\n    表の列: 入力の列（effective_col を除く）+ valid_from / valid_to（開いている版は NULL）/ is_current / row_hash。\n    effective_col: その行が有効になった日時（timestamp か date）。同じキーが複数あれば最新の 1 行だけを使う\n      （1 回の実行で反映できるのは、キーごとに 1 つの変更。途中の変更も残す場合は、日時の順に分けて実行する）。\n    tracked_cols: 変更とみなす列。省略時はキーと effective_col を除く全列。\n    snapshot=True: 入力を「その時点の全件」とみなし、入力にないキーの現在の版を as_of で閉じる（削除の反映）。\n    現在の版より古い日時の変更（遅れて届いたデータ）は反映せず、skipped_stale に数える。\n    戻り値: {'inserted_new', 'changed', 'closed_missing', 'skipped_stale', 'unchanged'}。\n    \"\"\"\n    _check_columns(source, keys, \"キー\")\n    _check_columns(source, [effective_col], \"有効日時\")\n    reserved = [c for c in source.columns if c in SCD_COLS or c.startswith(\"_mk_\")]\n    if reserved:\n        raise MergeError(f\"入力に予約された列名があります: {reserved}\")\n    if snapshot and as_of is None:\n        raise MergeError(\"snapshot=True のときは as_of（閉じる日時）を指定してください\")\n    attrs = [c for c in source.columns if c not in keys and c != effective_col]\n    tracked = list(tracked_cols) if tracked_cols is not None else attrs\n    _check_columns(source, tracked, \"変更を追う列\") if tracked else None\n    if set(tracked) & (set(keys) | {effective_col}):\n        raise MergeError(\"tracked_cols にキーや有効日時の列は入れられません\")\n    for c in attrs:\n        _q(c)\n\n    src = dedupe_latest(source, keys, effective_col)\n    check_keys(src, keys)\n    if src.filter(F.col(effective_col).isNull()).limit(1).count():\n        raise MergeError(f\"{effective_col} が NULL の行があります\")\n    # NULL と空文字、列の入れ替わりを区別できるよう、列名つきの JSON にしてからハッシュにする\n    row_hash = F.sha2(F.to_json(F.struct(*[F.col(c).cast(\"string\").alias(c) for c in tracked])), 256) if tracked else F.lit(\"\")\n    src = src.select(*[F.col(c) for c in keys + attrs], F.col(effective_col).cast(\"timestamp\").alias(\"valid_from\"), row_hash.alias(\"row_hash\"))\n    business = keys + attrs\n    new_version = [*business, \"valid_from\", F.lit(None).cast(\"timestamp\").alias(\"valid_to\"), F.lit(True).alias(\"is_current\"), \"row_hash\"]\n\n    if not spark.catalog.tableExists(target):\n        src.select(*new_version).write.format(\"delta\").saveAsTable(target)\n        n = _last_metrics(spark, target).get(\"numOutputRows\", 0)\n        return {\"inserted_new\": n, \"changed\": 0, \"closed_missing\": 0, \"skipped_stale\": 0, \"unchanged\": 0}\n\n    table = DeltaTable.forName(spark, target)\n    expected = set(business) | set(SCD_COLS)\n    actual = set(table.toDF().columns)\n    if expected != actual:\n        raise MergeError(f\"表 {target} の列が入力と合いません（表だけ: {sorted(actual - expected)} / 入力だけ: {sorted(expected - actual)}）\")\n\n    current = table.toDF().filter(\"is_current\").select(*[F.col(k).alias(f\"_cur_{k}\") for k in keys], F.col(\"valid_from\").alias(\"_cur_from\"), F.col(\"row_hash\").alias(\"_cur_hash\"))\n    joined = src.join(current, [F.col(k) == F.col(f\"_cur_{k}\") for k in keys], \"left\")\n    action = (\n        F.when(F.col(\"_cur_hash\").isNull(), \"new\")\n        .when(F.col(\"row_hash\") == F.col(\"_cur_hash\"), \"unchanged\")\n        .when(F.col(\"valid_from\") > F.col(\"_cur_from\"), \"changed\")\n        .otherwise(\"stale\")\n    )\n    classified = joined.withColumn(\"_action\", action)\n    counts = {r[\"_action\"]: int(r[\"count\"]) for r in classified.groupBy(\"_action\").count().collect()}\n\n    merge_keys = [F.col(k).alias(f\"_mk_{k}\") for k in keys]\n    null_keys = [F.lit(None).cast(src.schema[k].dataType).alias(f\"_mk_{k}\") for k in keys]\n    payload = [*[F.col(c) for c in business], F.col(\"valid_from\"), F.col(\"row_hash\")]\n    closes = classified.filter(\"_action = 'changed'\").select(*merge_keys, *payload)  # 現在の版を閉じる行\n    inserts = classified.filter(\"_action IN ('new', 'changed')\").select(*null_keys, *payload)  # 新しい版（一致させずに追加）\n    staged = closes.unionByName(inserts)\n    closed_missing = 0\n    if snapshot:\n        missing = table.toDF().filter(\"is_current\").join(src.select(*keys), list(keys), \"left_anti\")\n        closed_missing = missing.count()\n        staged = staged.unionByName(missing.select(*merge_keys, *[F.col(c) for c in business], F.lit(as_of).cast(\"timestamp\").alias(\"valid_from\"), F.col(\"row_hash\")))\n        if missing.filter(F.col(\"valid_from\") >= F.lit(as_of).cast(\"timestamp\")).limit(1).count():\n            raise MergeError(\"as_of が、閉じる対象の版の valid_from 以前です\")\n\n    insert_values = {c: f\"s.{_q(c)}\" for c in business}\n    insert_values.update({\"valid_from\": \"s.valid_from\", \"valid_to\": \"CAST(NULL AS TIMESTAMP)\", \"is_current\": \"true\", \"row_hash\": \"s.row_hash\"})\n    (\n        table.alias(\"t\")\n        .merge(staged.alias(\"s\"), \" AND \".join(f\"t.{_q(k)} = s.{_q('_mk_' + k)}\" for k in keys) + \" AND t.is_current\")\n        .whenMatchedUpdate(set={\"valid_to\": \"s.valid_from\", \"is_current\": \"false\"})\n        .whenNotMatchedInsert(values=insert_values)\n        .execute()\n    )\n    return {\"inserted_new\": counts.get(\"new\", 0), \"changed\": counts.get(\"changed\", 0), \"closed_missing\": closed_missing, \"skipped_stale\": counts.get(\"stale\", 0), \"unchanged\": counts.get(\"unchanged\", 0)}\n\n\ndef scd2_as_of(df: DataFrame, at: Any) -> DataFrame:\n    \"\"\"SCD2 の表から、指定した日時に有効だった版を取り出す（valid_from <= at < valid_to）。\"\"\"\n    ts = F.lit(at).cast(\"timestamp\")\n    return df.filter((F.col(\"valid_from\") <= ts) & (F.col(\"valid_to\").isNull() | (F.col(\"valid_to\") > ts)))\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"stream_merge の使用例: 変更イベントのストリームを Silver へ upsert し、件数を運用の表へ残す。\"\"\"\nfrom pyspark.sql import SparkSession\nfrom pyspark.sql import functions as F\n\nfrom stream_merge import append_batch, dedupe_events, run_to_completion, upsert_stream\n\nspark = SparkSession.builder.getOrCreate()\nCHECKPOINT = \"/Volumes/dev_sales/ops/checkpoints/silver_orders\"\n\n# Bronze の表をストリームとして読む（新しく追記された行だけが流れる）\nevents = spark.readStream.table(\"dev_sales.bronze.order_events\").withColumn(\"changed_at\", F.col(\"changed_at\").cast(\"timestamp\"))\nevents = dedupe_events(events, [\"event_id\"], \"changed_at\", delay=\"2 hours\")  # 取り込み元の再送を除く\n\n\ndef record(batch, batch_id, metrics):\n    \"\"\"バッチごとの件数を、運用の表へ残す（同じバッチが再度流れても、1 行だけ）。\"\"\"\n    row = batch.sparkSession.createDataFrame([(batch_id, metrics[\"inserted\"], metrics[\"updated\"], metrics[\"deleted\"])], \"batch_id long, inserted long, updated long, deleted long\")\n    append_batch(row.withColumn(\"at\", F.current_timestamp()), \"dev_sales.ops.silver_orders_batches\", app_id=\"silver_orders:batches\", batch_id=batch_id)\n\n\nquery = upsert_stream(\n    events, \"dev_sales.silver.orders\", keys=[\"order_id\"], checkpoint=CHECKPOINT,\n    order_by=[\"changed_at\", \"event_id\"],\n    delete_when=\"op = 'D'\", drop_cols=[\"op\", \"event_id\"],\n    after_merge=record,\n)\nprint(run_to_completion(query, timeout_seconds=3600))  # {'batches': 3, 'last_batch_id': 41}\n",
+      "role": "example"
+    },
+    {
+      "name": "test_stream_merge.py",
+      "language": "python",
+      "code": "import json\n\nimport pytest\n\npytest.importorskip(\"pyspark\")\npytest.importorskip(\"delta\")\n\nfrom pyspark.sql import functions as F  # noqa: E402\n\nfrom conftest import assert_df_equal  # noqa: E402\nfrom stream_merge import StreamError, append_batch, dedupe_events, run_to_completion, upsert_stream  # noqa: E402\n\nSCHEMA = \"id BIGINT, status STRING, amount BIGINT, op STRING, seq BIGINT\"\n\n\ndef put(folder, name, rows):\n    folder.mkdir(parents=True, exist_ok=True)\n    (folder / name).write_text(\"\".join(json.dumps(dict(zip([\"id\", \"status\", \"amount\", \"op\", \"seq\"], r))) + \"\\n\" for r in rows), encoding=\"utf-8\")\n\n\ndef source(spark, folder):\n    return spark.readStream.schema(SCHEMA).option(\"maxFilesPerTrigger\", 1).json(str(folder))\n\n\ndef test_upsert_stream_merges_each_batch_and_resumes(spark, schema, tmp_path):\n    target, landing, ckpt = f\"{schema}.orders\", tmp_path / \"in\", str(tmp_path / \"ckpt\")\n    kw = dict(keys=[\"id\"], checkpoint=ckpt, order_by=\"seq\", delete_when=\"op = 'D'\", drop_cols=[\"op\"])\n    put(landing, \"1.json\", [(1, \"new\", 100, \"I\", 1), (2, \"new\", 200, \"I\", 2), (1, \"paid\", 100, \"U\", 3)])  # 同じバッチに同じキー\n    put(landing, \"2.json\", [(2, \"x\", 0, \"D\", 4), (3, \"new\", 300, \"I\", 5)])\n    result = run_to_completion(upsert_stream(source(spark, landing), target, **kw), timeout_seconds=120)\n    assert result[\"batches\"] == 2 and result[\"last_batch_id\"] is not None\n    assert_df_equal(spark.table(target), [(1, \"paid\", 100, 3), (3, \"new\", 300, 5)])\n    # 新しいファイルだけが処理される\n    put(landing, \"3.json\", [(3, \"shipped\", 300, \"U\", 6), (4, \"new\", 400, \"I\", 7)])\n    result = run_to_completion(upsert_stream(source(spark, landing), target, **kw), timeout_seconds=120)\n    assert result[\"batches\"] == 1\n    assert_df_equal(spark.table(target), [(1, \"paid\", 100, 3), (3, \"shipped\", 300, 6), (4, \"new\", 400, 7)])\n    assert run_to_completion(upsert_stream(source(spark, landing), target, **kw), timeout_seconds=120)[\"batches\"] == 0\n\n\ndef test_replayed_batch_after_a_crash_does_not_duplicate(spark, schema, tmp_path):\n    \"\"\"書き込みの後・チェックポイントの記録の前に落ちた場合を再現する（同じバッチがもう一度流れる）。\"\"\"\n    target, log, landing, ckpt = f\"{schema}.orders\", f\"{schema}.batches\", tmp_path / \"in\", str(tmp_path / \"ckpt\")\n    put(landing, \"1.json\", [(1, \"new\", 100, \"I\", 1), (2, \"new\", 200, \"I\", 2)])\n    crash = {\"armed\": True}\n    seen = []\n\n    def record(batch, batch_id, metrics):\n        seen.append((batch_id, metrics[\"inserted\"]))\n        row = batch.sparkSession.createDataFrame([(batch_id, batch.count())], \"batch_id long, n long\")\n        append_batch(row, log, app_id=\"orders:batches\", batch_id=batch_id)\n        if crash[\"armed\"]:\n            crash[\"armed\"] = False\n            raise RuntimeError(\"simulated crash after write\")\n\n    kw = dict(keys=[\"id\"], checkpoint=ckpt, order_by=\"seq\", drop_cols=[\"op\"], after_merge=record)\n    with pytest.raises(Exception, match=\"simulated crash\"):\n        run_to_completion(upsert_stream(source(spark, landing), target, **kw), timeout_seconds=120)\n    assert spark.table(target).count() == 2 and spark.table(log).count() == 1  # 書き込みは済んでいる\n    run_to_completion(upsert_stream(source(spark, landing), target, **kw), timeout_seconds=120)  # 再起動 → バッチ 0 がもう一度流れる\n    assert seen == [(0, 2), (0, 0)]  # 2 回目は何も追加されない\n    assert_df_equal(spark.table(target), [(1, \"new\", 100, 1), (2, \"new\", 200, 2)])\n    assert_df_equal(spark.table(log), [(0, 2)])  # 追記も 1 行だけ\n\n\ndef test_before_merge_can_shape_and_filter_each_batch(spark, schema, tmp_path):\n    target, landing = f\"{schema}.orders\", tmp_path / \"in\"\n    put(landing, \"1.json\", [(1, \" PAID \", 100, \"I\", 1), (None, \"x\", 1, \"I\", 2), (2, \"new\", -5, \"I\", 3)])\n    shape = lambda batch, _id: batch.filter(\"id IS NOT NULL AND amount >= 0\").withColumn(\"status\", F.lower(F.trim(\"status\")))  # noqa: E731\n    run_to_completion(upsert_stream(source(spark, landing), target, keys=[\"id\"], checkpoint=str(tmp_path / \"c\"), order_by=\"seq\", drop_cols=[\"op\"], before_merge=shape), timeout_seconds=120)\n    assert_df_equal(spark.table(target), [(1, \"paid\", 100, 1)])\n\n\ndef test_append_batch_is_idempotent_per_app_and_batch(spark, schema):\n    target = f\"{schema}.log\"\n    df = spark.createDataFrame([(1,), (2,)], \"n int\")\n    for _ in range(3):\n        append_batch(df, target, app_id=\"s1:log\", batch_id=0)\n    append_batch(df, target, app_id=\"s1:log\", batch_id=1)\n    append_batch(df, target, app_id=\"s2:log\", batch_id=0)  # 別のストリームは別に数える\n    assert spark.table(target).count() == 6\n    append_batch(spark.createDataFrame([(3, \"x\")], \"n int, extra string\"), target, app_id=\"s1:log\", batch_id=2, merge_schema=True)\n    assert spark.table(target).columns == [\"n\", \"extra\"]\n    for bad in [dict(app_id=\"a b\", batch_id=0), dict(app_id=\"\", batch_id=0), dict(app_id=\"ok\", batch_id=-1), dict(app_id=\"ok\", batch_id=\"0\")]:\n        with pytest.raises(StreamError):\n            append_batch(df, target, **bad)\n\n\ndef test_dedupe_events_drops_resent_events(spark, schema, tmp_path):\n    landing, target = tmp_path / \"in\", f\"{schema}.events\"\n    landing.mkdir()\n    rows = [(\"e1\", \"2026-04-01T00:00:00Z\"), (\"e2\", \"2026-04-01T00:01:00Z\"), (\"e1\", \"2026-04-01T00:02:00Z\"), (\"e3\", \"2026-04-01T00:03:00Z\"), (\"e2\", \"2026-04-01T00:04:00Z\")]\n    (landing / \"1.json\").write_text(\"\".join(json.dumps({\"event_id\": i, \"at\": t}) + \"\\n\" for i, t in rows), encoding=\"utf-8\")\n    stream = spark.readStream.schema(\"event_id STRING, at TIMESTAMP\").json(str(landing))\n    query = dedupe_events(stream, [\"event_id\"], \"at\", delay=\"10 minutes\").writeStream.format(\"delta\").option(\"checkpointLocation\", str(tmp_path / \"c\")).trigger(availableNow=True).toTable(target)\n    run_to_completion(query, timeout_seconds=120)\n    assert sorted(r[\"event_id\"] for r in spark.table(target).collect()) == [\"e1\", \"e2\", \"e3\"]\n    for kwargs in [dict(id_cols=[], event_time=\"at\"), dict(id_cols=[\"missing\"], event_time=\"at\"), dict(id_cols=[\"event_id\"], event_time=\"at\", delay=\"soon\")]:\n        with pytest.raises(StreamError):\n            dedupe_events(stream, **kwargs)\n    with pytest.raises(StreamError):\n        dedupe_events(spark.createDataFrame([(\"e\", None)], \"event_id string, at timestamp\"), [\"event_id\"], \"at\")\n\n\ndef test_invalid_settings_are_rejected(spark, schema, tmp_path):\n    landing = tmp_path / \"in\"\n    put(landing, \"1.json\", [(1, \"new\", 100, \"I\", 1)])\n    stream, target = source(spark, landing), f\"{schema}.t\"\n    with pytest.raises(StreamError, match=\"ストリーミング\"):\n        upsert_stream(spark.createDataFrame([(1, 1)], \"id int, seq int\"), target, [\"id\"], \"c\", order_by=\"seq\")\n    with pytest.raises(StreamError, match=\"checkpoint\"):\n        upsert_stream(stream, target, [\"id\"], \" \", order_by=\"seq\")\n    with pytest.raises(StreamError, match=\"order_by\"):\n        upsert_stream(stream, target, [\"id\"], \"c\", order_by=\"\")\n    with pytest.raises(StreamError, match=\"キーの列\"):\n        upsert_stream(stream, target, [\"missing\"], \"c\", order_by=\"seq\")\n",
+      "role": "test"
+    },
+    {
+      "name": "conftest.py",
+      "language": "python",
+      "code": "\"\"\"PySpark + Delta Lake のテスト雛形（pytest）。\n\nDatabricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための fixture。\n- spark: セッション全体で 1 つの SparkSession（Delta 有効・UTC・シャッフル 1 分割・UI なし）\n- schema: テストごとの空のスキーマ（終了時に削除）。表名は f\"{schema}.orders\" のように作る\n- assert_df_equal: 列名・型・行（順不同）の比較。差分を見やすく表示する\n\n必要なもの: pip install pyspark delta-spark pytest（Java 17 以上）。初回は Delta の jar を Maven から取得する。\nUnity Catalog・Auto Loader・Lakeflow 宣言型パイプライン（DLT）・Photon はローカルにはないので、Databricks 上で別に確認する。\n\"\"\"\nfrom __future__ import annotations\n\nimport uuid\nfrom typing import Iterable, Sequence\n\nimport pytest\n\ntry:  # pyspark がない環境では、Spark を使うテストだけを skip する\n    from pyspark.sql import DataFrame, SparkSession\nexcept ImportError:  # pragma: no cover\n    DataFrame = SparkSession = None  # type: ignore[assignment,misc]\n\n\n@pytest.fixture(scope=\"session\")\ndef spark(tmp_path_factory: pytest.TempPathFactory):\n    pytest.importorskip(\"pyspark\")\n    delta = pytest.importorskip(\"delta\")\n    warehouse = tmp_path_factory.mktemp(\"warehouse\")\n    builder = (\n        SparkSession.builder.master(\"local[2]\")\n        .appName(\"unit-tests\")\n        .config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\n        .config(\"spark.sql.catalog.spark_catalog\", \"org.apache.spark.sql.delta.catalog.DeltaCatalog\")\n        .config(\"spark.sql.warehouse.dir\", str(warehouse))\n        .config(\"spark.sql.session.timeZone\", \"UTC\")  # Databricks の既定と同じ。日時の期待値がずれないようにする\n        .config(\"spark.sql.shuffle.partitions\", \"1\")\n        .config(\"spark.default.parallelism\", \"1\")\n        .config(\"spark.ui.enabled\", \"false\")\n        .config(\"spark.sql.ansi.enabled\", \"true\")  # Databricks（DBR 17 / Spark 4）と同じく、不正なキャストを例外にする\n        .config(\"spark.databricks.delta.snapshotPartitions\", \"1\")\n        .config(\"spark.driver.extraJavaOptions\", f\"-Dderby.system.home={warehouse}\")\n    )\n    session = delta.configure_spark_with_delta_pip(builder).getOrCreate()\n    session.sparkContext.setLogLevel(\"ERROR\")\n    yield session\n    session.stop()\n\n\n@pytest.fixture()\ndef schema(spark):\n    \"\"\"テストごとの空のスキーマ名を返す（並列実行や再実行で表が衝突しないようにする）。\"\"\"\n    name = f\"t_{uuid.uuid4().hex[:12]}\"\n    spark.sql(f\"CREATE SCHEMA {name}\")\n    yield name\n    spark.sql(f\"DROP SCHEMA IF EXISTS {name} CASCADE\")\n\n\ndef rows_of(df, columns: Sequence[str] | None = None) -> list[tuple]:\n    \"\"\"比較用に、行をタプルの一覧にして並べ替える（None を含んでも並べ替えられるようにする）。\"\"\"\n    cols = list(columns or df.columns)\n    rows = [tuple(r[c] for c in cols) for r in df.select(*cols).collect()]\n    return sorted(rows, key=lambda r: tuple((v is None, str(v)) for v in r))\n\n\ndef assert_df_equal(actual, expected: \"DataFrame | Iterable[tuple]\", *, columns: Sequence[str] | None = None, check_types: bool = True) -> None:\n    \"\"\"DataFrame を比較する（行の順序は問わない）。expected は DataFrame か、タプルの一覧。\n\n    columns を渡すと、その列だけを、その順で比べる（監査列など、比べたくない列を外す）。\n    \"\"\"\n    cols = list(columns or actual.columns)\n    missing = [c for c in cols if c not in actual.columns]\n    assert not missing, f\"actual に列がありません: {missing}（実際の列: {actual.columns}）\"\n    if DataFrame is not None and isinstance(expected, DataFrame):\n        assert [c for c in expected.columns if not columns or c in cols] == cols, f\"列が違います: actual={cols} expected={expected.columns}\"\n        if check_types:\n            a = {f.name: f.dataType.simpleString() for f in actual.schema.fields if f.name in cols}\n            e = {f.name: f.dataType.simpleString() for f in expected.schema.fields if f.name in cols}\n            assert a == e, f\"型が違います: actual={a} expected={e}\"\n        want = rows_of(expected, cols)\n    else:\n        want = sorted((tuple(r) for r in expected), key=lambda r: tuple((v is None, str(v)) for v in r))\n    got = rows_of(actual, cols)\n    if got != want:\n        only_actual = [r for r in got if r not in want]\n        only_expected = [r for r in want if r not in got]\n        raise AssertionError(f\"行が違います（列: {cols}）\\n actual だけ: {only_actual[:10]}\\n expected だけ: {only_expected[:10]}\\n 件数: actual={len(got)} expected={len(want)}\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T19:21:13.110Z",
+  "updatedAt": "2026-11-12T19:21:13.110Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "ストリームをマイクロバッチごとに Delta テーブルへ upsert する。同じバッチが再度流れても結果が変わらないようにし、1 つのバッチから複数の表へ書く追記をアプリ ID とバッチ ID で冪等にし、再送されたイベントをウォーターマークの範囲で除き、ストリームの失敗を例外として伝える。",
+    "useCases": [
+      "Databricks の案件で、Structured Streaming から Delta への upsertが必要なとき。",
+      "ストリームをマイクロバッチごとに Delta テーブルへ upsert する。同じバッチが再度流れても結果が変わらないようにし、1 つのバッチから複数の表へ書く追記をアプリ ID とバッチ ID で冪等にし、再送されたイベントをウォーターマークの範囲で除き、ストリームの失敗を例外として伝える。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "stream_merge.py",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "ストリーミング",
+      "Structured Streaming",
+      "ストリーミング",
+      "ストリーム処理",
+      "foreachBatch",
+      "exactly once",
+      "冪等",
+      "ウォーターマーク",
+      "重複排除",
+      "リアルタイム",
+      "ニアリアルタイム",
+      "マイクロバッチ",
+      "高度",
+      "pyspark",
+      "structured-streaming",
+      "foreachbatch",
+      "delta-lake",
+      "exactly-once",
+      "watermark",
+      "advanced"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "pyspark.sql",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install pyspark（Runtime と同じ系列の版）。"
+      },
+      {
+        "name": "delta_merge",
+        "range": null,
+        "kind": "builtin",
+        "notes": "同梱のファイル（delta_merge.py）。同じフォルダーに置く。"
+      },
+      {
+        "name": "delta.tables",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install delta-spark（pyspark の版に対応するもの）。"
+      }
+    ],
+    "requirements": [
+      "Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。"
+    ],
+    "exports": [
+      {
+        "file": "stream_merge.py",
+        "name": "StreamError",
+        "declaration": "class StreamError"
+      },
+      {
+        "file": "stream_merge.py",
+        "name": "append_batch",
+        "declaration": "def append_batch(...)"
+      },
+      {
+        "file": "stream_merge.py",
+        "name": "upsert_stream",
+        "declaration": "def upsert_stream(...)"
+      },
+      {
+        "file": "stream_merge.py",
+        "name": "process",
+        "declaration": "def process(...)"
+      },
+      {
+        "file": "stream_merge.py",
+        "name": "dedupe_events",
+        "declaration": "def dedupe_events(...)"
+      },
+      {
+        "file": "stream_merge.py",
+        "name": "run_to_completion",
+        "declaration": "def run_to_completion(...)"
+      },
+      {
+        "file": "delta_merge.py",
+        "name": "MergeError",
+        "declaration": "class MergeError"
+      },
+      {
+        "file": "delta_merge.py",
+        "name": "_q",
+        "declaration": "def _q(...)"
+      },
+      {
+        "file": "delta_merge.py",
+        "name": "_check_columns",
+        "declaration": "def _check_columns(...)"
+      },
+      {
+        "file": "delta_merge.py",
+        "name": "dedupe_latest",
+        "declaration": "def dedupe_latest(...)"
+      },
+      {
+        "file": "delta_merge.py",
+        "name": "check_keys",
+        "declaration": "def check_keys(...)"
+      },
+      {
+        "file": "delta_merge.py",
+        "name": "_last_metrics",
+        "declaration": "def _last_metrics(...)"
+      },
+      {
+        "file": "delta_merge.py",
+        "name": "upsert",
+        "declaration": "def upsert(...)"
+      },
+      {
+        "file": "delta_merge.py",
+        "name": "scd2_merge",
+        "declaration": "def scd2_merge(...)"
+      },
+      {
+        "file": "delta_merge.py",
+        "name": "scd2_as_of",
+        "declaration": "def scd2_as_of(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル stream_merge.py、delta_merge.py を同じフォルダーへ配置する（ワークスペースのファイル、または Python パッケージとして）。",
+      "example.py を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_stream_merge.py と conftest.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "表より古い変更が後から届いた場合は、そのまま上書きされる（順序を守るには、バッチの前処理で新しい行だけに絞る）。チェックポイントを消してやり直すとバッチ ID が 0 に戻るので、追記のアプリ ID も変える。進捗の入力行数は、1 つのバッチで入力を複数回読むと実際より多く出るため、返さない。常時起動のストリームの監視・再起動は扱わない。",
+      "ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 書き込み後・記録前の失敗を再現し、再起動後に重複しないことを確認した（ファイルのストリーム）。Kafka などの取り込み元と Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。"
+    ],
+    "checks": [
+      "同梱のテストをローカルの PySpark + delta-spark で実行する（pip install pyspark delta-spark pytest）。",
+      "example.py の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/stream_merge.py",
+    "commit": null,
+    "sha256": "e995d17b6cc4f7dd375548358418cd3e912d4322b2d7e1b684570141fc3e8e59",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "stream_merge.py",
+      "path": "scripts/catalog/databricks-library/stream_merge.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "delta_merge.py",
+      "path": "scripts/catalog/databricks-library/delta_merge.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "e8b9ddc29d09da65d90e083dbadda9212e833a3de0d059088b6687f2a7775e0a",
+    "checkedAt": "2026-11-12T19:38:31.135Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T19:30:54.391Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; PySpark 4.0.1; delta-spark 4.0.0（ローカル。Databricks 上では未実行）; 同梱テストを実装と同じフォルダーへ展開して実行（6 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T19:38:31.135Z"
+      }
+    ]
+  }
+}

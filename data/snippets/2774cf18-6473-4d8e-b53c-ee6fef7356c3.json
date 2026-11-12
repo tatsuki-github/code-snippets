@@ -1,0 +1,301 @@
+{
+  "schemaVersion": 2,
+  "id": "2774cf18-6473-4d8e-b53c-ee6fef7356c3",
+  "title": "ジョブの制御（書き込みの競合の再試行・表による排他・台帳つきで再開できるバックフィル）",
+  "description": "同じ表への同時書き込みで起きる Delta の競合だけを間隔を空けて再試行し、「同時に 1 つだけ」を期限つきのリースで保証し、期間を区切ったバックフィルの進み具合を台帳に残して途中から再開できるようにする。\n前提・注意: リースの期限は、処理にかかる時間より十分長くする（処理中に切れると、他の実行が始まる）。競合の判定は例外のクラス名とメッセージによるので、Databricks の版でエラー名が変わった場合は RETRYABLE に足す。再試行する処理は、読み直しから書き込みまでを含め、再実行で重複しないように作る。バックフィルの区間の並列実行は扱わない（順に処理する）。\n動作環境: Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。\n検証: ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 4 つのスレッドから同時にリースを取りに行き、取れるのが 1 つだけであることを確認した。実際の競合エラーの発生と Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。\n出典: 本リポジトリで作成（scripts/catalog/databricks-library）。",
+  "technologies": [
+    "Databricks",
+    "Python",
+    "PySpark",
+    "Delta Lake"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "Databricks",
+    "データ基盤",
+    "配置・運用",
+    "delta-lake",
+    "concurrency",
+    "retry",
+    "lock",
+    "backfill",
+    "orchestration",
+    "advanced",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "job_control.py",
+      "language": "python",
+      "code": "\"\"\"ジョブの制御（PySpark + Delta Lake）: 書き込みの競合の再試行、表を使った排他（リース）、実行台帳つきのバックフィル。\n\n- retry_on_conflict: 同じ表への同時書き込みで起きる Delta の競合エラーだけを、間隔を空けて再試行する\n- lease: 「この処理は同時に 1 つだけ」を、Delta の表で保証する（期限つき。落ちたジョブの排他は期限で外れる）\n- plan_backfill / run_backfill: 期間を区切って順に処理し、どこまで終わったかを台帳に残す。\n  途中で止まっても、終わった区間を飛ばして再開できる\nDatabricks のジョブの設定（max_concurrent_runs = 1）は、同じジョブの重複は防ぐが、別のジョブや手動の実行とは排他にならない。\nDatabricks（DBR 13 以上）と、ローカルの PySpark 3.5 以上 + delta-spark で動く。\n\"\"\"\nfrom __future__ import annotations\n\nimport datetime\nimport random\nimport re\nimport time\nimport uuid\nfrom contextlib import contextmanager\nfrom typing import Any, Callable, Iterator, Sequence, TypeVar\n\nfrom delta.tables import DeltaTable\nfrom pyspark.sql import SparkSession\nfrom pyspark.sql import functions as F\n\nT = TypeVar(\"T\")\n_NAME = re.compile(r\"^[A-Za-z0-9_.:-]{1,200}$\")\n# 再試行すれば通る見込みのある競合（同時に別の書き込みが先に確定した）\nRETRYABLE = (\n    \"ConcurrentAppendException\", \"ConcurrentDeleteReadException\", \"ConcurrentDeleteDeleteException\", \"ConcurrentWriteException\", \"MetadataChangedException\",\n    \"DELTA_CONCURRENT_APPEND\", \"DELTA_CONCURRENT_DELETE_READ\", \"DELTA_CONCURRENT_DELETE_DELETE\", \"DELTA_CONCURRENT_WRITE\", \"DELTA_METADATA_CHANGED\",\n)\n\n\nclass JobControlError(ValueError):\n    \"\"\"設定の誤り。\"\"\"\n\n\nclass LeaseHeld(Exception):\n    \"\"\"他の実行がリースを持っている。\"\"\"\n\n\ndef is_retryable_conflict(error: BaseException) -> bool:\n    \"\"\"Delta の同時書き込みの競合かどうか（例外のクラス名と、メッセージ中のエラー名で判定する）。\"\"\"\n    seen: set[int] = set()\n    current: BaseException | None = error\n    while current is not None and id(current) not in seen:\n        seen.add(id(current))\n        text = f\"{type(current).__name__} {current}\"\n        if any(name in text for name in RETRYABLE):\n            return True\n        current = current.__cause__ or current.__context__\n    return False\n\n\ndef retry_on_conflict(\n    fn: Callable[[], T],\n    *,\n    attempts: int = 5,\n    base_delay: float = 1.0,\n    max_delay: float = 30.0,\n    sleep: Callable[[float], None] = time.sleep,\n    rand: Callable[[], float] = random.random,\n    on_retry: Callable[[int, BaseException, float], None] | None = None,\n) -> T:\n    \"\"\"fn を実行し、Delta の競合エラーのときだけ再試行する（待ち時間は倍々に延ばし、ばらつきを付ける）。\n\n    fn は「読んでから書く」までを含めること（再試行では、最新の状態を読み直す必要がある）。\n    追記のように再実行で重複する処理は、冪等にしてから包む（MERGE・replaceWhere・txnAppId）。\n    競合以外の例外と、attempts 回目の失敗は、そのまま投げる。\n    \"\"\"\n    if attempts < 1 or base_delay < 0 or max_delay < base_delay:\n        raise JobControlError(\"attempts は 1 以上、0 <= base_delay <= max_delay にしてください\")\n    for attempt in range(1, attempts + 1):\n        try:\n            return fn()\n        except Exception as error:  # noqa: BLE001\n            if attempt == attempts or not is_retryable_conflict(error):\n                raise\n            delay = min(max_delay, base_delay * 2 ** (attempt - 1)) * (0.5 + rand() / 2)\n            if on_retry:\n                on_retry(attempt, error, delay)\n            sleep(delay)\n    raise AssertionError(\"unreachable\")\n\n\n# ---- リース（排他）\n\ndef _now(now: datetime.datetime | None) -> datetime.datetime:\n    return now if now is not None else datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)\n\n\ndef _ensure(spark: SparkSession, table: str, ddl: str) -> None:\n    spark.sql(f\"CREATE TABLE IF NOT EXISTS {table} ({ddl}) USING delta\")\n\n\ndef acquire_lease(spark: SparkSession, lock_table: str, name: str, owner: str, *, ttl_seconds: int = 3600, now: datetime.datetime | None = None) -> bool:\n    \"\"\"リースを取る。取れたら True。他の実行が期限内のリースを持っていれば False。\n\n    同じ owner がもう一度呼ぶと、期限を延ばす（更新）。期限が切れたリースは、誰でも取れる。\n    ttl_seconds は、処理にかかる時間より十分長くする（処理中に切れると、他の実行が始まってしまう）。\n    \"\"\"\n    for value, what in ((name, \"name\"), (owner, \"owner\")):\n        if not _NAME.match(value):\n            raise JobControlError(f\"{what} が不正です: {value!r}\")\n    if ttl_seconds < 1:\n        raise JobControlError(\"ttl_seconds は 1 以上にしてください\")\n    at = _now(now)\n    _ensure(spark, lock_table, \"name STRING, owner STRING, acquired_at TIMESTAMP, expires_at TIMESTAMP\")\n    row = spark.createDataFrame([(name, owner, at, at + datetime.timedelta(seconds=ttl_seconds))], \"name string, owner string, acquired_at timestamp, expires_at timestamp\")\n    try:\n        (\n            DeltaTable.forName(spark, lock_table).alias(\"t\")\n            .merge(row.alias(\"s\"), \"t.name = s.name\")\n            .whenMatchedUpdate(condition=\"t.owner = s.owner OR t.expires_at <= s.acquired_at\", set={\"owner\": \"s.owner\", \"acquired_at\": \"s.acquired_at\", \"expires_at\": \"s.expires_at\"})\n            .whenNotMatchedInsertAll()\n            .execute()\n        )\n    except Exception as error:  # noqa: BLE001\n        if not is_retryable_conflict(error):\n            raise\n        # 同時に取りに来た別の実行が先に確定した。下で、誰が持っているかを読んで判定する\n    holder = spark.table(lock_table).filter(F.col(\"name\") == name).select(\"owner\", \"expires_at\").collect()\n    return len(holder) == 1 and holder[0][\"owner\"] == owner and holder[0][\"expires_at\"] > at\n\n\ndef release_lease(spark: SparkSession, lock_table: str, name: str, owner: str) -> None:\n    \"\"\"自分が持っているリースを返す（他の owner のリースには触れない）。\"\"\"\n    if not spark.catalog.tableExists(lock_table):\n        return\n    retry_on_conflict(lambda: DeltaTable.forName(spark, lock_table).delete((F.col(\"name\") == name) & (F.col(\"owner\") == owner)), base_delay=0.2)\n\n\n@contextmanager\ndef lease(spark: SparkSession, lock_table: str, name: str, *, owner: str | None = None, ttl_seconds: int = 3600) -> Iterator[str]:\n    \"\"\"with の間、リースを持つ。取れなければ LeaseHeld。終わったら（失敗しても）返す。\"\"\"\n    me = owner or f\"run-{uuid.uuid4().hex[:12]}\"\n    if not acquire_lease(spark, lock_table, name, me, ttl_seconds=ttl_seconds):\n        raise LeaseHeld(f\"{name} は他の実行が処理中です\")\n    try:\n        yield me\n    finally:\n        release_lease(spark, lock_table, name, me)\n\n\n# ---- バックフィル\n\ndef plan_backfill(start: \"datetime.date | str\", end: \"datetime.date | str\", *, chunk_days: int = 1, newest_first: bool = False) -> list[tuple[datetime.date, datetime.date]]:\n    \"\"\"start から end（両端を含む）を、chunk_days 日ごとの区間に分ける。戻り値は (開始日, 終了日) の一覧。\n\n    newest_first=True: 新しい日付から処理する（直近のデータを先に使えるようにする）。\n    \"\"\"\n    as_date = lambda v: v if isinstance(v, datetime.date) and not isinstance(v, datetime.datetime) else datetime.date.fromisoformat(str(v))  # noqa: E731\n    try:\n        s, e = as_date(start), as_date(end)\n    except ValueError as error:\n        raise JobControlError(f\"日付は YYYY-MM-DD で指定してください: {error}\") from error\n    if s > e:\n        raise JobControlError(f\"開始日（{s}）が終了日（{e}）より後です\")\n    if not isinstance(chunk_days, int) or chunk_days < 1:\n        raise JobControlError(\"chunk_days は 1 以上の整数にしてください\")\n    units = []\n    cursor = s\n    while cursor <= e:\n        last = min(e, cursor + datetime.timedelta(days=chunk_days - 1))\n        units.append((cursor, last))\n        cursor = last + datetime.timedelta(days=1)\n    return units[::-1] if newest_first else units\n\n\ndef unit_id(unit: tuple[datetime.date, datetime.date]) -> str:\n    return unit[0].isoformat() if unit[0] == unit[1] else f\"{unit[0].isoformat()}..{unit[1].isoformat()}\"\n\n\nLEDGER_DDL = \"job STRING, unit STRING, status STRING, attempts INT, started_at TIMESTAMP, finished_at TIMESTAMP, error STRING\"\n\n\ndef _mark(spark: SparkSession, ledger: str, job: str, unit: str, status: str, at: datetime.datetime, error: str | None = None) -> None:\n    row = spark.createDataFrame([(job, unit, status, at, error)], \"job string, unit string, status string, at timestamp, error string\")\n    started = status == \"running\"\n\n    def write() -> None:\n        (\n            DeltaTable.forName(spark, ledger).alias(\"t\")\n            .merge(row.alias(\"s\"), \"t.job = s.job AND t.unit = s.unit\")\n            .whenMatchedUpdate(set={\"status\": \"s.status\", \"attempts\": \"t.attempts + 1\" if started else \"t.attempts\", \"started_at\": \"s.at\" if started else \"t.started_at\", \"finished_at\": \"CAST(NULL AS TIMESTAMP)\" if started else \"s.at\", \"error\": \"s.error\"})\n            .whenNotMatchedInsert(values={\"job\": \"s.job\", \"unit\": \"s.unit\", \"status\": \"s.status\", \"attempts\": \"1\", \"started_at\": \"s.at\", \"finished_at\": \"CAST(NULL AS TIMESTAMP)\", \"error\": \"s.error\"})\n            .execute()\n        )\n\n    retry_on_conflict(write, base_delay=0.2)\n\n\ndef ledger_status(spark: SparkSession, ledger: str, job: str) -> dict[str, dict[str, Any]]:\n    \"\"\"台帳の内容を {区間: {'status', 'attempts', 'started_at', 'finished_at', 'error'}} で返す。\"\"\"\n    if not spark.catalog.tableExists(ledger):\n        return {}\n    return {r[\"unit\"]: {\"status\": r[\"status\"], \"attempts\": r[\"attempts\"], \"started_at\": r[\"started_at\"], \"finished_at\": r[\"finished_at\"], \"error\": r[\"error\"]} for r in spark.table(ledger).filter(F.col(\"job\") == job).collect()}\n\n\ndef run_backfill(\n    spark: SparkSession,\n    ledger: str,\n    job: str,\n    units: Sequence[tuple[datetime.date, datetime.date]],\n    process: Callable[[datetime.date, datetime.date], Any],\n    *,\n    max_failures: int = 1,\n    rerun_succeeded: bool = False,\n    stale_after_seconds: int = 6 * 3600,\n    dry_run: bool = False,\n    now: Callable[[], datetime.datetime] | None = None,\n) -> dict[str, Any]:\n    \"\"\"区間を順に処理し、結果を台帳に残す。\n\n    - 台帳で成功になっている区間は飛ばす（rerun_succeeded=True で作り直す）\n    - 'running' のままの区間は、stale_after_seconds を過ぎていれば「落ちた実行の残り」とみなして処理する。\n      それより新しければ、他の実行が処理中とみなして飛ばす\n    - 失敗が max_failures 件に達したら、残りを処理せずに止める（同じ原因で全区間が失敗し続けるのを避ける）\n    process(開始日, 終了日) は、同じ区間で再実行しても結果が変わらないように作る。\n    戻り値: {'succeeded', 'failed', 'skipped', 'remaining', 'errors'}（区間の ID の一覧）。dry_run では処理せず、予定だけを返す。\n    \"\"\"\n    if not _NAME.match(job):\n        raise JobControlError(f\"job の名前が不正です: {job!r}\")\n    if max_failures < 1:\n        raise JobControlError(\"max_failures は 1 以上にしてください\")\n    clock = now or (lambda: _now(None))\n    _ensure(spark, ledger, LEDGER_DDL)\n    known = ledger_status(spark, ledger, job)\n    result: dict[str, Any] = {\"succeeded\": [], \"failed\": [], \"skipped\": [], \"remaining\": [], \"errors\": {}}\n    ids = [unit_id(u) for u in units]\n    if len(set(ids)) != len(ids):\n        raise JobControlError(\"区間が重複しています\")\n    for index, unit in enumerate(units):\n        uid = ids[index]\n        state = known.get(uid)\n        if state and state[\"status\"] == \"succeeded\" and not rerun_succeeded:\n            result[\"skipped\"].append(uid)\n            continue\n        if state and state[\"status\"] == \"running\" and (clock() - state[\"started_at\"]).total_seconds() < stale_after_seconds:\n            result[\"skipped\"].append(uid)  # 他の実行が処理中\n            continue\n        if dry_run:\n            result[\"remaining\"].append(uid)\n            continue\n        if len(result[\"failed\"]) >= max_failures:\n            result[\"remaining\"] += ids[index:]\n            break\n        _mark(spark, ledger, job, uid, \"running\", clock())\n        try:\n            process(unit[0], unit[1])\n        except Exception as error:  # noqa: BLE001 - 区間ごとの失敗を記録して、続けるか止めるかを決める\n            message = f\"{type(error).__name__}: {error}\"[:2000]\n            _mark(spark, ledger, job, uid, \"failed\", clock(), message)\n            result[\"failed\"].append(uid)\n            result[\"errors\"][uid] = message\n        else:\n            _mark(spark, ledger, job, uid, \"succeeded\", clock())\n            result[\"succeeded\"].append(uid)\n    return result\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"job_control の使用例: 過去 3 か月分を、排他を取りながら 1 週間ずつ作り直す。\"\"\"\nfrom pyspark.sql import SparkSession\n\nfrom job_control import LeaseHeld, lease, plan_backfill, retry_on_conflict, run_backfill\n\nspark = SparkSession.builder.getOrCreate()\nLOCKS, LEDGER = \"prod_sales.ops.job_locks\", \"prod_sales.ops.backfill_ledger\"\n\n\ndef rebuild(start, end):\n    \"\"\"1 区間の処理。日付の範囲を置き換えるので、何度実行しても同じ結果になる。\"\"\"\n    def write():\n        (spark.table(\"prod_sales.silver.orders\").filter(f\"order_date BETWEEN '{start}' AND '{end}'\")\n            .groupBy(\"order_date\", \"shop\").count()\n            .write.format(\"delta\").mode(\"overwrite\").option(\"replaceWhere\", f\"order_date BETWEEN '{start}' AND '{end}'\").saveAsTable(\"prod_sales.gold.daily_orders\"))\n    retry_on_conflict(write)  # 日次のジョブと書き込みが重なったら、待ってやり直す\n\n\nunits = plan_backfill(\"2026-01-01\", \"2026-03-31\", chunk_days=7, newest_first=True)\ntry:\n    with lease(spark, LOCKS, \"backfill:daily_orders\", ttl_seconds=6 * 3600):  # 同じバックフィルを二重に走らせない\n        result = run_backfill(spark, LEDGER, \"daily_orders_2026q1\", units, rebuild, max_failures=2)\nexcept LeaseHeld:\n    raise SystemExit(\"他の実行が処理中です\")\n\nprint(result[\"succeeded\"], result[\"failed\"], result[\"remaining\"])\nif result[\"failed\"] or result[\"remaining\"]:\n    raise RuntimeError(f\"終わっていない区間があります（原因を直して、同じ設定で再実行する）: {result['errors']}\")\n",
+      "role": "example"
+    },
+    {
+      "name": "test_job_control.py",
+      "language": "python",
+      "code": "import datetime\nimport threading\n\nimport pytest\n\nfrom job_control import JobControlError, LeaseHeld, acquire_lease, is_retryable_conflict, lease, ledger_status, plan_backfill, release_lease, retry_on_conflict, run_backfill, unit_id\n\nD = datetime.date\nT = datetime.datetime\n\n\nclass ConcurrentAppendException(Exception):\n    pass\n\n\ndef test_retry_only_on_delta_conflicts_with_backoff():\n    calls, sleeps, notes = [], [], []\n\n    def flaky():\n        calls.append(1)\n        if len(calls) < 3:\n            raise ConcurrentAppendException(\"Files were added by a concurrent update\")\n        return \"ok\"\n\n    assert retry_on_conflict(flaky, sleep=sleeps.append, rand=lambda: 1.0, on_retry=lambda n, e, d: notes.append((n, type(e).__name__, d))) == \"ok\"\n    assert sleeps == [1.0, 2.0] and notes == [(1, \"ConcurrentAppendException\", 1.0), (2, \"ConcurrentAppendException\", 2.0)]\n    assert retry_on_conflict(lambda: 1, attempts=1) == 1\n    # 待ち時間には上限とばらつきがある\n    sleeps.clear()\n    with pytest.raises(ConcurrentAppendException):\n        retry_on_conflict(lambda: (_ for _ in ()).throw(ConcurrentAppendException()), attempts=6, base_delay=4, max_delay=10, sleep=sleeps.append, rand=lambda: 0.0)\n    assert sleeps == [2.0, 4.0, 5.0, 5.0, 5.0]\n    # 競合以外は再試行しない\n    calls.clear()\n    with pytest.raises(ValueError):\n        retry_on_conflict(lambda: calls.append(1) or (_ for _ in ()).throw(ValueError(\"bad input\")), sleep=sleeps.append)\n    assert len(calls) == 1\n    for kwargs in [dict(attempts=0), dict(base_delay=-1), dict(base_delay=5, max_delay=1)]:\n        with pytest.raises(JobControlError):\n            retry_on_conflict(lambda: 1, **kwargs)\n\n\ndef test_conflict_detection_by_class_message_and_cause():\n    assert is_retryable_conflict(ConcurrentAppendException())\n    assert is_retryable_conflict(Exception(\"[DELTA_CONCURRENT_APPEND] Transaction conflict detected\"))\n    assert is_retryable_conflict(Exception(\"io.delta.exceptions.ConcurrentDeleteReadException: ...\"))\n    wrapped = RuntimeError(\"stage failed\")\n    wrapped.__cause__ = Exception(\"DELTA_CONCURRENT_DELETE_DELETE\")\n    assert is_retryable_conflict(wrapped)\n    for other in [ValueError(\"x\"), Exception(\"[DELTA_PROTOCOL_CHANGED]\"), Exception(\"TABLE_OR_VIEW_NOT_FOUND\"), KeyError(\"ConcurrentModification\")]:\n        assert not is_retryable_conflict(other)\n\n\ndef test_plan_backfill_splits_ranges():\n    assert plan_backfill(\"2026-04-01\", \"2026-04-03\") == [(D(2026, 4, 1), D(2026, 4, 1)), (D(2026, 4, 2), D(2026, 4, 2)), (D(2026, 4, 3), D(2026, 4, 3))]\n    weekly = plan_backfill(D(2026, 2, 20), D(2026, 3, 5), chunk_days=7)\n    assert weekly == [(D(2026, 2, 20), D(2026, 2, 26)), (D(2026, 2, 27), D(2026, 3, 5))]  # 月をまたぐ\n    partial = plan_backfill(\"2024-02-27\", \"2024-03-02\", chunk_days=3, newest_first=True)\n    assert [unit_id(u) for u in partial] == [\"2024-03-01..2024-03-02\", \"2024-02-27..2024-02-29\"]  # うるう年、最後は端数\n    assert plan_backfill(\"2026-04-01\", \"2026-04-01\") == [(D(2026, 4, 1), D(2026, 4, 1))]\n    for args in [(\"2026-04-02\", \"2026-04-01\"), (\"2026/04/01\", \"2026-04-02\"), (\"2026-02-30\", \"2026-03-01\")]:\n        with pytest.raises(JobControlError):\n            plan_backfill(*args)\n    for chunk in [0, -1, 1.5]:\n        with pytest.raises(JobControlError):\n            plan_backfill(\"2026-04-01\", \"2026-04-02\", chunk_days=chunk)\n\n\ndef test_backfill_records_progress_and_resumes(spark, schema):\n    pytest.importorskip(\"delta\")\n    ledger = f\"{schema}.ledger\"\n    units = plan_backfill(\"2026-04-01\", \"2026-04-05\")\n    done, broken = [], {\"2026-04-03\"}\n\n    def process(start, end):\n        if start.isoformat() in broken:\n            raise RuntimeError(\"source not ready\")\n        done.append(start.isoformat())\n\n    plan = run_backfill(spark, ledger, \"daily\", units, process, dry_run=True)\n    assert plan[\"remaining\"] == [\"2026-04-01\", \"2026-04-02\", \"2026-04-03\", \"2026-04-04\", \"2026-04-05\"] and done == []\n    first = run_backfill(spark, ledger, \"daily\", units, process)\n    assert first == {\"succeeded\": [\"2026-04-01\", \"2026-04-02\"], \"failed\": [\"2026-04-03\"], \"skipped\": [], \"remaining\": [\"2026-04-04\", \"2026-04-05\"], \"errors\": {\"2026-04-03\": \"RuntimeError: source not ready\"}}\n    status = ledger_status(spark, ledger, \"daily\")\n    assert {k: (v[\"status\"], v[\"attempts\"]) for k, v in status.items()} == {\"2026-04-01\": (\"succeeded\", 1), \"2026-04-02\": (\"succeeded\", 1), \"2026-04-03\": (\"failed\", 1)}\n    assert status[\"2026-04-03\"][\"error\"] == \"RuntimeError: source not ready\" and status[\"2026-04-01\"][\"finished_at\"] is not None\n    # 原因を直して再実行 → 終わった区間は飛ばし、失敗した区間から続ける\n    broken.clear()\n    second = run_backfill(spark, ledger, \"daily\", units, process)\n    assert second[\"skipped\"] == [\"2026-04-01\", \"2026-04-02\"] and second[\"succeeded\"] == [\"2026-04-03\", \"2026-04-04\", \"2026-04-05\"] and second[\"failed\"] == []\n    assert done == [\"2026-04-01\", \"2026-04-02\", \"2026-04-03\", \"2026-04-04\", \"2026-04-05\"]\n    assert ledger_status(spark, ledger, \"daily\")[\"2026-04-03\"] == {**ledger_status(spark, ledger, \"daily\")[\"2026-04-03\"], \"status\": \"succeeded\", \"attempts\": 2, \"error\": None}\n    assert run_backfill(spark, ledger, \"daily\", units, process)[\"skipped\"] == [unit_id(u) for u in units]\n    assert len(run_backfill(spark, ledger, \"daily\", units[:1], process, rerun_succeeded=True)[\"succeeded\"]) == 1\n    assert run_backfill(spark, ledger, \"other_job\", units[:1], process)[\"succeeded\"] == [\"2026-04-01\"]  # ジョブごとに別の台帳\n\n\ndef test_backfill_failure_budget_and_stale_running_units(spark, schema):\n    pytest.importorskip(\"delta\")\n    ledger = f\"{schema}.ledger\"\n    units = plan_backfill(\"2026-04-01\", \"2026-04-04\")\n    always_fail = lambda s, e: (_ for _ in ()).throw(RuntimeError(\"x\"))  # noqa: E731\n    r = run_backfill(spark, ledger, \"j\", units, always_fail, max_failures=2)\n    assert r[\"failed\"] == [\"2026-04-01\", \"2026-04-02\"] and r[\"remaining\"] == [\"2026-04-03\", \"2026-04-04\"]\n    # 落ちた実行が 'running' のまま残した区間\n    clock = {\"now\": T(2026, 4, 10, 0, 0)}\n    crashed = []\n\n    def crash(start, end):\n        crashed.append(start)\n        raise KeyboardInterrupt  # 記録する前にプロセスが止まった場合を再現する\n\n    with pytest.raises(KeyboardInterrupt):\n        run_backfill(spark, ledger, \"k\", units[:1], crash, now=lambda: clock[\"now\"])\n    assert ledger_status(spark, ledger, \"k\")[\"2026-04-01\"][\"status\"] == \"running\"\n    ok = lambda s, e: None  # noqa: E731\n    clock[\"now\"] = T(2026, 4, 10, 1, 0)  # 1 時間後: まだ処理中かもしれないので飛ばす\n    assert run_backfill(spark, ledger, \"k\", units[:1], ok, now=lambda: clock[\"now\"])[\"skipped\"] == [\"2026-04-01\"]\n    clock[\"now\"] = T(2026, 4, 10, 7, 0)  # 7 時間後: 落ちたとみなして処理する\n    assert run_backfill(spark, ledger, \"k\", units[:1], ok, now=lambda: clock[\"now\"])[\"succeeded\"] == [\"2026-04-01\"]\n    assert ledger_status(spark, ledger, \"k\")[\"2026-04-01\"][\"attempts\"] == 2\n    with pytest.raises(JobControlError):\n        run_backfill(spark, ledger, \"bad name!\", units, ok)\n    with pytest.raises(JobControlError, match=\"重複\"):\n        run_backfill(spark, ledger, \"j2\", [units[0], units[0]], ok)\n    with pytest.raises(JobControlError):\n        run_backfill(spark, ledger, \"j2\", units, ok, max_failures=0)\n\n\ndef test_lease_is_exclusive_renewable_and_expires(spark, schema):\n    pytest.importorskip(\"delta\")\n    locks = f\"{schema}.locks\"\n    t0 = T(2026, 4, 1, 0, 0)\n    assert acquire_lease(spark, locks, \"job:a\", \"run-1\", ttl_seconds=600, now=t0) is True\n    assert acquire_lease(spark, locks, \"job:a\", \"run-2\", ttl_seconds=600, now=t0 + datetime.timedelta(seconds=599)) is False\n    assert acquire_lease(spark, locks, \"job:b\", \"run-2\", ttl_seconds=600, now=t0) is True  # 別の名前は別の排他\n    assert acquire_lease(spark, locks, \"job:a\", \"run-1\", ttl_seconds=600, now=t0 + datetime.timedelta(seconds=300)) is True  # 更新\n    assert acquire_lease(spark, locks, \"job:a\", \"run-2\", ttl_seconds=600, now=t0 + datetime.timedelta(seconds=700)) is False  # 延びている\n    assert acquire_lease(spark, locks, \"job:a\", \"run-2\", ttl_seconds=600, now=t0 + datetime.timedelta(seconds=900)) is True  # 期限切れを引き継ぐ\n    release_lease(spark, locks, \"job:a\", \"run-1\")  # もう持っていない owner が返しても、何も起きない\n    assert acquire_lease(spark, locks, \"job:a\", \"run-3\", now=t0 + datetime.timedelta(seconds=901)) is False\n    release_lease(spark, locks, \"job:a\", \"run-2\")\n    assert acquire_lease(spark, locks, \"job:a\", \"run-3\", now=t0 + datetime.timedelta(seconds=902)) is True\n    for kwargs in [dict(name=\"a b\", owner=\"x\"), dict(name=\"a\", owner=\"\"), dict(name=\"a\", owner=\"x\", ttl_seconds=0)]:\n        with pytest.raises(JobControlError):\n            acquire_lease(spark, locks, **kwargs)\n\n\ndef test_lease_context_manager_and_concurrent_acquire(spark, schema):\n    pytest.importorskip(\"delta\")\n    locks = f\"{schema}.locks\"\n    with lease(spark, locks, \"job:x\") as me:\n        with pytest.raises(LeaseHeld):\n            with lease(spark, locks, \"job:x\"):\n                pass\n        assert spark.table(locks).filter(\"name = 'job:x'\").collect()[0][\"owner\"] == me\n    with pytest.raises(RuntimeError):\n        with lease(spark, locks, \"job:x\"):\n            raise RuntimeError(\"fail inside\")\n    with lease(spark, locks, \"job:x\"):  # 失敗しても返されている\n        pass\n    # 同時に取りに行っても、取れるのは 1 つだけ\n    results, barrier = {}, threading.Barrier(4)\n\n    def worker(i):\n        barrier.wait()\n        try:\n            results[i] = acquire_lease(spark, locks, \"job:race\", f\"run-{i}\", ttl_seconds=600)\n        except Exception as error:  # noqa: BLE001\n            results[i] = error\n\n    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]\n    [t.start() for t in threads]\n    [t.join() for t in threads]\n    assert sorted(str(v) for v in results.values()) == [\"False\", \"False\", \"False\", \"True\"], results\n    assert spark.table(locks).filter(\"name = 'job:race'\").count() == 1\n",
+      "role": "test"
+    },
+    {
+      "name": "conftest.py",
+      "language": "python",
+      "code": "\"\"\"PySpark + Delta Lake のテスト雛形（pytest）。\n\nDatabricks 向けの変換処理を、クラスターなしでローカルの Spark で検証するための fixture。\n- spark: セッション全体で 1 つの SparkSession（Delta 有効・UTC・シャッフル 1 分割・UI なし）\n- schema: テストごとの空のスキーマ（終了時に削除）。表名は f\"{schema}.orders\" のように作る\n- assert_df_equal: 列名・型・行（順不同）の比較。差分を見やすく表示する\n\n必要なもの: pip install pyspark delta-spark pytest（Java 17 以上）。初回は Delta の jar を Maven から取得する。\nUnity Catalog・Auto Loader・Lakeflow 宣言型パイプライン（DLT）・Photon はローカルにはないので、Databricks 上で別に確認する。\n\"\"\"\nfrom __future__ import annotations\n\nimport uuid\nfrom typing import Iterable, Sequence\n\nimport pytest\n\ntry:  # pyspark がない環境では、Spark を使うテストだけを skip する\n    from pyspark.sql import DataFrame, SparkSession\nexcept ImportError:  # pragma: no cover\n    DataFrame = SparkSession = None  # type: ignore[assignment,misc]\n\n\n@pytest.fixture(scope=\"session\")\ndef spark(tmp_path_factory: pytest.TempPathFactory):\n    pytest.importorskip(\"pyspark\")\n    delta = pytest.importorskip(\"delta\")\n    warehouse = tmp_path_factory.mktemp(\"warehouse\")\n    builder = (\n        SparkSession.builder.master(\"local[2]\")\n        .appName(\"unit-tests\")\n        .config(\"spark.sql.extensions\", \"io.delta.sql.DeltaSparkSessionExtension\")\n        .config(\"spark.sql.catalog.spark_catalog\", \"org.apache.spark.sql.delta.catalog.DeltaCatalog\")\n        .config(\"spark.sql.warehouse.dir\", str(warehouse))\n        .config(\"spark.sql.session.timeZone\", \"UTC\")  # Databricks の既定と同じ。日時の期待値がずれないようにする\n        .config(\"spark.sql.shuffle.partitions\", \"1\")\n        .config(\"spark.default.parallelism\", \"1\")\n        .config(\"spark.ui.enabled\", \"false\")\n        .config(\"spark.sql.ansi.enabled\", \"true\")  # Databricks（DBR 17 / Spark 4）と同じく、不正なキャストを例外にする\n        .config(\"spark.databricks.delta.snapshotPartitions\", \"1\")\n        .config(\"spark.driver.extraJavaOptions\", f\"-Dderby.system.home={warehouse}\")\n    )\n    session = delta.configure_spark_with_delta_pip(builder).getOrCreate()\n    session.sparkContext.setLogLevel(\"ERROR\")\n    yield session\n    session.stop()\n\n\n@pytest.fixture()\ndef schema(spark):\n    \"\"\"テストごとの空のスキーマ名を返す（並列実行や再実行で表が衝突しないようにする）。\"\"\"\n    name = f\"t_{uuid.uuid4().hex[:12]}\"\n    spark.sql(f\"CREATE SCHEMA {name}\")\n    yield name\n    spark.sql(f\"DROP SCHEMA IF EXISTS {name} CASCADE\")\n\n\ndef rows_of(df, columns: Sequence[str] | None = None) -> list[tuple]:\n    \"\"\"比較用に、行をタプルの一覧にして並べ替える（None を含んでも並べ替えられるようにする）。\"\"\"\n    cols = list(columns or df.columns)\n    rows = [tuple(r[c] for c in cols) for r in df.select(*cols).collect()]\n    return sorted(rows, key=lambda r: tuple((v is None, str(v)) for v in r))\n\n\ndef assert_df_equal(actual, expected: \"DataFrame | Iterable[tuple]\", *, columns: Sequence[str] | None = None, check_types: bool = True) -> None:\n    \"\"\"DataFrame を比較する（行の順序は問わない）。expected は DataFrame か、タプルの一覧。\n\n    columns を渡すと、その列だけを、その順で比べる（監査列など、比べたくない列を外す）。\n    \"\"\"\n    cols = list(columns or actual.columns)\n    missing = [c for c in cols if c not in actual.columns]\n    assert not missing, f\"actual に列がありません: {missing}（実際の列: {actual.columns}）\"\n    if DataFrame is not None and isinstance(expected, DataFrame):\n        assert [c for c in expected.columns if not columns or c in cols] == cols, f\"列が違います: actual={cols} expected={expected.columns}\"\n        if check_types:\n            a = {f.name: f.dataType.simpleString() for f in actual.schema.fields if f.name in cols}\n            e = {f.name: f.dataType.simpleString() for f in expected.schema.fields if f.name in cols}\n            assert a == e, f\"型が違います: actual={a} expected={e}\"\n        want = rows_of(expected, cols)\n    else:\n        want = sorted((tuple(r) for r in expected), key=lambda r: tuple((v is None, str(v)) for v in r))\n    got = rows_of(actual, cols)\n    if got != want:\n        only_actual = [r for r in got if r not in want]\n        only_expected = [r for r in want if r not in got]\n        raise AssertionError(f\"行が違います（列: {cols}）\\n actual だけ: {only_actual[:10]}\\n expected だけ: {only_expected[:10]}\\n 件数: actual={len(got)} expected={len(want)}\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T19:21:13.110Z",
+  "updatedAt": "2026-11-12T19:21:13.110Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "同じ表への同時書き込みで起きる Delta の競合だけを間隔を空けて再試行し、「同時に 1 つだけ」を期限つきのリースで保証し、期間を区切ったバックフィルの進み具合を台帳に残して途中から再開できるようにする。",
+    "useCases": [
+      "Databricks の案件で、ジョブの制御が必要なとき。",
+      "同じ表への同時書き込みで起きる Delta の競合だけを間隔を空けて再試行し、「同時に 1 つだけ」を期限つきのリースで保証し、期間を区切ったバックフィルの進み具合を台帳に残して途中から再開できるようにする。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "Databricks の標準機能（予測最適化・宣言型パイプラインの自動管理など）で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "job_control.py",
+      "Databricks",
+      "データブリックス",
+      "データ基盤",
+      "配置・運用",
+      "バックフィル",
+      "過去分の再処理",
+      "再処理",
+      "同時実行制御",
+      "排他制御",
+      "ロック",
+      "リース",
+      "競合",
+      "ConcurrentAppendException",
+      "リトライ",
+      "再開",
+      "洗い替え",
+      "高度",
+      "delta-lake",
+      "concurrency",
+      "retry",
+      "lock",
+      "backfill",
+      "orchestration",
+      "advanced"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "datetime",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "random",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "time",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "uuid",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "contextlib",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "delta.tables",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install delta-spark（pyspark の版に対応するもの）。"
+      },
+      {
+        "name": "pyspark.sql",
+        "range": null,
+        "kind": "runtime",
+        "notes": "Databricks Runtime に含まれる。ローカルでは pip install pyspark（Runtime と同じ系列の版）。"
+      }
+    ],
+    "requirements": [
+      "Databricks Runtime 13.3 LTS 以上、またはローカルの PySpark 3.5 以上 + delta-spark（Java 17 以上）。"
+    ],
+    "exports": [
+      {
+        "file": "job_control.py",
+        "name": "JobControlError",
+        "declaration": "class JobControlError"
+      },
+      {
+        "file": "job_control.py",
+        "name": "LeaseHeld",
+        "declaration": "class LeaseHeld"
+      },
+      {
+        "file": "job_control.py",
+        "name": "is_retryable_conflict",
+        "declaration": "def is_retryable_conflict(...)"
+      },
+      {
+        "file": "job_control.py",
+        "name": "retry_on_conflict",
+        "declaration": "def retry_on_conflict(...)"
+      },
+      {
+        "file": "job_control.py",
+        "name": "_now",
+        "declaration": "def _now(...)"
+      },
+      {
+        "file": "job_control.py",
+        "name": "_ensure",
+        "declaration": "def _ensure(...)"
+      },
+      {
+        "file": "job_control.py",
+        "name": "acquire_lease",
+        "declaration": "def acquire_lease(...)"
+      },
+      {
+        "file": "job_control.py",
+        "name": "release_lease",
+        "declaration": "def release_lease(...)"
+      },
+      {
+        "file": "job_control.py",
+        "name": "lease",
+        "declaration": "def lease(...)"
+      },
+      {
+        "file": "job_control.py",
+        "name": "plan_backfill",
+        "declaration": "def plan_backfill(...)"
+      },
+      {
+        "file": "job_control.py",
+        "name": "unit_id",
+        "declaration": "def unit_id(...)"
+      },
+      {
+        "file": "job_control.py",
+        "name": "_mark",
+        "declaration": "def _mark(...)"
+      },
+      {
+        "file": "job_control.py",
+        "name": "write",
+        "declaration": "def write(...)"
+      },
+      {
+        "file": "job_control.py",
+        "name": "ledger_status",
+        "declaration": "def ledger_status(...)"
+      },
+      {
+        "file": "job_control.py",
+        "name": "run_backfill",
+        "declaration": "def run_backfill(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件の構成（カタログ・スキーマ・層・Databricks Runtime の版）と既存の規約を確認する。",
+      "実装ファイル job_control.py を同じフォルダーへ配置する（ワークスペースのファイル、または Python パッケージとして）。",
+      "example.py を参考に、表名・列・しきい値を案件に合わせて組み込む。",
+      "同梱のテスト（test_job_control.py と conftest.py）を同じフォルダーに置き、pytest で実行する。",
+      "開発環境の Databricks で実行し、前提・注意に書かれた未確認の点を確かめる。"
+    ],
+    "adaptations": [
+      "表名・列名・キー・しきい値を案件のデータに合わせる。",
+      "配置先（ワークスペースのフォルダー / パッケージ）と import の書き方を既存の構成に合わせる。"
+    ],
+    "invariants": [
+      "同じ入力で再実行しても結果が変わらないこと（重複して取り込まない・二重に反映しない）。",
+      "不正な入力（キーの NULL・重複・不正な名前）を黙って通さず、例外にする。",
+      "名前は検査してから SQL に埋め込み、値はパラメーターで渡す。"
+    ],
+    "limitations": [
+      "リースの期限は、処理にかかる時間より十分長くする（処理中に切れると、他の実行が始まる）。競合の判定は例外のクラス名とメッセージによるので、Databricks の版でエラー名が変わった場合は RETRYABLE に足す。再試行する処理は、読み直しから書き込みまでを含め、再実行で重複しないように作る。バックフィルの区間の並列実行は扱わない（順に処理する）。",
+      "ローカルの PySpark 4.0.1 + delta-spark 4.0.0（Java 21）で同梱の pytest を実行して確認済み。 4 つのスレッドから同時にリースを取りに行き、取れるのが 1 つだけであることを確認した。実際の競合エラーの発生と Databricks のワークスペース上では未実行（Unity Catalog・サーバーレス・Photon での動作は利用先で確認する）。"
+    ],
+    "checks": [
+      "同梱のテストをローカルの PySpark + delta-spark で実行する（pip install pyspark delta-spark pytest）。",
+      "example.py の内容を、開発環境の Databricks で実際のデータの一部を使って試す。",
+      "同じ日付・同じ入力で 2 回実行し、件数と内容が変わらないことを確認する。",
+      "権限のない利用者・空の入力・不正なデータでの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/databricks-library/job_control.py",
+    "commit": null,
+    "sha256": "17f17a0b394eefbe3732aa409b31ed0bd77ad7a7b74186a152de7011446f0d57",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "job_control.py",
+      "path": "scripts/catalog/databricks-library/job_control.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "f373443d2042ab2ce83ac74db46b5292ebf0b46907de215520085e51b2a95c4d",
+    "checkedAt": "2026-11-12T19:38:31.093Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T19:30:53.374Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; PySpark 4.0.1; delta-spark 4.0.0（ローカル。Databricks 上では未実行）; 同梱テストを実装と同じフォルダーへ展開して実行（7 passed）",
+        "command": "npm run catalog:test-databricks",
+        "checkedAt": "2026-11-12T19:38:31.093Z"
+      }
+    ]
+  }
+}
