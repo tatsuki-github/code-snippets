@@ -46,6 +46,49 @@ function segmentTerms(terms: string[]) {
   ];
 }
 
+/**
+ * 3 文字以下の英数字（er・qr・cli・s3 など）は、単語として現れる場合だけ一致とみなす。
+ * 部分文字列で探すと、"er" が useForm の説明に、"cli" が client に一致してしまうため。
+ */
+function matcher(term: string): (text: string) => boolean {
+  if (!/^[a-z0-9]{1,3}$/.test(term)) return (text) => text.includes(term);
+  const word = new RegExp(`(?<![a-z0-9])${term}(?![a-z0-9])`);
+  return (text) => word.test(text);
+}
+
+export type MatchConfidence = "high" | "medium" | "low";
+/**
+ * 一致の確からしさ。high: 全語が一致し、その 6 割以上が名前・別名・タグに当たっている。
+ * medium: 全語が説明文で一致、または分割した語の大半が一致して名前・タグにも当たっている。
+ * low: 一部の語だけ・コード中の文字列だけの一致（専用の部品がない可能性が高い）。
+ */
+function confidenceOf(
+  mode: string,
+  exact: boolean,
+  scores: number[],
+): MatchConfidence {
+  if (mode === "filter" || exact) return "high";
+  const best = Math.max(0, ...scores);
+  const coverage = scores.filter((s) => s > 0).length / scores.length;
+  const described = scores.filter((s) => s >= 2).length / scores.length;
+  // 語の 6 割以上が名前・別名・タグに当たっていれば high（1 語だけ説明文に出てくる部品を high にしない）
+  const named = scores.filter((s) => s >= 5).length;
+  if (mode === "all")
+    return named >= Math.ceil(scores.length * 0.6)
+      ? "high"
+      : best >= 2
+        ? "medium"
+        : "low";
+  if (
+    mode === "segmented" &&
+    coverage >= 2 / 3 &&
+    described >= 0.5 &&
+    best >= 5
+  )
+    return "medium";
+  return "low";
+}
+
 /** Deterministic Japanese/English keyword search shared by UI, HTTP and MCP. */
 export function rankSnippets(
   snippets: Snippet[],
@@ -55,10 +98,17 @@ export function rankSnippets(
   const phrase = normalize(query).trim().replace(/\s+/g, " ");
   const terms = [...new Set(phrase.split(" ").filter(Boolean))];
   const documents = snippets.map((snippet) => {
+    // 同梱している依存ファイル（2 つ目以降の実装）の公開名は、その部品の名前としては扱わない。
+    // 例: LINE Bot が同梱する webhookSignature の verifySlackSignature で、"slack" が名前に一致してしまうため。
+    const mainFile = snippet.files.find(
+      (file) => file.role === "implementation",
+    )?.name;
+    const own = (symbol: { file?: string }) =>
+      !symbol.file || !mainFile || symbol.file === mainFile;
     const names = [
       snippet.title,
       ...snippet.reuse.aliases,
-      ...snippet.reuse.exports.map((symbol) => symbol.name),
+      ...snippet.reuse.exports.filter(own).map((symbol) => symbol.name),
     ].map(normalize);
     const primary = names.concat(snippet.tags.map(normalize)).join(" ");
     const secondary = normalize(
@@ -67,6 +117,9 @@ export function rankSnippets(
         ...snippet.reuse.useCases,
         snippet.description,
         ...(snippet.reuse.limitations ?? []),
+        ...snippet.reuse.exports
+          .filter((symbol) => !own(symbol))
+          .map((symbol) => symbol.name),
       ].join(" "),
     );
     let code: string | undefined;
@@ -74,16 +127,17 @@ export function rankSnippets(
       snippet,
       exact: names.includes(phrase),
       score(term: string) {
+        const has = matcher(term);
         if (names.includes(term)) return 8;
-        if (primary.includes(term)) return 5;
-        if (secondary.includes(term)) return 2;
+        if (has(primary)) return 5;
+        if (has(secondary)) return 2;
         code ??= normalize(
           snippet.files
             .filter((file) => file.role === "implementation")
             .map((file) => file.code)
             .join("\n"),
         );
-        return code.includes(term) ? 1 : 0;
+        return has(code) ? 1 : 0;
       },
     };
   });
@@ -132,6 +186,7 @@ export function rankSnippets(
       ...entry,
       exact,
       mode,
+      confidence: confidenceOf(mode, exact, scores),
       totalTerms: tokens.length,
       score: scores.reduce<number>(
         (sum, value, index) => sum + value * (value >= 2 ? weights[index] : 1),

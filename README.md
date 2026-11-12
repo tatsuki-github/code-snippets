@@ -72,6 +72,12 @@ npm run catalog:check    # 正本との一致を確認
 ```
 
 
+## 成果物を作る部品
+
+コード以外の納品物を作る部品も収録しています（タグ `成果物・出力`、外部ライブラリなし、同梱テストつき）。Excel の書き出し（`xlsxWrite`）、請求書・見積書などの印刷用 HTML（`invoiceHtml`）、SVG グラフ（`svgChart`）、QR コード（`qrCode`）、Markdown からのスライド（`mdSlides`）、ランディングページ（`landingPage`）、SQL からの ER 図とテーブル定義書（`sqlToMermaid`）、コマンドラインツールの引数解析（`cliArgs`）です。文書のひな形として、提案書・要件定義書・基本設計書・テスト計画書・運用手順書も追加しました（タグ `template`）。
+
+`tests/biz-deliverables.test.ts` では、書き出した Excel を `xlsxRead` で読み戻し、QR コードを独立したデコーダーで読み取り、成果物の依頼文から目的の部品が検索の先頭に出ることを確認しています。検索結果には一致の確からしさ（`match.confidence`）が付き、該当する部品がない依頼は `low` と注意書きで分かります。
+
 ## 案件向けの定型機能
 
 認証（JWT・パスワード・2FA・OAuth・RBAC・Webhook 署名）、金額・消費税・インボイス、日本向け（祝日・和暦・かな・郵便番号・電話番号）、CSV・ページネーション・ファイル検証、メール・ジョブ・署名付き URL、Slack／LINE／GAS／スクレイピング、生成 AI（Claude クライアント・ストリーミング・ツール利用・構造化出力・RAG・コスト管理・個人情報マスキング）を、外部ライブラリなしの TypeScript で収録しています（`scripts/catalog/biz-library`、タグ `authored`）。

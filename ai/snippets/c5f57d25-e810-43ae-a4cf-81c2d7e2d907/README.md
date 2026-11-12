@@ -46,7 +46,7 @@ Runtime: universal; SSR: compatible
 ## 検証記録
 状態: current
 - unit: Apple Swift 6.2.4; macOS arm64; compiled and ran the example with slug assertions; npm test -- tests/lang.test.ts -t Swift
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

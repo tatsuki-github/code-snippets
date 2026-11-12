@@ -141,6 +141,8 @@ export function freshness(s: Snippet, now = Date.now()) {
             : undefined,
   };
 }
+export const LOW_CONFIDENCE_NOTE =
+  "一部の語だけ、またはコード中の文字列だけの一致です。専用の部品がない可能性があります。purpose を確認し、用途が違う場合は採用せず、利用先で実装してください";
 export const testFileNames = (s: Snippet) =>
   s.files.filter((f) => f.role === "test").map((f) => f.name);
 export function summary(s: Snippet, target?: Target) {
@@ -205,8 +207,10 @@ export function search(
       reasons: entry.reasons.length ? entry.reasons : ["条件に一致"],
       match: {
         mode: entry.mode,
+        confidence: entry.confidence,
         matchedTerms: entry.hits,
         totalTerms: entry.totalTerms,
+        ...(entry.confidence === "low" ? { note: LOW_CONFIDENCE_NOTE } : {}),
       },
     }));
 }

@@ -1,0 +1,179 @@
+{
+  "schemaVersion": 2,
+  "id": "b6db7d29-be44-430d-92f5-05fd1b228964",
+  "title": "SQL の CREATE TABLE から ER 図（Mermaid）とテーブル定義書（Markdown）を作る",
+  "description": "スキーマの SQL（PostgreSQL / MySQL / SQLite の一般的な書き方）を解析し、表・列・型・必須・既定値・主キー・一意制約・外部キーを取り出して、Mermaid の erDiagram とテーブル定義書を作る。設計書・引き継ぎ資料を SQL から作り直せるようにする。\n前提・注意: データベースには接続せず、SQL の文字列だけを読む（実際のデータベースとの一致は利用先で確認する）。ビュー・インデックス・トリガー・CHECK の中身・パーティション・方言固有の構文は読み飛ばす。ALTER TABLE は主キー・一意制約・外部キーの追加だけを反映する（列の追加・削除は反映しない）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 同梱の単体テスト（sqlToMermaid.test.ts）で PostgreSQL / MySQL / SQLite の書き方・外部キー・多重度・定義書の出力を検証済み。Mermaid の描画は利用先のビューアで確認する。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "成果物・出力",
+    "er-diagram",
+    "mermaid",
+    "sql",
+    "schema",
+    "documentation",
+    "設計書",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "sqlToMermaid.ts",
+      "language": "typescript",
+      "code": "/**\n * CREATE TABLE の SQL（PostgreSQL / MySQL / SQLite の一般的な書き方）から、ER 図（Mermaid の erDiagram）とテーブル定義書（Markdown）を作る。\n * 設計書・引き継ぎ資料を、スキーマの SQL から機械的に作り直せるようにする用途。データベースには接続しない（文字列の解析だけ）。\n * 読むのは表・列・型・NOT NULL・既定値・主キー・一意制約・外部キー（列の REFERENCES、表の FOREIGN KEY、ALTER TABLE ... ADD FOREIGN KEY）と COMMENT ON。\n * ビュー・インデックス・トリガー・CHECK の中身・パーティション・方言ごとの細かい構文は読み飛ばす。実際のデータベースと一致するかは利用先で確認する。\n */\nexport type Column = { name: string; type: string; nullable: boolean; primaryKey: boolean; unique: boolean; default: string | null; comment: string | null };\nexport type ForeignKey = { columns: string[]; refTable: string; refColumns: string[]; onDelete: string | null };\nexport type Table = { name: string; columns: Column[]; primaryKey: string[]; uniques: string[][]; foreignKeys: ForeignKey[]; comment: string | null };\nexport class SchemaParseError extends Error {\n  constructor(message: string) {\n    super(message);\n    this.name = 'SchemaParseError';\n  }\n}\n\n/** コメントを除く（文字列・引用符つきの名前の中の -- や /* は残す）。 */\nfunction stripComments(sql: string): string {\n  let out = '';\n  for (let i = 0; i < sql.length; i++) {\n    const ch = sql[i]!, next = sql[i + 1];\n    if (ch === \"'\" || ch === '\"' || ch === '`') {\n      let j = i + 1;\n      while (j < sql.length && (sql[j] !== ch || sql[j + 1] === ch)) j += sql[j] === ch ? 2 : 1;\n      out += sql.slice(i, j + 1);\n      i = j;\n    } else if (ch === '-' && next === '-') { while (i < sql.length && sql[i] !== '\\n') i++; out += '\\n'; }\n    else if (ch === '/' && next === '*') { const end = sql.indexOf('*/', i + 2); i = end < 0 ? sql.length : end + 1; out += ' '; }\n    else out += ch;\n  }\n  return out;\n}\n\n/** 区切り文字で分ける（かっこ・引用符の中は分けない）。 */\nfunction splitTop(text: string, separator: string): string[] {\n  const parts: string[] = [];\n  let depth = 0, start = 0;\n  for (let i = 0; i < text.length; i++) {\n    const ch = text[i]!;\n    if (ch === \"'\" || ch === '\"' || ch === '`') { let j = i + 1; while (j < text.length && (text[j] !== ch || text[j + 1] === ch)) j += text[j] === ch ? 2 : 1; i = j; }\n    else if (ch === '(') depth++;\n    else if (ch === ')') depth--;\n    else if (ch === separator && depth === 0) { parts.push(text.slice(start, i)); start = i + 1; }\n  }\n  parts.push(text.slice(start));\n  return parts.map((p) => p.trim()).filter(Boolean);\n}\n\nconst IDENT = '(?:\"(?:[^\"]|\"\")+\"|`[^`]+`|\\\\[[^\\\\]]+\\\\]|[\\\\w$\\\\u0080-\\\\uffff]+)';\nconst QNAME = `${IDENT}(?:\\\\s*\\\\.\\\\s*${IDENT})*`;\nconst unquote = (s: string) => { const t = s.trim(); return /^\"/.test(t) ? t.slice(1, -1).replace(/\"\"/g, '\"') : /^[`[]/.test(t) ? t.slice(1, -1) : t; };\n/** スキーマ名（public. など）を除いた表名。 */\nconst tableName = (s: string) => unquote(splitTop(s, '.').pop()!);\nconst columnList = (s: string) => splitTop(s, ',').map((c) => unquote(new RegExp(`^${IDENT}`).exec(c)?.[0] ?? c));\nconst literal = (s: string) => s.trim().replace(/^'([\\s\\S]*)'$/, (_m, v: string) => v.replace(/''/g, \"'\"));\n\nconst FK = new RegExp(`REFERENCES\\\\s+(${QNAME})\\\\s*(?:\\\\(([^)]*)\\\\))?(?:[\\\\s\\\\S]*?ON\\\\s+DELETE\\\\s+(CASCADE|SET\\\\s+NULL|SET\\\\s+DEFAULT|RESTRICT|NO\\\\s+ACTION))?`, 'i');\nfunction readFk(columns: string[], text: string, tables: Map<string, Table>): ForeignKey | null {\n  const m = FK.exec(text);\n  if (!m) return null;\n  const refTable = tableName(m[1]!);\n  // 参照先の列が省略されていたら、参照先の主キー（まだ定義されていなければ後で補う）\n  return { columns, refTable, refColumns: m[2] ? columnList(m[2]) : (tables.get(refTable)?.primaryKey ?? []), onDelete: m[3]?.replace(/\\s+/g, ' ').toUpperCase() ?? null };\n}\n\nfunction parseCreate(name: string, body: string, tables: Map<string, Table>): Table {\n  const table: Table = { name, columns: [], primaryKey: [], uniques: [], foreignKeys: [], comment: null };\n  for (const part of splitTop(body, ',')) {\n    const constraint = part.replace(new RegExp(`^CONSTRAINT\\\\s+${IDENT}\\\\s+`, 'i'), '');\n    let m: RegExpExecArray | null;\n    if ((m = /^PRIMARY\\s+KEY\\s*\\(([^)]*)\\)/i.exec(constraint))) { table.primaryKey = columnList(m[1]!); continue; }\n    if ((m = /^FOREIGN\\s+KEY\\s*\\(([^)]*)\\)/i.exec(constraint))) { const fk = readFk(columnList(m[1]!), constraint, tables); if (fk) table.foreignKeys.push(fk); continue; }\n    if ((m = new RegExp(`^UNIQUE(?:\\\\s+(?:KEY|INDEX))?(?:\\\\s+${IDENT})?\\\\s*\\\\(([^)]*)\\\\)`, 'i').exec(constraint))) { table.uniques.push(columnList(m[1]!)); continue; }\n    if (/^(CHECK|KEY|INDEX|FULLTEXT|SPATIAL|EXCLUDE|LIKE)\\b/i.test(constraint)) continue;\n    m = new RegExp(`^(${IDENT})\\\\s*([\\\\s\\\\S]*)$`).exec(part);\n    if (!m) continue;\n    const colName = unquote(m[1]!), rest = m[2]!;\n    // 型は、最初の制約の語の手前まで（numeric(10, 2) や timestamp with time zone、int[] を含む）\n    const typeEnd = rest.search(/\\b(?:NOT\\s+NULL|NULL|DEFAULT|PRIMARY\\s+KEY|UNIQUE|REFERENCES|CHECK|CONSTRAINT|GENERATED|AUTO_INCREMENT|AUTOINCREMENT|COLLATE|COMMENT|ON\\s+UPDATE)\\b/i);\n    const type = (typeEnd < 0 ? rest : rest.slice(0, typeEnd)).replace(/\\s+/g, ' ').replace(/\\s*\\(\\s*/g, '(').replace(/\\s*,\\s*/g, ',').replace(/\\s*\\)/g, ')').trim().toLowerCase();\n    const tail = typeEnd < 0 ? '' : rest.slice(typeEnd);\n    const pk = /\\bPRIMARY\\s+KEY\\b/i.test(tail);\n    const def = /\\bDEFAULT\\s+((?:'(?:[^']|'')*'|\\([\\s\\S]*?\\)|[^\\s,(]+(?:\\([^)]*\\))?)(?:::[\\w ]+?(?=\\s+(?:NOT|NULL|PRIMARY|UNIQUE|REFERENCES|CHECK|COMMENT)\\b|$))?)/i.exec(tail);\n    const comment = /\\bCOMMENT\\s+'((?:[^']|'')*)'/i.exec(tail);\n    table.columns.push({ name: colName, type: type || 'unknown', nullable: !pk && !/\\bNOT\\s+NULL\\b/i.test(tail), primaryKey: pk, unique: /\\bUNIQUE\\b/i.test(tail), default: def ? def[1]!.trim() : null, comment: comment ? comment[1]!.replace(/''/g, \"'\") : null });\n    if (pk) table.primaryKey = [colName];\n    const fk = readFk([colName], tail, tables);\n    if (fk) table.foreignKeys.push(fk);\n  }\n  for (const c of table.columns) if (table.primaryKey.includes(c.name)) { c.primaryKey = true; c.nullable = false; }\n  for (const u of table.uniques) if (u.length === 1) { const c = table.columns.find((x) => x.name === u[0]); if (c) c.unique = true; }\n  return table;\n}\n\n/** SQL から表の定義を読む。CREATE TABLE が 1 つもなければ例外。 */\nexport function parseSchema(sql: string): Table[] {\n  const tables = new Map<string, Table>();\n  for (const statement of splitTop(stripComments(sql), ';')) {\n    let m: RegExpExecArray | null;\n    if ((m = new RegExp(`^CREATE\\\\s+(?:(?:GLOBAL\\\\s+|LOCAL\\\\s+)?(?:TEMPORARY|TEMP)\\\\s+|UNLOGGED\\\\s+)?TABLE\\\\s+(?:IF\\\\s+NOT\\\\s+EXISTS\\\\s+)?(${QNAME})\\\\s*\\\\(`, 'i').exec(statement))) {\n      const open = m[0].length - 1;\n      let depth = 0, close = -1;\n      for (let i = open; i < statement.length; i++) {\n        const ch = statement[i]!;\n        if (ch === \"'\" || ch === '\"' || ch === '`') { let j = i + 1; while (j < statement.length && (statement[j] !== ch || statement[j + 1] === ch)) j += statement[j] === ch ? 2 : 1; i = j; }\n        else if (ch === '(') depth++;\n        else if (ch === ')' && --depth === 0) { close = i; break; }\n      }\n      if (close < 0) throw new SchemaParseError(`かっこが閉じていません: ${tableName(m[1]!)}`);\n      const table = parseCreate(tableName(m[1]!), statement.slice(open + 1, close), tables);\n      const comment = /\\bCOMMENT\\s*=?\\s*'((?:[^']|'')*)'/i.exec(statement.slice(close + 1));\n      if (comment) table.comment = comment[1]!.replace(/''/g, \"'\");\n      if (tables.has(table.name)) throw new SchemaParseError(`表が重複しています: ${table.name}`);\n      tables.set(table.name, table);\n    } else if ((m = new RegExp(`^ALTER\\\\s+TABLE\\\\s+(?:ONLY\\\\s+)?(?:IF\\\\s+EXISTS\\\\s+)?(${QNAME})\\\\s+([\\\\s\\\\S]*)$`, 'i').exec(statement))) {\n      const table = tables.get(tableName(m[1]!));\n      if (!table) continue;\n      for (const action of splitTop(m[2]!, ',')) {\n        const body = action.replace(new RegExp(`^ADD\\\\s+(?:CONSTRAINT\\\\s+${IDENT}\\\\s+)?`, 'i'), '');\n        let a: RegExpExecArray | null;\n        if ((a = /^FOREIGN\\s+KEY\\s*\\(([^)]*)\\)/i.exec(body))) { const fk = readFk(columnList(a[1]!), body, tables); if (fk) table.foreignKeys.push(fk); }\n        else if ((a = /^PRIMARY\\s+KEY\\s*\\(([^)]*)\\)/i.exec(body))) { table.primaryKey = columnList(a[1]!); for (const c of table.columns) if (table.primaryKey.includes(c.name)) { c.primaryKey = true; c.nullable = false; } }\n        else if ((a = /^UNIQUE\\s*\\(([^)]*)\\)/i.exec(body))) { const cols = columnList(a[1]!); table.uniques.push(cols); if (cols.length === 1) { const c = table.columns.find((x) => x.name === cols[0]); if (c) c.unique = true; } }\n      }\n    } else if ((m = new RegExp(`^COMMENT\\\\s+ON\\\\s+(TABLE|COLUMN)\\\\s+(${QNAME})\\\\s+IS\\\\s+('(?:[^']|'')*'|NULL)`, 'i').exec(statement))) {\n      const names = splitTop(m[2]!, '.').map(unquote), text = /^null$/i.test(m[3]!) ? null : literal(m[3]!);\n      if (m[1]!.toUpperCase() === 'TABLE') { const t = tables.get(names[names.length - 1]!); if (t) t.comment = text; }\n      else { const c = tables.get(names[names.length - 2] ?? '')?.columns.find((x) => x.name === names[names.length - 1]); if (c) c.comment = text; }\n    }\n  }\n  if (!tables.size) throw new SchemaParseError('CREATE TABLE が見つかりません');\n  // 参照先の列が省略されていた外部キーを、参照先の主キーで補う（表の定義順に依存しないように最後に行う）\n  for (const t of tables.values()) for (const fk of t.foreignKeys) if (!fk.refColumns.length) fk.refColumns = tables.get(fk.refTable)?.primaryKey ?? [];\n  return [...tables.values()];\n}\n\nconst entity = (name: string) => (/^[A-Za-z_][\\w-]*$/.test(name) ? name : `\"${name.replace(/[\"\\n\\r]/g, '')}\"`);\nconst word = (s: string) => s.replace(/[^\\w\\u0080-￿]+/g, '_').replace(/^_+|_+$/g, '') || 'unknown';\n\n/** Mermaid の erDiagram を作る。外部キーの列が NOT NULL なら必須（||）、NULL 可なら任意（|o）、一意なら 1 対 1 として描く。 */\nexport function toMermaidEr(tables: readonly Table[], options: { /** 列を出さず、表と関係だけにする。 */ compact?: boolean } = {}): string {\n  const lines = ['erDiagram'];\n  const names = new Set(tables.map((t) => t.name));\n  for (const t of tables) {\n    if (options.compact || !t.columns.length) { lines.push(`  ${entity(t.name)}`); continue; }\n    lines.push(`  ${entity(t.name)} {`);\n    const fkColumns = new Set(t.foreignKeys.flatMap((f) => f.columns));\n    for (const c of t.columns) {\n      const keys = [c.primaryKey ? 'PK' : '', fkColumns.has(c.name) ? 'FK' : '', c.unique && !c.primaryKey ? 'UK' : ''].filter(Boolean).join(', ');\n      const note = [c.comment ?? '', !c.nullable && !c.primaryKey ? 'NOT NULL' : ''].filter(Boolean).join(' / ').replace(/[\"\\n\\r]/g, ' ');\n      lines.push(`    ${word(c.type)} ${word(c.name)}${keys ? ` ${keys}` : ''}${note ? ` \"${note}\"` : ''}`);\n    }\n    lines.push('  }');\n  }\n  for (const t of tables) for (const fk of t.foreignKeys) {\n    if (!names.has(fk.refTable)) continue; // 定義のない表（別スキーマなど）への参照は描かない\n    const cols = fk.columns.map((n) => t.columns.find((c) => c.name === n));\n    const optional = cols.some((c) => c?.nullable);\n    const single = fk.columns.length === 1 && (cols[0]?.unique || (t.primaryKey.length === 1 && t.primaryKey[0] === fk.columns[0]));\n    const same = t.primaryKey.length === fk.columns.length && fk.columns.every((c) => t.primaryKey.includes(c));\n    lines.push(`  ${entity(fk.refTable)} ${optional ? '|o' : '||'}--${single || same ? 'o|' : 'o{'} ${entity(t.name)} : \"${fk.columns.join(', ').replace(/[\"\\n\\r]/g, ' ')}\"`);\n  }\n  return lines.join('\\n');\n}\n\nconst cell = (s: string) => s.replace(/\\|/g, '\\\\|').replace(/\\r?\\n/g, ' ').replace(/</g, '&lt;');\n\n/** テーブル定義書（Markdown）を作る。 */\nexport function toMarkdownSpec(tables: readonly Table[], options: { title?: string } = {}): string {\n  const out = [`# ${options.title ?? 'テーブル定義書'}`, '', '| 表 | 説明 | 列数 |', '|---|---|---:|', ...tables.map((t) => `| ${cell(t.name)} | ${cell(t.comment ?? '')} | ${t.columns.length} |`)];\n  for (const t of tables) {\n    out.push('', `## ${t.name}`, '');\n    if (t.comment) out.push(t.comment, '');\n    out.push('| # | 列 | 型 | 必須 | キー | 既定値 | 説明 |', '|---:|---|---|:---:|---|---|---|');\n    t.columns.forEach((c, i) => {\n      const fk = t.foreignKeys.find((f) => f.columns.includes(c.name));\n      const keys = [c.primaryKey ? 'PK' : '', c.unique && !c.primaryKey ? 'UK' : '', fk ? `FK → ${fk.refTable}${fk.refColumns.length ? `(${fk.refColumns[fk.columns.indexOf(c.name)] ?? fk.refColumns.join(', ')})` : ''}` : ''].filter(Boolean).join(', ');\n      out.push(`| ${i + 1} | ${cell(c.name)} | ${cell(c.type)} | ${c.nullable ? '' : '○'} | ${cell(keys)} | ${cell(c.default ?? '')} | ${cell(c.comment ?? '')} |`);\n    });\n    const multi = t.uniques.filter((u) => u.length > 1);\n    if (multi.length) out.push('', ...multi.map((u) => `- 一意制約: ${u.join(', ')}`));\n    const deletes = t.foreignKeys.filter((f) => f.onDelete);\n    if (deletes.length) out.push('', ...deletes.map((f) => `- ${f.columns.join(', ')} → ${f.refTable}: 削除時 ${f.onDelete}`));\n  }\n  return out.join('\\n') + '\\n';\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { parseSchema, toMarkdownSpec, toMermaidEr } from './sqlToMermaid';\n\nconst sql = `\nCREATE TABLE customers (\n  id          bigserial PRIMARY KEY,\n  name        text NOT NULL,\n  email       text NOT NULL UNIQUE,\n  created_at  timestamptz NOT NULL DEFAULT now()\n);\nCOMMENT ON TABLE customers IS '取引先';\n\nCREATE TABLE invoices (\n  id           bigserial PRIMARY KEY,\n  customer_id  bigint NOT NULL REFERENCES customers(id) ON DELETE RESTRICT,\n  number       text NOT NULL,\n  total        numeric(12, 0) NOT NULL DEFAULT 0, -- 税込\n  issued_on    date,\n  UNIQUE (customer_id, number)\n);\n`;\n\nconst tables = parseSchema(sql);\n// 設計書（Markdown）へ貼る。GitHub・多くの Markdown ビューアは mermaid のコードブロックを図として表示する\nexport const erDiagram = ['```mermaid', toMermaidEr(tables), '```'].join('\\n');\nexport const spec = toMarkdownSpec(tables, { title: '請求管理 テーブル定義書' });\nconsole.log(erDiagram);\n// erDiagram\n//   customers { ... }\n//   customers ||--o{ invoices : \"customer_id\"\n",
+      "role": "example"
+    },
+    {
+      "name": "sqlToMermaid.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { parseSchema, SchemaParseError, toMarkdownSpec, toMermaidEr } from './sqlToMermaid';\n\nconst SQL = `\n-- 利用者; ここの ; や ( では分けない\nCREATE TABLE IF NOT EXISTS public.users (\n  id BIGSERIAL PRIMARY KEY,\n  email VARCHAR ( 255 ) NOT NULL UNIQUE,\n  name text DEFAULT '名無し, (仮)' NOT NULL, /* 表示名\n  複数行のコメント */\n  balance numeric(12, 2) NOT NULL DEFAULT 0 CHECK (balance >= 0),\n  manager_id bigint REFERENCES users ON DELETE SET NULL,\n  created_at timestamp with time zone NOT NULL DEFAULT now()\n);\nCREATE TABLE \"order items\" (\n  order_id bigint NOT NULL,\n  line_no int NOT NULL,\n  sku text NOT NULL,\n  CONSTRAINT pk_items PRIMARY KEY (order_id, line_no),\n  CONSTRAINT fk_order FOREIGN KEY (order_id) REFERENCES orders (id) ON DELETE CASCADE,\n  UNIQUE (order_id, sku),\n  CHECK (line_no > 0)\n);\nCREATE TABLE orders (\n  id bigint PRIMARY KEY,\n  user_id bigint NOT NULL,\n  note text\n);\nCREATE TABLE profiles (user_id bigint PRIMARY KEY REFERENCES users(id), bio text);\nALTER TABLE ONLY orders ADD CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES public.users(id);\nCOMMENT ON TABLE orders IS '受注';\nCOMMENT ON COLUMN public.orders.note IS '社内メモ | it''s';\nCREATE INDEX idx ON orders (user_id);\n`;\n\ndescribe('sqlToMermaid', () => {\n  const tables = parseSchema(SQL);\n  const byName = Object.fromEntries(tables.map((t) => [t.name, t]));\n\n  it('列・型・必須・既定値・主キー・一意制約を読む', () => {\n    expect(tables.map((t) => t.name)).toEqual(['users', 'order items', 'orders', 'profiles']);\n    expect(byName.users!.columns).toEqual([\n      { name: 'id', type: 'bigserial', nullable: false, primaryKey: true, unique: false, default: null, comment: null },\n      { name: 'email', type: 'varchar(255)', nullable: false, primaryKey: false, unique: true, default: null, comment: null },\n      { name: 'name', type: 'text', nullable: false, primaryKey: false, unique: false, default: \"'名無し, (仮)'\", comment: null },\n      { name: 'balance', type: 'numeric(12,2)', nullable: false, primaryKey: false, unique: false, default: '0', comment: null },\n      { name: 'manager_id', type: 'bigint', nullable: true, primaryKey: false, unique: false, default: null, comment: null },\n      { name: 'created_at', type: 'timestamp with time zone', nullable: false, primaryKey: false, unique: false, default: 'now()', comment: null },\n    ]);\n    expect(byName['order items']).toMatchObject({ primaryKey: ['order_id', 'line_no'], uniques: [['order_id', 'sku']] });\n    expect(byName['order items']!.columns.map((c) => [c.name, c.primaryKey, c.nullable])).toEqual([['order_id', true, false], ['line_no', true, false], ['sku', false, false]]);\n  });\n\n  it('外部キー: 列の REFERENCES・表の FOREIGN KEY・ALTER TABLE・参照先の列の省略・定義順の逆転', () => {\n    expect(byName.users!.foreignKeys).toEqual([{ columns: ['manager_id'], refTable: 'users', refColumns: ['id'], onDelete: 'SET NULL' }]);\n    expect(byName['order items']!.foreignKeys).toEqual([{ columns: ['order_id'], refTable: 'orders', refColumns: ['id'], onDelete: 'CASCADE' }]);\n    expect(byName.orders!.foreignKeys).toEqual([{ columns: ['user_id'], refTable: 'users', refColumns: ['id'], onDelete: null }]);\n    expect(byName.orders).toMatchObject({ comment: '受注' });\n    expect(byName.orders!.columns[2]!.comment).toBe(\"社内メモ | it's\");\n  });\n\n  it('Mermaid: 関係の向きと多重度、名前の引用', () => {\n    const er = toMermaidEr(tables);\n    expect(er.startsWith('erDiagram\\n  users {\\n    bigserial id PK\\n    varchar_255 email UK \"NOT NULL\"\\n')).toBe(true);\n    expect(er).toContain('    bigint manager_id FK\\n');\n    expect(er).toContain('  \"order items\" {');\n    expect(er).toContain('  users |o--o{ users : \"manager_id\"'); // NULL 可は任意\n    expect(er).toContain('  orders ||--o{ \"order items\" : \"order_id\"');\n    expect(er).toContain('  users ||--o{ orders : \"user_id\"');\n    expect(er).toContain('  users ||--o| profiles : \"user_id\"'); // 主キーが外部キーなら 1 対 1\n    expect(er).toContain('    text note \"社内メモ | it\\'s\"');\n    expect(toMermaidEr(tables, { compact: true })).not.toContain('{\\n');\n    expect(toMermaidEr(parseSchema('CREATE TABLE a (id int primary key, x int references missing(id));'))).not.toContain('missing');\n  });\n\n  it('テーブル定義書: 表の区切り文字をエスケープし、キーと削除時の動作を出す', () => {\n    const md = toMarkdownSpec(tables, { title: '定義書' });\n    expect(md.startsWith('# 定義書\\n\\n| 表 | 説明 | 列数 |')).toBe(true);\n    expect(md).toContain('| orders | 受注 | 3 |');\n    expect(md).toContain('| 2 | user_id | bigint | ○ | FK → users(id) |  |  |');\n    expect(md).toContain(\"| 3 | note | text |  |  |  | 社内メモ \\\\| it's |\");\n    expect(md).toContain('| 1 | id | bigserial | ○ | PK |  |  |');\n    expect(md).toContain('- 一意制約: order_id, sku');\n    expect(md).toContain('- order_id → orders: 削除時 CASCADE');\n  });\n\n  it('MySQL / SQLite の書き方', () => {\n    const [t] = parseSchema(\"CREATE TABLE `t` (\\n `id` INT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '連番',\\n `kind` ENUM('a','b') NOT NULL DEFAULT 'a',\\n `at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,\\n PRIMARY KEY (`id`),\\n UNIQUE KEY `uq_kind` (`kind`),\\n KEY `idx_at` (`at`)\\n) ENGINE=InnoDB COMMENT='区分; 表';\");\n    expect(t).toMatchObject({ name: 't', comment: '区分; 表', primaryKey: ['id'] });\n    expect(t!.columns).toEqual([\n      { name: 'id', type: 'int unsigned', nullable: false, primaryKey: true, unique: false, default: null, comment: '連番' },\n      { name: 'kind', type: \"enum('a','b')\", nullable: false, primaryKey: false, unique: true, default: \"'a'\", comment: null },\n      { name: 'at', type: 'datetime', nullable: true, primaryKey: false, unique: false, default: 'CURRENT_TIMESTAMP', comment: null },\n    ]);\n    const [s] = parseSchema('create table [log] (id integer primary key autoincrement, body);');\n    expect(s!.columns).toEqual([{ name: 'id', type: 'integer', nullable: false, primaryKey: true, unique: false, default: null, comment: null }, { name: 'body', type: 'unknown', nullable: true, primaryKey: false, unique: false, default: null, comment: null }]);\n  });\n\n  it('読めない入力は例外', () => {\n    expect(() => parseSchema('SELECT 1;')).toThrow(SchemaParseError);\n    expect(() => parseSchema('')).toThrow(SchemaParseError);\n    expect(() => parseSchema('CREATE TABLE a (id int')).toThrow(/閉じていません/);\n    expect(() => parseSchema('CREATE TABLE a (id int); CREATE TABLE a (id int);')).toThrow(/重複/);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T13:39:11.206Z",
+  "updatedAt": "2026-11-12T13:39:11.206Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "スキーマの SQL（PostgreSQL / MySQL / SQLite の一般的な書き方）を解析し、表・列・型・必須・既定値・主キー・一意制約・外部キーを取り出して、Mermaid の erDiagram とテーブル定義書を作る。設計書・引き継ぎ資料を SQL から作り直せるようにする。",
+    "useCases": [
+      "SQL の CREATE TABLE から ER 図（Mermaid）とテーブル定義書（Markdown）を作るが必要な案件の実装で。",
+      "スキーマの SQL（PostgreSQL / MySQL / SQLite の一般的な書き方）を解析し、表・列・型・必須・既定値・主キー・一意制約・外部キーを取り出して、Mermaid の erDiagram とテーブル定義書を作る。設計書・引き継ぎ資料を SQL から作り直せるようにする。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "sqlToMermaid",
+      "成果物・出力",
+      "ER図",
+      "ER 図",
+      "テーブル定義書",
+      "DB設計書",
+      "データベース設計書",
+      "設計書",
+      "スキーマ図",
+      "エンティティ関連図",
+      "erDiagram",
+      "DDL",
+      "er-diagram",
+      "mermaid",
+      "sql",
+      "schema",
+      "documentation",
+      "設計書"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "sqlToMermaid.ts",
+        "name": "Column",
+        "declaration": "export type Column = { name: string; type: string; nullable: boolean; primaryKey: boolean; unique: boolean; default: string | null; comment: string | null };"
+      },
+      {
+        "file": "sqlToMermaid.ts",
+        "name": "ForeignKey",
+        "declaration": "export type ForeignKey = { columns: string[]; refTable: string; refColumns: string[]; onDelete: string | null };"
+      },
+      {
+        "file": "sqlToMermaid.ts",
+        "name": "Table",
+        "declaration": "export type Table = { name: string; columns: Column[]; primaryKey: string[]; uniques: string[][]; foreignKeys: ForeignKey[]; comment: string | null };"
+      },
+      {
+        "file": "sqlToMermaid.ts",
+        "name": "SchemaParseError",
+        "declaration": "export class SchemaParseError"
+      },
+      {
+        "file": "sqlToMermaid.ts",
+        "name": "parseSchema",
+        "declaration": "export function parseSchema(sql: string): Table[];"
+      },
+      {
+        "file": "sqlToMermaid.ts",
+        "name": "toMermaidEr",
+        "declaration": "export function toMermaidEr(tables: readonly Table[], options: { /** 列を出さず、表と関係だけにする。 */ compact?: boolean } = {}): string;"
+      },
+      {
+        "file": "sqlToMermaid.ts",
+        "name": "toMarkdownSpec",
+        "declaration": "export function toMarkdownSpec(tables: readonly Table[], options: { title?: string } = {}): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル sqlToMermaid.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "データベースには接続せず、SQL の文字列だけを読む（実際のデータベースとの一致は利用先で確認する）。ビュー・インデックス・トリガー・CHECK の中身・パーティション・方言固有の構文は読み飛ばす。ALTER TABLE は主キー・一意制約・外部キーの追加だけを反映する（列の追加・削除は反映しない）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（sqlToMermaid.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/sqlToMermaid.ts",
+    "commit": null,
+    "sha256": "bd4e69fcc2fe5c6c31517f82ff4c5c229a9f4eb2156fcd9033bf27af0da37f15",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "sqlToMermaid.ts",
+      "path": "scripts/catalog/biz-library/sqlToMermaid.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "55b7aec72fa249de096c69cec4c4f61027d2418d0bcdac887f93b700bb5b8688",
+    "checkedAt": "2026-11-12T13:44:25.490Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T13:44:20.148Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-12T13:44:25.490Z"
+      }
+    ]
+  }
+}

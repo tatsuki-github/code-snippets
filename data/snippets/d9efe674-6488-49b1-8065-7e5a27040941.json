@@ -1,0 +1,324 @@
+{
+  "schemaVersion": 2,
+  "id": "d9efe674-6488-49b1-8065-7e5a27040941",
+  "title": "請求書・見積書・納品書・領収書の HTML（A4 印刷 / PDF 保存・適格請求書の記載事項）",
+  "description": "明細から、印刷と PDF 保存に向いた 1 枚の帳票 HTML を作る。登録番号・取引年月日・税率ごとの対価と消費税額・軽減税率の印を出し、税額は税率ごとに 1 回だけ端数処理する。適格請求書の記載事項の不足も返す。\n前提・注意: HTML を作るだけで、PDF のバイト列は作らない（ブラウザの印刷、または Playwright などの page.pdf() で PDF にする）。フォントは閲覧環境のものを使うので、サーバーで PDF にする場合は日本語フォントを入れる。源泉徴収・複数通貨・押印の画像・複数ページにまたがる小計は扱わない。記載事項の検査は様式の確認であり、税務上の判断ではない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 同梱の単体テスト（invoiceHtml.test.ts）で税率別の端数処理・税込/税抜・エスケープ（出力されるタグと属性の一覧）・不正入力を検証済み。Chromium での表示と A4 1 ページの PDF 出力を確認済み。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "成果物・出力",
+    "invoice",
+    "pdf",
+    "html",
+    "print",
+    "report",
+    "帳票",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "invoiceHtml.ts",
+      "language": "typescript",
+      "code": "/**\n * 請求書・見積書・納品書・領収書を、印刷（A4）と PDF 保存に向いた 1 枚の HTML として作る。\n * 適格請求書（インボイス）に必要な項目（登録番号・取引年月日・税率ごとの対価と消費税額・軽減税率の印）を出し、足りない項目は checkQualifiedInvoice で分かる。\n * 税額は jpTax.summarizeInvoice で「税率ごとに 1 回だけ」端数処理する。値はすべてエスケープし、外部のファイル（フォント・画像・スクリプト）は読み込まない。\n * PDF にするには、ブラウザの印刷か、Playwright などの page.pdf() を使う（このモジュールは PDF のバイト列は作らない）。\n */\nimport { summarizeInvoice, type InvoiceSummary, type PriceMode } from './jpTax';\nimport { divideRound, type Rounding } from './money';\n\nexport type DocumentKind = 'invoice' | 'quote' | 'delivery' | 'receipt';\nexport type Party = { name: string; honorific?: '御中' | '様' | ''; postalCode?: string; address?: string; tel?: string; email?: string; /** 適格請求書発行事業者の登録番号（T + 13 桁）。 */ registrationNumber?: string; contact?: string };\nexport type InvoiceItem = {\n  description: string;\n  /** 数量（小数第 3 位まで）。 */\n  quantity: number;\n  unit?: string;\n  /** 単価（円・整数）。値引きは負数。 */\n  unitPrice: number;\n  /** 税率（%）。 */\n  rate: number;\n  /** 取引年月日（明細ごとに違う場合）。 */\n  date?: string;\n  /** 軽減税率の対象。省略時は税率 8% の明細を対象とみなす。 */\n  reduced?: boolean;\n};\nexport type InvoiceInput = {\n  kind?: DocumentKind;\n  number: string;\n  /** 発行日（YYYY-MM-DD）。 */\n  issueDate: string;\n  /** 取引年月日（YYYY-MM-DD、または '2026年4月分' のような期間の表記）。省略時は発行日。 */\n  transactionDate?: string;\n  /** 支払期限（請求書）／有効期限（見積書）。 */\n  dueDate?: string;\n  subject?: string;\n  seller: Party;\n  buyer: Party;\n  items: readonly InvoiceItem[];\n  priceMode?: PriceMode;\n  /** 消費税の端数処理（税率ごとに 1 回）。既定は切り捨て。 */\n  rounding?: Rounding;\n  /** 数量 × 単価の端数処理。既定は切り捨て。 */\n  lineRounding?: Rounding;\n  bank?: { bankName: string; branch: string; accountType: '普通' | '当座'; accountNumber: string; holder: string };\n  notes?: string;\n};\nexport type RenderedInvoice = { html: string; lines: { amount: number; reduced: boolean }[]; summary: InvoiceSummary; /** 適格請求書として不足している項目（空なら充足）。 */ missing: string[] };\nexport class InvoiceError extends Error {\n  constructor(message: string) {\n    super(message);\n    this.name = 'InvoiceError';\n  }\n}\n\nconst TITLES: Record<DocumentKind, string> = { invoice: '請求書', quote: '御見積書', delivery: '納品書', receipt: '領収書' };\nconst esc = (s: unknown) => String(s ?? '').replace(/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;').replace(/'/g, '&#39;');\nconst multiline = (s: string) => esc(s).replace(/\\r?\\n/g, '<br>');\nexport const formatYen = (n: number) => `${n < 0 ? '-' : ''}¥${Math.abs(n).toLocaleString('en-US')}`;\nconst isDate = (s: string) => { const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(s); if (!m) return false; const d = new Date(Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!)); return d.getUTCFullYear() === +m[1]! && d.getUTCMonth() === +m[2]! - 1 && d.getUTCDate() === +m[3]!; };\n/** 'YYYY-MM-DD' を '2026年4月1日' にする。それ以外の表記（'2026年4月分' など）はそのまま返す。 */\nexport const formatJpDate = (s: string) => (isDate(s) ? `${+s.slice(0, 4)}年${+s.slice(5, 7)}月${+s.slice(8, 10)}日` : s);\n\n/** 明細の金額（数量 × 単価）を整数の円で求める。 */\nexport function lineAmount(item: InvoiceItem, rounding: Rounding = 'floor'): number {\n  if (!Number.isFinite(item.quantity)) throw new InvoiceError(`数量が不正です: ${item.description}`);\n  const q = Math.round(item.quantity * 1000);\n  if (Math.abs(q / 1000 - item.quantity) > 1e-9) throw new InvoiceError(`数量は小数第 3 位までにしてください: ${item.description}`);\n  if (!Number.isSafeInteger(item.unitPrice)) throw new InvoiceError(`単価は整数の円で指定してください: ${item.description}`);\n  const product = q * item.unitPrice;\n  if (!Number.isSafeInteger(product)) throw new InvoiceError(`金額が大きすぎます: ${item.description}`);\n  return divideRound(product, 1000, rounding);\n}\n\n/** 適格請求書の記載事項のうち、足りないものを返す（空なら充足）。様式の確認であり、税務上の判断ではない。 */\nexport function checkQualifiedInvoice(input: InvoiceInput): string[] {\n  const missing: string[] = [];\n  if (!input.seller.name.trim()) missing.push('発行者の氏名または名称');\n  if (!/^T\\d{13}$/.test(input.seller.registrationNumber ?? '')) missing.push('発行者の登録番号（T + 13 桁）');\n  if (!input.buyer.name.trim()) missing.push('交付を受ける事業者の氏名または名称');\n  if (!(input.transactionDate ?? input.issueDate).trim() && !input.items.every((i) => i.date)) missing.push('取引年月日');\n  if (!input.items.length || input.items.some((i) => !i.description.trim())) missing.push('取引の内容');\n  return missing;\n}\n\nconst CSS = `\n*{box-sizing:border-box}\nhtml{font-family:'Hiragino Sans','Yu Gothic','Meiryo','Noto Sans JP',sans-serif;font-size:10.5pt;line-height:1.5;color:#111}\nbody{margin:0;background:#fff}\n.sheet{width:210mm;min-height:297mm;margin:0 auto;padding:18mm 16mm}\nh1{font-size:20pt;letter-spacing:.5em;text-align:center;margin:0 0 8mm;font-weight:600}\n.head{display:flex;justify-content:space-between;gap:10mm}\n.buyer{flex:1}.buyer .name{font-size:14pt;border-bottom:1px solid #111;padding-bottom:1mm;margin-bottom:2mm}\n.meta{text-align:right;white-space:nowrap}\n.seller{margin-top:4mm;text-align:left;display:inline-block;white-space:normal;max-width:80mm}\n.seller .name{font-size:12pt;font-weight:600}\n.total{margin:8mm 0 6mm;display:flex;align-items:baseline;gap:6mm;border-bottom:2px solid #111;width:fit-content;padding:0 2mm 1mm}\n.total strong{font-size:18pt}\ntable{width:100%;border-collapse:collapse}\nth,td{border:1px solid #888;padding:1.5mm 2mm;vertical-align:top}\nth{background:#f0f0f0;font-weight:600;text-align:center;white-space:nowrap}\ntd.n{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}\ntd.c{text-align:center;white-space:nowrap}\ntr{break-inside:avoid}\nthead{display:table-header-group}\n.sums{width:95mm;margin:4mm 0 0 auto}\n.sums th{text-align:left}\n.box{margin-top:6mm;border:1px solid #888;padding:2mm 3mm;break-inside:avoid}\n.box h2{font-size:10pt;margin:0 0 1mm}\n.small{font-size:9pt;color:#333}\n@page{size:A4;margin:0}\n@media print{.sheet{width:auto;min-height:0}}\n`.trim().replace(/\\n/g, '');\n\n/** 帳票の HTML と集計結果を返す。金額・日付・税率が不正な場合は例外。 */\nexport function renderInvoice(input: InvoiceInput): RenderedInvoice {\n  const kind = input.kind ?? 'invoice';\n  if (!Object.hasOwn(TITLES, kind)) throw new InvoiceError(`未対応の帳票です: ${String(kind)}`);\n  if (!input.number.trim()) throw new InvoiceError('番号が空です');\n  if (!isDate(input.issueDate)) throw new InvoiceError(`発行日が不正です: ${input.issueDate}`);\n  if (input.dueDate !== undefined && !isDate(input.dueDate)) throw new InvoiceError(`期限が不正です: ${input.dueDate}`);\n  if (!input.items.length) throw new InvoiceError('明細がありません');\n  for (const i of input.items) if (i.date !== undefined && !isDate(i.date)) throw new InvoiceError(`明細の日付が不正です: ${i.date}`);\n  const priceMode = input.priceMode ?? 'exclusive';\n  const lines = input.items.map((item) => ({ amount: lineAmount(item, input.lineRounding), reduced: item.reduced ?? item.rate === 8 }));\n  let summary: InvoiceSummary;\n  try {\n    summary = summarizeInvoice(input.items.map((item, i) => ({ amount: lines[i]!.amount, rate: item.rate })), { priceMode, rounding: input.rounding });\n  } catch (error) {\n    throw new InvoiceError(error instanceof Error ? error.message : String(error));\n  }\n  const anyReduced = lines.some((l) => l.reduced);\n  const party = (p: Party) => [p.postalCode ? `〒${esc(p.postalCode)}` : '', p.address ? multiline(p.address) : '', p.tel ? `TEL: ${esc(p.tel)}` : '', p.email ? esc(p.email) : '', p.contact ? `担当: ${esc(p.contact)}` : ''].filter(Boolean).join('<br>');\n  const dueLabel = kind === 'quote' ? '有効期限' : 'お支払期限';\n  const totalLabel = kind === 'quote' ? '御見積金額' : kind === 'receipt' ? '領収金額' : kind === 'delivery' ? '合計金額' : 'ご請求金額';\n  const lead = { invoice: '下記のとおりご請求申し上げます。', quote: '下記のとおりお見積り申し上げます。', delivery: '下記のとおり納品いたしました。', receipt: '下記の金額を正に領収いたしました。' }[kind];\n  const showDate = input.items.some((i) => i.date);\n  const rows = input.items.map((item, i) => `<tr>${showDate ? `<td class=\"c\">${item.date ? esc(formatJpDate(item.date)) : ''}</td>` : ''}<td>${multiline(item.description)}${lines[i]!.reduced ? ' ※' : ''}</td><td class=\"n\">${esc(item.quantity.toLocaleString('en-US', { maximumFractionDigits: 3 }))}${item.unit ? ` ${esc(item.unit)}` : ''}</td><td class=\"n\">${formatYen(item.unitPrice)}</td><td class=\"c\">${esc(item.rate)}%</td><td class=\"n\">${formatYen(lines[i]!.amount)}</td></tr>`);\n  const sums = [\n    ...summary.byRate.map((r) => `<tr><th>${esc(r.rate)}% 対象${priceMode === 'inclusive' ? '（税込）' : '（税抜）'}</th><td class=\"n\">${formatYen(priceMode === 'inclusive' ? r.total : r.subtotal)}</td></tr><tr><th>${priceMode === 'inclusive' ? '内 ' : ''}消費税（${esc(r.rate)}%）</th><td class=\"n\">${formatYen(r.tax)}</td></tr>`),\n    `<tr><th>合計（税込）</th><td class=\"n\"><strong>${formatYen(summary.total)}</strong></td></tr>`,\n  ];\n  const html = [\n    '<!doctype html>',\n    '<html lang=\"ja\">',\n    `<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>${esc(TITLES[kind])} ${esc(input.number)}</title><style>${CSS}</style></head>`,\n    '<body><div class=\"sheet\">',\n    `<h1>${TITLES[kind]}</h1>`,\n    '<div class=\"head\">',\n    `<div class=\"buyer\"><div class=\"name\">${esc(input.buyer.name)} ${esc(input.buyer.honorific ?? '御中')}</div><div class=\"small\">${party(input.buyer)}</div>${input.subject ? `<p>件名: ${esc(input.subject)}</p>` : ''}<p>${lead}</p></div>`,\n    `<div class=\"meta\">No. ${esc(input.number)}<br>発行日: ${esc(formatJpDate(input.issueDate))}<br><div class=\"seller\"><div class=\"name\">${esc(input.seller.name)}</div><div class=\"small\">${party(input.seller)}${input.seller.registrationNumber ? `<br>登録番号: ${esc(input.seller.registrationNumber)}` : ''}</div></div></div>`,\n    '</div>',\n    `<div class=\"total\"><span>${totalLabel}</span><strong>${formatYen(summary.total)}</strong><span>（税込）</span></div>`,\n    `<p class=\"small\">取引年月日: ${esc(formatJpDate(input.transactionDate ?? input.issueDate))}${input.dueDate ? `　${dueLabel}: ${esc(formatJpDate(input.dueDate))}` : ''}</p>`,\n    `<table><thead><tr>${showDate ? '<th>日付</th>' : ''}<th>品目</th><th>数量</th><th>単価</th><th>税率</th><th>金額${priceMode === 'inclusive' ? '（税込）' : '（税抜）'}</th></tr></thead><tbody>${rows.join('')}</tbody></table>`,\n    `<table class=\"sums\"><tbody>${sums.join('')}</tbody></table>`,\n    anyReduced ? '<p class=\"small\">※ は軽減税率の対象です。</p>' : '',\n    input.bank && kind === 'invoice' ? `<div class=\"box\"><h2>お振込先</h2>${esc(input.bank.bankName)} ${esc(input.bank.branch)}　${esc(input.bank.accountType)} ${esc(input.bank.accountNumber)}<br>口座名義: ${esc(input.bank.holder)}<br><span class=\"small\">振込手数料は貴社にてご負担をお願いいたします。</span></div>` : '',\n    input.notes ? `<div class=\"box\"><h2>備考</h2>${multiline(input.notes)}</div>` : '',\n    '</div></body></html>',\n  ].filter(Boolean).join('\\n');\n  return { html, lines, summary, missing: checkQualifiedInvoice(input) };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "jpTax.ts",
+      "language": "typescript",
+      "code": "/** 日本の消費税計算（標準税率 10% / 軽減税率 8%）。インボイス制度に合わせ、税率ごとに請求書 1 枚につき 1 回だけ端数処理する。 */\nimport { divideRound, type Rounding } from './money';\n\n/** 税率（%）。現行は 10 / 8 / 0 だが、改正に備えて 0〜100 の整数なら受け付ける。どの日付にどの税率を使うかは effectiveDated（有効期間つきの値）で引く。 */\nexport type TaxRate = number;\nexport type InvoiceLine = { amount: number; rate: TaxRate }; // amount: 円（整数）。値引きは負数\nexport type PriceMode = 'exclusive' | 'inclusive'; // 税抜価格で入力 / 税込価格で入力\n\nexport type RateSummary = { rate: TaxRate; subtotal: number; tax: number; total: number };\nexport type InvoiceSummary = { byRate: RateSummary[]; subtotal: number; tax: number; total: number };\n\n/** 税抜金額から消費税額を計算する。 */\nexport const taxOnExclusive = (amount: number, rate: TaxRate, rounding: Rounding = 'floor') => divideRound(amount * rate, 100, rounding);\n/** 税込金額に含まれる消費税額を計算する。 */\nexport const taxInInclusive = (amount: number, rate: TaxRate, rounding: Rounding = 'floor') => divideRound(amount * rate, 100 + rate, rounding);\n\nexport function summarizeInvoice(lines: readonly InvoiceLine[], options: { priceMode?: PriceMode; rounding?: Rounding } = {}): InvoiceSummary {\n  const mode = options.priceMode ?? 'exclusive';\n  const rounding = options.rounding ?? 'floor';\n  const groups = new Map<TaxRate, number>();\n  for (const l of lines) {\n    if (!Number.isSafeInteger(l.amount)) throw new RangeError('amount must be an integer (yen)');\n    if (!Number.isInteger(l.rate) || l.rate < 0 || l.rate > 100) throw new RangeError('rate must be an integer percent between 0 and 100');\n    groups.set(l.rate, (groups.get(l.rate) ?? 0) + l.amount);\n  }\n  const byRate: RateSummary[] = [...groups].sort((a, b) => b[0] - a[0]).map(([rate, sum]) => {\n    if (mode === 'exclusive') {\n      const tax = taxOnExclusive(sum, rate, rounding);\n      return { rate, subtotal: sum, tax, total: sum + tax };\n    }\n    const tax = taxInInclusive(sum, rate, rounding);\n    return { rate, subtotal: sum - tax, tax, total: sum };\n  });\n  const sum = (f: (r: RateSummary) => number) => byRate.reduce((a, r) => a + f(r), 0);\n  return { byRate, subtotal: sum((r) => r.subtotal), tax: sum((r) => r.tax), total: sum((r) => r.total) };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "money.ts",
+      "language": "typescript",
+      "code": "/** 金額を「最小通貨単位の整数」で扱う（浮動小数点誤差を避ける）。JPY は 0 桁、USD/EUR は 2 桁。 */\nexport type Money = { readonly amount: number; readonly currency: string };\nconst EXPONENT: Record<string, number> = { JPY: 0, KRW: 0, VND: 0, USD: 2, EUR: 2, GBP: 2, AUD: 2, CAD: 2, CNY: 2, SGD: 2, BHD: 3, KWD: 3 };\nexport const exponentOf = (currency: string): number => {\n  const e = EXPONENT[currency.toUpperCase()];\n  if (e === undefined) throw new RangeError(`unsupported currency: ${currency} (add it to EXPONENT)`);\n  return e;\n};\n\nexport function money(amount: number, currency: string): Money {\n  if (!Number.isSafeInteger(amount)) throw new RangeError('amount must be a safe integer in minor units');\n  exponentOf(currency);\n  return { amount, currency: currency.toUpperCase() };\n}\nconst same = (a: Money, b: Money) => {\n  if (a.currency !== b.currency) throw new TypeError(`currency mismatch: ${a.currency} vs ${b.currency}`);\n};\nexport const add = (a: Money, b: Money): Money => (same(a, b), money(a.amount + b.amount, a.currency));\nexport const subtract = (a: Money, b: Money): Money => (same(a, b), money(a.amount - b.amount, a.currency));\n\nexport type Rounding = 'round' | 'floor' | 'ceil' | 'trunc' | 'halfDown' | 'halfEven';\n/** 分数 num/den を整数に丸める（浮動小数を使わず剰余で判定）。'round' は絶対値で四捨五入（0.5 は遠い側）、'halfDown' はちょうど 0.5 のときだけ 0 に近い側（社会保険料の「50 銭以下切り捨て・50 銭超切り上げ」）、'halfEven' はちょうど 0.5 のときだけ偶数側（銀行丸め）。 */\nexport function divideRound(num: number, den: number, mode: Rounding = 'round'): number {\n  if (!Number.isSafeInteger(num) || !Number.isSafeInteger(den) || den === 0) throw new RangeError('num/den must be safe integers, den != 0');\n  if (den < 0) (num = -num), (den = -den);\n  const rem = num % den;\n  const q = (num - rem) / den; // 0 方向への商\n  if (rem === 0) return q;\n  const neg = num < 0;\n  if (mode === 'trunc') return q;\n  if (mode === 'floor') return neg ? q - 1 : q;\n  if (mode === 'ceil') return neg ? q : q + 1;\n  const twice = Math.abs(rem) * 2;\n  if (mode === 'halfDown') return twice > den ? (neg ? q - 1 : q + 1) : q;\n  if (mode === 'halfEven') return twice > den || (twice === den && q % 2 !== 0) ? (neg ? q - 1 : q + 1) : q;\n  return twice >= den ? (neg ? q - 1 : q + 1) : q;\n}\nexport const multiply = (m: Money, num: number, den = 1, mode: Rounding = 'round'): Money => money(divideRound(m.amount * num, den, mode), m.currency);\n\n/** 合計を比率で按分する（最大剰余法）。合計は必ず元の金額と一致する。例: 10000 円を 1:1:1 → 3334/3333/3333。 */\nexport function allocate(total: Money, ratios: readonly number[]): Money[] {\n  if (ratios.length === 0 || ratios.some((r) => !Number.isSafeInteger(r) || r < 0)) throw new RangeError('ratios must be non-negative integers');\n  const sum = ratios.reduce((a, b) => a + b, 0);\n  if (sum === 0) throw new RangeError('sum of ratios must be positive');\n  const sign = total.amount < 0 ? -1 : 1;\n  const abs = Math.abs(total.amount);\n  const base = ratios.map((r) => Math.floor((abs * r) / sum));\n  const rems = ratios.map((r, i) => ({ i, rem: abs * r - base[i]! * sum }));\n  let left = abs - base.reduce((a, b) => a + b, 0);\n  for (const { i } of rems.sort((a, b) => b.rem - a.rem || a.i - b.i)) {\n    if (left <= 0) break;\n    base[i]! += 1;\n    left--;\n  }\n  return base.map((v) => money(sign * v, total.currency));\n}\n\n/** \"1,234.56\" のような入力を小数誤差なしで最小単位に変換する。小数桁が通貨の桁数を超える場合は例外。 */\nexport function parseMoney(text: string, currency: string): Money {\n  const exp = exponentOf(currency);\n  const m = /^(-)?(\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.(\\d+))?$/.exec(text.trim().normalize('NFKC'));\n  if (!m) throw new RangeError(`invalid amount: ${text}`);\n  const frac = m[3] ?? '';\n  if (frac.length > exp) throw new RangeError(`too many decimal places for ${currency}`);\n  const minor = Number(m[2]!.replace(/,/g, '') + frac.padEnd(exp, '0'));\n  return money(m[1] && minor !== 0 ? -minor : minor, currency);\n}\n\n/**\n * 帳票・Excel に書かれた円の金額を整数にする（円は小数なし）。\n * 対応: 「1,000円」「¥1,000」「￥１，０００」「△500」「▲500」「(500)」「-500」「全角」。マイナスの表記ゆれ（△▲）は会計資料で頻出。\n * 小数・単位つき（1億円・3万円）・桁区切りの誤り（12,34）・安全でない大きさは例外にする（黙って 0 や概算にしない）。\n */\nexport function parseJpAmount(text: string): number {\n  let t = text.normalize('NFKC').replace(/\\s/g, '').replace(/[¥￥円]/g, '');\n  let neg = false;\n  if (/^[△▲]/.test(t)) { neg = true; t = t.slice(1); }\n  else if (/^\\(.*\\)$/.test(t)) { neg = true; t = t.slice(1, -1); }\n  else if (t.startsWith('-')) { neg = true; t = t.slice(1); }\n  if (!/^(\\d{1,3}(,\\d{3})+|\\d+)$/.test(t)) throw new RangeError(`invalid amount: ${text}`);\n  const n = Number(t.replace(/,/g, ''));\n  if (!Number.isSafeInteger(n)) throw new RangeError(`amount is too large: ${text}`);\n  return neg && n !== 0 ? -n : n;\n}\n\nexport function formatMoney(m: Money, locale = 'ja-JP'): string {\n  const exp = exponentOf(m.currency);\n  return new Intl.NumberFormat(locale, { style: 'currency', currency: m.currency, minimumFractionDigits: exp, maximumFractionDigits: exp }).format(m.amount / 10 ** exp);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { renderInvoice } from './invoiceHtml';\n\nconst { html, summary, missing } = renderInvoice({\n  number: 'INV-2026-0412',\n  issueDate: '2026-04-30',\n  transactionDate: '2026年4月分',\n  dueDate: '2026-05-31',\n  subject: '保守運用費用（4月分）',\n  seller: { name: '株式会社サンプル開発', postalCode: '860-0000', address: '熊本県熊本市中央区1-2-3', registrationNumber: 'T1234567890123', tel: '096-000-0000' },\n  buyer: { name: '山田商事株式会社' },\n  items: [\n    { description: 'システム保守（月額）', quantity: 1, unit: '式', unitPrice: 80000, rate: 10 },\n    { description: '追加開発', quantity: 12.5, unit: '時間', unitPrice: 6000, rate: 10 },\n    { description: '会議用のお茶', quantity: 24, unit: '本', unitPrice: 120, rate: 8 }, // 軽減税率（※ が付く）\n    { description: 'お値引き', quantity: 1, unitPrice: -5000, rate: 10 },\n  ],\n  bank: { bankName: 'サンプル銀行', branch: '本店', accountType: '普通', accountNumber: '1234567', holder: 'カ）サンプルカイハツ' },\n  notes: 'いつもありがとうございます。',\n});\nif (missing.length) throw new Error(`適格請求書の記載事項が不足: ${missing.join('、')}`);\nconsole.log(summary.total); // 税率ごとに 1 回だけ端数処理した合計\n\n// PDF にする（Playwright の例）:\n//   const page = await browser.newPage(); await page.setContent(html); await page.pdf({ path: 'invoice.pdf', format: 'A4', printBackground: true });\n// HTTP で返すときは content-type: text/html; charset=utf-8。他人が入力した値を含むので、スクリプトを許可しない CSP を付ける\nexport const response = new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': \"default-src 'none'; style-src 'unsafe-inline'\" } });\n",
+      "role": "example"
+    },
+    {
+      "name": "invoiceHtml.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { checkQualifiedInvoice, formatJpDate, formatYen, InvoiceError, lineAmount, renderInvoice, type InvoiceInput } from './invoiceHtml';\n\nconst base: InvoiceInput = {\n  number: 'INV-1',\n  issueDate: '2026-04-30',\n  dueDate: '2026-05-31',\n  seller: { name: '株式会社サンプル', registrationNumber: 'T1234567890123', address: '熊本市\\n中央区' },\n  buyer: { name: '山田商事' },\n  items: [\n    { description: '保守', quantity: 1, unitPrice: 9999, rate: 10 },\n    { description: '開発', quantity: 1.5, unit: '時間', unitPrice: 3333, rate: 10 },\n    { description: 'お茶', quantity: 3, unitPrice: 111, rate: 8 },\n    { description: '値引き', quantity: 1, unitPrice: -500, rate: 10 },\n  ],\n};\n\ndescribe('invoiceHtml', () => {\n  it('税率ごとに 1 回だけ端数処理し、合計と表示が一致する', () => {\n    const { summary, lines, html, missing } = renderInvoice(base);\n    expect(lines.map((l) => l.amount)).toEqual([9999, 4999, 333, -500]); // 1.5 × 3333 = 4999.5 → 切り捨て\n    // 10%: 14498 → 税 1449（明細ごとの 999 + 499 - 50 = 1448 とは違う）。8%: 333 → 税 26\n    expect(summary.byRate).toEqual([{ rate: 10, subtotal: 14498, tax: 1449, total: 15947 }, { rate: 8, subtotal: 333, tax: 26, total: 359 }]);\n    expect(summary.total).toBe(16306);\n    expect(missing).toEqual([]);\n    expect(html).toContain('<strong>¥16,306</strong>');\n    expect(html).toContain('10% 対象（税抜）</th><td class=\"n\">¥14,498');\n    expect(html).toContain('消費税（8%）</th><td class=\"n\">¥26');\n    expect(html).toContain('お茶 ※');\n    expect(html).toContain('※ は軽減税率の対象です');\n    expect(html).toContain('登録番号: T1234567890123');\n    expect(html).toContain('-¥500');\n    expect(html).toContain('1.5 時間');\n    expect(html).toContain('お支払期限: 2026年5月31日');\n    expect(html).toContain('熊本市<br>中央区');\n  });\n\n  it('税込入力・端数処理の指定・帳票の種類', () => {\n    const r = renderInvoice({ ...base, kind: 'quote', priceMode: 'inclusive', rounding: 'round', items: [{ description: 'a', quantity: 1, unitPrice: 1100, rate: 10 }, { description: 'b', quantity: 1, unitPrice: 1080, rate: 8, reduced: false }] });\n    expect(r.summary).toMatchObject({ subtotal: 2000, tax: 180, total: 2180 });\n    expect(r.html).toContain('<h1>御見積書</h1>');\n    expect(r.html).toContain('有効期限');\n    expect(r.html).toContain('内 消費税（10%）');\n    expect(r.html).not.toContain('※');\n    expect(renderInvoice({ ...base, lineRounding: 'round' }).lines[1]!.amount).toBe(5000);\n    expect(renderInvoice({ ...base, kind: 'receipt', bank: { bankName: 'x銀行', branch: 'y', accountType: '普通', accountNumber: '1', holder: 'z' } }).html).not.toContain('お振込先');\n    expect(renderInvoice({ ...base, bank: { bankName: 'x銀行', branch: 'y', accountType: '普通', accountNumber: '1', holder: 'z' } }).html).toContain('お振込先');\n  });\n\n  it('入力値をエスケープし、外部のファイルやスクリプトを含まない', () => {\n    const evil = '<script>alert(1)</script><img src=x onerror=alert(1)>\"\\'&';\n    const { html } = renderInvoice({ ...base, number: evil, subject: evil, notes: evil, buyer: { name: evil, address: evil }, seller: { ...base.seller, name: evil, email: evil }, items: [{ description: evil, quantity: 1, unit: evil, unitPrice: 1, rate: 10 }], bank: { bankName: evil, branch: evil, accountType: '普通', accountNumber: evil, holder: evil } });\n    expect(html).not.toContain('<script');\n    expect(html).not.toContain('<img');\n    // 出力に現れるタグと属性が、決めたものだけであること（入力からタグや属性が増えていない）\n    const tags = new Set([...html.matchAll(/<\\/?([a-zA-Z0-9]+)/g)].map((m) => m[1]!.toLowerCase()));\n    expect([...tags].sort()).toEqual(['body', 'br', 'div', 'h1', 'h2', 'head', 'html', 'meta', 'p', 'span', 'strong', 'style', 'table', 'tbody', 'td', 'th', 'thead', 'title', 'tr']);\n    const attributes = new Set([...html.matchAll(/<[a-zA-Z0-9]+((?:\\s+[a-z-]+=\"[^\"]*\")*)\\s*>/g)].flatMap((m) => [...m[1]!.matchAll(/\\s([a-z-]+)=\"/g)].map((x) => x[1]!)));\n    expect([...attributes].sort()).toEqual(['charset', 'class', 'content', 'lang', 'name']);\n    expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');\n    expect(/<style>[^<]*<\\/style>/.exec(html)![0]).not.toMatch(/url\\(|@import/); // 外部のフォントや画像を読み込まない\n    expect(html.startsWith('<!doctype html>')).toBe(true);\n    expect(html).toContain('<html lang=\"ja\">');\n    expect(html).toContain('@page{size:A4');\n  });\n\n  it('適格請求書の記載事項の不足を返す', () => {\n    expect(checkQualifiedInvoice({ ...base, seller: { name: '個人' } })).toEqual(['発行者の登録番号（T + 13 桁）']);\n    expect(checkQualifiedInvoice({ ...base, seller: { name: ' ', registrationNumber: 'T123' }, buyer: { name: '' }, items: [{ description: ' ', quantity: 1, unitPrice: 1, rate: 10 }] })).toEqual(['発行者の氏名または名称', '発行者の登録番号（T + 13 桁）', '交付を受ける事業者の氏名または名称', '取引の内容']);\n    expect(renderInvoice({ ...base, seller: { name: '個人' } }).missing).toHaveLength(1); // 不足していても帳票は作れる（免税事業者の請求書）\n  });\n\n  it('不正な入力は例外にする', () => {\n    const bad = (patch: Partial<InvoiceInput>) => () => renderInvoice({ ...base, ...patch });\n    for (const patch of [{ number: ' ' }, { issueDate: '2026-02-30' }, { issueDate: '2026/04/30' }, { dueDate: 'soon' }, { items: [] }, { kind: 'memo' as never }]) expect(bad(patch)).toThrow(InvoiceError);\n    const item = (i: object) => bad({ items: [{ description: 'x', quantity: 1, unitPrice: 100, rate: 10, ...i }] });\n    for (const i of [{ quantity: NaN }, { quantity: 1.2345 }, { unitPrice: 10.5 }, { unitPrice: Number.MAX_SAFE_INTEGER, quantity: 999 }, { rate: 10.5 }, { rate: -1 }, { date: '2026-13-01' }]) expect(item(i)).toThrow(InvoiceError);\n  });\n\n  it('補助関数', () => {\n    expect([formatYen(0), formatYen(1234567), formatYen(-1500)]).toEqual(['¥0', '¥1,234,567', '-¥1,500']);\n    expect([formatJpDate('2026-04-01'), formatJpDate('2026年4月分')]).toEqual(['2026年4月1日', '2026年4月分']);\n    expect(lineAmount({ description: 'x', quantity: 0.333, unitPrice: 1000, rate: 10 })).toBe(333);\n    expect(lineAmount({ description: 'x', quantity: 2, unitPrice: -150, rate: 10 })).toBe(-300);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T13:39:11.206Z",
+  "updatedAt": "2026-11-12T13:39:11.206Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "明細から、印刷と PDF 保存に向いた 1 枚の帳票 HTML を作る。登録番号・取引年月日・税率ごとの対価と消費税額・軽減税率の印を出し、税額は税率ごとに 1 回だけ端数処理する。適格請求書の記載事項の不足も返す。",
+    "useCases": [
+      "請求書・見積書・納品書・領収書の HTML（A4 印刷 / PDF 保存・適格請求書の記載事項）が必要な案件の実装で。",
+      "明細から、印刷と PDF 保存に向いた 1 枚の帳票 HTML を作る。登録番号・取引年月日・税率ごとの対価と消費税額・軽減税率の印を出し、税額は税率ごとに 1 回だけ端数処理する。適格請求書の記載事項の不足も返す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "invoiceHtml",
+      "成果物・出力",
+      "請求書",
+      "請求書PDF",
+      "見積書",
+      "納品書",
+      "領収書",
+      "帳票",
+      "PDF出力",
+      "インボイス",
+      "適格請求書",
+      "印刷用HTML",
+      "帳票出力",
+      "invoice",
+      "pdf",
+      "html",
+      "print",
+      "report",
+      "帳票"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "invoiceHtml.ts",
+        "name": "DocumentKind",
+        "declaration": "export type DocumentKind = 'invoice' | 'quote' | 'delivery' | 'receipt';"
+      },
+      {
+        "file": "invoiceHtml.ts",
+        "name": "Party",
+        "declaration": "export type Party = { name: string; honorific?: '御中' | '様' | ''; postalCode?: string; address?: string; tel?: string; email?: string; /** 適格請求書発行事業者の登録番号（T + 13 桁）。 */ registrationNumber?: string; contact?: string };"
+      },
+      {
+        "file": "invoiceHtml.ts",
+        "name": "InvoiceItem",
+        "declaration": "export type InvoiceItem = {\n  description: string;\n  /** 数量（小数第 3 位まで）。 */\n  quantity: number;\n  unit?: string;\n  /** 単価（円・整数）。値引きは負数。 */\n  unitPrice: number;\n  /** 税率（%）。 */\n  rate: number;\n  /** 取引年月日（明細ごとに違う場合）。 */\n  date?: string;\n  /** 軽減税率の対象。省略時は税率 8% の明細を対象とみなす。 */\n  reduced?: boolean;\n};"
+      },
+      {
+        "file": "invoiceHtml.ts",
+        "name": "InvoiceInput",
+        "declaration": "export type InvoiceInput = {\n  kind?: DocumentKind;\n  number: string;\n  /** 発行日（YYYY-MM-DD）。 */\n  issueDate: string;\n  /** 取引年月日（YYYY-MM-DD、または '2026年4月分' のような期間の表記）。省略時は発行日。 */\n  transactionDate?: string;\n  /** 支払期限（請求書）／有効期限（見積書）。 */\n  dueDate?: string;\n  subject?: string;\n  seller: Party;\n  buyer: Party;\n  items: readonly InvoiceItem[];\n  priceMode?: PriceMode;\n  /** 消費税の端数処理（税率ごとに 1 回）。既定は切り捨て。 */\n  rounding?: Rounding;\n  /** 数量 × 単価の端数処理。既定は切り捨て。 */\n  lineRounding?: Rounding;\n  bank?: { bankName: string; branch: string; accountType: '普通' | '当座'; accountNumber: string; holder: string };\n  notes?: string;\n};"
+      },
+      {
+        "file": "invoiceHtml.ts",
+        "name": "RenderedInvoice",
+        "declaration": "export type RenderedInvoice = { html: string; lines: { amount: number; reduced: boolean }[]; summary: InvoiceSummary; /** 適格請求書として不足している項目（空なら充足）。 */ missing: string[] };"
+      },
+      {
+        "file": "invoiceHtml.ts",
+        "name": "InvoiceError",
+        "declaration": "export class InvoiceError"
+      },
+      {
+        "file": "invoiceHtml.ts",
+        "name": "formatYen",
+        "declaration": "export const formatYen"
+      },
+      {
+        "file": "invoiceHtml.ts",
+        "name": "formatJpDate",
+        "declaration": "export const formatJpDate"
+      },
+      {
+        "file": "invoiceHtml.ts",
+        "name": "lineAmount",
+        "declaration": "export function lineAmount(item: InvoiceItem, rounding: Rounding = 'floor'): number;"
+      },
+      {
+        "file": "invoiceHtml.ts",
+        "name": "checkQualifiedInvoice",
+        "declaration": "export function checkQualifiedInvoice(input: InvoiceInput): string[];"
+      },
+      {
+        "file": "invoiceHtml.ts",
+        "name": "renderInvoice",
+        "declaration": "export function renderInvoice(input: InvoiceInput): RenderedInvoice;"
+      },
+      {
+        "file": "jpTax.ts",
+        "name": "TaxRate",
+        "declaration": "export type TaxRate = number;"
+      },
+      {
+        "file": "jpTax.ts",
+        "name": "InvoiceLine",
+        "declaration": "export type InvoiceLine = { amount: number; rate: TaxRate };"
+      },
+      {
+        "file": "jpTax.ts",
+        "name": "PriceMode",
+        "declaration": "export type PriceMode = 'exclusive' | 'inclusive';"
+      },
+      {
+        "file": "jpTax.ts",
+        "name": "RateSummary",
+        "declaration": "export type RateSummary = { rate: TaxRate; subtotal: number; tax: number; total: number };"
+      },
+      {
+        "file": "jpTax.ts",
+        "name": "InvoiceSummary",
+        "declaration": "export type InvoiceSummary = { byRate: RateSummary[]; subtotal: number; tax: number; total: number };"
+      },
+      {
+        "file": "jpTax.ts",
+        "name": "taxOnExclusive",
+        "declaration": "export const taxOnExclusive"
+      },
+      {
+        "file": "jpTax.ts",
+        "name": "taxInInclusive",
+        "declaration": "export const taxInInclusive"
+      },
+      {
+        "file": "jpTax.ts",
+        "name": "summarizeInvoice",
+        "declaration": "export function summarizeInvoice(lines: readonly InvoiceLine[], options: { priceMode?: PriceMode; rounding?: Rounding } = {}): InvoiceSummary;"
+      },
+      {
+        "file": "money.ts",
+        "name": "Money",
+        "declaration": "export type Money = { readonly amount: number; readonly currency: string };"
+      },
+      {
+        "file": "money.ts",
+        "name": "exponentOf",
+        "declaration": "export const exponentOf"
+      },
+      {
+        "file": "money.ts",
+        "name": "money",
+        "declaration": "export function money(amount: number, currency: string): Money;"
+      },
+      {
+        "file": "money.ts",
+        "name": "add",
+        "declaration": "export const add"
+      },
+      {
+        "file": "money.ts",
+        "name": "subtract",
+        "declaration": "export const subtract"
+      },
+      {
+        "file": "money.ts",
+        "name": "Rounding",
+        "declaration": "export type Rounding = 'round' | 'floor' | 'ceil' | 'trunc' | 'halfDown' | 'halfEven';"
+      },
+      {
+        "file": "money.ts",
+        "name": "divideRound",
+        "declaration": "export function divideRound(num: number, den: number, mode: Rounding = 'round'): number;"
+      },
+      {
+        "file": "money.ts",
+        "name": "multiply",
+        "declaration": "export const multiply"
+      },
+      {
+        "file": "money.ts",
+        "name": "allocate",
+        "declaration": "export function allocate(total: Money, ratios: readonly number[]): Money[];"
+      },
+      {
+        "file": "money.ts",
+        "name": "parseMoney",
+        "declaration": "export function parseMoney(text: string, currency: string): Money;"
+      },
+      {
+        "file": "money.ts",
+        "name": "parseJpAmount",
+        "declaration": "export function parseJpAmount(text: string): number;"
+      },
+      {
+        "file": "money.ts",
+        "name": "formatMoney",
+        "declaration": "export function formatMoney(m: Money, locale = 'ja-JP'): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル invoiceHtml.ts、jpTax.ts、money.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "HTML を作るだけで、PDF のバイト列は作らない（ブラウザの印刷、または Playwright などの page.pdf() で PDF にする）。フォントは閲覧環境のものを使うので、サーバーで PDF にする場合は日本語フォントを入れる。源泉徴収・複数通貨・押印の画像・複数ページにまたがる小計は扱わない。記載事項の検査は様式の確認であり、税務上の判断ではない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（invoiceHtml.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/invoiceHtml.ts",
+    "commit": null,
+    "sha256": "1145b29f84d0e33a151b109640545f3426fa8159d86ca6ad13c85369b41bee48",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "invoiceHtml.ts",
+      "path": "scripts/catalog/biz-library/invoiceHtml.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "jpTax.ts",
+      "path": "scripts/catalog/biz-library/jpTax.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "money.ts",
+      "path": "scripts/catalog/biz-library/money.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "9de04e3771c8ab92daac07d7b0d42ad4e7d6261b5135ecfc462be810c61f56c8",
+    "checkedAt": "2026-11-12T13:44:25.503Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T13:44:20.420Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-12T13:44:25.503Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,199 @@
+{
+  "schemaVersion": 2,
+  "id": "5339c3e1-50aa-4989-8631-5820e82ec023",
+  "title": "Excel（.xlsx）の書き出し（ライブラリ不要・複数シート・見出し固定・金額/日付の書式）",
+  "description": "行列やオブジェクトの配列から .xlsx を作る。見出し行の太字と固定、列幅、数値・円・パーセント・日付の書式に対応し、文字列は必ず文字列セルにする（数式として実行されない・先頭の 0 が残る）。一覧や帳票のダウンロードに使う。\n前提・注意: 書き出しだけ（読み取りは xlsxRead）。数式・結合セル・罫線・色・画像・グラフは扱わない。無圧縮の ZIP なのでファイルは CSV の数倍になり、全体をメモリ上で作る（数十万行を超える場合は CSV か専用ライブラリを使う）。Date は既定で日本時間の日時として書く（utcOffsetMinutes で変更）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 同梱の単体テスト（xlsxWrite.test.ts）で ZIP の構造と CRC・セルの型・日付のシリアル値・不正入力を検証し、tests/biz-deliverables.test.ts で xlsxRead による読み戻しを確認済み。Excel / LibreOffice の実機での表示は利用先で確認する。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "成果物・出力",
+    "excel",
+    "xlsx",
+    "export",
+    "report",
+    "zip",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "xlsxWrite.ts",
+      "language": "typescript",
+      "code": "/**\n * Excel（.xlsx）の書き出し。外部ライブラリなしで、複数シート・見出し行（太字・固定）・列幅・数値/金額/日付の書式を持つファイルを作る。\n * 帳票・一覧のダウンロード用。Web 標準 API だけで動く（Node / Workers / Deno / ブラウザ）。同じ入力からは同じバイト列になる。\n * 文字列は常に文字列セルとして書くので、\"=1+1\" や \"0012\" がそのまま表示される（数式として実行されない・先頭の 0 が落ちない）。\n * 数式・結合セル・罫線・色・画像・グラフは扱わない。無圧縮の ZIP なので、ファイルは CSV の数倍の大きさになる。\n */\nexport type CellFormat = 'general' | 'integer' | 'decimal2' | 'yen' | 'percent' | 'date' | 'datetime' | 'text';\nexport type CellValue = string | number | boolean | Date | null | undefined;\nexport type CellInput = CellValue | { value: CellValue; format?: CellFormat; bold?: boolean };\nexport type SheetInput = {\n  name: string;\n  rows: readonly (readonly CellInput[])[];\n  /** 1 行目を見出しにする（太字・スクロール時に固定・オートフィルター）。既定は true。 */\n  header?: boolean;\n  /** 列幅（半角文字数の目安）。省略した列は内容から決める（8〜60）。 */\n  columnWidths?: readonly (number | undefined)[];\n};\nexport type XlsxWriteOptions = {\n  /** Date を Excel の日時（タイムゾーンなし）へ直すときの UTC からのずれ（分）。既定は 540（日本時間）。 */\n  utcOffsetMinutes?: number;\n};\nexport class XlsxWriteError extends Error {\n  constructor(message: string) {\n    super(message);\n    this.name = 'XlsxWriteError';\n  }\n}\n\nconst MAX_ROWS = 1_048_576, MAX_COLS = 16_384, MAX_TEXT = 32_767;\nconst FORMATS: CellFormat[] = ['general', 'integer', 'decimal2', 'yen', 'percent', 'date', 'datetime', 'text'];\n// numFmtId: 3 = #,##0 / 4 = #,##0.00 / 10 = 0.00% / 49 = @（組み込み）。164 以降は独自。\nconst NUM_FMT: Record<CellFormat, number> = { general: 0, integer: 3, decimal2: 4, yen: 164, percent: 10, date: 165, datetime: 166, text: 49 };\n/** 書式と太字の組から cellXfs の番号を決める（前半 8 個が通常、後半 8 個が太字）。 */\nconst styleId = (format: CellFormat, bold: boolean) => FORMATS.indexOf(format) + (bold ? FORMATS.length : 0);\n\n// XML 1.0 で使えない制御文字と、対になっていないサロゲートを除く（Excel が「ファイルが壊れています」と表示するのを防ぐ）\nconst cleanText = (s: string) => s.replace(/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f￾￿]|[\\ud800-\\udbff](?![\\udc00-\\udfff])|(?<![\\ud800-\\udbff])[\\udc00-\\udfff]/g, '');\nconst escapeXml = (s: string) => cleanText(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;');\n\n/** 0 始まりの列番号を A, B, …, Z, AA, … にする。 */\nexport function columnName(index: number): string {\n  if (!Number.isInteger(index) || index < 0 || index >= MAX_COLS) throw new XlsxWriteError(`列番号が範囲外です: ${index}`);\n  let n = index + 1, s = '';\n  while (n > 0) { s = String.fromCharCode(65 + ((n - 1) % 26)) + s; n = Math.floor((n - 1) / 26); }\n  return s;\n}\n\n/** 'YYYY-MM-DD' または 'YYYY-MM-DDTHH:MM[:SS]'（タイムゾーンなし）を Excel のシリアル値にする。実在しない日付は例外。 */\nexport function isoToSerial(iso: string): number {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})(?:[T ](\\d{2}):(\\d{2})(?::(\\d{2}))?)?$/.exec(iso);\n  if (!m) throw new XlsxWriteError(`日付の形式が不正です: ${iso}`);\n  const [y, mo, d, h, mi, s] = [m[1], m[2], m[3], m[4] ?? '0', m[5] ?? '0', m[6] ?? '0'].map(Number) as [number, number, number, number, number, number];\n  const ms = Date.UTC(y, mo - 1, d, h, mi, s);\n  const check = new Date(ms);\n  if (y < 1900 || check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d || h > 23 || mi > 59 || s > 59) throw new XlsxWriteError(`実在しない日付、または 1900 年より前の日付です: ${iso}`);\n  const days = (ms - Date.UTC(1899, 11, 30)) / 86_400_000;\n  // 1900 年システムには存在しない 1900-02-29 があるので、1900-03-01 より前は 1 日ずれる\n  return days < 61 ? days - 1 : days;\n}\n\ntype Resolved = { kind: 'empty' } | { kind: 'text'; text: string; style: number } | { kind: 'number'; value: number; style: number } | { kind: 'bool'; value: boolean; style: number };\n\nfunction resolveCell(input: CellInput, headerBold: boolean, offset: number, where: string): Resolved {\n  const wrapped = typeof input === 'object' && input !== null && !(input instanceof Date);\n  const value = wrapped ? input.value : input;\n  const format = wrapped ? input.format : undefined;\n  const bold = headerBold || (wrapped && input.bold === true);\n  if (format !== undefined && !FORMATS.includes(format)) throw new XlsxWriteError(`${where}: 未対応の書式です: ${String(format)}`);\n  if (value === null || value === undefined) return { kind: 'empty' };\n  if (value instanceof Date) {\n    if (Number.isNaN(value.getTime())) throw new XlsxWriteError(`${where}: 無効な Date です`);\n    const local = new Date(value.getTime() + offset * 60_000).toISOString().slice(0, 19);\n    const f = format ?? 'datetime';\n    return { kind: 'number', value: isoToSerial(f === 'date' ? local.slice(0, 10) : local), style: styleId(f, bold) };\n  }\n  if (typeof value === 'boolean') return { kind: 'bool', value, style: styleId('general', bold) };\n  if (typeof value === 'number') {\n    if (!Number.isFinite(value)) throw new XlsxWriteError(`${where}: 数値が有限ではありません（NaN / Infinity）`);\n    return { kind: 'number', value, style: styleId(format ?? 'general', bold) };\n  }\n  if (typeof value !== 'string') throw new XlsxWriteError(`${where}: 未対応の値です（${typeof value}）`);\n  if (format === 'date' || format === 'datetime') return { kind: 'number', value: isoToSerial(value), style: styleId(format, bold) };\n  if (format && format !== 'text' && format !== 'general') throw new XlsxWriteError(`${where}: 書式 ${format} には数値を渡してください`);\n  if (value.length > MAX_TEXT) throw new XlsxWriteError(`${where}: 文字列が長すぎます（上限 ${MAX_TEXT} 文字）`);\n  return { kind: 'text', text: value, style: styleId(format ?? 'general', bold) };\n}\n\n/** 表示幅の目安（全角は 2、半角は 1）。 */\nconst displayWidth = (s: string) => { let w = 0; for (const ch of s) w += /[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹏＀-｠￠-￦]/.test(ch) ? 2 : 1; return w; };\nconst shownText = (c: Resolved) => (c.kind === 'text' ? c.text.split('\\n').reduce((a, l) => (displayWidth(l) > displayWidth(a) ? l : a), '') : c.kind === 'number' ? (c.style % FORMATS.length === FORMATS.indexOf('date') ? '2000-01-01' : c.style % FORMATS.length === FORMATS.indexOf('datetime') ? '2000-01-01 00:00' : c.value.toLocaleString('en-US')) : c.kind === 'bool' ? 'FALSE' : '');\n\nfunction sheetXml(sheet: SheetInput, offset: number): string {\n  const header = sheet.header !== false && sheet.rows.length > 0;\n  if (sheet.rows.length > MAX_ROWS) throw new XlsxWriteError(`「${sheet.name}」: 行数が多すぎます（上限 ${MAX_ROWS} 行）`);\n  const widths: number[] = [];\n  let maxCols = 0;\n  const rowsXml: string[] = [];\n  sheet.rows.forEach((row, r) => {\n    if (!Array.isArray(row)) throw new XlsxWriteError(`「${sheet.name}」${r + 1} 行目: 行は配列で渡してください`);\n    if (row.length > MAX_COLS) throw new XlsxWriteError(`「${sheet.name}」${r + 1} 行目: 列数が多すぎます（上限 ${MAX_COLS} 列）`);\n    maxCols = Math.max(maxCols, row.length);\n    const cells: string[] = [];\n    row.forEach((input, c) => {\n      const ref = columnName(c) + (r + 1);\n      const cell = resolveCell(input, header && r === 0, offset, `「${sheet.name}」${ref}`);\n      if (cell.kind === 'empty') return;\n      widths[c] = Math.max(widths[c] ?? 0, displayWidth(shownText(cell)));\n      const s = cell.style ? ` s=\"${cell.style}\"` : '';\n      if (cell.kind === 'text') cells.push(`<c r=\"${ref}\"${s} t=\"inlineStr\"><is><t xml:space=\"preserve\">${escapeXml(cell.text)}</t></is></c>`);\n      else if (cell.kind === 'bool') cells.push(`<c r=\"${ref}\"${s} t=\"b\"><v>${cell.value ? 1 : 0}</v></c>`);\n      else cells.push(`<c r=\"${ref}\"${s}><v>${cell.value}</v></c>`);\n    });\n    rowsXml.push(cells.length ? `<row r=\"${r + 1}\">${cells.join('')}</row>` : `<row r=\"${r + 1}\"/>`);\n  });\n  const cols = Array.from({ length: maxCols }, (_, c) => {\n    const given = sheet.columnWidths?.[c];\n    if (given !== undefined && (!Number.isFinite(given) || given <= 0 || given > 255)) throw new XlsxWriteError(`「${sheet.name}」: 列幅は 0 より大きく 255 以下で指定してください`);\n    const width = given ?? Math.min(60, Math.max(8, (widths[c] ?? 0) + 2));\n    return `<col min=\"${c + 1}\" max=\"${c + 1}\" width=\"${width}\" customWidth=\"1\"/>`;\n  });\n  const lastRef = maxCols ? `${columnName(maxCols - 1)}${sheet.rows.length}` : 'A1';\n  return [\n    '<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>',\n    '<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">',\n    `<dimension ref=\"A1${maxCols ? `:${lastRef}` : ''}\"/>`,\n    header ? '<sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews>' : '<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews>',\n    cols.length ? `<cols>${cols.join('')}</cols>` : '',\n    `<sheetData>${rowsXml.join('')}</sheetData>`,\n    header && maxCols ? `<autoFilter ref=\"A1:${lastRef}\"/>` : '',\n    '</worksheet>',\n  ].join('');\n}\n\nfunction stylesXml(): string {\n  const xf = (bold: boolean) => FORMATS.map((f) => `<xf numFmtId=\"${NUM_FMT[f]}\" fontId=\"${bold ? 1 : 0}\" fillId=\"0\" borderId=\"0\" xfId=\"0\"${NUM_FMT[f] ? ' applyNumberFormat=\"1\"' : ''}${bold ? ' applyFont=\"1\"' : ''}/>`).join('');\n  return [\n    '<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>',\n    '<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">',\n    '<numFmts count=\"3\"><numFmt numFmtId=\"164\" formatCode=\"&quot;¥&quot;#,##0;[Red]&quot;¥&quot;-#,##0\"/><numFmt numFmtId=\"165\" formatCode=\"yyyy\\\\-mm\\\\-dd\"/><numFmt numFmtId=\"166\" formatCode=\"yyyy\\\\-mm\\\\-dd\\\\ hh:mm\"/></numFmts>',\n    '<fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Yu Gothic\"/></font><font><b/><sz val=\"11\"/><name val=\"Yu Gothic\"/></font></fonts>',\n    '<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills>',\n    '<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>',\n    '<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>',\n    `<cellXfs count=\"${FORMATS.length * 2}\">${xf(false)}${xf(true)}</cellXfs>`,\n    '<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>',\n    '</styleSheet>',\n  ].join('');\n}\n\n// ---- ZIP（無圧縮。時刻は固定して、同じ入力から同じバイト列にする）\nconst CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();\nexport function crc32(bytes: Uint8Array): number {\n  let c = 0xffffffff;\n  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]!) & 0xff]! ^ (c >>> 8);\n  return (c ^ 0xffffffff) >>> 0;\n}\nfunction zipStore(files: { name: string; data: Uint8Array }[]): Uint8Array {\n  const enc = new TextEncoder();\n  const entries = files.map((f) => ({ name: enc.encode(f.name), data: f.data, crc: crc32(f.data) }));\n  const localSize = entries.reduce((a, e) => a + 30 + e.name.length + e.data.length, 0);\n  const centralSize = entries.reduce((a, e) => a + 46 + e.name.length, 0);\n  if (localSize + centralSize + 22 > 0xffffffff || entries.length > 0xffff) throw new XlsxWriteError('ファイルが大きすぎます（4GB 未満・65535 シート未満）');\n  const out = new Uint8Array(localSize + centralSize + 22);\n  const view = new DataView(out.buffer);\n  let p = 0;\n  const offsets: number[] = [];\n  const DOS_DATE = 0x0021; // 1980-01-01\n  for (const e of entries) {\n    offsets.push(p);\n    view.setUint32(p, 0x04034b50, true); view.setUint16(p + 4, 20, true); view.setUint16(p + 6, 0x0800, true); view.setUint16(p + 8, 0, true);\n    view.setUint16(p + 10, 0, true); view.setUint16(p + 12, DOS_DATE, true); view.setUint32(p + 14, e.crc, true);\n    view.setUint32(p + 18, e.data.length, true); view.setUint32(p + 22, e.data.length, true); view.setUint16(p + 26, e.name.length, true); view.setUint16(p + 28, 0, true);\n    out.set(e.name, p + 30); out.set(e.data, p + 30 + e.name.length);\n    p += 30 + e.name.length + e.data.length;\n  }\n  const centralStart = p;\n  entries.forEach((e, i) => {\n    view.setUint32(p, 0x02014b50, true); view.setUint16(p + 4, 20, true); view.setUint16(p + 6, 20, true); view.setUint16(p + 8, 0x0800, true);\n    view.setUint16(p + 10, 0, true); view.setUint16(p + 12, 0, true); view.setUint16(p + 14, DOS_DATE, true); view.setUint32(p + 16, e.crc, true);\n    view.setUint32(p + 20, e.data.length, true); view.setUint32(p + 24, e.data.length, true); view.setUint16(p + 28, e.name.length, true);\n    view.setUint32(p + 42, offsets[i]!, true);\n    out.set(e.name, p + 46);\n    p += 46 + e.name.length;\n  });\n  view.setUint32(p, 0x06054b50, true); view.setUint16(p + 8, entries.length, true); view.setUint16(p + 10, entries.length, true);\n  view.setUint32(p + 12, p - centralStart, true); view.setUint32(p + 16, centralStart, true);\n  return out;\n}\n\nfunction checkSheetNames(sheets: readonly SheetInput[]) {\n  if (!sheets.length) throw new XlsxWriteError('シートを 1 つ以上渡してください');\n  const seen = new Set<string>();\n  for (const s of sheets) {\n    const name = s.name;\n    if (typeof name !== 'string' || !name.trim()) throw new XlsxWriteError('シート名が空です');\n    if ([...name].length > 31) throw new XlsxWriteError(`シート名は 31 文字以内にしてください: ${name}`);\n    if (/[\\[\\]:*?/\\\\]/.test(name) || name.startsWith(\"'\") || name.endsWith(\"'\") || cleanText(name) !== name) throw new XlsxWriteError(`シート名に使えない文字が含まれています（[ ] : * ? / \\\\ と前後の '）: ${name}`);\n    const key = name.toLowerCase();\n    if (seen.has(key)) throw new XlsxWriteError(`シート名が重複しています（大文字小文字は区別されません）: ${name}`);\n    seen.add(key);\n  }\n}\n\n/** シートの配列から .xlsx のバイト列を作る。 */\nexport function writeXlsx(sheets: readonly SheetInput[], options: XlsxWriteOptions = {}): Uint8Array {\n  checkSheetNames(sheets);\n  const offset = options.utcOffsetMinutes ?? 540;\n  if (!Number.isInteger(offset) || Math.abs(offset) > 14 * 60) throw new XlsxWriteError('utcOffsetMinutes は -840〜840 の整数で指定してください');\n  const enc = new TextEncoder();\n  const head = '<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>';\n  const files = [\n    { name: '[Content_Types].xml', text: `${head}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>${sheets.map((_, i) => `<Override PartName=\"/xl/worksheets/sheet${i + 1}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>`).join('')}</Types>` },\n    { name: '_rels/.rels', text: `${head}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>` },\n    { name: 'xl/workbook.xml', text: `${head}<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>${sheets.map((s, i) => `<sheet name=\"${escapeXml(s.name)}\" sheetId=\"${i + 1}\" r:id=\"rId${i + 1}\"/>`).join('')}</sheets></workbook>` },\n    { name: 'xl/_rels/workbook.xml.rels', text: `${head}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">${sheets.map((_, i) => `<Relationship Id=\"rId${i + 1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet${i + 1}.xml\"/>`).join('')}<Relationship Id=\"rId${sheets.length + 1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>` },\n    { name: 'xl/styles.xml', text: stylesXml() },\n    ...sheets.map((s, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, text: sheetXml(s, offset) })),\n  ];\n  return zipStore(files.map((f) => ({ name: f.name, data: enc.encode(f.text) })));\n}\n\n/** オブジェクトの配列を、見出し付きのシートにする。columns で列の順序・見出し・書式を決める。 */\nexport function objectsToSheet<T extends Record<string, unknown>>(name: string, items: readonly T[], columns: readonly { key: keyof T & string; label?: string; format?: CellFormat; width?: number }[]): SheetInput {\n  if (!columns.length) throw new XlsxWriteError('columns を 1 つ以上指定してください');\n  return {\n    name,\n    header: true,\n    columnWidths: columns.map((c) => c.width),\n    rows: [columns.map((c) => c.label ?? c.key), ...items.map((item) => columns.map((c) => ({ value: item[c.key] as CellValue, format: c.format })))],\n  };\n}\n\nexport const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { objectsToSheet, writeXlsx, XLSX_MIME } from './xlsxWrite';\n\nconst orders = [\n  { no: '0012', customer: '株式会社サンプル', amount: 128000, rate: 0.1, orderedAt: '2026-04-01', note: '=SUM(A1) は文字のまま' },\n  { no: '0013', customer: '山田商店', amount: -5000, rate: 0.08, orderedAt: '2026-04-02', note: null },\n];\n\nconst bytes = writeXlsx([\n  objectsToSheet('受注一覧', orders, [\n    { key: 'no', label: '受注番号' }, // 文字列なので先頭の 0 が残る\n    { key: 'customer', label: '取引先' },\n    { key: 'amount', label: '金額', format: 'yen' },\n    { key: 'rate', label: '税率', format: 'percent' },\n    { key: 'orderedAt', label: '受注日', format: 'date' },\n    { key: 'note', label: '備考', width: 30 },\n  ]),\n  { name: '集計', header: false, rows: [['件数', orders.length], ['出力日時', new Date('2026-04-03T01:30:00Z')]] }, // Date は日本時間（既定）で 2026-04-03 10:30\n]);\n\n// HTTP で返す場合（ファイル名は RFC 5987 形式でエンコードする）\n// bytes.buffer を渡す（TypeScript の版によって Uint8Array をそのまま渡すと型エラーになるため）\nexport const response = new Response(bytes.buffer as ArrayBuffer, {\n  headers: { 'content-type': XLSX_MIME, 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent('受注一覧.xlsx')}` },\n});\n",
+      "role": "example"
+    },
+    {
+      "name": "xlsxWrite.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { columnName, crc32, isoToSerial, objectsToSheet, writeXlsx, XlsxWriteError } from './xlsxWrite';\n\n/** 無圧縮 ZIP を中央ディレクトリから読み、ローカルヘッダーと CRC も確かめる。 */\nfunction unzip(bytes: Uint8Array): Map<string, string> {\n  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);\n  const eocd = bytes.length - 22;\n  expect(v.getUint32(eocd, true)).toBe(0x06054b50);\n  const files = new Map<string, string>();\n  let p = v.getUint32(eocd + 16, true);\n  for (let i = 0; i < v.getUint16(eocd + 10, true); i++) {\n    expect(v.getUint32(p, true)).toBe(0x02014b50);\n    const size = v.getUint32(p + 24, true), nameLength = v.getUint16(p + 28, true), offset = v.getUint32(p + 42, true);\n    const name = new TextDecoder().decode(bytes.subarray(p + 46, p + 46 + nameLength));\n    expect(v.getUint32(offset, true)).toBe(0x04034b50);\n    const start = offset + 30 + v.getUint16(offset + 26, true) + v.getUint16(offset + 28, true);\n    const data = bytes.subarray(start, start + size);\n    expect(crc32(data)).toBe(v.getUint32(p + 16, true));\n    files.set(name, new TextDecoder('utf-8', { fatal: true }).decode(data));\n    p += 46 + nameLength;\n  }\n  return files;\n}\n\ndescribe('xlsxWrite', () => {\n  it('必要な部品がそろい、シート名・参照・セルの型が正しい', () => {\n    const files = unzip(writeXlsx([\n      { name: '売上 & <集計>', rows: [['品名', '金額', '日付', '済'], ['りんご', 1200, { value: '2026-04-01', format: 'date' }, true], ['=1+1', { value: -50, format: 'yen' }, null, false]] },\n      { name: 'Sheet2', header: false, rows: [] },\n    ]));\n    expect([...files.keys()]).toEqual(['[Content_Types].xml', '_rels/.rels', 'xl/workbook.xml', 'xl/_rels/workbook.xml.rels', 'xl/styles.xml', 'xl/worksheets/sheet1.xml', 'xl/worksheets/sheet2.xml']);\n    expect(files.get('xl/workbook.xml')).toContain('<sheet name=\"売上 &amp; &lt;集計&gt;\" sheetId=\"1\" r:id=\"rId1\"/>');\n    const s1 = files.get('xl/worksheets/sheet1.xml')!;\n    expect(s1).toContain('<c r=\"A1\" s=\"8\" t=\"inlineStr\"><is><t xml:space=\"preserve\">品名</t></is></c>'); // 見出しは太字\n    expect(s1).toContain('<c r=\"B2\"><v>1200</v></c>');\n    expect(s1).toContain(`<c r=\"C2\" s=\"5\"><v>${isoToSerial('2026-04-01')}</v></c>`);\n    expect(s1).toContain('<c r=\"D2\" t=\"b\"><v>1</v></c>');\n    expect(s1).toContain('<c r=\"A3\" t=\"inlineStr\"><is><t xml:space=\"preserve\">=1+1</t></is></c>'); // 数式にならない\n    expect(s1).not.toContain('<f>');\n    expect(s1).toContain('<c r=\"B3\" s=\"3\"><v>-50</v></c>');\n    expect(s1).not.toContain('r=\"C3\"'); // 空セルは書かない\n    expect(s1).toContain('<dimension ref=\"A1:D3\"/>');\n    expect(s1).toContain('state=\"frozen\"');\n    expect(s1).toContain('<autoFilter ref=\"A1:D3\"/>');\n    expect(files.get('xl/worksheets/sheet2.xml')).toContain('<sheetData></sheetData>');\n    expect(files.get('xl/styles.xml')).toContain('<cellXfs count=\"16\">');\n  });\n\n  it('XML で使えない文字を除き、特殊文字をエスケープする。同じ入力からは同じバイト列', () => {\n    const sheets = [{ name: 'a', header: false, rows: [['<b>&\"\\u0000\\u0008\\ud800x', ' 前後の空白 ', '改行\\nあり', '😀']] }];\n    const xml = unzip(writeXlsx(sheets)).get('xl/worksheets/sheet1.xml')!;\n    expect(xml).toContain('&lt;b&gt;&amp;&quot;x</t>');\n    expect(xml).toContain('> 前後の空白 </t>');\n    expect(xml).toContain('改行\\nあり');\n    expect(xml).toContain('😀');\n    expect(writeXlsx(sheets)).toEqual(writeXlsx(sheets));\n  });\n\n  it('日付: シリアル値・うるう年・1900 年の扱い・Date のタイムゾーン', () => {\n    expect(isoToSerial('1900-01-01')).toBe(1);\n    expect(isoToSerial('1900-02-28')).toBe(59);\n    expect(isoToSerial('1900-03-01')).toBe(61);\n    expect(isoToSerial('2024-02-29')).toBe(45351);\n    expect(isoToSerial('2026-04-01T12:00')).toBe(46113.5);\n    for (const bad of ['2026-02-30', '2023-02-29', '1899-12-31', '2026-4-1', '2026-04-01T24:00', 'today']) expect(() => isoToSerial(bad)).toThrow(XlsxWriteError);\n    const at = new Date('2026-03-31T15:30:00Z'); // 日本時間では 4/1 0:30\n    const jst = unzip(writeXlsx([{ name: 'a', header: false, rows: [[at, { value: at, format: 'date' }]] }])).get('xl/worksheets/sheet1.xml')!;\n    expect(jst).toContain(`<c r=\"A1\" s=\"6\"><v>${isoToSerial('2026-04-01T00:30')}</v></c>`);\n    expect(jst).toContain(`<c r=\"B1\" s=\"5\"><v>${isoToSerial('2026-04-01')}</v></c>`);\n    const utc = unzip(writeXlsx([{ name: 'a', header: false, rows: [[{ value: at, format: 'date' }]] }], { utcOffsetMinutes: 0 })).get('xl/worksheets/sheet1.xml')!;\n    expect(utc).toContain(`<v>${isoToSerial('2026-03-31')}</v>`);\n  });\n\n  it('列名と列幅', () => {\n    expect([0, 25, 26, 27, 701, 702, 16383].map(columnName)).toEqual(['A', 'Z', 'AA', 'AB', 'ZZ', 'AAA', 'XFD']);\n    expect(() => columnName(16384)).toThrow(XlsxWriteError);\n    const xml = unzip(writeXlsx([{ name: 'a', rows: [['番号', '株式会社とても長い名前の取引先'], ['1', 'x']], columnWidths: [undefined, 12] }])).get('xl/worksheets/sheet1.xml')!;\n    expect(xml).toContain('<col min=\"1\" max=\"1\" width=\"8\" customWidth=\"1\"/>');\n    expect(xml).toContain('<col min=\"2\" max=\"2\" width=\"12\" customWidth=\"1\"/>');\n  });\n\n  it('不正な入力は例外にする', () => {\n    const one = (value: unknown, format?: string) => () => writeXlsx([{ name: 'a', rows: [[{ value, format } as never]] }]);\n    for (const [v, f] of [[NaN], [Infinity], ['abc', 'yen'], ['2026-13-01', 'date'], [new Date('x')], ['x'.repeat(32768)], [{}], [1, 'money']] as [unknown, string?][]) expect(one(v, f)).toThrow(XlsxWriteError);\n    for (const name of ['', '  ', 'a/b', 'a[1]', 'a:b', \"'a\", 'x'.repeat(32)]) expect(() => writeXlsx([{ name, rows: [] }])).toThrow(XlsxWriteError);\n    expect(() => writeXlsx([])).toThrow(XlsxWriteError);\n    expect(() => writeXlsx([{ name: 'Data', rows: [] }, { name: 'data', rows: [] }])).toThrow(/重複/);\n    expect(() => writeXlsx([{ name: 'a', rows: [] }], { utcOffsetMinutes: 1.5 })).toThrow(XlsxWriteError);\n    expect(() => writeXlsx([{ name: 'a', rows: [['x']], columnWidths: [0] }])).toThrow(XlsxWriteError);\n  });\n\n  it('objectsToSheet: 列の順序・見出し・書式', () => {\n    const sheet = objectsToSheet('一覧', [{ id: '001', price: 100, extra: 'x' }], [{ key: 'price', label: '価格', format: 'yen' }, { key: 'id' }]);\n    expect(sheet.rows).toEqual([['価格', 'id'], [{ value: 100, format: 'yen' }, { value: '001', format: undefined }]]);\n    expect(() => objectsToSheet('一覧', [], [])).toThrow(XlsxWriteError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-12T13:39:11.206Z",
+  "updatedAt": "2026-11-12T13:43:28.290Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "行列やオブジェクトの配列から .xlsx を作る。見出し行の太字と固定、列幅、数値・円・パーセント・日付の書式に対応し、文字列は必ず文字列セルにする（数式として実行されない・先頭の 0 が残る）。一覧や帳票のダウンロードに使う。",
+    "useCases": [
+      "Excel（.xlsx）の書き出し（ライブラリ不要・複数シート・見出し固定・金額/日付の書式）が必要な案件の実装で。",
+      "行列やオブジェクトの配列から .xlsx を作る。見出し行の太字と固定、列幅、数値・円・パーセント・日付の書式に対応し、文字列は必ず文字列セルにする（数式として実行されない・先頭の 0 が残る）。一覧や帳票のダウンロードに使う。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "xlsxWrite",
+      "成果物・出力",
+      "Excel出力",
+      "エクセル出力",
+      "Excelダウンロード",
+      "帳票出力",
+      "xlsx書き出し",
+      "スプレッドシート出力",
+      "一覧のエクスポート",
+      "excel",
+      "xlsx",
+      "export",
+      "report",
+      "zip"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "xlsxWrite.ts",
+        "name": "CellFormat",
+        "declaration": "export type CellFormat = 'general' | 'integer' | 'decimal2' | 'yen' | 'percent' | 'date' | 'datetime' | 'text';"
+      },
+      {
+        "file": "xlsxWrite.ts",
+        "name": "CellValue",
+        "declaration": "export type CellValue = string | number | boolean | Date | null | undefined;"
+      },
+      {
+        "file": "xlsxWrite.ts",
+        "name": "CellInput",
+        "declaration": "export type CellInput = CellValue | { value: CellValue; format?: CellFormat; bold?: boolean };"
+      },
+      {
+        "file": "xlsxWrite.ts",
+        "name": "SheetInput",
+        "declaration": "export type SheetInput = {\n  name: string;\n  rows: readonly (readonly CellInput[])[];\n  /** 1 行目を見出しにする（太字・スクロール時に固定・オートフィルター）。既定は true。 */\n  header?: boolean;\n  /** 列幅（半角文字数の目安）。省略した列は内容から決める（8〜60）。 */\n  columnWidths?: readonly (number | undefined)[];\n};"
+      },
+      {
+        "file": "xlsxWrite.ts",
+        "name": "XlsxWriteOptions",
+        "declaration": "export type XlsxWriteOptions = {\n  /** Date を Excel の日時（タイムゾーンなし）へ直すときの UTC からのずれ（分）。既定は 540（日本時間）。 */\n  utcOffsetMinutes?: number;\n};"
+      },
+      {
+        "file": "xlsxWrite.ts",
+        "name": "XlsxWriteError",
+        "declaration": "export class XlsxWriteError"
+      },
+      {
+        "file": "xlsxWrite.ts",
+        "name": "columnName",
+        "declaration": "export function columnName(index: number): string;"
+      },
+      {
+        "file": "xlsxWrite.ts",
+        "name": "isoToSerial",
+        "declaration": "export function isoToSerial(iso: string): number;"
+      },
+      {
+        "file": "xlsxWrite.ts",
+        "name": "crc32",
+        "declaration": "export function crc32(bytes: Uint8Array): number;"
+      },
+      {
+        "file": "xlsxWrite.ts",
+        "name": "writeXlsx",
+        "declaration": "export function writeXlsx(sheets: readonly SheetInput[], options: XlsxWriteOptions = {}): Uint8Array;"
+      },
+      {
+        "file": "xlsxWrite.ts",
+        "name": "objectsToSheet",
+        "declaration": "export function objectsToSheet<T extends Record<string, unknown>>(name: string, items: readonly T[], columns: readonly { key: keyof T & string; label?: string; format?: CellFormat; width?: number }[]): SheetInput;"
+      },
+      {
+        "file": "xlsxWrite.ts",
+        "name": "XLSX_MIME",
+        "declaration": "export const XLSX_MIME"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル xlsxWrite.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "書き出しだけ（読み取りは xlsxRead）。数式・結合セル・罫線・色・画像・グラフは扱わない。無圧縮の ZIP なのでファイルは CSV の数倍になり、全体をメモリ上で作る（数十万行を超える場合は CSV か専用ライブラリを使う）。Date は既定で日本時間の日時として書く（utcOffsetMinutes で変更）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（xlsxWrite.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/xlsxWrite.ts",
+    "commit": null,
+    "sha256": "a03d9031f2114e82164d54e78eb2dc74c8dd7db6a16e87c7b575b4671a5d3069",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "xlsxWrite.ts",
+      "path": "scripts/catalog/biz-library/xlsxWrite.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "60adb6a24e3ff8157300844bd5a9d0c63e4247e00806b0de7703b8107628f905",
+    "checkedAt": "2026-11-12T13:44:25.460Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-12T13:44:19.443Z"
+      },
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-12T13:44:25.460Z"
+      }
+    ]
+  }
+}
