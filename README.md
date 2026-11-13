@@ -62,6 +62,17 @@ TypeScript／JSX、同じスニペット内のファイル参照、CSS、JSON、
 
 プレビューはsandbox付きiframeで実行し、親画面のDOM・ストレージへのアクセスと外部通信を制限しています。APIアクセス・Cookie・外部画像・ポップアップを必要とする例はこのプレビューでは動作しません。CPUやメモリの消費を制限する実行環境ではないため、信頼するコードで利用してください。UIを持たないユーティリティには案内を表示します。
 
+## Claude Code / デスクトップへのプラグイン導入
+
+このリポジトリはプラグインのマーケットプレイスを兼ねています。MCPサーバーと使い方のスキルが入ります。
+
+```sh
+claude plugin marketplace add t-tsuchiyama-7056/code-snippets
+claude plugin install code-snippets --marketplace t-tsuchiyama-7056/code-snippets
+```
+
+mainに push すると `Rebuild plugin bundle` ワークフローが `plugin-dist/index.mjs` を再生成してコミットし、プラグインはコミットSHAで更新を検知します。ローカルで反映するときは `npm run build:plugin` を実行します（`catalog:sync` にも含まれます）。非公開リポジトリの自動更新には、環境変数 `GITHUB_TOKEN` が必要です。
+
 ## AIによる別アプリへの導入
 
 MCPは読み取り専用のスニペットカタログです。検証済み・テスト同梱の絞り込み、Workers / Deno / Bun への適合の推定、案件の構成例（レシピ）、利用先の規約に合わせたファイル取得にも対応します。日本語の依頼文で検索し、導入条件と検証項目を確認した版の実装・使用例を一括取得できます。`implement_with_snippets` プロンプトには、部品選びから利用先の動作確認までの手順が入っています。 [AI向け利用手順](docs/ai/README.md) · [ファイル参照用の索引](ai/README.md) · [スキャン抽出パーツ](docs/scanned-snippets.md)
