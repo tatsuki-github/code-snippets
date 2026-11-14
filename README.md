@@ -32,6 +32,15 @@ CIは上記の検証に加え、PRとmainへのpushで変更されたサンプ�
 
 `catalog:verify` は同じfingerprintに対する既存の検証記録を保持して型検査を更新します。変更前の検証は `verificationHistory` に保存し、変更後の成功としては表示しません。`check:integration` に `--no-record` を付けると正本へ記録しません。
 
+## サイトを作る
+
+依頼から多ページの静的サイトを作る部品として `siteBuilder`（サイト一式の生成）があります。ページ・区画・テーマ・記事のデータを渡すと、HTML・CSS・`sitemap.xml`・`robots.txt`・`feed.xml`・`404.html`・`_headers` を返します。会社・店舗・クリニック・教室・ポートフォリオ・イベント・採用・ブログなどを、区画の組み合わせとテーマだけで作り分けます。依頼別のページ構成と、静的サイトで足りない要件（フォーム受信・予約・会員・決済など）の扱いは [skills/site-builder/SKILL.md](skills/site-builder/SKILL.md) にあります。
+
+```bash
+# MCP の search_snippets で「サイト一式の生成」を検索 → get_snippet_files で取得し、example.ts の内容を書き換えて実行
+npx tsx site/build.ts   # dist/ に一式を出力（Cloudflare Pages / Netlify / GitHub Pages にそのまま置ける）
+```
+
 ## 抽出した共通パーツ
 
 aiplatformから抽出したUI・ユーティリティの一覧は [共通パーツ一覧](docs/extracted-snippets.md) を参照してください。出典、取得時のコミット、実行環境、追加ライブラリ、利用上の制約はスニペットの説明に記録しています。元ファイルの内容のSHA-256も出典メタデータに保持しています。
