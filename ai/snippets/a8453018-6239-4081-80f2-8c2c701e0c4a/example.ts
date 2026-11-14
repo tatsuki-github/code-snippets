@@ -2,30 +2,48 @@ import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { createApp, type AppSpec } from './appRuntime';
 
-// 依頼ごとに変えるのは仕様だけ。データの種類・項目・役割（権限）を書く。
+// 依頼ごとに変えるのは仕様だけ。データの種類・項目・役割（権限）・承認フロー・通知・添付を書く。
 const spec: AppSpec = {
-  name: '在庫管理',
+  name: '購買申請',
   entities: [
-    { name: 'supplier', label: '仕入先', fields: [{ name: 'name', label: '仕入先名', type: 'text', required: true, unique: true }, { name: 'email', label: 'メール', type: 'email' }, { name: 'active', label: '取引中', type: 'bool', default: true }] },
+    { name: 'supplier', label: '仕入先', fields: [{ name: 'name', label: '仕入先名', type: 'text', required: true, unique: true }, { name: 'email', label: 'メール', type: 'email' }] },
     {
-      name: 'item',
-      label: '商品',
+      name: 'purchase',
+      label: '購入申請',
       fields: [
-        { name: 'sku', label: '品番', type: 'text', required: true, unique: true, maxLength: 40 },
-        { name: 'name', label: '商品名', type: 'text', required: true },
+        { name: 'title', label: '件名', type: 'text', required: true },
         { name: 'supplier_id', label: '仕入先', type: 'ref', ref: 'supplier' },
-        { name: 'status', label: '状態', type: 'enum', options: ['販売中', '販売停止'], default: '販売中', required: true },
-        { name: 'stock', label: '在庫数', type: 'int', min: 0, default: 0, required: true },
-        { name: 'price', label: '単価', type: 'number', min: 0 },
-        { name: 'arrival', label: '次回入荷日', type: 'date' },
+        { name: 'amount', label: '金額（円）', type: 'int', min: 0, required: true },
+        { name: 'status', label: '状態', type: 'enum', options: ['下書き', '申請中', '承認済', '却下'] },
         { name: 'memo', label: 'メモ', type: 'longtext' },
+      ],
+      // 見積書などの添付（pdf・画像・txt・csv・Office 文書。html・svg・実行ファイルは不可）
+      attachments: { maxBytes: 5_000_000, maxFiles: 5 },
+      // 状態は画面・API の更新では変わらず、遷移でだけ変わる。承認済みは確定（変更・削除・添付の変更ができない）
+      workflow: {
+        field: 'status',
+        initial: '下書き',
+        locked: ['承認済'],
+        transitions: [
+          { name: 'submit', label: '申請する', from: ['下書き'], to: '申請中', roles: ['staff'], comment: 'optional' },
+          { name: 'approve', label: '承認する', from: ['申請中'], to: '承認済', roles: ['manager', 'director'], approvals: 2, notSelf: true }, // 別々の 2 人の承認が必要
+          { name: 'reject', label: '却下する', from: ['申請中'], to: '却下', roles: ['manager', 'director'], comment: 'required' },
+          { name: 'reopen', label: '下書きに戻す', from: ['却下'], to: '下書き', roles: ['staff'], comment: 'none' },
+        ],
+      },
+      // 画面の通知（未読の数が見出しに出る）。deliver を渡すとメール・Slack へも送る
+      notify: [
+        { on: 'transition:submit', to: ['manager'], message: '{{actor}} が「{{title}}」（{{amount}} 円）を申請しました' },
+        { on: 'transition:approve', to: ['creator'], message: '「{{title}}」が{{state}}になりました' },
+        { on: 'transition:reject', to: ['creator'], message: '「{{title}}」は{{state}}です: {{comment}}' },
       ],
     },
   ],
-  // 役割を省くと admin（全操作）・editor（閲覧・作成・更新）・viewer（閲覧）になる。
   roles: [
     { name: 'admin', label: '管理者', can: '*' },
-    { name: 'clerk', label: '倉庫担当', can: { item: ['read', 'update'], supplier: ['read'] } },
+    { name: 'staff', label: '申請者', can: { purchase: ['read', 'create', 'update'], supplier: ['read'] } },
+    { name: 'manager', label: '課長', can: { purchase: ['read'], supplier: ['read'] } }, // 読むだけ。遷移（承認・却下）は workflow の roles で許可する
+    { name: 'director', label: '部長', can: { purchase: ['read'], supplier: ['read'] } },
   ],
 };
 
@@ -36,8 +54,14 @@ const app = createApp({
   secret,
   adminPassword: process.env.ADMIN_PASSWORD, // ユーザーが 1 人もいない初回だけ使う
   secureCookie: process.env.NODE_ENV === 'production', // HTTPS の背後で配信するとき
+  baseUrl: process.env.BASE_URL, // 通知のリンクの基準（https://app.example.com）
+  // 通知の送信（メール・Slack など）。ここでは送らずに表示するだけ。投げたら失敗として記録され、再試行される。
+  deliver: async (m) => {
+    console.log(`通知 → ${m.to.username} <${m.to.email ?? '-'}>: ${m.body} ${m.link}`);
+  },
 });
-// 利用者の追加: app.addUser('tanaka', '10文字以上のパスワード', 'clerk')
+// 利用者の追加: app.addUser('tanaka', '10文字以上のパスワード', 'staff', 'tanaka@example.com')
+setInterval(() => void app.flushOutbox().catch(console.error), 30_000); // 送信待ちを定期的に送る（cron でもよい）
 
 // Node の http サーバーへ接続する（本体は Web 標準の Request / Response）。
 createServer(async (req, res) => {
@@ -45,7 +69,7 @@ createServer(async (req, res) => {
   let size = 0;
   for await (const c of req) {
     size += (c as Buffer).length;
-    if (size > 1_000_000) { res.writeHead(413).end(); return; } // 大きな送信は読み込まずに打ち切る
+    if (size > app.maxBodyBytes) { res.writeHead(413).end(); return; } // 添付の上限に合わせた大きさまで。超えたら読み込まずに打ち切る
     chunks.push(c as Buffer);
   }
   const host = req.headers.host ?? 'localhost';

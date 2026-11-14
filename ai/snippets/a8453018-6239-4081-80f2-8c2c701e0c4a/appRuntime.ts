@@ -8,12 +8,17 @@
  * - 更新は revision による楽観ロック（古い画面からの上書きは 409）。作成・更新・削除は audit に記録する。
  * - CSRF: 変更系は Origin の照合 + トークン（フォームの _csrf・API の x-csrf-token）。CSP は default-src 'none'。
  * - スキーマ変更: 起動時に CREATE TABLE IF NOT EXISTS と、追加された項目の ADD COLUMN だけを行う。項目の削除・型の変更・名前の変更は行わない（利用先でマイグレーションを書く）。
- * 複数台構成・ファイルの添付・通知・外部サービス連携・帳票は含まない（別の部品と組み合わせる）。
+ * - 添付ファイル: データごとに許可（entity.attachments）。DB に保存し、拡張子の許可リスト・先頭バイトの照合・件数と大きさの上限・常に attachment で配信（CSP sandbox）。
+ * - 通知: 画面の通知（未読の数・一覧）と、メール / Slack などへの送信待ち（outbox）。送信は deliver を渡して flushOutbox() を定期実行する（失敗は再試行、記録が残る）。
+ * - 承認フロー: 状態の項目は画面・API の更新では変えられず、遷移（申請・承認・却下など）でだけ変わる。役割・複数人の承認・作成者本人の禁止・コメント・履歴・確定後の変更禁止（locked）。
+ * 複数台構成・外部サービスへの実際の送信（deliver の中身）・帳票は含まない（別の部品と組み合わせる）。
  */
 import { createHash, randomBytes, scryptSync, timingSafeEqual, createHmac } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { can, normalizeSpec, validateRecord, type Action, type AppSpec, type Entity, type NormalizedSpec, type Value } from './appSpec';
-import { CSS, dashboard, formPage, layout, listPage, loginPage, type Ctx, type RefLabels } from './appUi';
+import { attachmentsOf, can, normalizeSpec, validateRecord, type Action, type AppSpec, type Entity, type NormalizedSpec, type Value } from './appSpec';
+import { checkFile, contentDisposition, FILE_TYPES, extensionOf, safeFilename } from './appFiles';
+import { availableTransitions, renderTemplate } from './appWorkflow';
+import { CSS, dashboard, errorPage, formPage, layout, listPage, loginPage, notificationsPage, type Ctx, type NotificationRow, type RefLabels } from './appUi';
 
 export { SpecError, normalizeSpec, validateRecord, type AppSpec } from './appSpec';
 export type AppOptions = {
@@ -28,10 +33,21 @@ export type AppOptions = {
   sessionHours?: number;
   /** 1 ページの件数の上限（既定 100）。 */
   maxLimit?: number;
+  /** 通知の送信（メール・Slack など）。outbox に溜めたものを flushOutbox() が 1 件ずつ渡す。投げたら失敗として再試行される。 */
+  deliver?: (message: OutboxMessage) => void | Promise<void>;
+  /** 通知のリンクを絶対 URL にするときの基準（https://app.example.com）。 */
+  baseUrl?: string;
+  /** 1 通の送信を試す回数の上限（既定 5）。 */
+  maxDeliveryAttempts?: number;
 };
+export type OutboxMessage = { to: { username: string; email: string | null; role: string }; subject: string; body: string; link: string };
 export type AppInstance = {
   handle: (req: Request) => Promise<Response>;
-  addUser: (username: string, password: string, role: string) => void;
+  addUser: (username: string, password: string, role: string, email?: string) => void;
+  /** outbox の未送信・失敗（上限未満）を deliver へ渡す。cron などから定期的に呼ぶ。同時に 2 つは走らない。 */
+  flushOutbox: (limit?: number) => Promise<{ sent: number; failed: number }>;
+  /** リクエストの大きさの上限（バイト）。サーバーの接続部分でこの値まで読み込む（添付があるデータは大きくなる）。 */
+  maxBodyBytes: number;
   /** リクエストのログイン中のユーザー（未ログインは null）。仕様で表せない独自の処理を handle の外側に足すときに使う。 */
   authenticate: (req: Request) => { id: number; username: string; role: string; csrf: string } | null;
   /** データごとの操作の可否（独自の処理でも同じ権限で判定する）。 */
@@ -79,7 +95,16 @@ export function createApp(opts: AppOptions): AppInstance {
   db.exec('PRAGMA foreign_keys = ON');
   db.exec(`CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, role TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, username TEXT, action TEXT NOT NULL, entity TEXT, record_id INTEGER, detail TEXT);`);
+CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, username TEXT, action TEXT NOT NULL, entity TEXT, record_id INTEGER, detail TEXT);
+CREATE TABLE IF NOT EXISTS attachments (id INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, record_id INTEGER NOT NULL, filename TEXT NOT NULL, content_type TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, data BLOB NOT NULL, uploaded_by TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS i_attachments_record ON attachments(entity, record_id);
+CREATE TABLE IF NOT EXISTS approvals (id INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, record_id INTEGER NOT NULL, transition TEXT NOT NULL, username TEXT NOT NULL, comment TEXT, at TEXT NOT NULL, UNIQUE (entity, record_id, transition, username));
+CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, record_id INTEGER NOT NULL, transition TEXT NOT NULL, from_state TEXT NOT NULL, to_state TEXT NOT NULL, actor TEXT NOT NULL, comment TEXT, at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS i_history_record ON history(entity, record_id);
+CREATE TABLE IF NOT EXISTS notifications (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, message TEXT NOT NULL, link TEXT NOT NULL, read_at TEXT, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS i_notifications_user ON notifications(user_id, read_at);
+CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, email TEXT, role TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, link TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at TEXT NOT NULL, sent_at TEXT);`);
+  if (!(db.prepare('PRAGMA table_info(users)').all() as Row[]).some((r) => r.name === 'email')) db.exec('ALTER TABLE users ADD COLUMN email TEXT');
   db.exec(schemaSql(opts.spec));
   for (const e of spec.entities) {
     const have = new Set((db.prepare(`PRAGMA table_info(t_${e.name})`).all() as Row[]).map((r) => String(r.name)));
@@ -94,11 +119,12 @@ CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT 
   }
   db.exec('DELETE FROM sessions WHERE expires_at < ' + Date.now());
 
-  const addUser = (username: string, password: string, role: string) => {
+  const addUser = (username: string, password: string, role: string, email?: string) => {
+    if (email !== undefined && !/^[^\s@<>"']+@[^\s@<>"']+\.[^\s@<>"']+$/.test(email)) throw new Error('メールアドレスの形式が正しくありません');
     if (!/^[A-Za-z0-9._@-]{3,64}$/.test(username)) throw new Error('ユーザー名は英数字と . _ @ - の 3〜64 文字にしてください');
     if (password.length < 10) throw new Error('パスワードは 10 文字以上にしてください');
     if (!spec.roles.some((r) => r.name === role)) throw new Error(`存在しない役割です: ${role}`);
-    db.prepare('INSERT INTO users (username, password_hash, role, active, created_at) VALUES (?, ?, ?, 1, ?)').run(username, hashPassword(password), role, now());
+    db.prepare('INSERT INTO users (username, password_hash, role, active, created_at, email) VALUES (?, ?, ?, 1, ?, ?)').run(username, hashPassword(password), role, now(), email ?? null);
   };
   if ((db.prepare('SELECT COUNT(*) AS n FROM users').get() as Row).n === 0) {
     if (!opts.adminPassword) throw new Error('ユーザーがいません。adminPassword（10 文字以上）を渡してください');
@@ -204,32 +230,125 @@ CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT 
     if (/FOREIGN KEY/i.test(m)) return { ok: false, status: 409, code: 'in_use', message: '参照先がないか、ほかのデータから参照されているため操作できません' };
     throw err;
   };
-  const create = (e: Entity, s: Session, input: Row): Result => {
+  const tx = <T>(fn: () => T): T => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const r = fn();
+      db.exec('COMMIT');
+      return r;
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  };
+  const stateOf = (e: Entity, r: Row) => (e.workflow ? String(r[e.workflow.field] ?? '') : null);
+  const isLocked = (e: Entity, r: Row) => !!e.workflow?.locked?.includes(String(r[e.workflow.field]));
+  const LOCKED: Result = { ok: false, status: 409, code: 'locked', message: 'この状態のデータは変更できません（承認フローの操作だけ行えます）' };
+  const STALE: Result = { ok: false, status: 409, code: 'stale', message: '別の人が先に更新しました。読み込み直してください' };
+
+  /** 承認の途中で内容（項目・添付）が変わったら、それまでの承認は取り消す（別の内容を承認させないため）。履歴に残す。 */
+  const resetApprovals = (e: Entity, row: Row, actor: string) => {
+    if (!e.workflow) return;
+    const r = db.prepare('DELETE FROM approvals WHERE entity = ? AND record_id = ?').run(e.name, Number(row.id));
+    if (Number(r.changes) > 0) {
+      const state = String(row[e.workflow.field]);
+      db.prepare('INSERT INTO history (entity, record_id, transition, from_state, to_state, actor, comment, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(e.name, Number(row.id), '承認の取り消し', state, state, actor, '内容が変更されたため、これまでの承認は取り消されました', now());
+    }
+  };
+
+  // ---- 通知（画面の通知 + 送信待ち）
+  const emit = (e: Entity, event: string, row: Row, actor: string, comment = '') => {
+    for (const rule of (e.notify ?? []).filter((n) => n.on === event)) {
+      const vars: Record<string, string | number> = { id: Number(row.id), actor, entity: e.label ?? e.name, state: stateOf(e, row) ?? '', comment };
+      for (const f of e.fields) vars[f.name] = f.type === 'bool' ? (row[f.name] ? 'はい' : 'いいえ') : String(row[f.name] ?? '');
+      const message = renderTemplate(rule.message, vars);
+      const roles = rule.to.filter((r) => r !== 'creator');
+      const users = new Map<string, Row>();
+      if (roles.length) for (const u of db.prepare(`SELECT id, username, role, email FROM users WHERE active = 1 AND role IN (${roles.map(() => '?').join(',')})`).all(...roles) as Row[]) users.set(String(u.username), u);
+      if (rule.to.includes('creator') && row.created_by) {
+        const u = db.prepare('SELECT id, username, role, email FROM users WHERE active = 1 AND username = ?').get(String(row.created_by)) as Row | undefined;
+        if (u) users.set(String(u.username), u);
+      }
+      users.delete(actor); // 操作した本人には送らない
+      const link = `/app/${e.name}/${row.id}`;
+      for (const u of users.values()) {
+        db.prepare('INSERT INTO notifications (user_id, message, link, created_at) VALUES (?, ?, ?, ?)').run(Number(u.id), message, link, now());
+        if (opts.deliver) db.prepare('INSERT INTO outbox (username, email, role, subject, body, link, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(String(u.username), (u.email as string | null) ?? null, String(u.role), `[${spec.name}] ${e.label ?? e.name}`, message, link, now());
+      }
+    }
+  };
+  const maxAttempts = opts.maxDeliveryAttempts ?? 5;
+  let flushing = false;
+  const flushOutbox = async (limit = 50) => {
+    const out = { sent: 0, failed: 0 };
+    if (!opts.deliver || flushing) return out;
+    flushing = true;
+    try {
+      const rows = db.prepare("SELECT * FROM outbox WHERE status IN ('pending', 'failed') AND attempts < ? ORDER BY id LIMIT ?").all(maxAttempts, Math.max(1, Math.floor(limit))) as Row[];
+      for (const r of rows) {
+        try {
+          await opts.deliver({ to: { username: String(r.username), email: (r.email as string | null) ?? null, role: String(r.role) }, subject: String(r.subject), body: String(r.body), link: `${(opts.baseUrl ?? '').replace(/\/+$/, '')}${r.link}` });
+          db.prepare("UPDATE outbox SET status = 'sent', attempts = attempts + 1, sent_at = ?, last_error = NULL WHERE id = ?").run(now(), Number(r.id));
+          out.sent++;
+        } catch (err) {
+          db.prepare("UPDATE outbox SET status = 'failed', attempts = attempts + 1, last_error = ? WHERE id = ?").run(String((err as Error)?.message ?? err).slice(0, 200), Number(r.id));
+          out.failed++;
+        }
+      }
+    } finally {
+      flushing = false;
+    }
+    return out;
+  };
+
+  // ---- データの作成・更新・削除
+  const create = (e: Entity, s: Session, raw: Row): Result => {
+    let input = raw;
+    if (e.workflow) {
+      const f = e.workflow.field;
+      if (input[f] !== undefined && input[f] !== null && input[f] !== '' && input[f] !== e.workflow.initial) return { ok: false, status: 422, code: 'invalid', message: '入力に誤りがあります', fields: { [f]: '最初の状態は承認フローで決まります' } };
+      input = { ...input, [f]: e.workflow.initial };
+    }
     const { values, errors } = validateRecord(e, input, 'create');
     if (Object.keys(errors).length) return { ok: false, status: 422, code: 'invalid', message: '入力に誤りがあります', fields: errors };
     const cols = Object.keys(values);
     try {
-      const r = db.prepare(`INSERT INTO t_${e.name} (${[...cols, 'revision', 'created_at', 'updated_at', 'created_by'].join(', ')}) VALUES (${[...cols, 0, 0, 0, 0].map(() => '?').join(', ')})`).run(...cols.map((c) => values[c]!), 1, now(), now(), s.user.username);
-      const row = getRow(e, Number(r.lastInsertRowid))!;
-      audit(s.user.username, 'create', e.name, Number(row.id), values);
-      return { ok: true, row };
+      return tx(() => {
+        const r = db.prepare(`INSERT INTO t_${e.name} (${[...cols, 'revision', 'created_at', 'updated_at', 'created_by'].join(', ')}) VALUES (${[...cols, 0, 0, 0, 0].map(() => '?').join(', ')})`).run(...cols.map((c) => values[c]!), 1, now(), now(), s.user.username);
+        const row = getRow(e, Number(r.lastInsertRowid))!;
+        audit(s.user.username, 'create', e.name, Number(row.id), values);
+        emit(e, 'create', row, s.user.username);
+        return { ok: true as const, row };
+      });
     } catch (err) {
       return dbFail(err);
     }
   };
-  const update = (e: Entity, s: Session, id: number, revision: unknown, input: Row): Result => {
+  const update = (e: Entity, s: Session, id: number, revision: unknown, raw: Row): Result => {
     const cur = getRow(e, id);
     if (!cur) return { ok: false, status: 404, code: 'not_found', message: '見つかりません' };
     if (typeof revision !== 'number' && !(typeof revision === 'string' && /^\d+$/.test(revision))) return { ok: false, status: 422, code: 'invalid', message: 'revision が必要です（読み込んだときの値）' };
-    if (Number(revision) !== Number(cur.revision)) return { ok: false, status: 409, code: 'stale', message: '別の人が先に更新しました。読み込み直してください' };
+    if (Number(revision) !== Number(cur.revision)) return STALE;
+    if (isLocked(e, cur)) return LOCKED;
+    let input = raw;
+    if (e.workflow && Object.prototype.hasOwnProperty.call(input, e.workflow.field)) {
+      const { [e.workflow.field]: given, ...rest } = input;
+      if (given !== undefined && given !== null && given !== '' && given !== cur[e.workflow.field]) return { ok: false, status: 422, code: 'invalid', message: '入力に誤りがあります', fields: { [e.workflow.field]: '状態は承認フローの操作で変更してください' } };
+      input = rest;
+    }
     const { values, errors } = validateRecord(e, input, 'update');
     if (Object.keys(errors).length) return { ok: false, status: 422, code: 'invalid', message: '入力に誤りがあります', fields: errors };
     const cols = Object.keys(values);
     try {
-      const r = db.prepare(`UPDATE t_${e.name} SET ${[...cols.map((c) => `${c} = ?`), 'revision = revision + 1', 'updated_at = ?'].join(', ')} WHERE id = ? AND revision = ?`).run(...cols.map((c) => values[c]!), now(), id, Number(revision));
-      if (r.changes === 0) return { ok: false, status: 409, code: 'stale', message: '別の人が先に更新しました。読み込み直してください' };
-      audit(s.user.username, 'update', e.name, id, values);
-      return { ok: true, row: getRow(e, id)! };
+      return tx(() => {
+        const r = db.prepare(`UPDATE t_${e.name} SET ${[...cols.map((c) => `${c} = ?`), 'revision = revision + 1', 'updated_at = ?'].join(', ')} WHERE id = ? AND revision = ?`).run(...cols.map((c) => values[c]!), now(), id, Number(revision));
+        if (r.changes === 0) return STALE;
+        audit(s.user.username, 'update', e.name, id, values);
+        const row = getRow(e, id)!;
+        resetApprovals(e, row, s.user.username);
+        emit(e, 'update', row, s.user.username);
+        return { ok: true as const, row };
+      });
     } catch (err) {
       return dbFail(err);
     }
@@ -237,14 +356,115 @@ CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT 
   const remove = (e: Entity, s: Session, id: number, revision: unknown): Result => {
     const cur = getRow(e, id);
     if (!cur) return { ok: false, status: 404, code: 'not_found', message: '見つかりません' };
-    if (revision !== undefined && Number(revision) !== Number(cur.revision)) return { ok: false, status: 409, code: 'stale', message: '別の人が先に更新しました。読み込み直してください' };
+    if (revision !== undefined && Number(revision) !== Number(cur.revision)) return STALE;
+    if (isLocked(e, cur)) return LOCKED;
     try {
-      db.prepare(`DELETE FROM t_${e.name} WHERE id = ?`).run(id);
-      audit(s.user.username, 'delete', e.name, id, outRow(e, cur));
-      return { ok: true, row: cur };
+      return tx(() => {
+        db.prepare(`DELETE FROM t_${e.name} WHERE id = ?`).run(id);
+        for (const t of ['attachments', 'approvals', 'history']) db.prepare(`DELETE FROM ${t} WHERE entity = ? AND record_id = ?`).run(e.name, id);
+        audit(s.user.username, 'delete', e.name, id, outRow(e, cur));
+        emit(e, 'delete', cur, s.user.username);
+        return { ok: true as const, row: cur };
+      });
     } catch (err) {
       return dbFail(err);
     }
+  };
+
+  // ---- 承認フロー
+  type Moved = Result | { ok: true; row: Row; pending: { have: number; need: number } };
+  const transition = (e: Entity, s: Session, id: number, name: string, revision: unknown, commentRaw: unknown): Moved => {
+    const wf = e.workflow;
+    const t = wf?.transitions.find((x) => x.name === name);
+    if (!wf || !t) return { ok: false, status: 404, code: 'not_found', message: '存在しない操作です' };
+    const cur = getRow(e, id);
+    if (!cur) return { ok: false, status: 404, code: 'not_found', message: '見つかりません' };
+    if (!t.roles.includes(s.user.role)) return { ok: false, status: 403, code: 'forbidden', message: 'この操作は許可されていません' };
+    if (typeof revision !== 'number' && !(typeof revision === 'string' && /^\d+$/.test(revision))) return { ok: false, status: 422, code: 'invalid', message: 'revision が必要です（読み込んだときの値）' };
+    if (Number(revision) !== Number(cur.revision)) return STALE;
+    const state = String(cur[wf.field]);
+    if (!t.from.includes(state)) return { ok: false, status: 409, code: 'bad_state', message: `いまの状態（${state}）ではこの操作はできません` };
+    if (t.notSelf && cur.created_by === s.user.username) return { ok: false, status: 403, code: 'self', message: '自分が作成したデータは、自分では実行できません' };
+    const comment = t.comment === 'none' ? '' : typeof commentRaw === 'string' ? commentRaw.trim() : '';
+    if (t.comment === 'required' && !comment) return { ok: false, status: 422, code: 'invalid', message: '入力に誤りがあります', fields: { comment: '必須です' } };
+    if ([...comment].length > 1000 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(comment)) return { ok: false, status: 422, code: 'invalid', message: '入力に誤りがあります', fields: { comment: '1000 文字以内で、使えない文字を含めないでください' } };
+    const need = t.approvals ?? 1;
+    return tx((): Moved => {
+      if (need > 1) {
+        const dup = db.prepare('SELECT 1 FROM approvals WHERE entity = ? AND record_id = ? AND transition = ? AND username = ?').get(e.name, id, name, s.user.username);
+        if (dup) return { ok: false, status: 409, code: 'already', message: 'この操作はすでに実行済みです（別の人の実行が必要です）' };
+        db.prepare('INSERT INTO approvals (entity, record_id, transition, username, comment, at) VALUES (?, ?, ?, ?, ?, ?)').run(e.name, id, name, s.user.username, comment || null, now());
+        const have = Number((db.prepare('SELECT COUNT(*) AS n FROM approvals WHERE entity = ? AND record_id = ? AND transition = ?').get(e.name, id, name) as Row).n);
+        if (have < need) {
+          db.prepare('INSERT INTO history (entity, record_id, transition, from_state, to_state, actor, comment, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(e.name, id, `${name}（${have}/${need}）`, state, state, s.user.username, comment || null, now());
+          audit(s.user.username, 'transition', e.name, id, { transition: name, have, need });
+          return { ok: true, row: cur, pending: { have, need } };
+        }
+      }
+      const r = db.prepare(`UPDATE t_${e.name} SET ${wf.field} = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND revision = ?`).run(t.to, now(), id, Number(revision));
+      if (r.changes === 0) return STALE;
+      db.prepare('DELETE FROM approvals WHERE entity = ? AND record_id = ?').run(e.name, id);
+      db.prepare('INSERT INTO history (entity, record_id, transition, from_state, to_state, actor, comment, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(e.name, id, name, state, t.to, s.user.username, comment || null, now());
+      audit(s.user.username, 'transition', e.name, id, { transition: name, from: state, to: t.to });
+      const row = getRow(e, id)!;
+      emit(e, `transition:${name}`, row, s.user.username, comment);
+      return { ok: true, row };
+    });
+  };
+  const historyOf = (e: Entity, id: number) => db.prepare('SELECT transition, from_state, to_state, actor, comment, at FROM history WHERE entity = ? AND record_id = ? ORDER BY id').all(e.name, id) as Row[];
+  const pendingOf = (e: Entity, id: number) => {
+    const out: { transition: string; label: string; users: string[]; need: number }[] = [];
+    for (const t of (e.workflow?.transitions ?? []).filter((x) => (x.approvals ?? 1) > 1)) {
+      const users = (db.prepare('SELECT username FROM approvals WHERE entity = ? AND record_id = ? AND transition = ? ORDER BY id').all(e.name, id, t.name) as Row[]).map((r) => String(r.username));
+      if (users.length) out.push({ transition: t.name, label: t.label ?? t.name, users, need: t.approvals! });
+    }
+    return out;
+  };
+
+  // ---- 添付ファイル
+  const filesOf = (e: Entity, id: number) => db.prepare('SELECT id, filename, content_type, size, uploaded_by, created_at FROM attachments WHERE entity = ? AND record_id = ? ORDER BY id').all(e.name, id) as Row[];
+  const attach = (e: Entity, s: Session, id: number, file: { name: string; bytes: Uint8Array } | undefined): Result & { file?: Row } => {
+    const at = attachmentsOf(e);
+    if (!at) return { ok: false, status: 404, code: 'not_found', message: 'このデータには添付できません' };
+    const cur = getRow(e, id);
+    if (!cur) return { ok: false, status: 404, code: 'not_found', message: '見つかりません' };
+    if (isLocked(e, cur)) return LOCKED;
+    if (!file) return { ok: false, status: 422, code: 'invalid', message: 'file（ファイル）を送ってください' };
+    if (file.bytes.length > at.maxBytes) return { ok: false, status: 413, code: 'too_large', message: `ファイルは ${Math.floor(at.maxBytes / 1000)}KB 以下にしてください` };
+    const name = safeFilename(file.name);
+    if (!name) return { ok: false, status: 422, code: 'invalid', message: 'ファイル名が正しくありません（拡張子が必要です）' };
+    const checked = checkFile(name, file.bytes, at.extensions);
+    if (!checked.ok) return { ok: false, status: 422, code: 'invalid_file', message: checked.error };
+    return tx(() => {
+      if (Number((db.prepare('SELECT COUNT(*) AS n FROM attachments WHERE entity = ? AND record_id = ?').get(e.name, id) as Row).n) >= at.maxFiles) return { ok: false as const, status: 409, code: 'too_many', message: `添付できるのは ${at.maxFiles} 件までです` };
+      const sum = createHash('sha256').update(file.bytes).digest('hex');
+      const r = db.prepare('INSERT INTO attachments (entity, record_id, filename, content_type, size, sha256, data, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(e.name, id, name, checked.mime, file.bytes.length, sum, file.bytes, s.user.username, now());
+      audit(s.user.username, 'attach', e.name, id, { filename: name, size: file.bytes.length, sha256: sum });
+      resetApprovals(e, cur, s.user.username);
+      return { ok: true as const, row: cur, file: { id: Number(r.lastInsertRowid), filename: name, size: file.bytes.length, content_type: checked.mime } };
+    });
+  };
+  const detach = (e: Entity, s: Session, id: number, fid: number): Result => {
+    const cur = getRow(e, id);
+    if (!cur) return { ok: false, status: 404, code: 'not_found', message: '見つかりません' };
+    if (isLocked(e, cur)) return LOCKED;
+    const f = db.prepare('SELECT filename FROM attachments WHERE id = ? AND entity = ? AND record_id = ?').get(fid, e.name, id) as Row | undefined;
+    if (!f) return { ok: false, status: 404, code: 'not_found', message: 'ファイルが見つかりません' };
+    return tx(() => {
+      db.prepare('DELETE FROM attachments WHERE id = ?').run(fid);
+      audit(s.user.username, 'detach', e.name, id, { filename: f.filename });
+      resetApprovals(e, cur, s.user.username);
+      return { ok: true as const, row: cur };
+    });
+  };
+  const download = (e: Entity, id: number, fid: number, username: string): Response | null => {
+    const f = db.prepare('SELECT filename, data FROM attachments WHERE id = ? AND entity = ? AND record_id = ?').get(fid, e.name, id) as Row | undefined;
+    if (!f) return null;
+    const name = String(f.filename);
+    const bytes = new Uint8Array(f.data as Uint8Array);
+    audit(username, 'download', e.name, id, { file_id: fid, filename: name });
+    // 保存時に検査した拡張子から型を決める。常に attachment・sandbox で配信し、ブラウザ内で実行させない
+    return new Response(bytes, { headers: { ...security, 'content-security-policy': "default-src 'none'; sandbox", 'content-type': FILE_TYPES[extensionOf(name)]?.mime ?? 'application/octet-stream', 'content-disposition': contentDisposition(name), 'content-length': String(bytes.length) } });
   };
   const csvCell = (v: unknown) => {
     let s = v === null || v === undefined ? '' : typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v);
@@ -252,12 +472,36 @@ CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT 
     return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
 
-  const readBody = async (req: Request): Promise<{ json?: Row; form?: URLSearchParams; error?: string }> => {
+  const uploadCap = Math.max(0, ...spec.entities.map((e) => attachmentsOf(e)?.maxBytes ?? 0));
+  const maxBodyBytes = Math.max(MAX_BODY, uploadCap + 200_000);
+  type Body = { json?: Row; form?: URLSearchParams; file?: { name: string; bytes: Uint8Array }; error?: string };
+  const readBody = async (req: Request): Promise<Body> => {
     const len = Number(req.headers.get('content-length') ?? 0);
+    const type = req.headers.get('content-type') ?? '';
+    if (type.includes('multipart/form-data')) {
+      if (!uploadCap) return { error: 'ファイルは受け付けていません' };
+      if (len > maxBodyBytes) return { error: '送信内容が大きすぎます' };
+      let fd: FormData;
+      try {
+        fd = await req.formData();
+      } catch {
+        return { error: 'フォームの形式が不正です' };
+      }
+      const form = new URLSearchParams();
+      let file: Body['file'];
+      for (const [k, v] of fd.entries()) {
+        if (typeof v === 'string') {
+          if (v.length <= MAX_BODY) form.append(k, v);
+        } else if (k === 'file' && !file) {
+          if (v.size > maxBodyBytes) return { error: '送信内容が大きすぎます' };
+          file = { name: v.name, bytes: new Uint8Array(await v.arrayBuffer()) };
+        }
+      }
+      return { form, file };
+    }
     if (len > MAX_BODY) return { error: '送信内容が大きすぎます' };
     const raw = await req.text();
     if (raw.length > MAX_BODY) return { error: '送信内容が大きすぎます' };
-    const type = req.headers.get('content-type') ?? '';
     if (type.includes('application/json')) {
       try {
         const v = (raw.trim() === '' ? {} : JSON.parse(raw)) as unknown;
@@ -272,6 +516,7 @@ CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT 
   const formInput = (e: Entity, f: URLSearchParams): Row => {
     const o: Row = {};
     for (const fld of e.fields) {
+      if (e.workflow?.field === fld.name) continue; // 状態は遷移でだけ変わる
       if (fld.type === 'bool') o[fld.name] = f.has(fld.name) ? 'true' : 'false';
       else if (f.has(fld.name)) o[fld.name] = f.get(fld.name);
     }
@@ -334,7 +579,8 @@ CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT 
       if (!s) return isApi ? apiError(401, 'unauthorized', 'ログインが必要です') : redirect('/login');
       if (!NO_BODY.has(method) && !tokenOk(req.headers.get('x-csrf-token') ?? input._csrf)) return isApi ? apiError(403, 'csrf', 'CSRF トークンが正しくありません') : html(403, layout(spec, 'エラー', '<h1>画面の有効期限が切れました。読み込み直してください</h1>', { user: s.user, csrf: s.csrf }));
       const visible = spec.entities.filter((e) => can(spec, s.user.role, e.name, 'read'));
-      const ctx: Ctx = { user: s.user, csrf: s.csrf, nav: visible };
+      const unread = Number((db.prepare('SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL').get(s.user.id) as Row).n);
+      const ctx: Ctx = { user: s.user, csrf: s.csrf, nav: visible, unread };
       const allow = (e: Entity, a: Action) => can(spec, s.user.role, e.name, a);
       const id = (v: string | undefined) => (v && /^\d{1,15}$/.test(v) ? Number(v) : NaN);
 
@@ -342,6 +588,12 @@ CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT 
       if (isApi) {
         if (method === 'GET' && path === '/api/me') return json(200, { user: s.user, csrf: s.csrf });
         if (method === 'GET' && path === '/api/meta') return json(200, { name: spec.name, entities: visible.map((e) => ({ ...e, can: (['read', 'create', 'update', 'delete'] as Action[]).filter((a) => allow(e, a)) })) });
+        if (method === 'GET' && path === '/api/notifications') return json(200, { unread, items: db.prepare('SELECT id, message, link, read_at, created_at FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 100').all(s.user.id) });
+        if (method === 'POST' && path === '/api/notifications/read') {
+          const ids = Array.isArray(input.ids) ? input.ids.filter((x): x is number => Number.isSafeInteger(x)) : null;
+          const r = ids ? (ids.length ? db.prepare(`UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL AND id IN (${ids.map(() => '?').join(',')})`).run(now(), s.user.id, ...ids) : { changes: 0 }) : db.prepare('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL').run(now(), s.user.id);
+          return json(200, { updated: Number(r.changes) });
+        }
         const e = byName.get(seg[1] ?? '');
         if (!e) return apiError(404, 'not_found', '存在しないデータです');
         const need = (a: Action) => (allow(e, a) ? null : apiError(403, 'forbidden', 'この操作は許可されていません'));
@@ -367,6 +619,44 @@ CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT 
           return r.ok ? json(201, outRow(e, r.row)) : apiError(r.status, r.code, r.message, r.fields);
         }
         const rid = id(seg[2]);
+        if (!Number.isNaN(rid) && seg.length >= 4) {
+          const out = (r: Result) => (r.ok ? json(200, { ok: true }) : apiError(r.status, r.code, r.message, r.fields));
+          if (seg[3] === 'files' && attachmentsOf(e)) {
+            if (seg.length === 4 && method === 'GET') {
+              const d = need('read');
+              if (d) return d;
+              return getRow(e, rid) ? json(200, { items: filesOf(e, rid) }) : apiError(404, 'not_found', '見つかりません');
+            }
+            if (seg.length === 4 && method === 'POST') {
+              const d = need('update');
+              if (d) return d;
+              const r = attach(e, s, rid, body.file);
+              return r.ok ? json(201, r.file) : apiError(r.status, r.code, r.message);
+            }
+            if (seg.length === 5 && method === 'GET') {
+              const d = need('read');
+              if (d) return d;
+              return download(e, rid, id(seg[4]), s.user.username) ?? apiError(404, 'not_found', 'ファイルが見つかりません');
+            }
+            if (seg.length === 5 && method === 'DELETE') {
+              const d = need('update');
+              if (d) return d;
+              return out(detach(e, s, rid, id(seg[4])));
+            }
+          }
+          if (e.workflow && seg[3] === 'history' && seg.length === 4 && method === 'GET') {
+            const d = need('read');
+            if (d) return d;
+            return getRow(e, rid) ? json(200, { items: historyOf(e, rid), pending: pendingOf(e, rid) }) : apiError(404, 'not_found', '見つかりません');
+          }
+          if (e.workflow && seg[3] === 'transitions' && seg.length === 5 && method === 'POST') {
+            const d = need('read');
+            if (d) return d;
+            const r = transition(e, s, rid, seg[4]!, input.revision, input.comment);
+            if (!r.ok) return apiError(r.status, r.code, r.message, r.fields);
+            return json(200, { ...outRow(e, r.row), ...('pending' in r ? { pending: r.pending } : {}) });
+          }
+        }
         if (seg.length === 3 && !Number.isNaN(rid)) {
           if (method === 'GET') {
             const d = need('read');
@@ -394,11 +684,45 @@ CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT 
       // ---- 管理画面
       if (seg[0] !== 'app') return html(404, layout(spec, '見つかりません', '<h1>ページが見つかりません</h1>', ctx));
       if (seg.length === 1 && method === 'GET') return html(200, dashboard(spec, ctx, Object.fromEntries(visible.map((e) => [e.name, Number((db.prepare(`SELECT COUNT(*) AS n FROM t_${e.name}`).get() as Row).n)]))));
+      if (seg[1] === 'notifications' && seg.length === 2 && method === 'GET') return html(200, notificationsPage(spec, ctx, db.prepare('SELECT id, message, link, read_at, created_at FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 100').all(s.user.id) as unknown as NotificationRow[]));
+      if (seg[1] === 'notifications' && seg[2] === 'read' && seg.length === 3 && method === 'POST') {
+        db.prepare('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL').run(now(), s.user.id);
+        return redirect('/app/notifications');
+      }
       const e = byName.get(seg[1] ?? '');
       if (!e) return html(404, layout(spec, '見つかりません', '<h1>ページが見つかりません</h1>', ctx));
       const denied = () => html(403, layout(spec, '権限がありません', '<h1>この操作は許可されていません</h1>', ctx));
-      const form = (values: Row, errors: Record<string, string>, extra: { id?: number; revision?: number; message?: string } = {}, status = 200) =>
-        html(status, formPage(spec, e, ctx, { values, errors, refOptions: refOptions(e), canUpdate: allow(e, 'update'), canDelete: allow(e, 'delete'), ...extra }));
+      const fail = (r: { status: number; message: string }, back: string) => html(r.status, errorPage(spec, ctx, r.message, back));
+      const form = (values: Row, errors: Record<string, string>, extra: { id?: number; revision?: number; message?: string } = {}, status = 200) => {
+        const row = extra.id !== undefined ? getRow(e, extra.id) : undefined;
+        const locked = row ? isLocked(e, row) : false;
+        const wf = e.workflow;
+        const at = attachmentsOf(e);
+        const state = row ? stateOf(e, row)! : wf?.initial ?? '';
+        return html(
+          status,
+          formPage(spec, e, ctx, {
+            values,
+            errors,
+            refOptions: refOptions(e),
+            canUpdate: allow(e, 'update') && !locked,
+            canDelete: allow(e, 'delete') && !locked,
+            locked,
+            ...extra,
+            attachments: at && row ? { list: filesOf(e, Number(row.id)) as never, canChange: allow(e, 'update') && !locked, maxBytes: at.maxBytes, extensions: at.extensions } : undefined,
+            workflow: wf
+              ? {
+                  field: wf.field,
+                  state,
+                  locked,
+                  transitions: row ? availableTransitions(wf, state, s.user.role).filter((t) => !(t.notSelf && row.created_by === s.user.username)).map((t) => ({ name: t.name, label: t.label ?? t.name, comment: t.comment ?? 'optional', approvals: t.approvals ?? 1 })) : [],
+                  history: row ? (historyOf(e, Number(row.id)).map((h) => ({ ...h, transition: String(h.transition).replace(/^[a-z][a-z0-9_]*/, (n) => wf.transitions.find((t) => t.name === n)?.label ?? n) })) as never) : [],
+                  pending: row ? pendingOf(e, Number(row.id)) : [],
+                }
+              : undefined,
+          }),
+        );
+      };
       if (seg.length === 2 && method === 'GET') {
         if (!allow(e, 'read')) return denied();
         const q = parseQuery(e, url.searchParams);
@@ -427,10 +751,29 @@ CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT 
           const cur = getRow(e, rid);
           return form({ ...values }, r.fields ?? {}, { id: rid, revision: cur ? Number(cur.revision) : undefined, message: r.fields ? undefined : r.message }, r.status);
         }
+        if (seg[3] === 'files' && attachmentsOf(e)) {
+          const back = `/app/${e.name}/${rid}`;
+          if (seg.length === 4 && method === 'POST') {
+            if (!allow(e, 'update')) return denied();
+            const r = attach(e, s, rid, body.file);
+            return r.ok ? redirect(back) : fail(r, back);
+          }
+          if (seg.length === 5 && method === 'GET') return allow(e, 'read') ? (download(e, rid, id(seg[4]), s.user.username) ?? fail({ status: 404, message: 'ファイルが見つかりません' }, back)) : denied();
+          if (seg.length === 6 && seg[5] === 'delete' && method === 'POST') {
+            if (!allow(e, 'update')) return denied();
+            const r = detach(e, s, rid, id(seg[4]));
+            return r.ok ? redirect(back) : fail(r, back);
+          }
+        }
+        if (e.workflow && seg[3] === 'transitions' && seg.length === 5 && method === 'POST') {
+          if (!allow(e, 'read')) return denied();
+          const r = transition(e, s, rid, seg[4]!, input.revision, input.comment);
+          return r.ok ? redirect(`/app/${e.name}/${rid}`) : fail(r, `/app/${e.name}/${rid}`);
+        }
         if (seg.length === 4 && seg[3] === 'delete' && method === 'POST') {
           if (!allow(e, 'delete')) return denied();
           const r = remove(e, s, rid, input.revision);
-          return r.ok ? redirect(`/app/${e.name}`) : html(r.status, layout(spec, 'エラー', `<h1>${r.message}</h1><p><a href="/app/${e.name}/${rid}">戻る</a></p>`, ctx));
+          return r.ok ? redirect(`/app/${e.name}`) : fail(r, `/app/${e.name}/${rid}`);
         }
       }
       return html(404, layout(spec, '見つかりません', '<h1>ページが見つかりません</h1>', ctx));
@@ -443,6 +786,8 @@ CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT 
   return {
     handle,
     addUser,
+    flushOutbox,
+    maxBodyBytes,
     authenticate: (req) => {
       const s = sessionOf(req);
       return s ? { ...s.user, csrf: s.csrf } : null;
