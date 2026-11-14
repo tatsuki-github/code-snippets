@@ -1,8 +1,8 @@
 # 重複ファイルの検出と整理の計画（サイズ → 部分ハッシュ → SHA-256。ハードリンクは除外・必ず 1 つ残す）
 
 ID: ccd54892-8769-42e3-a46c-95a0e63ec86b
-Revision: 1
-Fingerprint: 81536a5a47d584277aad6efb0078782271cfe166f3673ba9fd6c16e68f8492fb
+Revision: 2
+Fingerprint: cda70ed666811a961a21cb4bab16617d5980e6e778be6970b092f2276b984782
 
 ## 用途
 中身が同じファイルを見つける。サイズ → 先頭と末尾の部分ハッシュ → 全体の SHA-256 の順に絞り、ハードリンクと空のファイルは対象外、走査後に変わったものは外し、verify で 1 バイトずつの照合もできる。整理の計画は各グループで必ず 1 つ残し（古い・新しい・パスの短い・優先フォルダ）、残りをごみ箱へ移す／別のフォルダへ移す。
@@ -61,7 +61,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/pc-library/fsDuplicates.ts",
     "commit": null,
-    "sha256": "3fe883796a4b7c329a72273dfd995681516fae8b9829123de73158e5d0a29a26",
+    "sha256": "06fe6423a838ac078e5bbe3900537468478aebbbad7c3db96776a04c6ccb7a92",
     "modified": false
   },
   "provenance": [

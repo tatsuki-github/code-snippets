@@ -1,8 +1,8 @@
 # ファイルの一括リネームと仕分けの計画（置換・連番・日付・全角半角・Windows 禁止文字・種類別や日付別のフォルダへ）
 
 ID: c38a1236-3b4b-4237-9b28-6a4187482475
-Revision: 1
-Fingerprint: 1e4155b49f3f7694cbceb207103397219f14554271de0a5b5f011bbbd489fffa
+Revision: 2
+Fingerprint: f20cae95eae34f8f049ac44d984e4b314c80f1f217d7e66fdc581a00a645f55b
 
 ## 用途
 ファイル名の一括変更（置換・正規表現・大文字小文字・拡張子・連番・日付・空白の整理・Windows で使えない文字の置換・全角英数の半角化・NFD の正規化・テンプレート）と、拡張子の種類・更新日・サイズ・パターンでのフォルダへの仕分けの計画を作る。衝突はエラー・番号付け・飛ばすから選べ、玉突きと入れ替えは実行できる順序に直す。実行は fsPlan。
@@ -61,7 +61,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/pc-library/fsRename.ts",
     "commit": null,
-    "sha256": "35459b76818ccfd8f4b96a0af45c1a3c3f44a52089e39e01623a72fbd6498d32",
+    "sha256": "896f57bd0afbffd1a334d8343722c7fb788f955ae9ecc40a6132732bf620e409",
     "modified": false
   },
   "provenance": [

@@ -29,6 +29,9 @@ description: 「PC の作業を自動化したい／ファイルを整理・バ�
 | SSH・rsync・デスクトップ通知 | `runCommand` | `sshCommand`（BatchMode・ホスト鍵確認）/ `rsyncCommand`（既定は dry-run）/ `notifyDesktop` |
 | ZIP の作成・展開 | `zipArchive` | `createZip` / `readZip` / `extractZip`（日本語名・Shift_JIS の古い ZIP に対応） |
 | 定期実行・夜間バッチ | `jobScheduler` | cron（`tzOffsetMinutes: 540`）・間隔・再試行・タイムアウト・`lockDir` で二重実行防止・`catchUp` で取りこぼし |
+| 巨大な CSV（数 GB）の処理・集計・JSON との変換 | `csvStream` | `for await (const { row } of parseCsvStream(readCsvFile(path), { header: true }))` でメモリ一定。`aggregateRows`・`serializeCsv`（`formulaGuard`・BOM）・`jsonToCsv`。文字コードは `encoding: 'shift_jis'` |
+| ログ解析（アクセスログ・アプリログ・syslog） | `logAnalyzer` | `analyzeLog(readLogLines(path), parseCombinedLog, opts)` → 件数・上位・パーセンタイル・時間帯別の推移。`findSpikes` で急増を検出。syslog は `year` と `tzOffsetMinutes` を渡す |
+| フォルダの監視（置かれたファイルを自動処理） | `fsWatch` | `watchFolder(dir, async (files) => …, { stableMs, include, initialScan })`。書き込み完了を待ち、一時ファイルを無視し、処理は直列。`close()` で実行中の処理を待って停止 |
 | 設定ファイル・CSV・Excel・API 連携・通知・Bot | 既存の部品（`csv`・Excel・Webhook・Slack・LINE・メール など） | `search_snippets` で探す |
 
 使う前に `search_snippets` で依頼文を検索し、`get_integration_bundle` → `get_snippet_files` で取得する（`fsRename` `fsDuplicates` `fsSync` などは同梱の依存ファイルも一緒に取得される）。
@@ -54,4 +57,5 @@ await undo(root, await readJournal(journalPath));                           // 5
 - `runCommand` のビルダーは各ツール（ffmpeg・ImageMagick・poppler・tesseract・ssh・rsync）が **インストールされている前提**。macOS / Windows の通知は引数の組み立てだけを検証していて、実機の表示は未確認。
 - ffmpeg は上書きを拒否しても終了コード 0 を返すことがある。出力の有無を事前に確認する。
 - ZIP64（4GB 以上）・暗号化 ZIP は非対応。`jobScheduler` は 1 台・1 プロセス前提で、分散ジョブキューではない。
+- `fsWatch` の「書き込み完了」は一定時間の変化なしによる判定で、ネットワークドライブはイベントが届かず定期確認に頼る。`csvStream` は 1 回通しの逐次処理（並べ替え・結合は対象外）。`logAnalyzer` のパーセンタイルは標本による近似。
 - ファイル操作は **ローカルのファイルシステム** が対象（クラウドストレージの API・ネットワークドライブの権限は別）。

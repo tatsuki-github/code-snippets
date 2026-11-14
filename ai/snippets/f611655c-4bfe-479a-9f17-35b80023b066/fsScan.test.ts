@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, symlink, utimes, writeFile, chmod } from 'node:fs/p
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { extensionOf, globMatcher, humanSize, isInside, scan, scanAll, ScanError, summarize } from './fsScan';
+import { extensionOf, globMatcher, humanSize, isInside, pathMatcher, scan, scanAll, ScanError, summarize } from './fsScan';
 
 let root = '';
 const put = async (rel: string, content: string | number, mtime?: Date) => {
@@ -150,6 +150,16 @@ describe('scan', () => {
     let n = 0;
     for await (const _ of scan(root)) if (++n === 2) break;
     expect(n).toBe(2);
+  });
+});
+
+describe('pathMatcher', () => {
+  it('ファイル名だけの glob はどの深さでも、/ を含む glob は相対パス全体に当たる。空なら null', () => {
+    const m = pathMatcher(['*.tmp', 'docs/**/*.md', '.git'])!;
+    expect([m('a.tmp'), m('x/y/a.tmp'), m('docs/a/b.md'), m('other/b.md'), m('x/.git'), m('a.txt')]).toEqual([true, true, true, false, true, false]);
+    expect(pathMatcher([])).toBeNull();
+    expect(pathMatcher(undefined)).toBeNull();
+    expect(pathMatcher(['*.TMP'], true)!('a.tmp')).toBe(true);
   });
 });
 

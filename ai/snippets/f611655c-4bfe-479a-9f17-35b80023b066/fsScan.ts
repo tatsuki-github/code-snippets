@@ -153,6 +153,8 @@ export function globMatcher(glob: string, ignoreCase = false): (text: string) =>
     });
   };
 }
+/** glob の一覧に一致するか（ファイル名だけの glob はどの深さでも、'/' を含む glob は相対パス全体に当てる）。一覧が空なら null。 */
+export const pathMatcher = (patterns: readonly string[] | undefined, ignoreCase = false): ((rel: string) => boolean) | null => toMatcher(patterns, ignoreCase);
 const toMatcher = (patterns: readonly string[] | undefined, ignoreCase: boolean) => {
   const list = (patterns ?? []).map((p) => ({ m: globMatcher(p, ignoreCase), full: p.includes('/') }));
   return list.length ? (rel: string) => list.some(({ m, full }) => m(full ? rel : rel.slice(rel.lastIndexOf('/') + 1))) : null;

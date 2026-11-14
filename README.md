@@ -34,7 +34,7 @@ CIは上記の検証に加え、PRとmainへのpushで変更されたサンプ�
 
 ## PC の作業を自動化する
 
-ファイル・コマンド・アーカイブ・定期実行の部品として、`fsScan`（走査）・`fsPlan`（計画・dry-run・実行・取り消し）・`fsRename`（一括リネーム・仕分け）・`fsDuplicates`（重複ファイル）・`fsRetention`（世代管理）・`fsSync`（フォルダ同期）・`runCommand`（外部コマンドの安全な実行と ffmpeg・ImageMagick・ssh・rsync などの引数ビルダー）・`zipArchive`（ZIP の作成・安全な展開）・`jobScheduler`（定期実行）があります。ファイルを変更する処理はすべて「計画 → 検査 → dry-run → 実行 → 取り消し」を通ります。依頼別の使い方と、できないことは [skills/pc-automation/SKILL.md](skills/pc-automation/SKILL.md) にあります。
+ファイル・コマンド・アーカイブ・定期実行の部品として、`fsScan`（走査）・`fsPlan`（計画・dry-run・実行・取り消し）・`fsRename`（一括リネーム・仕分け）・`fsDuplicates`（重複ファイル）・`fsRetention`（世代管理）・`fsSync`（フォルダ同期）・`runCommand`（外部コマンドの安全な実行と ffmpeg・ImageMagick・ssh・rsync などの引数ビルダー）・`zipArchive`（ZIP の作成・安全な展開）・`jobScheduler`（定期実行）・`csvStream`（巨大 CSV のストリーム処理）・`logAnalyzer`（ログ解析）・`fsWatch`（フォルダ監視）があります。ファイルを変更する処理はすべて「計画 → 検査 → dry-run → 実行 → 取り消し」を通ります。依頼別の使い方と、できないことは [skills/pc-automation/SKILL.md](skills/pc-automation/SKILL.md) にあります。
 
 ## アプリ・システムを作る
 

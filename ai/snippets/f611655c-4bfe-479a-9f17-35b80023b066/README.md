@@ -1,8 +1,8 @@
 # ファイル走査（フォルダを再帰的に調べて一覧・集計・絞り込み。glob・深さ・大きさ・更新日時・シンボリックリンクは追わない）
 
 ID: f611655c-4bfe-479a-9f17-35b80023b066
-Revision: 1
-Fingerprint: 441fc55b55c26eb8c3198eb86fc0dec638cb76052e53b641549d91690681036e
+Revision: 2
+Fingerprint: 7ae17a814d6ec51d166eeb44e80edea694f1d3d02602af977b56e37c77a51cce
 
 ## 用途
 フォルダを走査して、ファイルの一覧（相対パス・サイズ・更新日時・inode）を作る。glob（* ** ? [] {}）の include / exclude、深さ、種類、大きさ、更新日時で絞り込み、拡張子別・大きい順・古い順に集計できる。読み取りだけで何も変更しない。
@@ -58,7 +58,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/pc-library/fsScan.ts",
     "commit": null,
-    "sha256": "d3a449caf25c4f242edc77251fe070cdd1511b71a9802b8248688e2a899c9c66",
+    "sha256": "a6946c6ca17bc8f093322a05da8cda5464bb192420ac06fcfe1a4d602dcfb8ad",
     "modified": false
   },
   "provenance": [

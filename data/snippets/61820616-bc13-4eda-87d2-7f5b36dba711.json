@@ -1,0 +1,234 @@
+{
+  "schemaVersion": 2,
+  "id": "61820616-bc13-4eda-87d2-7f5b36dba711",
+  "title": "ログ解析（Apache/nginx combined・JSON Lines・syslog・正規表現・件数の上位・パーセンタイル・時間帯別の推移・急増の検出・個人情報のマスク）",
+  "description": "アクセスログ・アプリケーションログ・syslog を 1 行ずつ読み（.gz も可）、期間・レベル・ステータス別の件数、リクエストの上位（件数が多いパス・IP・UA）、応答時間のパーセンタイル（nearest-rank）、転送量、時間帯別の推移（タイムゾーンつき）、急増の検出（MAD）、解析できなかった行の見本を、メモリを一定に保って集計する。IP のマスク・巨大な行の切り詰め・正規表現の暴走対策も備える。\n前提・注意: 上位の集計は種類の数に上限（超えた分は otherKeys に数える）。パーセンタイルは標本（リザーバサンプリング）に基づく近似。syslog は年とタイムゾーンを呼び出し側で指定する。独自形式は parseWithRegex に正規表現を渡す（信頼できない正規表現は渡さない）。Node.js 20 以上。ファイルを変更する処理は必ず fsPlan の applyPlan（dry-run → 実行 → undo）を通す。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 同梱テスト（logAnalyzer.test.ts・23 件）で、combined・JSON・syslog の解析・時刻とタイムゾーン・上位の集計と上限・パーセンタイル・時間帯別の推移・急増の検出・.gz・巨大な行・解析不能な行・正規表現の暴走（ReDoS）を検証済み。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "PC操作・自動化",
+    "log",
+    "analysis",
+    "nginx",
+    "apache",
+    "syslog",
+    "access-log",
+    "percentile",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "logAnalyzer.ts",
+      "language": "typescript",
+      "code": "/**\n * ログファイルの解析（1 行ずつストリームで読むので、数 GB でもメモリは一定）。\n * - パーサー: nginx / Apache の combined 形式（末尾の request_time も）・JSON Lines・syslog（RFC 3164）・名前つきグループの正規表現。\n * - 集計（analyzeLog）: 件数・解析できなかった行（サンプルつき）・時間範囲・ステータス / レベル別・上位 N（パス・IP など）・時間帯別（分 / 時 / 日、時差つき）・遅延のパーセンタイル・転送量・エラー数。\n * - 急増の検出（findSpikes）: 時間帯別の件数を、中央値と MAD で外れ値として見つける。IP の匿名化（maskIp）。\n * - 読み込み（readLogLines）: .gz も読め、CRLF・非常に長い行（既定 64KB で切り詰め）に対応する。\n * 上位 N はキーの数に上限があり（既定 10 万）、超えた分は other に数える。遅延は多くなったら一定数を無作為に抽出して近似する（再現できるよう乱数は固定）。\n */\nimport { createReadStream } from 'node:fs';\nimport { createInterface } from 'node:readline';\nimport { createGunzip } from 'node:zlib';\n\nexport type LogRecord = { /** ミリ秒（UTC）。 */ time?: number; level?: string; message?: string; fields: Record<string, string | number> };\nexport type LogParser = (line: string) => LogRecord | null;\n\nconst MONTHS: Record<string, number> = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };\n/** \"10/Oct/2000:13:55:36 -0700\"（combined 形式の時刻）→ ミリ秒。不正なら null。 */\nexport function parseClfTime(s: string): number | null {\n  const m = /^(\\d{1,2})\\/([A-Za-z]{3})\\/(\\d{4}):(\\d{2}):(\\d{2}):(\\d{2}) ([+-])(\\d{2})(\\d{2})$/.exec(s);\n  if (!m) return null;\n  const mon = MONTHS[m[2]!.toLowerCase()];\n  if (mon === undefined || +m[4]! > 23 || +m[5]! > 59 || +m[6]! > 60) return null;\n  const off = (m[7] === '-' ? -1 : 1) * (+m[8]! * 60 + +m[9]!);\n  return Date.UTC(+m[3]!, mon, +m[1]!, +m[4]!, +m[5]!, +m[6]!) - off * 60_000;\n}\nconst unescapeLog = (s: string) => s.replace(/\\\\x22/g, '\"').replace(/\\\\([\"\\\\])/g, '$1');\n\nconst COMBINED = /^(\\S+) (\\S+) (\\S+) \\[([^\\]]+)\\] \"((?:[^\"\\\\]|\\\\.)*)\" (\\d{3}) (\\d+|-) \"((?:[^\"\\\\]|\\\\.)*)\" \"((?:[^\"\\\\]|\\\\.)*)\"(?: (\\S+))?(?: (\\S+))?\\s*$/;\n/** nginx / Apache の combined 形式（末尾に request_time などが 1〜2 個続いてもよい）。fields: ip user method path query protocol status bytes referer userAgent request_time upstream_time。 */\nexport const parseCombinedLog: LogParser = (line) => {\n  const m = COMBINED.exec(line);\n  if (!m) return null;\n  const time = parseClfTime(m[4]!);\n  if (time === null) return null;\n  const request = unescapeLog(m[5]!);\n  const rm = /^([A-Z]+) (\\S+)(?: (HTTP\\/[\\d.]+))?$/.exec(request);\n  const target = rm?.[2] ?? request;\n  const q = target.indexOf('?');\n  const num = (s: string | undefined) => (s !== undefined && /^\\d+(\\.\\d+)?$/.test(s) ? Number(s) : undefined);\n  const fields: Record<string, string | number> = { ip: m[1]!, user: m[3]!, method: rm?.[1] ?? '-', path: q === -1 ? target : target.slice(0, q), query: q === -1 ? '' : target.slice(q + 1), protocol: rm?.[3] ?? '-', status: Number(m[6]), bytes: m[7] === '-' ? 0 : Number(m[7]), referer: unescapeLog(m[8]!), userAgent: unescapeLog(m[9]!) };\n  const rt = num(m[10]);\n  if (rt !== undefined) fields.request_time = rt;\n  const ut = num(m[11]);\n  if (ut !== undefined) fields.upstream_time = ut;\n  return { time, fields };\n};\n\nconst TIME_KEYS = ['time', 'timestamp', 'ts', '@timestamp', 'datetime', 'date', 't'];\nconst LEVEL_KEYS = ['level', 'severity', 'lvl', 'loglevel'];\nconst MESSAGE_KEYS = ['message', 'msg', 'log', 'event'];\n/** 数値（秒 / ミリ秒を桁で判定）か ISO 8601 の文字列をミリ秒にする。 */\nexport function toEpochMs(v: unknown): number | null {\n  if (typeof v === 'number' && Number.isFinite(v)) return v < 1e11 ? Math.round(v * 1000) : Math.round(v);\n  if (typeof v === 'string' && v.trim()) {\n    if (/^\\d+(\\.\\d+)?$/.test(v.trim())) return toEpochMs(Number(v));\n    const t = Date.parse(v);\n    return Number.isNaN(t) ? null : t;\n  }\n  return null;\n}\n/** JSON Lines。時刻・レベル・メッセージのキーは自動で探す（指定もできる）。入れ子は a.b の形に平らにする。 */\nexport function parseJsonLogLine(keys: { time?: string; level?: string; message?: string } = {}): LogParser {\n  return (line) => {\n    const t = line.trim();\n    if (!t.startsWith('{')) return null;\n    let obj: unknown;\n    try {\n      obj = JSON.parse(t);\n    } catch {\n      return null;\n    }\n    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;\n    const fields: Record<string, string | number> = {};\n    const walk = (o: Record<string, unknown>, prefix: string, depth: number) => {\n      for (const [k, v] of Object.entries(o)) {\n        const key = prefix ? `${prefix}.${k}` : k;\n        if (v && typeof v === 'object' && !Array.isArray(v) && depth < 4) walk(v as Record<string, unknown>, key, depth + 1);\n        else if (typeof v === 'number' || typeof v === 'string') fields[key] = v;\n        else if (typeof v === 'boolean') fields[key] = String(v);\n      }\n    };\n    walk(obj as Record<string, unknown>, '', 0);\n    const pick = (names: string[]) => names.find((n) => n in fields);\n    const tk = keys.time ?? pick(TIME_KEYS);\n    const lk = keys.level ?? pick(LEVEL_KEYS);\n    const mk = keys.message ?? pick(MESSAGE_KEYS);\n    return { time: tk ? (toEpochMs(fields[tk]) ?? undefined) : undefined, level: lk && fields[lk] !== undefined ? String(fields[lk]).toLowerCase() : undefined, message: mk && fields[mk] !== undefined ? String(fields[mk]) : undefined, fields };\n  };\n}\n/** syslog（RFC 3164: \"Nov 14 12:00:00 host prog[123]: message\"）。年は書かれていないので year で補う（既定は現在の年）。時刻は UTC として扱う（tzOffsetMinutes で補正）。 */\nexport function parseSyslogLine(options: { year?: number; tzOffsetMinutes?: number } = {}): LogParser {\n  return (line) => {\n    const m = /^(\\w{3}) +(\\d{1,2}) (\\d{2}):(\\d{2}):(\\d{2}) (\\S+) ([^\\s:[]+)(?:\\[(\\d+)\\])?: ?(.*)$/.exec(line);\n    if (!m) return null;\n    const mon = MONTHS[m[1]!.toLowerCase()];\n    if (mon === undefined) return null;\n    const time = Date.UTC(options.year ?? new Date().getUTCFullYear(), mon, +m[2]!, +m[3]!, +m[4]!, +m[5]!) - (options.tzOffsetMinutes ?? 0) * 60_000;\n    const fields: Record<string, string | number> = { host: m[6]!, program: m[7]! };\n    if (m[8]) fields.pid = Number(m[8]);\n    const msg = m[9]!;\n    const lm = /\\b(emerg|alert|crit|critical|error|err|warn|warning|notice|info|debug)\\b/i.exec(msg);\n    return { time, level: lm ? normalizeLevel(lm[1]!) : undefined, message: msg, fields };\n  };\n}\n/** 名前つきグループの正規表現でパースする。time グループは日時の文字列、level・message グループがあれば使う。数字だけの値は数値にする。 */\nexport function parseWithRegex(re: RegExp): LogParser {\n  return (line) => {\n    const g = re.exec(line)?.groups;\n    if (!g) return null;\n    const fields: Record<string, string | number> = {};\n    for (const [k, v] of Object.entries(g)) if (v !== undefined) fields[k] = /^-?\\d+(\\.\\d+)?$/.test(v) ? Number(v) : v;\n    return { time: g.time ? (toEpochMs(g.time) ?? undefined) : undefined, level: g.level ? normalizeLevel(g.level) : undefined, message: g.message, fields };\n  };\n}\nconst normalizeLevel = (l: string) => ({ err: 'error', crit: 'critical', warn: 'warning', emerg: 'fatal', alert: 'fatal' } as Record<string, string>)[l.toLowerCase()] ?? l.toLowerCase();\n\nexport const maskIp = (ip: string): string => {\n  if (/^\\d{1,3}(\\.\\d{1,3}){3}$/.test(ip)) return ip.replace(/\\.\\d+$/, '.0');\n  if (ip.includes(':')) return `${ip.split(':').slice(0, 3).join(':')}::`; // IPv6 は先頭 48 ビットだけ残す\n  return ip;\n};\n/** 最近順位法のパーセンタイル（昇順に並べた配列。p は 0〜100）。 */\nexport function percentile(sorted: readonly number[], p: number): number {\n  if (!sorted.length) return 0;\n  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))]!;\n}\n\nexport type AnalyzeOptions = {\n  /** 上位に出す件数（既定 10）。 */\n  topN?: number;\n  /** 上位を数えるフィールド（既定 path と ip）。 */\n  topFields?: readonly string[];\n  /** 時間帯別の単位（既定 hour）。 */\n  bucket?: 'minute' | 'hour' | 'day';\n  /** 時間帯・日の区切りの時差（日本は 540）。 */\n  tzOffsetMinutes?: number;\n  /** 遅延として集計するフィールド（既定 request_time）。 */\n  latencyField?: string;\n  /** その値の単位（既定 seconds。結果は常にミリ秒）。 */\n  latencyUnit?: 'seconds' | 'ms';\n  /** エラーとみなす条件（既定: ステータス 500 以上、またはレベルが error / critical / fatal）。 */\n  isError?: (r: LogRecord) => boolean;\n  /** 上位を数えるキーの数の上限（既定 100,000）。 */\n  maxKeys?: number;\n  /** 遅延の標本の数の上限（既定 200,000。超えたら無作為に抽出）。 */\n  maxLatencySamples?: number;\n  /** 解析できなかった行のサンプルの数（既定 5）。 */\n  sampleUnparsed?: number;\n  /** IP を匿名化して数える。 */\n  maskIps?: boolean;\n  from?: Date;\n  to?: Date;\n};\nexport type LogReport = {\n  total: number;\n  parsed: number;\n  unparsed: number;\n  unparsedSamples: string[];\n  timeRange: { from: string; to: string } | null;\n  errors: number;\n  byLevel: Record<string, number>;\n  byStatusClass: Record<string, number>;\n  byStatus: Record<string, number>;\n  top: Record<string, { key: string; count: number }[]>;\n  /** 上位のキーの数が上限を超えて、数えきれなかった件数。 */\n  otherKeys: Record<string, number>;\n  timeline: { bucket: string; count: number; errors: number }[];\n  latency: { count: number; avg: number; p50: number; p90: number; p95: number; p99: number; max: number; sampled: boolean } | null;\n  bytes: number;\n  /** 範囲（from・to）の外で除いた行。 */\n  filteredOut: number;\n};\n\nfunction mulberry32(seed: number) {\n  let a = seed >>> 0;\n  return () => {\n    a = (a + 0x6d2b79f5) >>> 0;\n    let t = Math.imul(a ^ (a >>> 15), 1 | a);\n    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;\n    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;\n  };\n}\nconst pad = (n: number, w = 2) => String(n).padStart(w, '0');\nconst STEP = { minute: 60_000, hour: 3_600_000, day: 86_400_000 } as const;\n/** 時差を足した、バケットの見出し（YYYY-MM-DDTHH:mm。タイムゾーンの表記は付けない）。 */\nconst bucketLabel = (t: number, unit: 'minute' | 'hour' | 'day') => {\n  const d = new Date(t);\n  const day = `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;\n  return unit === 'day' ? day : `${day}T${pad(d.getUTCHours())}:${unit === 'hour' ? '00' : pad(d.getUTCMinutes())}`;\n};\n\n/** ログを解析する。lines は 1 行ずつの文字列（readLogLines の結果など）。 */\nexport async function analyzeLog(lines: AsyncIterable<string> | Iterable<string>, parser: LogParser, options: AnalyzeOptions = {}): Promise<LogReport> {\n  const topFields = options.topFields ?? ['path', 'ip'];\n  const maxKeys = options.maxKeys ?? 100_000;\n  const maxSamples = options.maxLatencySamples ?? 200_000;\n  const tz = options.tzOffsetMinutes ?? 0;\n  const unit = options.bucket ?? 'hour';\n  const step = STEP[unit];\n  const latencyField = options.latencyField ?? 'request_time';\n  const scale = options.latencyUnit === 'ms' ? 1 : 1000;\n  const rnd = mulberry32(1);\n  const isError = options.isError ?? ((r) => (typeof r.fields.status === 'number' && r.fields.status >= 500) || ['error', 'critical', 'fatal'].includes(r.level ?? ''));\n  const rep: LogReport = { total: 0, parsed: 0, unparsed: 0, unparsedSamples: [], timeRange: null, errors: 0, byLevel: {}, byStatusClass: {}, byStatus: {}, top: {}, otherKeys: {}, timeline: [], latency: null, bytes: 0, filteredOut: 0 };\n  const counters = new Map<string, Map<string, number>>(topFields.map((f) => [f, new Map()]));\n  const timeline = new Map<number, { count: number; errors: number }>();\n  const samples: number[] = [];\n  let latSeen = 0;\n  let latSum = 0;\n  let latMax = 0;\n  let minT = Infinity;\n  let maxT = -Infinity;\n  const inc = (m: Record<string, number>, k: string) => void (m[k] = (m[k] ?? 0) + 1);\n  const from = options.from?.getTime();\n  const to = options.to?.getTime();\n\n  for await (const line of lines as AsyncIterable<string>) {\n    if (!line.trim()) continue;\n    rep.total++;\n    const r = parser(line);\n    if (!r) {\n      rep.unparsed++;\n      if (rep.unparsedSamples.length < (options.sampleUnparsed ?? 5)) rep.unparsedSamples.push(line.slice(0, 300));\n      continue;\n    }\n    if (r.time !== undefined && ((from !== undefined && r.time < from) || (to !== undefined && r.time >= to))) {\n      rep.filteredOut++;\n      continue;\n    }\n    rep.parsed++;\n    const err = isError(r);\n    if (err) rep.errors++;\n    if (r.level) inc(rep.byLevel, r.level);\n    const status = r.fields.status;\n    if (typeof status === 'number') {\n      inc(rep.byStatusClass, `${Math.floor(status / 100)}xx`);\n      inc(rep.byStatus, String(status));\n    }\n    if (typeof r.fields.bytes === 'number') rep.bytes += r.fields.bytes;\n    for (const f of topFields) {\n      let v = r.fields[f];\n      if (v === undefined) continue;\n      v = String(v);\n      if (options.maskIps && f === 'ip') v = maskIp(v);\n      const m = counters.get(f)!;\n      if (m.has(v) || m.size < maxKeys) m.set(v, (m.get(v) ?? 0) + 1);\n      else rep.otherKeys[f] = (rep.otherKeys[f] ?? 0) + 1;\n    }\n    if (r.time !== undefined) {\n      minT = Math.min(minT, r.time);\n      maxT = Math.max(maxT, r.time);\n      const key = Math.floor((r.time + tz * 60_000) / step) * step;\n      const b = timeline.get(key) ?? { count: 0, errors: 0 };\n      b.count++;\n      if (err) b.errors++;\n      timeline.set(key, b);\n    }\n    const lat = r.fields[latencyField];\n    if (typeof lat === 'number' && lat >= 0) {\n      const ms = lat * scale;\n      latSeen++;\n      latSum += ms;\n      latMax = Math.max(latMax, ms);\n      if (samples.length < maxSamples) samples.push(ms);\n      else {\n        const j = Math.floor(rnd() * latSeen); // 一定数の標本を、全体から等しい確率で残す（reservoir sampling）\n        if (j < maxSamples) samples[j] = ms;\n      }\n    }\n  }\n  if (minT !== Infinity) rep.timeRange = { from: new Date(minT).toISOString(), to: new Date(maxT).toISOString() };\n  for (const [f, m] of counters) rep.top[f] = [...m].map(([key, count]) => ({ key, count })).sort((a, b) => b.count - a.count || (a.key < b.key ? -1 : 1)).slice(0, options.topN ?? 10);\n  rep.timeline = [...timeline].sort((a, b) => a[0] - b[0]).map(([t, v]) => ({ bucket: bucketLabel(t, unit), ...v }));\n  if (latSeen) {\n    samples.sort((a, b) => a - b);\n    rep.latency = { count: latSeen, avg: latSum / latSeen, p50: percentile(samples, 50), p90: percentile(samples, 90), p95: percentile(samples, 95), p99: percentile(samples, 99), max: latMax, sampled: latSeen > maxSamples };\n  }\n  return rep;\n}\n\n/** ログファイルを 1 行ずつ読む（.gz も可・CRLF・長すぎる行は maxLineBytes で切り詰める）。 */\nexport async function* readLogLines(path: string, options: { maxLineBytes?: number; onTruncated?: (lineNo: number) => void } = {}): AsyncGenerator<string> {\n  const max = options.maxLineBytes ?? 65_536;\n  const raw = createReadStream(path, { highWaterMark: 1 << 20 });\n  const stream = path.endsWith('.gz') ? raw.pipe(createGunzip()) : raw;\n  raw.on('error', (e) => stream.destroy(e));\n  const rl = createInterface({ input: stream, crlfDelay: Infinity });\n  let n = 0;\n  for await (const line of rl) {\n    n++;\n    if (line.length > max) {\n      options.onTruncated?.(n);\n      yield line.slice(0, max);\n    } else yield line;\n  }\n}\n\n/**\n * 時間帯別の件数から、急に増えた時間帯を見つける。中央値と MAD（中央絶対偏差）で外れ値を判定するので、一部の大きな値に引きずられない。\n * 修正 Z スコアが threshold（既定 3.5）を超え、件数が minCount 以上のものを返す。\n */\nexport function findSpikes(timeline: readonly { bucket: string; count: number }[], options: { threshold?: number; minCount?: number } = {}): { bucket: string; count: number; score: number }[] {\n  if (timeline.length < 4) return [];\n  const counts = timeline.map((t) => t.count).sort((a, b) => a - b);\n  const med = (xs: number[]) => (xs.length % 2 ? xs[(xs.length - 1) / 2]! : (xs[xs.length / 2 - 1]! + xs[xs.length / 2]!) / 2);\n  const m = med(counts);\n  const mad = med(counts.map((c) => Math.abs(c - m)).sort((a, b) => a - b)) || 0.5; // 全部同じ値でも割れるように\n  return timeline.filter((t) => t.count >= (options.minCount ?? 5)).map((t) => ({ bucket: t.bucket, count: t.count, score: (0.6745 * (t.count - m)) / mad })).filter((t) => t.score > (options.threshold ?? 3.5));\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { analyzeLog, findSpikes, parseCombinedLog, readLogLines } from './logAnalyzer';\n\n// nginx / Apache の access.log（.gz も可）を、1 行ずつ読んで集計する。数 GB でもメモリは一定\nconst report = await analyzeLog(readLogLines('access.log.gz'), parseCombinedLog, {\n  tzOffsetMinutes: 540, // 時間帯別を日本時間で\n  bucket: 'hour',\n  topFields: ['path', 'ip', 'userAgent'],\n  maskIps: true, // IP は下位を落として数える（個人情報の扱いを軽くする）\n  topN: 5,\n});\nconsole.log(`${report.total} 行（解析できない行 ${report.unparsed}）/ エラー ${report.errors} / 転送 ${(report.bytes / 1e6).toFixed(1)}MB`);\nconsole.log('ステータス', report.byStatusClass, '遅いリクエスト', report.latency && { p95: report.latency.p95, p99: report.latency.p99 }); // ms\nconsole.table(report.top.path);\nif (report.unparsed) console.warn('解析できなかった行の例:', report.unparsedSamples);\n\n// 急に増えた時間帯（攻撃・障害・キャンペーンの手がかり）\nfor (const s of findSpikes(report.timeline)) console.log(`急増: ${s.bucket} ${s.count} 件（スコア ${s.score.toFixed(1)}）`);\n",
+      "role": "example"
+    },
+    {
+      "name": "logAnalyzer.test.ts",
+      "language": "typescript",
+      "code": "import { spawnSync } from 'node:child_process';\nimport { mkdtemp, rm, writeFile } from 'node:fs/promises';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nimport { gzipSync } from 'node:zlib';\nimport { afterAll, beforeAll, describe, expect, it } from 'vitest';\nimport { analyzeLog, findSpikes, maskIp, parseClfTime, parseCombinedLog, parseJsonLogLine, parseSyslogLine, parseWithRegex, percentile, readLogLines, toEpochMs } from './logAnalyzer';\n\nlet dir = '';\nbeforeAll(async () => {\n  dir = await mkdtemp(join(tmpdir(), 'loganalyzer-'));\n});\nafterAll(() => rm(dir, { recursive: true, force: true }));\nconst py = (script: string, ...args: string[]) => {\n  const r = spawnSync('python3', ['-c', script, ...args], { encoding: 'utf8', maxBuffer: 1 << 29 });\n  if (r.status !== 0) throw new Error(`python: ${r.stderr}`);\n  return r.stdout;\n};\nconst T = (s: string) => Date.parse(s);\n\ndescribe('時刻', () => {\n  it('parseClfTime: 時差つき・不正な値', () => {\n    expect(parseClfTime('10/Oct/2000:13:55:36 -0700')).toBe(T('2000-10-10T20:55:36Z'));\n    expect(parseClfTime('01/Jan/2026:00:00:00 +0900')).toBe(T('2025-12-31T15:00:00Z'));\n    expect(parseClfTime('29/Feb/2024:12:00:00 +0000')).toBe(T('2024-02-29T12:00:00Z'));\n    for (const bad of ['', '10/Foo/2000:13:55:36 -0700', '10/Oct/2000:25:00:00 +0000', '10/Oct/2000 13:55:36 +0000', '10/Oct/2000:13:55:36']) expect(parseClfTime(bad), bad).toBeNull();\n  });\n  it('toEpochMs: 秒・ミリ秒を桁で判定、ISO の文字列、不正', () => {\n    expect(toEpochMs(1_700_000_000)).toBe(1_700_000_000_000);\n    expect(toEpochMs(1_700_000_000_123)).toBe(1_700_000_000_123);\n    expect(toEpochMs('1700000000')).toBe(1_700_000_000_000);\n    expect(toEpochMs('2026-01-31T12:00:00Z')).toBe(T('2026-01-31T12:00:00Z'));\n    expect(toEpochMs('2026-01-31T12:00:00+09:00')).toBe(T('2026-01-31T03:00:00Z'));\n    for (const bad of ['', 'not a date', null, undefined, NaN, {}]) expect(toEpochMs(bad), String(bad)).toBeNull();\n  });\n});\n\ndescribe('parseCombinedLog', () => {\n  const line = '203.0.113.9 - alice [10/Oct/2000:13:55:36 -0700] \"GET /a/b.html?x=1&y=2 HTTP/1.1\" 200 2326 \"http://ref.example/\" \"Mozilla/5.0 (X11)\" 0.123 0.100';\n  it('標準的な行: 各フィールドと、パスとクエリの分離・末尾の request_time・upstream_time', () => {\n    expect(parseCombinedLog(line)).toEqual({ time: T('2000-10-10T20:55:36Z'), fields: { ip: '203.0.113.9', user: 'alice', method: 'GET', path: '/a/b.html', query: 'x=1&y=2', protocol: 'HTTP/1.1', status: 200, bytes: 2326, referer: 'http://ref.example/', userAgent: 'Mozilla/5.0 (X11)', request_time: 0.123, upstream_time: 0.1 } });\n  });\n  it('難しい行: IPv6・バイト数が -・UA の中のエスケープされた引用符・\\\\x22・日本語・HTTP/2・空の UA', () => {\n    const p = (l: string) => parseCombinedLog(l)!;\n    expect(p('2001:db8::1 - - [01/Jan/2026:00:00:00 +0900] \"GET / HTTP/2.0\" 304 - \"-\" \"-\"').fields).toMatchObject({ ip: '2001:db8::1', bytes: 0, status: 304, protocol: 'HTTP/2.0', path: '/', query: '' });\n    expect(p('1.2.3.4 - - [01/Jan/2026:00:00:00 +0900] \"GET / HTTP/1.1\" 200 10 \"-\" \"Agent \\\\\"quoted\\\\\" \\\\x22more\\\\x22\"').fields.userAgent).toBe('Agent \"quoted\" \"more\"');\n    expect(p('1.2.3.4 - - [01/Jan/2026:00:00:00 +0900] \"GET /検索?q=日本語 HTTP/1.1\" 200 10 \"-\" \"\"').fields).toMatchObject({ path: '/検索', query: 'q=日本語', userAgent: '' });\n    expect(p('1.2.3.4 - - [01/Jan/2026:00:00:00 +0900] \"GET / HTTP/1.1\" 200 10 \"-\" \"ua\" 0.5').fields).toMatchObject({ request_time: 0.5 });\n    expect(p('1.2.3.4 - - [01/Jan/2026:00:00:00 +0900] \"GET / HTTP/1.1\" 200 10 \"-\" \"ua\" -').fields.request_time).toBeUndefined(); // - は値なし\n  });\n  it('不正なリクエスト行（スキャナーの不正なバイト列）も 1 行として読める。メソッドは -', () => {\n    const r = parseCombinedLog('1.2.3.4 - - [01/Jan/2026:00:00:00 +0000] \"\\\\x16\\\\x03\\\\x01\\\\x02\\\\x00\" 400 150 \"-\" \"-\"')!;\n    expect(r.fields).toMatchObject({ method: '-', status: 400 });\n    expect(parseCombinedLog('1.2.3.4 - - [01/Jan/2026:00:00:00 +0000] \"-\" 408 0 \"-\" \"-\"')!.fields.method).toBe('-');\n  });\n  it('形式の違う行・壊れた行・日時が不正な行は null（例外にならない）', () => {\n    for (const bad of ['', 'garbage', '1.2.3.4 - - [bad time] \"GET / HTTP/1.1\" 200 1 \"-\" \"-\"', '1.2.3.4 - - [01/Jan/2026:00:00:00 +0000] \"GET / HTTP/1.1\" 20 1 \"-\" \"-\"', '1.2.3.4 - - [01/Jan/2026:00:00:00 +0000] \"GET / HTTP/1.1\" 200 1', '{\"json\": true}', 'x'.repeat(100_000)]) expect(parseCombinedLog(bad), bad.slice(0, 20)).toBeNull();\n  });\n  it('ReDoS にならない: 引用符だらけの長い行でも一瞬で終わる', () => {\n    const t = Date.now();\n    parseCombinedLog(`1.2.3.4 - - [01/Jan/2026:00:00:00 +0000] \"${'\\\\\"'.repeat(20_000)}`);\n    parseCombinedLog(`1.2.3.4 - - [01/Jan/2026:00:00:00 +0000] \"GET / HTTP/1.1\" 200 1 \"${'a '.repeat(30_000)}`);\n    expect(Date.now() - t).toBeLessThan(1500);\n  });\n});\n\ndescribe('その他のパーサー', () => {\n  it('JSON Lines: キーの自動判定・秒 / ミリ秒 / ISO・レベルの小文字化・入れ子の平坦化・壊れた行', () => {\n    const p = parseJsonLogLine();\n    expect(p('{\"time\":\"2026-01-31T00:00:00Z\",\"level\":\"ERROR\",\"msg\":\"boom\",\"req\":{\"id\":\"a1\",\"ms\":12},\"ok\":true,\"tags\":[\"x\"],\"n\":null}')).toEqual({ time: T('2026-01-31T00:00:00Z'), level: 'error', message: 'boom', fields: { time: '2026-01-31T00:00:00Z', level: 'ERROR', msg: 'boom', 'req.id': 'a1', 'req.ms': 12, ok: 'true' } });\n    expect(p('{\"ts\":1700000000,\"severity\":\"warn\"}')!.time).toBe(1_700_000_000_000);\n    expect(p('{\"@timestamp\":1700000000123}')!.time).toBe(1_700_000_000_123);\n    expect(parseJsonLogLine({ time: 'when', level: 'lv', message: 'text' })('{\"when\":\"2026-01-31T00:00:00Z\",\"lv\":\"Info\",\"text\":\"hi\"}')).toMatchObject({ level: 'info', message: 'hi', time: T('2026-01-31T00:00:00Z') });\n    for (const bad of ['', 'plain text', '{broken', '[1,2]', '123', 'null', '  not json {\"a\":1}']) expect(p(bad), bad).toBeNull();\n    expect(p('{\"a\":1}')).toEqual({ time: undefined, level: undefined, message: undefined, fields: { a: 1 } });\n  });\n  it('syslog（RFC 3164）: 年の補完・時差・プロセス ID・レベルの推定', () => {\n    const p = parseSyslogLine({ year: 2026, tzOffsetMinutes: 540 });\n    expect(p('Nov  4 12:00:00 web01 sshd[1234]: error: Failed password for root')).toEqual({ time: T('2026-11-04T03:00:00Z'), level: 'error', message: 'error: Failed password for root', fields: { host: 'web01', program: 'sshd', pid: 1234 } });\n    expect(p('Jan 31 23:59:59 host kernel: warning: something')!.level).toBe('warning');\n    expect(p('Jan 31 23:59:59 host cron: just text')!.level).toBeUndefined();\n    for (const bad of ['', 'garbage', 'Foo  4 12:00:00 host p: m', '2026-01-31 12:00:00 host p: m']) expect(p(bad), bad).toBeNull();\n  });\n  it('正規表現（名前つきグループ）: 数値は数値に、time・level・message を使う', () => {\n    const p = parseWithRegex(/^(?<time>\\S+) \\[(?<level>\\w+)\\] (?<user>\\w+) took (?<ms>\\d+)ms (?<message>.*)$/);\n    expect(p('2026-01-31T00:00:00Z [WARN] taro took 250ms slow query')).toEqual({ time: T('2026-01-31T00:00:00Z'), level: 'warning', message: 'slow query', fields: { time: '2026-01-31T00:00:00Z', level: 'WARN', user: 'taro', ms: 250, message: 'slow query' } });\n    expect(p('no match')).toBeNull();\n  });\n  it('maskIp / percentile', () => {\n    expect(maskIp('203.0.113.77')).toBe('203.0.113.0');\n    expect(maskIp('2001:db8:abcd:1234:5678::1')).toBe('2001:db8:abcd::');\n    expect(maskIp('unknown')).toBe('unknown');\n    const xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];\n    expect([0, 10, 50, 90, 95, 99, 100].map((p) => percentile(xs, p))).toEqual([1, 1, 5, 9, 10, 10, 10]); // 最近順位法\n    expect(percentile([], 50)).toBe(0);\n    expect(percentile([7], 99)).toBe(7);\n  });\n});\n\ndescribe('analyzeLog', () => {\n  const mk = (ip: string, t: string, path: string, status: number, rt?: number, bytes = 100) => `${ip} - - [${t}] \"GET ${path} HTTP/1.1\" ${status} ${bytes} \"-\" \"ua\"${rt === undefined ? '' : ` ${rt}`}`;\n  const lines = [\n    mk('1.1.1.1', '31/Jan/2026:10:05:00 +0000', '/a', 200, 0.1),\n    mk('1.1.1.1', '31/Jan/2026:10:20:00 +0000', '/a', 200, 0.2),\n    mk('2.2.2.2', '31/Jan/2026:10:59:59 +0000', '/b', 500, 1.5),\n    mk('3.3.3.3', '31/Jan/2026:11:00:00 +0000', '/b', 404, 0.05),\n    mk('3.3.3.3', '31/Jan/2026:11:30:00 +0000', '/c', 503, 3),\n    'this line is not a log',\n    '',\n    mk('4.4.4.4', '01/Feb/2026:00:10:00 +0000', '/a', 301, 0.3),\n  ];\n  it('件数・エラー・ステータス別・上位・時間帯別（時差つき）・遅延・転送量・時間範囲', async () => {\n    const r = await analyzeLog(lines, parseCombinedLog, { tzOffsetMinutes: 540, topN: 2 });\n    expect(r).toMatchObject({ total: 7, parsed: 6, unparsed: 1, unparsedSamples: ['this line is not a log'], errors: 2, bytes: 600, filteredOut: 0 });\n    expect(r.byStatusClass).toEqual({ '2xx': 2, '5xx': 2, '4xx': 1, '3xx': 1 });\n    expect(r.byStatus).toMatchObject({ '200': 2, '500': 1, '503': 1 });\n    expect(r.top.path).toEqual([{ key: '/a', count: 3 }, { key: '/b', count: 2 }]);\n    expect(r.top.ip).toEqual([{ key: '1.1.1.1', count: 2 }, { key: '3.3.3.3', count: 2 }]); // 同数はキーの昇順\n    expect(r.timeRange).toEqual({ from: '2026-01-31T10:05:00.000Z', to: '2026-02-01T00:10:00.000Z' });\n    expect(r.timeline).toEqual([{ bucket: '2026-01-31T19:00', count: 3, errors: 1 }, { bucket: '2026-01-31T20:00', count: 2, errors: 1 }, { bucket: '2026-02-01T09:00', count: 1, errors: 0 }]);\n    expect(r.latency).toMatchObject({ count: 6, p50: 200, p90: 3000, max: 3000, sampled: false });\n    expect(r.latency!.avg).toBeCloseTo((100 + 200 + 1500 + 50 + 3000 + 300) / 6);\n  });\n  it('時間帯の単位（分・日）・期間の絞り込み（from は含み to は含まない）・匿名化', async () => {\n    expect((await analyzeLog(lines, parseCombinedLog, { bucket: 'day' })).timeline).toEqual([{ bucket: '2026-01-31', count: 5, errors: 2 }, { bucket: '2026-02-01', count: 1, errors: 0 }]);\n    expect((await analyzeLog(lines, parseCombinedLog, { bucket: 'minute' })).timeline[0]).toEqual({ bucket: '2026-01-31T10:05', count: 1, errors: 0 });\n    const r = await analyzeLog(lines, parseCombinedLog, { from: new Date('2026-01-31T11:00:00Z'), to: new Date('2026-02-01T00:00:00Z') });\n    expect([r.parsed, r.filteredOut]).toEqual([2, 4]);\n    const m = await analyzeLog([mk('203.0.113.77', '31/Jan/2026:10:00:00 +0000', '/', 200)], parseCombinedLog, { maskIps: true });\n    expect(m.top.ip).toEqual([{ key: '203.0.113.0', count: 1 }]);\n  });\n  it('遅延の単位（ms）・エラー条件の変更・レベル別（JSON）', async () => {\n    const r = await analyzeLog(['{\"level\":\"error\",\"dur\":5}', '{\"level\":\"info\",\"dur\":15}', '{\"level\":\"warn\",\"dur\":25}'], parseJsonLogLine(), { latencyField: 'dur', latencyUnit: 'ms', topFields: [] });\n    expect(r.byLevel).toEqual({ error: 1, info: 1, warn: 1 });\n    expect(r.errors).toBe(1);\n    expect(r.latency).toMatchObject({ count: 3, p50: 15, max: 25 });\n    const custom = await analyzeLog(lines, parseCombinedLog, { isError: (x) => x.fields.status === 404 });\n    expect(custom.errors).toBe(1);\n  });\n  it('上位のキーの数の上限: 超えた分は otherKeys に数える（メモリが増え続けない）', async () => {\n    const many = Array.from({ length: 50 }, (_, i) => mk('9.9.9.9', '31/Jan/2026:10:00:00 +0000', `/p${i}`, 200));\n    const r = await analyzeLog(many, parseCombinedLog, { maxKeys: 5, topFields: ['path'] });\n    expect(r.top.path).toHaveLength(5);\n    expect(r.otherKeys.path).toBe(45);\n  });\n  it('遅延が多いときは無作為に抽出して近似し（sampled）、結果は毎回同じ', async () => {\n    const many = Array.from({ length: 5000 }, (_, i) => mk('1.1.1.1', '31/Jan/2026:10:00:00 +0000', '/', 200, (i % 100) / 100));\n    const a = await analyzeLog(many, parseCombinedLog, { maxLatencySamples: 500 });\n    const b = await analyzeLog(many, parseCombinedLog, { maxLatencySamples: 500 });\n    expect(a.latency).toEqual(b.latency);\n    expect(a.latency!.sampled).toBe(true);\n    expect(a.latency!.count).toBe(5000);\n    expect(Math.abs(a.latency!.p50 - 490)).toBeLessThan(120); // 真の中央値は約 490 ms\n    expect(a.latency!.max).toBe(990);\n  });\n  it('解析できない行のサンプルは件数を限る。非同期の入力も受け取れる', async () => {\n    const bad = Array.from({ length: 20 }, (_, i) => `bad ${i}`);\n    expect((await analyzeLog(bad, parseCombinedLog, { sampleUnparsed: 3 })).unparsedSamples).toEqual(['bad 0', 'bad 1', 'bad 2']);\n    async function* gen() {\n      yield lines[0]!;\n    }\n    expect((await analyzeLog(gen(), parseCombinedLog)).parsed).toBe(1);\n    expect(await analyzeLog([], parseCombinedLog)).toMatchObject({ total: 0, timeRange: null, latency: null, timeline: [] });\n  });\n});\n\ndescribe('readLogLines', () => {\n  it('通常・gzip・CRLF・最後の改行なし。長すぎる行は切り詰めて通知する', async () => {\n    const text = 'line1\\r\\nline2\\nlast without newline';\n    await writeFile(join(dir, 'a.log'), text);\n    await writeFile(join(dir, 'a.log.gz'), gzipSync(Buffer.from(text)));\n    for (const f of ['a.log', 'a.log.gz']) {\n      const got: string[] = [];\n      for await (const l of readLogLines(join(dir, f))) got.push(l);\n      expect(got, f).toEqual(['line1', 'line2', 'last without newline']);\n    }\n    await writeFile(join(dir, 'long.log'), `short\\n${'x'.repeat(200_000)}\\nafter\\n`);\n    const got: string[] = [];\n    const truncated: number[] = [];\n    for await (const l of readLogLines(join(dir, 'long.log'), { maxLineBytes: 1000, onTruncated: (n) => truncated.push(n) })) got.push(l);\n    expect(got.map((l) => l.length)).toEqual([5, 1000, 5]);\n    expect(truncated).toEqual([2]);\n  });\n  it('存在しないファイル・壊れた gzip は例外', async () => {\n    await expect(readLogLines(join(dir, 'nope.log')).next()).rejects.toThrow(/ENOENT/);\n    await writeFile(join(dir, 'bad.log.gz'), 'not gzip data');\n    await expect((async () => { for await (const _ of readLogLines(join(dir, 'bad.log.gz'))); })()).rejects.toThrow();\n  });\n});\n\ndescribe('findSpikes', () => {\n  const tl = (counts: number[]) => counts.map((count, i) => ({ bucket: `b${i}`, count }));\n  it('中央値と MAD で、急に増えた時間帯だけを見つける（一部の大きな値に引きずられない）', () => {\n    const s = findSpikes(tl([10, 12, 11, 9, 10, 13, 11, 500, 10, 12]));\n    expect(s.map((x) => x.bucket)).toEqual(['b7']);\n    expect(s[0]!.score).toBeGreaterThan(3.5);\n    expect(findSpikes(tl([10, 12, 11, 9, 10, 13, 11, 12, 10, 12]))).toEqual([]);\n    expect(findSpikes(tl([5, 5, 5, 5, 5, 5, 200]))).toHaveLength(1); // 全部同じ値の中の 1 つ（MAD が 0）\n  });\n  it('minCount・threshold・短すぎる入力', () => {\n    expect(findSpikes(tl([1, 1, 1, 1, 1, 1, 4]))).toEqual([]); // 小さな件数の揺れは無視（minCount 5）\n    expect(findSpikes(tl([1, 1, 1, 1, 1, 1, 4]), { minCount: 1 })).toHaveLength(1);\n    expect(findSpikes(tl([10, 12, 11, 9, 10, 40]), { threshold: 100 })).toEqual([]);\n    expect(findSpikes(tl([1, 2, 100]))).toEqual([]);\n    expect(findSpikes([])).toEqual([]);\n  });\n});\n\ndescribe('Python で独立に計算した結果との突き合わせ（ランダムな 20,000 行の nginx ログ）', () => {\n  it('件数・ステータス別・上位のパス・転送量・遅延のパーセンタイル・日本時間の時間帯別が一致する', async () => {\n    const f = join(dir, 'big.log');\n    const expected = JSON.parse(\n      py(\n        `\nimport random, sys, json, collections, datetime\nrandom.seed(42)\npaths = ['/', '/api/items', '/api/items/1', '/login', '/static/app.js', '/検索', '/health']\nstatuses = [200]*60 + [301]*5 + [304]*10 + [404]*10 + [500]*3 + [502]*2\nuas = ['Mozilla/5.0', 'curl/8.0', 'Agent \"quoted\"']\nbase = datetime.datetime(2026, 1, 30, 22, 0, 0, tzinfo=datetime.timezone.utc)\nlines = []; recs = []\nfor i in range(20000):\n    t = base + datetime.timedelta(seconds=random.randint(0, 3*86400))\n    off = random.choice([0, 540, -420])\n    local = t + datetime.timedelta(minutes=off)\n    ts = local.strftime('%d/%b/%Y:%H:%M:%S') + ' ' + ('+' if off >= 0 else '-') + '%02d%02d' % (abs(off)//60, abs(off)%60)\n    ip = random.choice(['10.0.0.%d' % random.randint(1, 20), '2001:db8::%x' % random.randint(1, 5)])\n    p = random.choice(paths); q = random.choice(['', '?a=1', '?q=%E3%81%82'])\n    st = random.choice(statuses); by = random.choice([0, 0, random.randint(1, 100000)])\n    ua = random.choice(uas)\n    rt = round(random.uniform(0, 2) ** 2, 3)\n    ua_esc = ua.replace('\"', '\\\\\\\\\"')\n    lines.append('%s - - [%s] \"GET %s%s HTTP/1.1\" %d %s \"-\" \"%s\" %s' % (ip, ts, p, q, st, '-' if by == 0 else by, ua_esc, rt))\n    recs.append((t, ip, p, st, by, rt))\nopen(sys.argv[1], 'w', encoding='utf-8').write('\\\\n'.join(lines) + '\\\\n')\ncls = collections.Counter('%dxx' % (r[3]//100) for r in recs)\ntop = collections.Counter(r[2] for r in recs)\nms = sorted(r[5]*1000 for r in recs)\nimport math\ndef pct(p): return ms[min(len(ms)-1, max(0, math.ceil(p/100*len(ms))-1))]\ntl = collections.Counter()\nfor r in recs:\n    j = r[0] + datetime.timedelta(minutes=540)\n    tl[j.strftime('%Y-%m-%dT%H:00')] += 1\nprint(json.dumps({'total': len(recs), 'cls': cls, 'top': sorted(top.items(), key=lambda kv: (-kv[1], kv[0]))[:5], 'bytes': sum(r[4] for r in recs), 'errors': sum(1 for r in recs if r[3] >= 500),\n  'p50': pct(50), 'p90': pct(90), 'p95': pct(95), 'p99': pct(99), 'max': ms[-1], 'avg': sum(ms)/len(ms), 'timeline': sorted(tl.items()), 'ips': len(set(r[1] for r in recs))}, ensure_ascii=False))`,\n        f,\n      ),\n    ) as { total: number; cls: Record<string, number>; top: [string, number][]; bytes: number; errors: number; p50: number; p90: number; p95: number; p99: number; max: number; avg: number; timeline: [string, number][]; ips: number };\n    const r = await analyzeLog(readLogLines(f), parseCombinedLog, { tzOffsetMinutes: 540, topFields: ['path', 'ip'], topN: 5 });\n    expect(r.unparsed, r.unparsedSamples.join('\\n')).toBe(0);\n    expect(r.total).toBe(expected.total);\n    expect(r.byStatusClass).toEqual(expected.cls);\n    expect(r.top.path.map((x) => [x.key, x.count])).toEqual(expected.top);\n    expect(r.bytes).toBe(expected.bytes);\n    expect(r.errors).toBe(expected.errors);\n    expect(r.latency).toMatchObject({ p50: expected.p50, p90: expected.p90, p95: expected.p95, p99: expected.p99, max: expected.max });\n    expect(r.latency!.avg).toBeCloseTo(expected.avg, 6);\n    expect(r.timeline.map((b) => [b.bucket, b.count])).toEqual(expected.timeline);\n    const ips = await analyzeLog(readLogLines(f), parseCombinedLog, { topFields: ['ip'], topN: 1000 });\n    expect(ips.top.ip).toHaveLength(expected.ips);\n  });\n  it('30 万行を数秒で解析できる（ストリーム）', async () => {\n    const f = join(dir, 'perf.log');\n    py(`\nimport sys\nwith open(sys.argv[1], 'w') as fh:\n    for i in range(300000):\n        fh.write('10.0.%d.%d - - [31/Jan/2026:%02d:%02d:%02d +0000] \"GET /p/%d HTTP/1.1\" %d %d \"-\" \"ua\" 0.%03d\\\\n' % (i % 200, i % 250, (i // 3600) % 24, (i // 60) % 60, i % 60, i % 500, 200 if i % 20 else 500, i % 9999, i % 1000))`, f);\n    const t = Date.now();\n    const r = await analyzeLog(readLogLines(f), parseCombinedLog, { topFields: ['path'] });\n    expect(r.parsed).toBe(300000);\n    expect(r.errors).toBe(15000);\n    expect(Date.now() - t).toBeLessThan(20_000);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-14T08:57:48.036Z",
+  "updatedAt": "2026-11-14T08:57:48.036Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "アクセスログ・アプリケーションログ・syslog を 1 行ずつ読み（.gz も可）、期間・レベル・ステータス別の件数、リクエストの上位（件数が多いパス・IP・UA）、応答時間のパーセンタイル（nearest-rank）、転送量、時間帯別の推移（タイムゾーンつき）、急増の検出（MAD）、解析できなかった行の見本を、メモリを一定に保って集計する。IP のマスク・巨大な行の切り詰め・正規表現の暴走対策も備える。",
+    "useCases": [
+      "ログ解析（Apache/nginx combined・JSON Lines・syslog・正規表現・件数の上位・パーセンタイル・時間帯別の推移・急増の検出・個人情報のマスク）が必要な案件の実装で。",
+      "アクセスログ・アプリケーションログ・syslog を 1 行ずつ読み（.gz も可）、期間・レベル・ステータス別の件数、リクエストの上位（件数が多いパス・IP・UA）、応答時間のパーセンタイル（nearest-rank）、転送量、時間帯別の推移（タイムゾーンつき）、急増の検出（MAD）、解析できなかった行の見本を、メモリを一定に保って集計する。IP のマスク・巨大な行の切り詰め・正規表現の暴走対策も備える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "logAnalyzer",
+      "PC操作・自動化",
+      "ログ解析",
+      "アクセスログを集計",
+      "nginx のログ",
+      "Apache のログ",
+      "エラーログの集計",
+      "ログから急増を検出",
+      "syslog を解析",
+      "JSON ログ",
+      "レスポンスタイムのパーセンタイル",
+      "ログを読む",
+      "log",
+      "analysis",
+      "nginx",
+      "apache",
+      "syslog",
+      "access-log",
+      "percentile"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "fs",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "readline",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "zlib",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "logAnalyzer.ts",
+        "name": "LogRecord",
+        "declaration": "export type LogRecord = { /** ミリ秒（UTC）。 */ time?: number; level?: string; message?: string; fields: Record<string, string | number> };"
+      },
+      {
+        "file": "logAnalyzer.ts",
+        "name": "LogParser",
+        "declaration": "export type LogParser = (line: string) => LogRecord | null;"
+      },
+      {
+        "file": "logAnalyzer.ts",
+        "name": "parseClfTime",
+        "declaration": "export function parseClfTime(s: string): number | null;"
+      },
+      {
+        "file": "logAnalyzer.ts",
+        "name": "parseCombinedLog",
+        "declaration": "export const parseCombinedLog: LogParser"
+      },
+      {
+        "file": "logAnalyzer.ts",
+        "name": "toEpochMs",
+        "declaration": "export function toEpochMs(v: unknown): number | null;"
+      },
+      {
+        "file": "logAnalyzer.ts",
+        "name": "parseJsonLogLine",
+        "declaration": "export function parseJsonLogLine(keys: { time?: string; level?: string; message?: string } = {}): LogParser;"
+      },
+      {
+        "file": "logAnalyzer.ts",
+        "name": "parseSyslogLine",
+        "declaration": "export function parseSyslogLine(options: { year?: number; tzOffsetMinutes?: number } = {}): LogParser;"
+      },
+      {
+        "file": "logAnalyzer.ts",
+        "name": "parseWithRegex",
+        "declaration": "export function parseWithRegex(re: RegExp): LogParser;"
+      },
+      {
+        "file": "logAnalyzer.ts",
+        "name": "maskIp",
+        "declaration": "export const maskIp"
+      },
+      {
+        "file": "logAnalyzer.ts",
+        "name": "percentile",
+        "declaration": "export function percentile(sorted: readonly number[], p: number): number;"
+      },
+      {
+        "file": "logAnalyzer.ts",
+        "name": "AnalyzeOptions",
+        "declaration": "export type AnalyzeOptions = {\n  /** 上位に出す件数（既定 10）。 */\n  topN?: number;\n  /** 上位を数えるフィールド（既定 path と ip）。 */\n  topFields?: readonly string[];\n  /** 時間帯別の単位（既定 hour）。 */\n  bucket?: 'minute' | 'hour' | 'day';\n  /** 時間帯・日の区切りの時差（日本は 540）。 */\n  tzOffsetMinutes?: number;\n  /** 遅延として集計するフィールド（既定 request_time）。 */\n  latencyField?: string;\n  /** その値の単位（既定 seconds。結果は常にミリ秒）。 */\n  latencyUnit?: 'seconds' | 'ms';\n  /** エラーとみなす条件（既定: ステータス 500 以上、またはレベルが error / critical / fatal）。 */\n  isError?: (r: LogRecord) => boolean;\n  /** 上位を数えるキーの数の上限（既定 100,000）。 */\n  maxKeys?: number;\n  /** 遅延の標本の数の上限（既定 200,000。超えたら無作為に抽出）。 */\n  maxLatencySamples?: number;\n  /** 解析できなかった行のサンプルの数（既定 5）。 */\n  sampleUnparsed?: number;\n  /** IP を匿名化して数える。 */\n  maskIps?: boolean;\n  from?: Date;\n  to?: Date;\n};"
+      },
+      {
+        "file": "logAnalyzer.ts",
+        "name": "LogReport",
+        "declaration": "export type LogReport = {\n  total: number;\n  parsed: number;\n  unparsed: number;\n  unparsedSamples: string[];\n  timeRange: { from: string; to: string } | null;\n  errors: number;\n  byLevel: Record<string, number>;\n  byStatusClass: Record<string, number>;\n  byStatus: Record<string, number>;\n  top: Record<string, { key: string; count: number }[]>;\n  /** 上位のキーの数が上限を超えて、数えきれなかった件数。 */\n  otherKeys: Record<string, number>;\n  timeline: { bucket: string; count: number; errors: number }[];\n  latency: { count: number; avg: number; p50: number; p90: number; p95: number; p99: number; max: number; sampled: boolean } | null;\n  bytes: number;\n  /** 範囲（from・to）の外で除いた行。 */\n  filteredOut: number;\n};"
+      },
+      {
+        "file": "logAnalyzer.ts",
+        "name": "analyzeLog",
+        "declaration": "export async function analyzeLog(lines: AsyncIterable<string> | Iterable<string>, parser: LogParser, options: AnalyzeOptions = {}): Promise<LogReport>;"
+      },
+      {
+        "file": "logAnalyzer.ts",
+        "name": "readLogLines",
+        "declaration": "export async function* readLogLines(path: string, options: { maxLineBytes?: number; onTruncated?: (lineNo: number) => void } = {}): AsyncGenerator<string>;"
+      },
+      {
+        "file": "logAnalyzer.ts",
+        "name": "findSpikes",
+        "declaration": "export function findSpikes(timeline: readonly { bucket: string; count: number }[], options: { threshold?: number; minCount?: number } = {}): { bucket: string; count: number; score: number }[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル logAnalyzer.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "上位の集計は種類の数に上限（超えた分は otherKeys に数える）。パーセンタイルは標本（リザーバサンプリング）に基づく近似。syslog は年とタイムゾーンを呼び出し側で指定する。独自形式は parseWithRegex に正規表現を渡す（信頼できない正規表現は渡さない）。Node.js 20 以上。ファイルを変更する処理は必ず fsPlan の applyPlan（dry-run → 実行 → undo）を通す。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（logAnalyzer.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/logAnalyzer.ts",
+    "commit": null,
+    "sha256": "e3f886442f33a75c0186e25220ece60cdf0c1ab974a093f0eb12391fb9f76b76",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "logAnalyzer.ts",
+      "path": "scripts/catalog/pc-library/logAnalyzer.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "2c40561ebe0910490ef2d59931f632cc176278d5fdcb46af965ac924366485b6",
+    "checkedAt": "2026-11-14T08:58:32.263Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-14T08:58:32.263Z"
+      }
+    ]
+  }
+}

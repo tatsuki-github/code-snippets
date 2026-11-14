@@ -1,0 +1,239 @@
+{
+  "schemaVersion": 2,
+  "id": "1bb6ec80-6c15-4c96-9cbe-54fb2054ecce",
+  "title": "フォルダの監視（書き込みが終わるまで待つ・一時ファイルの無視・まとめて通知・順番に処理・サブフォルダ・起動前のファイル）",
+  "description": "フォルダに置かれた・更新されたファイルを、コピーやダウンロードが終わってから（サイズと更新日時が一定時間変わらなくなってから）通知する。fs.watch のイベントと定期的な確認の両方を使うので取りこぼしにくい。一時ファイル（.tmp・.part・.crdownload・~$・.DS_Store）は無視し、同時にできたファイルは 1 回のまとめで渡し、処理は 1 つずつ順番に呼ぶ。サブフォルダ（あとから作られたもの）・起動前からあるファイル（initialScan）・include / ignore・停止時に実行中の処理を待つ close を備える。\n前提・注意: ネットワークドライブ・一部のコンテナの共有フォルダはイベントが届かないことがあるので、定期的な確認（pollMs）が補う。「書き込み完了」は一定時間の変化なしによる判定で、stableMs より長く止まる書き込みは途中で通知されうる（ファイルの内容の検証は処理側で）。追跡できる数に上限（maxPending）があり、超えた分は onError で知らせる。常駐プロセスで使う前提。Node.js 20 以上。ファイルを変更する処理は必ず fsPlan の applyPlan（dry-run → 実行 → undo）を通す。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 同梱テスト（fsWatch.test.ts・16 件）で、状態機械を差し替えた時計で、実際のフォルダで、書き込み中は通知されず終わってから 1 回だけ通知・一時ファイルの無視と .part からの改名・サブフォルダ・消されたファイル・まとめの順序・処理の直列化・例外後の継続・更新の再通知・initialScan・close を検証済み。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "PC操作・自動化",
+    "watch",
+    "filesystem",
+    "inotify",
+    "file-watcher",
+    "automation",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "fsWatch.ts",
+      "language": "typescript",
+      "code": "/**\n * フォルダを監視して、「書き込みが終わったファイル」ができたら通知する。\n * 単にファイルの作成イベントで処理すると、コピー中・ダウンロード中の半端なファイルを読んでしまう。そこで、サイズと更新日時が stableMs の間変わらなくなってから、まとめて渡す。\n * - 一時ファイル（*.tmp・*.part・*.crdownload・~$* など）は無視する。サブフォルダも監視する（recursive）。\n * - 受け取る処理（onReady）は 1 つずつ順番に呼ぶ（重ならない）。例外は onError に渡して監視は続ける。\n * - 起動時に、すでにあるファイルも処理する（initialScan）。close() で止める（実行中の処理が終わるのを待つ）。\n * fs.watch はプラットフォームごとの差があり、イベントの取りこぼしがありうる（巨大なフォルダ・ネットワークドライブ・Linux の inotify の上限）。確実に処理するなら、定期的な走査（fsScan）を併用する。\n */\nimport { watch, type FSWatcher } from 'node:fs';\nimport { lstat } from 'node:fs/promises';\nimport { join } from 'node:path';\nimport { pathMatcher, scanAll } from './fsScan';\n\nexport type ReadyFile = { /** 監視フォルダからの相対パス（'/' 区切り）。 */ path: string; abs: string; size: number; mtimeMs: number };\nexport type WatchOptions = {\n  /** 変化が止まったと見なすまでの時間（既定 1000 ミリ秒）。 */\n  stableMs?: number;\n  /** 状態を確かめる間隔（既定 200 ミリ秒）。 */\n  pollMs?: number;\n  /** 準備のできたファイルをまとめる時間（既定 200 ミリ秒）。 */\n  debounceMs?: number;\n  /** 無視するファイル（glob）。既定は一時ファイル・OS のメタデータ。指定すると置き換わる。 */\n  ignore?: readonly string[];\n  /** 指定すると、一致するファイルだけ。 */\n  include?: readonly string[];\n  /** サブフォルダも監視する（既定 true）。 */\n  recursive?: boolean;\n  /** 起動時にすでにあるファイルも通知する（既定 false）。 */\n  initialScan?: boolean;\n  /** 同時に追跡するファイルの数の上限（既定 10,000）。超えた分は捨てて onError に知らせる。 */\n  maxPending?: number;\n  onError?: (error: Error) => void;\n};\nexport const DEFAULT_IGNORE: readonly string[] = ['*.tmp', '*.temp', '*.part', '*.crdownload', '*.download', '*.swp', '*.swx', '*~', '~$*', '.~lock.*#', '.#*', '.DS_Store', 'Thumbs.db', 'desktop.ini', '.fsplan-trash/**', '.fsplan-trash'];\n\ntype Sig = { size: number; mtimeMs: number };\n/**\n * 「変化が止まったファイル」を見つける状態機械（時計とファイルの状態は外から渡す。単体でテストできる）。\n * touch: 変化のイベントを受けた / check: いまの状態を見て、安定したもの（ready）と、消えたもの（dropped）を返す。\n */\nexport class Settler {\n  private pending = new Map<string, { sig?: string; since: number }>();\n  overflow = 0;\n  constructor(private readonly stableMs: number, private readonly maxPending = 10_000) {}\n  touch(path: string): void {\n    const p = this.pending.get(path);\n    if (p) {\n      p.sig = undefined; // 変化があったので、安定の判定をやり直す\n      return;\n    }\n    if (this.pending.size >= this.maxPending) {\n      this.overflow++;\n      return;\n    }\n    this.pending.set(path, { since: 0 });\n  }\n  get size() {\n    return this.pending.size;\n  }\n  /** 追跡中のファイルのパス。 */\n  paths(): string[] {\n    return [...this.pending.keys()];\n  }\n  check(now: number, statOf: (path: string) => Sig | null): { ready: { path: string; sig: Sig }[]; dropped: string[] } {\n    const ready: { path: string; sig: Sig }[] = [];\n    const dropped: string[] = [];\n    for (const [path, p] of [...this.pending]) {\n      const st = statOf(path);\n      if (!st) {\n        this.pending.delete(path); // 消えた・フォルダだった・読めない\n        dropped.push(path);\n        continue;\n      }\n      const sig = `${st.size}:${st.mtimeMs}`;\n      if (sig !== p.sig) {\n        p.sig = sig;\n        p.since = now;\n      } else if (now - p.since >= this.stableMs) {\n        this.pending.delete(path);\n        ready.push({ path, sig: st });\n      }\n    }\n    return { ready, dropped };\n  }\n}\n\n/** フォルダを監視する。書き込みが終わったファイルが onReady に（まとめて・順番に）渡る。 */\nexport function watchFolder(dir: string, onReady: (files: ReadyFile[]) => void | Promise<void>, options: WatchOptions = {}): { close: () => Promise<void>; pending: () => number; /** 追跡中のファイルも、実行中の処理もなくなるまで待つ。 */ idle: () => Promise<void> } {\n  const stableMs = options.stableMs ?? 1000;\n  const pollMs = options.pollMs ?? 200;\n  const debounceMs = options.debounceMs ?? 200;\n  const settler = new Settler(stableMs, options.maxPending);\n  const ignore = pathMatcher(options.ignore ?? DEFAULT_IGNORE);\n  const include = pathMatcher(options.include);\n  const onError = options.onError ?? (() => {});\n  let closed = false;\n  let batch: ReadyFile[] = [];\n  let flushTimer: NodeJS.Timeout | undefined;\n  let chain: Promise<void> = Promise.resolve();\n  let inflight = 0;\n  let checking = false;\n  const sigs = new Map<string, Sig>(); // 直近の状態（check の同期的な問い合わせ用）\n  let reportedOverflow = 0;\n\n  const wanted = (rel: string) => !(ignore?.(rel) ?? false) && (include ? include(rel) : true);\n  const flush = () => {\n    flushTimer = undefined;\n    if (!batch.length) return;\n    const files = batch.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));\n    batch = [];\n    inflight++;\n    chain = chain.then(async () => {\n      try {\n        await onReady(files);\n      } catch (e) {\n        onError(e as Error);\n      } finally {\n        inflight--;\n      }\n    });\n  };\n  const watchers: FSWatcher[] = [];\n  const touch = (rel: string) => {\n    if (closed || !wanted(rel)) return;\n    settler.touch(rel);\n  };\n  try {\n    const w = watch(dir, { recursive: options.recursive !== false, persistent: true }, (_event, filename) => {\n      if (filename) touch(String(filename).split('\\\\').join('/'));\n    });\n    w.on('error', (e) => onError(e));\n    watchers.push(w);\n  } catch (e) {\n    throw new Error(`フォルダを監視できません: ${(e as Error).message}`);\n  }\n\n  const poll = async () => {\n    if (checking || closed) return;\n    checking = true;\n    try {\n      // 追跡中のファイルの状態を非同期に調べ、結果を同期の check に渡す\n      const paths = settler.paths();\n      await Promise.all(\n        paths.map(async (p) => {\n          try {\n            const st = await lstat(join(dir, p));\n            if (st.isFile()) sigs.set(p, { size: st.size, mtimeMs: st.mtimeMs });\n            else sigs.delete(p);\n          } catch {\n            sigs.delete(p);\n          }\n        }),\n      );\n      if (closed) return;\n      const { ready } = settler.check(Date.now(), (p) => sigs.get(p) ?? null);\n      for (const r of ready) {\n        sigs.delete(r.path);\n        batch.push({ path: r.path, abs: join(dir, r.path), size: r.sig.size, mtimeMs: r.sig.mtimeMs });\n      }\n      if (ready.length && !flushTimer) flushTimer = setTimeout(flush, debounceMs);\n      if (settler.overflow > reportedOverflow) {\n        onError(new Error(`追跡するファイルが多すぎて、${settler.overflow - reportedOverflow} 件を取りこぼしました（maxPending を超えました）`));\n        reportedOverflow = settler.overflow;\n      }\n    } finally {\n      checking = false;\n    }\n  };\n  const timer = setInterval(() => void poll(), pollMs);\n  if (options.initialScan) {\n    void scanAll(dir, { exclude: options.ignore ?? DEFAULT_IGNORE, include: options.include })\n      .then((entries) => entries.forEach((e) => touch(e.path)))\n      .catch((e: Error) => onError(e));\n  }\n\n  return {\n    pending: () => settler.size,\n    async idle() {\n      for (;;) {\n        await chain;\n        if (settler.size === 0 && !batch.length && !flushTimer && inflight === 0) return;\n        await new Promise((r) => setTimeout(r, pollMs));\n      }\n    },\n    async close() {\n      if (closed) return;\n      closed = true;\n      clearInterval(timer);\n      clearTimeout(flushTimer);\n      for (const w of watchers) w.close();\n      batch = [];\n      await chain; // 実行中の処理が終わるのを待つ\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "fsScan.ts",
+      "language": "typescript",
+      "code": "/**\n * フォルダを走査してファイルの一覧を作る（読み取りだけ。何も変更しない）。\n * - 絞り込み: glob（* ** ? [abc] {a,b}）の include / exclude、深さ、種類、大きさ、更新日時。\n * - シンボリックリンクはたどらない（一覧には出し、中には入らない）。読めないフォルダは onError に渡して続ける。\n * - 並びは相対パスの昇順で、同じ入力なら同じ結果になる。パスは常に '/' 区切りの相対パス。\n * 重複検出・整理・同期・バックアップの世代管理など、ファイルを扱う処理の入口として使う。\n */\nimport { lstat, readdir, realpath } from 'node:fs/promises';\nimport { join, resolve, sep } from 'node:path';\n\nexport type ScanEntry = {\n  /** 走査の起点からの相対パス（'/' 区切り）。 */\n  path: string;\n  abs: string;\n  size: number;\n  mtimeMs: number;\n  type: 'file' | 'dir' | 'symlink' | 'other';\n  /** 同じ実体（ハードリンク）の判定用。 */\n  dev: number;\n  ino: number;\n};\nexport type ScanOptions = {\n  /** 一致したものだけ（ファイル名だけの glob はどの深さでも、'/' を含む glob は相対パス全体に当てる）。 */\n  include?: readonly string[];\n  /** 一致したものは除く（フォルダが一致したら中も走査しない）。 */\n  exclude?: readonly string[];\n  /** 0 で起点の直下だけ。既定は無制限（最大 64）。 */\n  maxDepth?: number;\n  /** 既定は ['file']。 */\n  types?: readonly ('file' | 'dir' | 'symlink')[];\n  minSize?: number;\n  maxSize?: number;\n  /** この時刻より前・後に更新されたものだけ。 */\n  modifiedBefore?: Date;\n  modifiedAfter?: Date;\n  /** 返す件数の上限（既定 1,000,000。超えたら例外）。 */\n  limit?: number;\n  /** 大文字小文字を区別しない（Windows・macOS のファイルを扱うとき）。 */\n  ignoreCase?: boolean;\n  onError?: (path: string, error: Error) => void;\n  signal?: AbortSignal;\n};\nexport class ScanError extends Error {\n  constructor(message: string) {\n    super(message);\n    this.name = 'ScanError';\n  }\n}\n\ntype Tok = { k: 'lit'; c: string } | { k: 'any' } | { k: 'set'; neg: boolean; items: ([string, string])[] } | { k: 'star' } | { k: 'gstar' } | { k: 'dstar' };\n/** {a,b} を展開する（入れ子可・展開後の数は 64 まで）。 */\nfunction expandBraces(glob: string): string[] {\n  const i = glob.indexOf('{');\n  if (i === -1) return [glob];\n  let depth = 0;\n  let end = -1;\n  const commas: number[] = [];\n  for (let j = i; j < glob.length; j++) {\n    if (glob[j] === '{') depth++;\n    else if (glob[j] === '}' && --depth === 0) {\n      end = j;\n      break;\n    } else if (glob[j] === ',' && depth === 1) commas.push(j);\n  }\n  if (end === -1) throw new ScanError(`glob の { が閉じていません: ${glob}`);\n  const parts: string[] = [];\n  let from = i + 1;\n  for (const c of [...commas, end]) {\n    parts.push(glob.slice(from, c));\n    from = c + 1;\n  }\n  const out = parts.flatMap((p) => expandBraces(glob.slice(0, i) + p + glob.slice(end + 1)));\n  if (out.length > 64) throw new ScanError(`glob の {} の展開が多すぎます: ${glob}`);\n  return out;\n}\nfunction tokenize(glob: string): Tok[][] {\n  return expandBraces(glob).map((p) => {\n    const toks: Tok[] = [];\n    for (let i = 0; i < p.length; i++) {\n      const c = p[i]!;\n      if (c === '*') {\n        if (p[i + 1] === '*') {\n          while (p[i + 1] === '*') i++;\n          if (p[i + 1] === '/') {\n            i++;\n            toks.push({ k: 'dstar' }); // ** / は 0 個以上のフォルダ\n          } else toks.push({ k: 'gstar' });\n        } else if (toks[toks.length - 1]?.k !== 'star') toks.push({ k: 'star' }); // 連続した * は 1 つにまとめる\n      } else if (c === '?') toks.push({ k: 'any' });\n      else if (c === '[') {\n        const end = p.indexOf(']', i + 2);\n        if (end === -1) throw new ScanError(`glob の [ が閉じていません: ${glob}`);\n        let body = p.slice(i + 1, end);\n        const neg = body.startsWith('!') || body.startsWith('^');\n        if (neg) body = body.slice(1);\n        const items: [string, string][] = [];\n        for (let j = 0; j < body.length; j++) {\n          if (body[j + 1] === '-' && j + 2 < body.length) {\n            items.push([body[j]!, body[j + 2]!]);\n            j += 2;\n          } else items.push([body[j]!, body[j]!]);\n        }\n        toks.push({ k: 'set', neg, items });\n        i = end;\n      } else toks.push({ k: 'lit', c });\n    }\n    return toks;\n  });\n}\n/**\n * glob の照合器を作る。* は '/' を除く任意の長さ、** は '/' を含む任意の長さ、** / は 0 個以上のフォルダ、? は '/' を除く 1 文字、[abc] [a-z] [!abc]、{a,b}。\n * 正規表現を使わない（* が続く glob でも、計算量は 入力の長さ × パターンの長さ に収まる）。\n */\nexport function globMatcher(glob: string, ignoreCase = false): (text: string) => boolean {\n  if (!glob || glob.length > 500 || glob.includes('\\0')) throw new ScanError(`glob が不正です: ${glob}`);\n  const fold = (s: string) => (ignoreCase ? s.toLowerCase() : s);\n  const alts = tokenize(glob);\n  return (text) => {\n    if (text.length > 4096) return false;\n    const t = [...fold(text)];\n    return alts.some((toks) => {\n      // dp[j] = パターンの先頭 i 個で、文字列の先頭 j 文字に一致するか\n      let dp: boolean[] = Array(t.length + 1).fill(false);\n      dp[0] = true;\n      for (const tok of toks) {\n        const next: boolean[] = Array(t.length + 1).fill(false);\n        if (tok.k === 'dstar') {\n          // 0 文字、または「何文字か + '/'」\n          let any = false;\n          next[0] = dp[0]!;\n          for (let j = 1; j <= t.length; j++) {\n            any ||= dp[j - 1]!;\n            next[j] = dp[j]! || (t[j - 1] === '/' && any);\n          }\n        } else if (tok.k === 'star' || tok.k === 'gstar') {\n          next[0] = dp[0]!;\n          for (let j = 1; j <= t.length; j++) next[j] = dp[j]! || (next[j - 1]! && (tok.k === 'gstar' || t[j - 1] !== '/'));\n        } else {\n          for (let j = 1; j <= t.length; j++) {\n            if (!dp[j - 1]) continue;\n            const ch = t[j - 1]!;\n            if (tok.k === 'lit') next[j] = ch === fold(tok.c);\n            else if (tok.k === 'any') next[j] = ch !== '/';\n            else {\n              const hit = tok.items.some(([lo, hi]) => ch >= fold(lo) && ch <= fold(hi));\n              next[j] = ch !== '/' && hit !== tok.neg;\n            }\n          }\n        }\n        dp = next;\n      }\n      return dp[t.length]!;\n    });\n  };\n}\n/** glob の一覧に一致するか（ファイル名だけの glob はどの深さでも、'/' を含む glob は相対パス全体に当てる）。一覧が空なら null。 */\nexport const pathMatcher = (patterns: readonly string[] | undefined, ignoreCase = false): ((rel: string) => boolean) | null => toMatcher(patterns, ignoreCase);\nconst toMatcher = (patterns: readonly string[] | undefined, ignoreCase: boolean) => {\n  const list = (patterns ?? []).map((p) => ({ m: globMatcher(p, ignoreCase), full: p.includes('/') }));\n  return list.length ? (rel: string) => list.some(({ m, full }) => m(full ? rel : rel.slice(rel.lastIndexOf('/') + 1))) : null;\n};\n\n/** フォルダを走査する（非同期ジェネレーター。大きなフォルダでも少しずつ処理できる）。 */\nexport async function* scan(root: string, options: ScanOptions = {}): AsyncGenerator<ScanEntry> {\n  const base = resolve(root);\n  const rootStat = await lstat(base).catch(() => null);\n  if (!rootStat?.isDirectory()) throw new ScanError(`フォルダではありません: ${root}`);\n  const include = toMatcher(options.include, options.ignoreCase ?? false);\n  const exclude = toMatcher(options.exclude, options.ignoreCase ?? false);\n  const types = new Set(options.types ?? ['file']);\n  const maxDepth = Math.min(options.maxDepth ?? 64, 64);\n  const limit = options.limit ?? 1_000_000;\n  let count = 0;\n  const before = options.modifiedBefore?.getTime();\n  const after = options.modifiedAfter?.getTime();\n\n  async function* walk(dir: string, rel: string, depth: number): AsyncGenerator<ScanEntry> {\n    if (options.signal?.aborted) throw new ScanError('中断されました');\n    let names: string[];\n    try {\n      names = (await readdir(dir)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));\n    } catch (e) {\n      options.onError?.(rel || '.', e as Error);\n      return;\n    }\n    for (const name of names) {\n      const abs = join(dir, name);\n      const path = rel ? `${rel}/${name}` : name;\n      if (exclude?.(path)) continue;\n      let st;\n      try {\n        st = await lstat(abs);\n      } catch (e) {\n        options.onError?.(path, e as Error);\n        continue;\n      }\n      const type = st.isSymbolicLink() ? 'symlink' : st.isDirectory() ? 'dir' : st.isFile() ? 'file' : 'other';\n      const wanted = type !== 'other' && types.has(type) && (!include || include(path)) && (before === undefined || st.mtimeMs < before) && (after === undefined || st.mtimeMs > after) && (type === 'dir' || ((options.minSize === undefined || st.size >= options.minSize) && (options.maxSize === undefined || st.size <= options.maxSize)));\n      if (wanted) {\n        if (++count > limit) throw new ScanError(`件数が上限（${limit}）を超えました。絞り込んでください`);\n        yield { path, abs, size: st.size, mtimeMs: st.mtimeMs, type, dev: st.dev, ino: st.ino };\n      }\n      if (type === 'dir' && depth < maxDepth) yield* walk(abs, path, depth + 1); // シンボリックリンクの中には入らない\n    }\n  }\n  yield* walk(base, '', 0);\n}\nexport async function scanAll(root: string, options: ScanOptions = {}): Promise<ScanEntry[]> {\n  const out: ScanEntry[] = [];\n  for await (const e of scan(root, options)) out.push(e);\n  return out;\n}\n\nexport const humanSize = (bytes: number) => {\n  const units = ['B', 'KB', 'MB', 'GB', 'TB'];\n  let v = bytes;\n  let i = 0;\n  while (v >= 1024 && i < units.length - 1) {\n    v /= 1024;\n    i++;\n  }\n  return `${i === 0 ? v : v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;\n};\nexport const extensionOf = (path: string) => {\n  const base = path.slice(path.lastIndexOf('/') + 1);\n  const i = base.lastIndexOf('.');\n  return i > 0 ? base.slice(i + 1).toLowerCase() : '';\n};\n/** 一覧の集計: 件数・合計サイズ・拡張子別・大きい順・古い順。 */\nexport function summarize(entries: readonly ScanEntry[], top = 10) {\n  const files = entries.filter((e) => e.type === 'file');\n  const byExtension: Record<string, { count: number; bytes: number }> = {};\n  for (const f of files) {\n    const ext = extensionOf(f.path) || '(なし)';\n    const e = (byExtension[ext] ??= { count: 0, bytes: 0 });\n    e.count++;\n    e.bytes += f.size;\n  }\n  return {\n    files: files.length,\n    dirs: entries.filter((e) => e.type === 'dir').length,\n    bytes: files.reduce((s, f) => s + f.size, 0),\n    byExtension,\n    largest: [...files].sort((a, b) => b.size - a.size || (a.path < b.path ? -1 : 1)).slice(0, top),\n    oldest: [...files].sort((a, b) => a.mtimeMs - b.mtimeMs || (a.path < b.path ? -1 : 1)).slice(0, top),\n  };\n}\n/** 起点の外へ出ていないかの確認用（実パスで比較する。シンボリックリンクを経由して外を指すものを弾く）。 */\nexport async function isInside(root: string, target: string): Promise<boolean> {\n  try {\n    const r = await realpath(root);\n    const t = await realpath(target);\n    return t === r || t.startsWith(r + sep);\n  } catch {\n    return false;\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { copyFile, mkdir } from 'node:fs/promises';\nimport { join } from 'node:path';\nimport { watchFolder } from './fsWatch';\n\n// 受け渡しフォルダ（inbox/）に置かれたファイルを、書き込みが終わってから処理済みフォルダへ移す\nconst inbox = './inbox';\nawait mkdir(inbox, { recursive: true });\nconst watcher = watchFolder(\n  inbox,\n  async (files) => {\n    for (const f of files) {\n      console.log(`受信: ${f.path} (${f.size} バイト)`);\n      await mkdir('./done', { recursive: true });\n      await copyFile(f.abs, join('./done', f.path.replaceAll('/', '_'))); // 例: 取り込み・変換・アップロード\n    }\n  },\n  {\n    stableMs: 2000, // 2 秒間サイズが変わらなくなったら「書き込み完了」とみなす（大きなファイルのコピー中は待つ）\n    include: ['*.csv', '*.pdf'],\n    initialScan: true, // 起動前から置かれていたファイルも処理する\n    onError: (e) => console.error('監視の処理でエラー:', e.message), // 1 つの失敗で監視は止まらない\n  },\n);\n\nprocess.on('SIGINT', async () => {\n  await watcher.close(); // 実行中の処理が終わるのを待つ\n  process.exit(0);\n});\n",
+      "role": "example"
+    },
+    {
+      "name": "fsWatch.test.ts",
+      "language": "typescript",
+      "code": "import { appendFile, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nimport { afterEach, beforeEach, describe, expect, it } from 'vitest';\nimport { DEFAULT_IGNORE, Settler, watchFolder, type ReadyFile, type WatchOptions } from './fsWatch';\n\ndescribe('Settler（時計とファイルの状態を外から渡す）', () => {\n  const st = (size: number, mtimeMs = 1) => ({ size, mtimeMs });\n  it('変化が stableMs の間なくなったら ready。最初の確認では基準を記録するだけ', () => {\n    const s = new Settler(1000);\n    s.touch('a');\n    const sig = st(10);\n    expect(s.check(0, () => sig)).toEqual({ ready: [], dropped: [] }); // 基準を記録\n    expect(s.check(999, () => sig).ready).toEqual([]);\n    expect(s.check(1000, () => sig).ready).toEqual([{ path: 'a', sig }]);\n    expect(s.size).toBe(0);\n    expect(s.check(5000, () => sig).ready).toEqual([]); // 通知したら追跡をやめる\n  });\n  it('サイズか更新日時が変われば、安定の判定をやり直す（書き込み中は ready にならない）', () => {\n    const s = new Settler(1000);\n    s.touch('a');\n    let size = 1;\n    for (let t = 0; t <= 5000; t += 400) {\n      size++; // ずっと増え続ける\n      expect(s.check(t, () => st(size)).ready).toEqual([]);\n    }\n    expect(s.check(5400, () => st(size)).ready).toEqual([]);\n    expect(s.check(6400, () => st(size)).ready).toHaveLength(1);\n    // 更新日時だけが変わる（同じサイズで上書き）\n    s.touch('b');\n    s.check(0, () => st(5, 1));\n    expect(s.check(900, () => st(5, 2)).ready).toEqual([]);\n    expect(s.check(1800, () => st(5, 2)).ready).toEqual([]);\n    expect(s.check(1900, () => st(5, 2)).ready).toHaveLength(1);\n  });\n  it('イベントが来たら、安定の判定をやり直す。消えたファイル・フォルダは dropped', () => {\n    const s = new Settler(1000);\n    s.touch('a');\n    s.check(0, () => st(1));\n    s.check(900, () => st(1));\n    s.touch('a'); // 追加のイベント\n    s.check(950, () => st(1)); // 基準を取り直す\n    expect(s.check(1900, () => st(1)).ready).toEqual([]);\n    expect(s.check(1950, () => st(1)).ready).toHaveLength(1);\n    s.touch('gone');\n    expect(s.check(0, () => null)).toEqual({ ready: [], dropped: ['gone'] });\n    expect(s.size).toBe(0);\n  });\n  it('maxPending を超えた分は数えて捨てる。複数のファイルは独立に判定される', () => {\n    const s = new Settler(100, 2);\n    for (const p of ['a', 'b', 'c', 'd']) s.touch(p);\n    expect([s.size, s.overflow]).toEqual([2, 2]);\n    s.touch('a'); // すでに追跡中のものは数えない\n    expect(s.overflow).toBe(2);\n    s.check(0, () => st(1));\n    expect(s.check(100, (p) => (p === 'a' ? st(1) : st(2))).ready.map((r) => r.path)).toEqual(['a']);\n    expect(s.paths()).toEqual(['b']);\n  });\n});\n\ndescribe('watchFolder（実際のフォルダ）', () => {\n  let dir = '';\n  const closers: (() => Promise<void>)[] = [];\n  beforeEach(async () => {\n    dir = await mkdtemp(join(tmpdir(), 'fswatch-'));\n  });\n  afterEach(async () => {\n    for (const c of closers.splice(0)) await c();\n    await rm(dir, { recursive: true, force: true });\n  });\n  const FAST: WatchOptions = { stableMs: 150, pollMs: 30, debounceMs: 40 };\n  const start = (opts: WatchOptions = {}, handler?: (f: ReadyFile[]) => void | Promise<void>) => {\n    const batches: ReadyFile[][] = [];\n    const errors: Error[] = [];\n    const w = watchFolder(dir, async (f) => { batches.push(f); await handler?.(f); }, { ...FAST, onError: (e) => errors.push(e), ...opts });\n    closers.push(() => w.close());\n    return { w, batches, errors, paths: () => batches.flat().map((f) => f.path) };\n  };\n  const until = async (cond: () => boolean, ms = 6000) => {\n    for (let t = 0; t < ms && !cond(); t += 20) await new Promise((r) => setTimeout(r, 20));\n    expect(cond()).toBe(true);\n  };\n  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));\n\n  it('新しいファイルを、書き込みが終わってから 1 回だけ通知する（サイズ・パスつき）', async () => {\n    const m = start();\n    await writeFile(join(dir, 'a.csv'), 'hello');\n    await until(() => m.paths().length > 0);\n    await sleep(400);\n    expect(m.batches.flat()).toEqual([{ path: 'a.csv', abs: join(dir, 'a.csv'), size: 5, mtimeMs: expect.any(Number) }]);\n  });\n  it('少しずつ書き込まれるファイル（コピー中・ダウンロード中）は、終わるまで通知されず、最終的なサイズで 1 回だけ通知される', async () => {\n    const m = start({ stableMs: 250 });\n    await writeFile(join(dir, 'big.bin'), 'x');\n    for (let i = 0; i < 10; i++) {\n      await sleep(60);\n      await appendFile(join(dir, 'big.bin'), 'x'); // 600ms の間、書き続ける\n      expect(m.paths(), `書き込み中 #${i}`).toEqual([]);\n    }\n    await until(() => m.paths().length > 0);\n    await sleep(500);\n    expect(m.batches.flat().map((f) => [f.path, f.size])).toEqual([['big.bin', 11]]);\n  });\n  it('一時ファイル（.tmp・.part・~$・.DS_Store）は無視し、ダウンロードの完了（.part → 本来の名前）は通知する', async () => {\n    const m = start();\n    await writeFile(join(dir, 'a.tmp'), '1');\n    await writeFile(join(dir, '~$doc.docx'), '1');\n    await writeFile(join(dir, '.DS_Store'), '1');\n    await writeFile(join(dir, 'movie.mp4.part'), 'downloading');\n    await sleep(500);\n    expect(m.paths()).toEqual([]);\n    await rename(join(dir, 'movie.mp4.part'), join(dir, 'movie.mp4'));\n    await until(() => m.paths().length > 0);\n    expect(m.paths()).toEqual(['movie.mp4']);\n    expect(DEFAULT_IGNORE).toContain('*.crdownload');\n  });\n  it('サブフォルダ（あとから作られたものも）を監視する。recursive: false なら直下だけ', async () => {\n    const m = start();\n    await mkdir(join(dir, 'a'));\n    await sleep(100);\n    await mkdir(join(dir, 'a/b'));\n    await sleep(100);\n    await writeFile(join(dir, 'a/b/deep.txt'), 'x');\n    await until(() => m.paths().includes('a/b/deep.txt'));\n    const flat = start({ recursive: false });\n    await writeFile(join(dir, 'a/b/other.txt'), 'x');\n    await writeFile(join(dir, 'top.txt'), 'x');\n    await until(() => flat.paths().includes('top.txt'));\n    await sleep(400);\n    expect(flat.paths()).toEqual(['top.txt']);\n  });\n  it('書き込みの途中で消されたファイルは通知しない', async () => {\n    const m = start({ stableMs: 300 });\n    await writeFile(join(dir, 'gone.txt'), 'x');\n    await sleep(100);\n    await rm(join(dir, 'gone.txt'));\n    await sleep(700);\n    expect(m.paths()).toEqual([]);\n    await m.w.idle();\n  });\n  it('同時にできた複数のファイルは 1 回のまとめ（パスの昇順）で渡る', async () => {\n    const m = start({ debounceMs: 300 });\n    for (const n of ['c.txt', 'a.txt', 'b.txt']) await writeFile(join(dir, n), n);\n    await until(() => m.paths().length === 3);\n    expect(m.batches).toHaveLength(1);\n    expect(m.paths()).toEqual(['a.txt', 'b.txt', 'c.txt']);\n  });\n  it('処理は 1 つずつ順番に呼ばれ、重ならない。処理が遅くても取りこぼさない', async () => {\n    let active = 0;\n    let maxActive = 0;\n    const m = start({ debounceMs: 10 }, async () => {\n      active++;\n      maxActive = Math.max(maxActive, active);\n      await sleep(250);\n      active--;\n    });\n    await writeFile(join(dir, '1.txt'), '1');\n    await sleep(300);\n    await writeFile(join(dir, '2.txt'), '2');\n    await sleep(300);\n    await writeFile(join(dir, '3.txt'), '3');\n    await until(() => m.paths().length === 3);\n    await m.w.idle();\n    expect(maxActive).toBe(1);\n    expect(m.paths()).toEqual(['1.txt', '2.txt', '3.txt']);\n  });\n  it('処理が例外を投げても onError に渡して、監視は続く', async () => {\n    let n = 0;\n    const m = start({}, () => {\n      if (++n === 1) throw new Error('handler failed');\n    });\n    await writeFile(join(dir, '1.txt'), '1');\n    await until(() => m.errors.length === 1);\n    expect(m.errors[0]!.message).toBe('handler failed');\n    await writeFile(join(dir, '2.txt'), '2');\n    await until(() => m.paths().includes('2.txt'));\n  });\n  it('すでにあるファイルを更新すると、もう一度通知される', async () => {\n    await writeFile(join(dir, 'doc.txt'), 'v1');\n    const m = start();\n    await sleep(100);\n    await writeFile(join(dir, 'doc.txt'), 'version 2');\n    await until(() => m.paths().length === 1);\n    await sleep(400);\n    expect(m.batches.flat().map((f) => [f.path, f.size])).toEqual([['doc.txt', 9]]);\n    await appendFile(join(dir, 'doc.txt'), '!');\n    await until(() => m.paths().length === 2);\n  });\n  it('initialScan: 起動前からあるファイルも通知する（無視するものは除く）。include で絞れる', async () => {\n    await mkdir(join(dir, 'sub'));\n    await writeFile(join(dir, 'old.csv'), 'x');\n    await writeFile(join(dir, 'sub/old2.csv'), 'x');\n    await writeFile(join(dir, 'skip.tmp'), 'x');\n    await writeFile(join(dir, 'other.txt'), 'x');\n    const m = start({ initialScan: true, include: ['*.csv'] });\n    await until(() => m.paths().length === 2);\n    await sleep(300);\n    expect(m.paths()).toEqual(['old.csv', 'sub/old2.csv']);\n    const none = start();\n    await sleep(500);\n    expect(none.paths()).toEqual([]); // initialScan なしなら、既存のファイルは通知しない\n  });\n  it('close(): 実行中の処理が終わるのを待ち、そのあとのイベントは通知しない。何度呼んでもよい', async () => {\n    let finished = false;\n    const m = start({}, async () => {\n      await sleep(300);\n      finished = true;\n    });\n    await writeFile(join(dir, '1.txt'), '1');\n    await until(() => m.batches.length === 1);\n    await m.w.close();\n    expect(finished).toBe(true);\n    await writeFile(join(dir, '2.txt'), '2');\n    await sleep(500);\n    expect(m.paths()).toEqual(['1.txt']);\n    await m.w.close();\n  });\n  it('存在しないフォルダは、わかりやすい例外。追跡が上限を超えたら onError で知らせる', async () => {\n    expect(() => watchFolder(join(dir, 'nothing'), () => {})).toThrow(/監視できません/);\n    const m = start({ maxPending: 3, stableMs: 600 });\n    for (let i = 0; i < 8; i++) await writeFile(join(dir, `f${i}.txt`), 'x');\n    await until(() => m.errors.some((e) => /取りこぼし/.test(e.message)));\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-14T08:57:48.036Z",
+  "updatedAt": "2026-11-14T08:57:48.036Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "フォルダに置かれた・更新されたファイルを、コピーやダウンロードが終わってから（サイズと更新日時が一定時間変わらなくなってから）通知する。fs.watch のイベントと定期的な確認の両方を使うので取りこぼしにくい。一時ファイル（.tmp・.part・.crdownload・~$・.DS_Store）は無視し、同時にできたファイルは 1 回のまとめで渡し、処理は 1 つずつ順番に呼ぶ。サブフォルダ（あとから作られたもの）・起動前からあるファイル（initialScan）・include / ignore・停止時に実行中の処理を待つ close を備える。",
+    "useCases": [
+      "フォルダの監視（書き込みが終わるまで待つ・一時ファイルの無視・まとめて通知・順番に処理・サブフォルダ・起動前のファイル）が必要な案件の実装で。",
+      "フォルダに置かれた・更新されたファイルを、コピーやダウンロードが終わってから（サイズと更新日時が一定時間変わらなくなってから）通知する。fs.watch のイベントと定期的な確認の両方を使うので取りこぼしにくい。一時ファイル（.tmp・.part・.crdownload・~$・.DS_Store）は無視し、同時にできたファイルは 1 回のまとめで渡し、処理は 1 つずつ順番に呼ぶ。サブフォルダ（あとから作られたもの）・起動前からあるファイル（initialScan）・include / ignore・停止時に実行中の処理を待つ close を備える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "fsWatch",
+      "PC操作・自動化",
+      "フォルダを監視",
+      "ファイル監視",
+      "ファイルが置かれたら処理",
+      "ダウンロードフォルダの監視",
+      "フォルダに入ったファイルを自動処理",
+      "ファイルの変更を検知",
+      "ホットフォルダ",
+      "ファイルの書き込み完了を待つ",
+      "watch",
+      "filesystem",
+      "inotify",
+      "file-watcher",
+      "automation"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "fs",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "path",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "fsWatch.ts",
+        "name": "ReadyFile",
+        "declaration": "export type ReadyFile = { /** 監視フォルダからの相対パス（'/' 区切り）。 */ path: string; abs: string; size: number; mtimeMs: number };"
+      },
+      {
+        "file": "fsWatch.ts",
+        "name": "WatchOptions",
+        "declaration": "export type WatchOptions = {\n  /** 変化が止まったと見なすまでの時間（既定 1000 ミリ秒）。 */\n  stableMs?: number;\n  /** 状態を確かめる間隔（既定 200 ミリ秒）。 */\n  pollMs?: number;\n  /** 準備のできたファイルをまとめる時間（既定 200 ミリ秒）。 */\n  debounceMs?: number;\n  /** 無視するファイル（glob）。既定は一時ファイル・OS のメタデータ。指定すると置き換わる。 */\n  ignore?: readonly string[];\n  /** 指定すると、一致するファイルだけ。 */\n  include?: readonly string[];\n  /** サブフォルダも監視する（既定 true）。 */\n  recursive?: boolean;\n  /** 起動時にすでにあるファイルも通知する（既定 false）。 */\n  initialScan?: boolean;\n  /** 同時に追跡するファイルの数の上限（既定 10,000）。超えた分は捨てて onError に知らせる。 */\n  maxPending?: number;\n  onError?: (error: Error) => void;\n};"
+      },
+      {
+        "file": "fsWatch.ts",
+        "name": "DEFAULT_IGNORE",
+        "declaration": "export const DEFAULT_IGNORE: readonly string[]"
+      },
+      {
+        "file": "fsWatch.ts",
+        "name": "Settler",
+        "declaration": "export class Settler"
+      },
+      {
+        "file": "fsWatch.ts",
+        "name": "watchFolder",
+        "declaration": "export function watchFolder(dir: string, onReady: (files: ReadyFile[]) => void | Promise<void>, options: WatchOptions = {}): { close: () => Promise<void>; pending: () => number; /** 追跡中のファイルも、実行中の処理もなくなるまで待つ。 */ idle: () => Promise<void> };"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "ScanEntry",
+        "declaration": "export type ScanEntry = {\n  /** 走査の起点からの相対パス（'/' 区切り）。 */\n  path: string;\n  abs: string;\n  size: number;\n  mtimeMs: number;\n  type: 'file' | 'dir' | 'symlink' | 'other';\n  /** 同じ実体（ハードリンク）の判定用。 */\n  dev: number;\n  ino: number;\n};"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "ScanOptions",
+        "declaration": "export type ScanOptions = {\n  /** 一致したものだけ（ファイル名だけの glob はどの深さでも、'/' を含む glob は相対パス全体に当てる）。 */\n  include?: readonly string[];\n  /** 一致したものは除く（フォルダが一致したら中も走査しない）。 */\n  exclude?: readonly string[];\n  /** 0 で起点の直下だけ。既定は無制限（最大 64）。 */\n  maxDepth?: number;\n  /** 既定は ['file']。 */\n  types?: readonly ('file' | 'dir' | 'symlink')[];\n  minSize?: number;\n  maxSize?: number;\n  /** この時刻より前・後に更新されたものだけ。 */\n  modifiedBefore?: Date;\n  modifiedAfter?: Date;\n  /** 返す件数の上限（既定 1,000,000。超えたら例外）。 */\n  limit?: number;\n  /** 大文字小文字を区別しない（Windows・macOS のファイルを扱うとき）。 */\n  ignoreCase?: boolean;\n  onError?: (path: string, error: Error) => void;\n  signal?: AbortSignal;\n};"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "ScanError",
+        "declaration": "export class ScanError"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "globMatcher",
+        "declaration": "export function globMatcher(glob: string, ignoreCase = false): (text: string) => boolean;"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "pathMatcher",
+        "declaration": "export const pathMatcher"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "scan",
+        "declaration": "export async function* scan(root: string, options: ScanOptions = {}): AsyncGenerator<ScanEntry>;"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "scanAll",
+        "declaration": "export async function scanAll(root: string, options: ScanOptions = {}): Promise<ScanEntry[]>;"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "humanSize",
+        "declaration": "export const humanSize"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "extensionOf",
+        "declaration": "export const extensionOf"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "summarize",
+        "declaration": "export function summarize(entries: readonly ScanEntry[], top = 10);"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "isInside",
+        "declaration": "export async function isInside(root: string, target: string): Promise<boolean>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル fsWatch.ts、fsScan.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "ネットワークドライブ・一部のコンテナの共有フォルダはイベントが届かないことがあるので、定期的な確認（pollMs）が補う。「書き込み完了」は一定時間の変化なしによる判定で、stableMs より長く止まる書き込みは途中で通知されうる（ファイルの内容の検証は処理側で）。追跡できる数に上限（maxPending）があり、超えた分は onError で知らせる。常駐プロセスで使う前提。Node.js 20 以上。ファイルを変更する処理は必ず fsPlan の applyPlan（dry-run → 実行 → undo）を通す。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（fsWatch.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/fsWatch.ts",
+    "commit": null,
+    "sha256": "b6ad839518671a15d1fe6cd1ca7b478abfbaba5679fb18de844244161a8b5bd8",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "fsWatch.ts",
+      "path": "scripts/catalog/pc-library/fsWatch.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "fsScan.ts",
+      "path": "scripts/catalog/pc-library/fsScan.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "70916eb864fc363c20f4f524e66c7d7b8bdcd8f6ebd02422ecd731b87e91768f",
+    "checkedAt": "2026-11-14T08:58:32.242Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-14T08:58:32.242Z"
+      }
+    ]
+  }
+}

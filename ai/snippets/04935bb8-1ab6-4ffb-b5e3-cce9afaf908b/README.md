@@ -1,8 +1,8 @@
 # バックアップの世代管理と古いファイルの整理の計画（直近N個・日・週・月・年ごとの最新・保持期間）
 
 ID: 04935bb8-1ab6-4ffb-b5e3-cce9afaf908b
-Revision: 2
-Fingerprint: e4f921c7f64b61fea1222ec1b3c61d49ab80d4e3663b72372c5bf1f2cbae9ffc
+Revision: 3
+Fingerprint: 6d9512b8dd9228f6b9eb19671805dd1bfd92e2fb46df8546b1e649ade1c32772
 
 ## 用途
 バックアップの世代管理（どれを残しどれを消すか）の計画を作る。restic / Borg と同じ考え方で、直近 N 個・過去の期間・日ごと / 週ごと（ISO 週）/ 月ごと / 年ごとの最新を N 期間分残す。時差（日本は 540 分）、最低限残す個数、未来の時刻（時計のずれ）の保護、古いファイルの削除計画も備える。
@@ -61,7 +61,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/pc-library/fsRetention.ts",
     "commit": null,
-    "sha256": "0763655350a11dea5a2c9547ba7d8ab3667273dbf2feef450456e702215043d8",
+    "sha256": "624e1c2356dbb87524a833e82f09f9504c3df607b4bb7f974f839d77e0655c93",
     "modified": false
   },
   "provenance": [

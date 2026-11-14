@@ -1,8 +1,8 @@
 # フォルダの差分と同期の計画（追加・変更・削除・更新日時の誤差・ミラーリング・取り消せる）
 
 ID: 53b7ddcc-f208-450d-ab29-439eabbbef55
-Revision: 1
-Fingerprint: a3ae4e727c550a50be3dc7f55cee091b447ea08eb5bc2bb17d20390f4746acfa
+Revision: 2
+Fingerprint: 2fa33fec2519787e7e52c8f1abc4ddce32c87168f2e377c629de4d9ac67f7805
 
 ## 用途
 2 つのフォルダの差分（追加・変更・先にだけあるもの）を調べ、片方向の同期の計画を作る。更新日時の誤差（FAT の 2 秒）・大文字小文字・NFD を考慮し、更新日時だけ違うものはハッシュで見直せる。update は追加と更新だけ、mirror は先にだけあるものも消す（ごみ箱へ）。コピーは更新日時を引き継ぎ、置き換わる先のファイルは退避されて undo で戻せる。
@@ -62,7 +62,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/pc-library/fsSync.ts",
     "commit": null,
-    "sha256": "a838e134b9d99b86a39dfe6fe238482bb301c8a95e3101323baa4e92611e4baf",
+    "sha256": "e1c9098719a1f0d54a8fbdebacaea0cbb39a81f8df8d9ffba8d4f83261100ad3",
     "modified": false
   },
   "provenance": [
