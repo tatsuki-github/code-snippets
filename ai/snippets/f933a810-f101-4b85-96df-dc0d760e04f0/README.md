@@ -1,13 +1,41 @@
 # サイト一式の生成（多ページの静的サイト・区画の組み合わせ・テーマ・ブログ・sitemap / robots / RSS / 404 / セキュリティヘッダー）
 
 ID: f933a810-f101-4b85-96df-dc0d760e04f0
-Revision: 1
-Fingerprint: cde87e47ca5949c06dad33fdc2c05ee581b356a369fd8be17b3f4467ff9d4bba
+Revision: 2
+Fingerprint: bc8371180e50b3af300853861c25f608fbc1002b8197368a5bbb580477955fcd
 
 ## 用途
 サイトの内容のデータ（ページ・区画・テーマ・記事）から、公開できる多ページの静的サイト一式を作る。区画は hero・features・steps・pricing・testimonials・faq・stats・gallery・team・timeline・table・text（簡易 Markdown）・cta・access・contact・posts。会社サイト・店舗・クリニック・士業・教室・ポートフォリオ・イベント・採用・サービス紹介・ブログ・ドキュメントの入口などを、区画の組み合わせとテーマの違いだけで作り分ける。h1 は 1 ページ 1 つ、canonical・OGP・構造化データ（WebSite / BreadcrumbList / FAQPage / BlogPosting）、sitemap.xml・robots.txt・feed.xml・404.html・_headers（CSP）を出し、内部リンクの切れとアンカーの不一致は warnings で返す。
 - サイト一式の生成（多ページの静的サイト・区画の組み合わせ・テーマ・ブログ・sitemap / robots / RSS / 404 / セキュリティヘッダー）が必要な案件の実装で。
 - サイトの内容のデータ（ページ・区画・テーマ・記事）から、公開できる多ページの静的サイト一式を作る。区画は hero・features・steps・pricing・testimonials・faq・stats・gallery・team・timeline・table・text（簡易 Markdown）・cta・access・contact・posts。会社サイト・店舗・クリニック・士業・教室・ポートフォリオ・イベント・採用・サービス紹介・ブログ・ドキュメントの入口などを、区画の組み合わせとテーマの違いだけで作り分ける。h1 は 1 ページ 1 つ、canonical・OGP・構造化データ（WebSite / BreadcrumbList / FAQPage / BlogPosting）、sitemap.xml・robots.txt・feed.xml・404.html・_headers（CSP）を出し、内部リンクの切れとアンカーの不一致は warnings で返す。
+- ブログ
+- お知らせ
+- サイトマップ
+- robots.txt
+- RSS
+- 404ページ
+- 歯医者
+- 歯科医院
+- 病院
+- 整骨院
+- 美容室
+- サロン
+- 飲食店
+- レストラン
+- カフェ
+- 会社案内
+- 事務所のサイト
+- イベント告知
+- 告知サイト
+- 教室
+- スクール
+- 個人事業主のサイト
+- 静的サイトジェネレーター
+- SSG
+- Cloudflare Pages
+- Netlify
+- GitHub Pages
+- 多ページ
 
 ## 適さない場面
 - 実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え

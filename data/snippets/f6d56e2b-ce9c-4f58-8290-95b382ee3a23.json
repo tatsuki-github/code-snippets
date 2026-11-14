@@ -1,0 +1,224 @@
+{
+  "schemaVersion": 2,
+  "id": "f6d56e2b-ce9c-4f58-8290-95b382ee3a23",
+  "title": "定期実行ジョブのスケジューラ（cron・一定間隔・重複実行の防止・複数プロセスのロック・再試行・タイムアウト・取りこぼしの実行・履歴）",
+  "description": "常駐プロセスで定期実行するジョブを管理する。cron 式（時差つき）と一定間隔、重複実行の防止（飛ばす / 順番待ち / ロックファイルで複数プロセス間も）、再試行（回数と待ち時間）、タイムアウト（AbortSignal）、履歴（JSON Lines）、止まっていた間の取りこぼしを起動時に 1 回だけ実行、猶予つきの停止を備える。時計は差し替えられる。\n前提・注意: 1 台・1 プロセスで動く前提で、分散ジョブキューではない。ジョブは同じ入力で 2 回動いても壊れないように作る（再試行・取りこぼしの再実行・ロックの引き継ぎで、まれに重複して動きうる）。cron は tzOffsetMinutes の時刻で解釈する。タイムアウト後も、ジョブが実際に終わるまでは実行中として扱う。Node.js 20 以上。ファイルを変更する処理は必ず fsPlan の applyPlan（dry-run → 実行 → undo）を通す。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 同梱テスト（jobScheduler.test.ts・16 件）で、時差つきの cron・間隔・長い待ち・重複実行の防止・再試行の待ち時間・タイムアウト・停止の猶予・履歴・取りこぼし・ロックの排他と引き継ぎ（落ちたプロセス・壊れたロック・別の台）を、差し替えた時計と実ファイルで検証済み。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "PC操作・自動化",
+    "scheduler",
+    "cron",
+    "job",
+    "batch",
+    "retry",
+    "lock",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "jobScheduler.ts",
+      "language": "typescript",
+      "code": "/**\n * 定期実行ジョブのスケジューラ（cron 式・一定間隔）。常駐プロセスや小さなサーバーで、バックアップ・集計・同期・通知を決まった時刻に動かす。\n * - 重複実行の防止: 前の実行が終わっていなければ飛ばす（skip）か、順番待ちにする（queue）。lockDir を渡すと、複数のプロセス・複数の台数からでも同じジョブは 1 つしか動かない（ロックファイル。落ちたプロセスのロックは自動で引き継ぐ）。\n * - 再試行（回数・待ち時間）、タイムアウト（AbortSignal でジョブへ伝える）、履歴（JSON Lines）、止まっていた間の取りこぼしを 1 回だけ実行（catchUp）。\n * - 停止は猶予つき（実行中のジョブに中断を伝え、終わるのを待つ）。時計とタイマーは差し替えられる（テスト用）。\n * 時刻は tzOffsetMinutes（日本は 540）の時刻で cron を解釈する（サーバーのタイムゾーンに依存しない）。\n * 1 台・1 プロセスで動く前提のスケジューラで、分散ジョブキューではない。ジョブは「同じ入力で 2 回動いても壊れない」ように作る（取りこぼしの再実行・再試行・ロックの引き継ぎで、まれに重複して動きうる）。\n */\nimport { appendFile, mkdir, open, readFile, rm } from 'node:fs/promises';\nimport { hostname } from 'node:os';\nimport { dirname, join } from 'node:path';\nimport { nextRun, parseCron } from './cron';\n\nexport type JobContext = {\n  name: string;\n  /** 何回目の試行か（1 から）。 */\n  attempt: number;\n  /** この実行がもともと予定されていた時刻。 */\n  scheduledFor: Date;\n  /** タイムアウト・停止で中断されたら発火する。長い処理はこれを見て途中でやめる。 */\n  signal: AbortSignal;\n  log: (message: string) => void;\n};\nexport type JobDef = {\n  /** 英数字・. _ - の 64 文字まで。 */\n  name: string;\n  schedule: { cron: string } | { everyMs: number };\n  run: (ctx: JobContext) => unknown | Promise<unknown>;\n  /** 既定 5 分。 */\n  timeoutMs?: number;\n  /** 失敗したときの再試行。max は再試行の回数（最初の 1 回は含まない）。backoffMs は待ち時間（配列なら試行ごと）。 */\n  retries?: { max: number; backoffMs: number | readonly number[] };\n  /** 前の実行が終わっていないとき。既定 skip。 */\n  overlap?: 'skip' | 'queue';\n  /** 'run-once': 止まっていた間に予定があった場合、起動時に 1 回だけ実行する（履歴が必要）。既定 none。 */\n  catchUp?: 'none' | 'run-once';\n};\nexport type JobStatus = 'ok' | 'failed' | 'timeout' | 'aborted' | 'skipped-overlap' | 'skipped-locked';\nexport type JobRecord = { job: string; status: JobStatus; scheduledFor: string; startedAt: string; endedAt: string; durationMs: number; attempts: number; error?: string };\nexport type Clock = {\n  now: () => number;\n  setTimeout: (fn: () => void, ms: number) => unknown;\n  clearTimeout: (handle: unknown) => void;\n};\nexport type SchedulerOptions = {\n  tzOffsetMinutes?: number;\n  /** 履歴の JSON Lines ファイル。 */\n  historyPath?: string;\n  /** 複数のプロセスで同じジョブを同時に動かさないためのロックファイルの置き場所。 */\n  lockDir?: string;\n  onEvent?: (record: JobRecord) => void;\n  clock?: Clock;\n};\nexport class SchedulerError extends Error {\n  constructor(message: string) {\n    super(message);\n    this.name = 'SchedulerError';\n  }\n}\nconst realClock: Clock = { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (h) => clearTimeout(h as NodeJS.Timeout) };\nconst MAX_DELAY = 2 ** 31 - 1;\nconst MAX_WAKE = 3_600_000; // 長い待ちでも 1 時間ごとに起きて、ずれを直す\n\nexport function createScheduler(jobs: readonly JobDef[], options: SchedulerOptions = {}) {\n  const clock = options.clock ?? realClock;\n  const tz = options.tzOffsetMinutes ?? 0;\n  const byName = new Map<string, JobDef>();\n  for (const j of jobs) {\n    if (!/^[A-Za-z0-9._-]{1,64}$/.test(j.name)) throw new SchedulerError(`ジョブ名が不正です: ${j.name}`);\n    if (byName.has(j.name)) throw new SchedulerError(`ジョブ名が重複しています: ${j.name}`);\n    if ('cron' in j.schedule) {\n      try {\n        parseCron(j.schedule.cron);\n      } catch (e) {\n        throw new SchedulerError(`cron 式が不正です（${j.name}）: ${(e as Error).message}`);\n      }\n    } else if (!(Number.isFinite(j.schedule.everyMs) && j.schedule.everyMs >= 10)) throw new SchedulerError(`everyMs は 10 以上にしてください（${j.name}）`);\n    if (j.retries && (!Number.isInteger(j.retries.max) || j.retries.max < 0 || j.retries.max > 20)) throw new SchedulerError(`retries.max は 0〜20 の整数にしてください（${j.name}）`);\n    byName.set(j.name, j);\n  }\n\n  /** after より後の次の予定時刻（ミリ秒）。 */\n  const next = (job: JobDef, after: number): number | null => {\n    if ('everyMs' in job.schedule) return after + job.schedule.everyMs;\n    const local = nextRun(job.schedule.cron, new Date(after + tz * 60_000), { utc: true }); // tz ぶんずらした時刻を UTC として解釈する\n    return local ? local.getTime() - tz * 60_000 : null;\n  };\n\n  type State = { timer?: unknown; running: boolean; abort?: AbortController; queued: number[]; nextAt?: number; last?: JobRecord; releaseTimer?: unknown };\n  const state = new Map<string, State>([...byName.keys()].map((n) => [n, { running: false, queued: [] }]));\n  let started = false;\n  const inflight = new Set<Promise<unknown>>();\n  const stamp = (ms: number) => new Date(ms).toISOString();\n\n  const record = async (r: JobRecord) => {\n    state.get(r.job)!.last = r;\n    if (options.historyPath) {\n      await mkdir(dirname(options.historyPath), { recursive: true });\n      await appendFile(options.historyPath, `${JSON.stringify(r)}\\n`);\n    }\n    try {\n      options.onEvent?.(r);\n    } catch {\n      /* 通知の失敗でスケジューラを止めない */\n    }\n  };\n\n  // ---- 複数プロセスの排他（ロックファイル）\n  const lockPath = (name: string) => join(options.lockDir!, `${name}.lock`);\n  const alive = (pid: number) => {\n    try {\n      process.kill(pid, 0);\n      return true;\n    } catch (e) {\n      return (e as NodeJS.ErrnoException).code === 'EPERM';\n    }\n  };\n  async function acquire(job: JobDef): Promise<boolean> {\n    if (!options.lockDir) return true;\n    await mkdir(options.lockDir, { recursive: true });\n    const staleMs = (job.timeoutMs ?? 300_000) * 2 + 60_000;\n    for (let attempt = 0; attempt < 2; attempt++) {\n      try {\n        const fh = await open(lockPath(job.name), 'wx');\n        await fh.writeFile(JSON.stringify({ pid: process.pid, host: hostname(), at: clock.now() }));\n        await fh.close();\n        return true;\n      } catch (e) {\n        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;\n        const held = await readFile(lockPath(job.name), 'utf8').then((t) => {\n          try {\n            const v = JSON.parse(t) as { pid: number; host: string; at: number };\n            return typeof v?.pid === 'number' && typeof v.at === 'number' ? v : null; // 壊れたロックファイルは、持ち主不明として引き継ぐ\n          } catch {\n            return null;\n          }\n        }, () => null);\n        // 持ち主が落ちている（同じ台のプロセスがいない）か、長く居座っている（ハング）ロックは引き継ぐ\n        const stale = !held || (held.host === hostname() && !alive(held.pid)) || clock.now() - held.at > staleMs;\n        if (!stale) return false;\n        await rm(lockPath(job.name), { force: true });\n      }\n    }\n    return false;\n  }\n  const release = (job: JobDef) => (options.lockDir ? rm(lockPath(job.name), { force: true }) : Promise.resolve());\n\n  // ---- 1 回の実行（再試行・タイムアウトを含む）\n  async function execute(job: JobDef, scheduledFor: number): Promise<JobRecord> {\n    const st = state.get(job.name)!;\n    const startedAt = clock.now();\n    const base = { job: job.name, scheduledFor: stamp(scheduledFor), startedAt: stamp(startedAt) };\n    const finish = (status: JobStatus, attempts: number, error?: string): JobRecord => ({ ...base, status, endedAt: stamp(clock.now()), durationMs: clock.now() - startedAt, attempts, ...(error ? { error } : {}) });\n    if (st.running) {\n      if (job.overlap === 'queue') {\n        st.queued.push(scheduledFor);\n        return finish('skipped-overlap', 0, '前の実行が終わるのを待ちます');\n      }\n      const r = finish('skipped-overlap', 0, '前の実行がまだ終わっていません');\n      await record(r);\n      return r;\n    }\n    st.running = true;\n    let locked = false;\n    try {\n      locked = await acquire(job);\n      if (!locked) {\n        const r = finish('skipped-locked', 0, '別のプロセスが実行中です');\n        await record(r);\n        return r;\n      }\n      const maxAttempts = 1 + (job.retries?.max ?? 0);\n      let lastError = '';\n      for (let attempt = 1; attempt <= maxAttempts; attempt++) {\n        const abort = new AbortController();\n        st.abort = abort;\n        let timer: unknown;\n        const timedOut = new Promise<'timeout'>((resolve) => {\n          timer = clock.setTimeout(() => {\n            abort.abort();\n            resolve('timeout');\n          }, Math.min(job.timeoutMs ?? 300_000, MAX_DELAY));\n        });\n        const work = (async () => job.run({ name: job.name, attempt, scheduledFor: new Date(scheduledFor), signal: abort.signal, log: (m) => options.onEvent?.({ ...base, status: 'ok', endedAt: stamp(clock.now()), durationMs: 0, attempts: attempt, error: `log: ${m}` }) }))();\n        const outcome = await Promise.race([work.then(() => 'ok' as const, (e: unknown) => ({ error: e })), timedOut]);\n        clock.clearTimeout(timer);\n        if (outcome === 'ok') {\n          const r = finish('ok', attempt);\n          await record(r);\n          return r;\n        }\n        if (outcome === 'timeout') {\n          // ジョブが終わらなくても、次の実行のために待ち続けはしない（ただし本当に終わるまでは「実行中」として扱う）\n          inflight.add(work.catch(() => {}));\n          lastError = `${job.timeoutMs ?? 300_000} ms でタイムアウトしました`;\n          if (attempt === maxAttempts || stopping) {\n            const r = finish(stopping ? 'aborted' : 'timeout', attempt, lastError);\n            await record(r);\n            return r;\n          }\n        } else {\n          lastError = (outcome.error as Error)?.message ?? String(outcome.error);\n          if (stopping) {\n            const r = finish('aborted', attempt, lastError);\n            await record(r);\n            return r;\n          }\n        }\n        if (attempt < maxAttempts) {\n          const b = job.retries!.backoffMs;\n          const wait = typeof b === 'number' ? b : (b[attempt - 1] ?? b[b.length - 1] ?? 0);\n          await new Promise<void>((resolve) => clock.setTimeout(resolve, Math.min(wait, MAX_DELAY)));\n        }\n      }\n      const r = finish('failed', maxAttempts, lastError);\n      await record(r);\n      return r;\n    } finally {\n      st.running = false;\n      st.abort = undefined;\n      if (locked) await release(job);\n      const queued = st.queued.shift();\n      if (queued !== undefined && !stopping) {\n        const p = execute(job, queued).catch(() => {});\n        inflight.add(p);\n        void p.finally(() => inflight.delete(p));\n      }\n    }\n  }\n\n  // ---- 予定の管理\n  let stopping = false;\n  function arm(job: JobDef, after: number) {\n    const st = state.get(job.name)!;\n    const at = next(job, after);\n    st.nextAt = at ?? undefined;\n    if (at === null) return;\n    const wake = () => {\n      if (!started || stopping) return;\n      const left = at - clock.now();\n      if (left > 0) {\n        st.timer = clock.setTimeout(wake, Math.min(left, MAX_WAKE, MAX_DELAY)); // 長い待ちは区切って、時計のずれを直す\n        return;\n      }\n      const p = execute(job, at).catch(() => {});\n      inflight.add(p);\n      void p.finally(() => inflight.delete(p));\n      arm(job, Math.max(at, clock.now())); // 実行の終わりを待たずに、次の予定を決める（待ち時間が実行時間でずれない）\n    };\n    const left = at - clock.now();\n    st.timer = clock.setTimeout(wake, Math.max(0, Math.min(left, MAX_WAKE, MAX_DELAY)));\n  }\n  const readHistory = async (limit = 100): Promise<JobRecord[]> => {\n    if (!options.historyPath) return [];\n    const text = await readFile(options.historyPath, 'utf8').catch(() => '');\n    return text.split('\\n').filter(Boolean).flatMap((l) => {\n      try {\n        return [JSON.parse(l) as JobRecord];\n      } catch {\n        return []; // 壊れた行（書き込み中の電源断など）は無視\n      }\n    }).slice(-limit);\n  };\n\n  return {\n    /** 予定を開始する。catchUp: 'run-once' のジョブは、止まっていた間の予定があれば先に 1 回実行する。 */\n    async start(): Promise<void> {\n      if (started) throw new SchedulerError('すでに開始しています');\n      started = true;\n      stopping = false;\n      const now = clock.now();\n      const history = options.historyPath ? await readHistory(10_000) : [];\n      for (const job of byName.values()) {\n        if (job.catchUp === 'run-once' && options.historyPath) {\n          const ran = history.filter((r) => r.job === job.name && (r.status === 'ok' || r.status === 'failed' || r.status === 'timeout')).at(-1);\n          if (ran) {\n            const missed = next(job, Date.parse(ran.scheduledFor));\n            if (missed !== null && missed <= now) {\n              const p = execute(job, missed).catch(() => {});\n              inflight.add(p);\n              void p.finally(() => inflight.delete(p));\n            }\n          }\n        }\n        arm(job, now);\n      }\n    },\n    /** 止める。実行中のジョブには中断を伝え、graceMs（既定 10 秒）まで終わるのを待つ。まだ動いているジョブ名を返す。 */\n    async stop(graceMs = 10_000): Promise<string[]> {\n      stopping = true;\n      started = false;\n      for (const st of state.values()) {\n        clock.clearTimeout(st.timer);\n        st.queued = [];\n        st.abort?.abort();\n      }\n      // 猶予は実際の経過時間で数える（差し替えた時計が止まっていても、停止は終わる）\n      let graceTimer: NodeJS.Timeout | undefined;\n      const deadline = new Promise<'late'>((resolve) => (graceTimer = setTimeout(() => resolve('late'), graceMs)));\n      await Promise.race([Promise.allSettled([...inflight]), deadline]);\n      clearTimeout(graceTimer);\n      return [...state].filter(([, s]) => s.running).map(([n]) => n);\n    },\n    /** 予定とは別に、いますぐ実行する（重複実行の防止・ロックは同じように効く）。 */\n    async runNow(name: string): Promise<JobRecord> {\n      const job = byName.get(name);\n      if (!job) throw new SchedulerError(`ジョブがありません: ${name}`);\n      return execute(job, clock.now());\n    },\n    status: () => [...byName.values()].map((j) => ({ name: j.name, running: state.get(j.name)!.running, nextRunAt: state.get(j.name)!.nextAt === undefined ? null : stamp(state.get(j.name)!.nextAt!), last: state.get(j.name)!.last ?? null })),\n    /** 履歴（新しい順）。 */\n    async history(name?: string, limit = 50): Promise<JobRecord[]> {\n      return (await readHistory(100_000)).filter((r) => !name || r.job === name).reverse().slice(0, limit);\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "cron.ts",
+      "language": "typescript",
+      "code": "/** 5 フィールド cron 式（分 時 日 月 曜日）のパースと次回実行時刻の計算。*, 範囲(1-5), 刻み(*\\/15, 1-30/5), リスト(1,15)に対応。 */\nexport type CronSchedule = { minute: number[]; hour: number[]; dom: number[]; month: number[]; dow: number[]; domAny: boolean; dowAny: boolean };\n\nfunction field(src: string, min: number, max: number, name: string, names?: string[]): number[] {\n  const out = new Set<number>();\n  for (const part of src.split(',')) {\n    const parts = part.split('/');\n    const [range = '', stepText] = parts;\n    const step = stepText === undefined ? 1 : Number(stepText);\n    if (parts.length > 2 || (stepText !== undefined && !/^\\d+$/.test(stepText)) ||\n        !Number.isSafeInteger(step) || step < 1) throw new SyntaxError(`invalid step in ${name}: ${part}`);\n    const num = (t: string) => {\n      const idx = names ? names.indexOf(t.toUpperCase()) : -1;\n      const n = idx >= 0 ? idx + min : /^\\d+$/.test(t) ? Number(t) : NaN;\n      if (!Number.isInteger(n) || n < min || n > max) throw new SyntaxError(`invalid value in ${name}: ${t}`);\n      return n;\n    };\n    let lo: number, hi: number;\n    if (range === '*') [lo, hi] = [min, max];\n    else if (range.includes('-')) {\n      const values = range.split('-');\n      if (values.length !== 2) throw new SyntaxError(`invalid range in ${name}: ${part}`);\n      const [a, b] = values;\n      [lo, hi] = [num(a), num(b)];\n      if (lo > hi) throw new SyntaxError(`invalid range in ${name}: ${part}`);\n    } else {\n      lo = num(range);\n      hi = stepText === undefined ? lo : max;\n    }\n    for (let v = lo; v <= hi; v += step) out.add(v);\n  }\n  return [...out].sort((a, b) => a - b);\n}\n\nexport function parseCron(expr: string): CronSchedule {\n  const f = expr.trim().split(/\\s+/);\n  if (f.length !== 5) throw new SyntaxError('cron expression must have 5 fields');\n  const dowValues = field(f[4]!, 0, 7, 'day-of-week', ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT']);\n  return {\n    minute: field(f[0]!, 0, 59, 'minute'),\n    hour: field(f[1]!, 0, 23, 'hour'),\n    dom: field(f[2]!, 1, 31, 'day-of-month'),\n    month: field(f[3]!, 1, 12, 'month', ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC']),\n    dow: [...new Set(dowValues.map((d) => d % 7))].sort((a, b) => a - b), // 7 は日曜(0)\n    domAny: f[2]!.startsWith('*'),\n    dowAny: f[4]!.startsWith('*'),\n  };\n}\n\n/** from より後の次回実行時刻。タイムゾーンは実行環境のローカル時刻（サーバーを UTC にするか、utc:true で UTC 基準にする）。最大 8 年先まで探索し、無ければ null。 */\nexport function nextRun(expr: string | CronSchedule, from: Date = new Date(), o: { utc?: boolean } = {}): Date | null {\n  const s = typeof expr === 'string' ? parseCron(expr) : expr;\n  const utc = o.utc ?? false;\n  const get = (d: Date) => (utc ? { y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate(), h: d.getUTCHours(), mi: d.getUTCMinutes(), w: d.getUTCDay() } : { y: d.getFullYear(), mo: d.getMonth() + 1, d: d.getDate(), h: d.getHours(), mi: d.getMinutes(), w: d.getDay() });\n  const make = (y: number, mo: number, d: number, h: number, mi: number) => (utc ? new Date(Date.UTC(y, mo - 1, d, h, mi)) : new Date(y, mo - 1, d, h, mi));\n  const time = from.getTime();\n  if (!Number.isFinite(time)) throw new RangeError('invalid cron date');\n  const start = get(new Date((Math.floor(time / 60_000) + 1) * 60_000)); // 次の分の頭から\n  let cursor = make(start.y, start.mo, start.d, 0, 0);\n  for (let i = 0; i < 366 * 8; i++, cursor = make(get(cursor).y, get(cursor).mo, get(cursor).d + 1, 0, 0)) {\n    const c = get(cursor);\n    if (!s.month.includes(c.mo)) continue;\n    const domOk = s.dom.includes(c.d), dowOk = s.dow.includes(c.w);\n    const dayOk = s.domAny || s.dowAny ? domOk && dowOk : domOk || dowOk; // 両方指定時は OR（標準 cron の挙動）\n    if (!dayOk) continue;\n    const first = i === 0;\n    for (const h of s.hour) for (const mi of s.minute) {\n      if (first && (h < start.h || (h === start.h && mi < start.mi))) continue;\n      const cand = make(c.y, c.mo, c.d, h, mi);\n      if (get(cand).d === c.d && get(cand).h === h) return cand; // 夏時間で存在しない時刻をスキップ\n    }\n  }\n  return null;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createScheduler } from './jobScheduler';\n\nconst scheduler = createScheduler(\n  [\n    {\n      name: 'nightly-backup',\n      schedule: { cron: '30 2 * * *' }, // 毎日 2:30（tzOffsetMinutes の時刻で）\n      timeoutMs: 30 * 60_000,\n      retries: { max: 2, backoffMs: [60_000, 5 * 60_000] }, // 失敗したら 1 分後・5 分後に再試行\n      catchUp: 'run-once', // サーバーが止まっていて逃した場合、起動時に 1 回だけ実行する\n      async run({ signal, log }) {\n        log('backup start');\n        await new Promise((resolve, reject) => {\n          const t = setTimeout(resolve, 1000); // 実際は、バックアップの処理。signal が中断されたらやめる\n          signal.addEventListener('abort', () => (clearTimeout(t), reject(new Error('中断されました'))));\n        });\n      },\n    },\n    { name: 'heartbeat', schedule: { everyMs: 60_000 }, overlap: 'skip', run: async () => fetch('https://example.com/ping').then(() => undefined) },\n  ],\n  {\n    tzOffsetMinutes: 540, // 日本時間\n    historyPath: './data/jobs.jsonl', // 実行の履歴（JSON Lines）\n    lockDir: './data/locks', // 同じジョブが複数のプロセスで同時に動かないようにする\n    onEvent: (r) => console.log(`[${r.job}] ${r.status} ${r.durationMs}ms ${r.error ?? ''}`),\n  },\n);\nawait scheduler.start();\nconsole.log(scheduler.status());\n\n// 終了の信号で、実行中のジョブに中断を伝え、最大 10 秒待ってから終わる\nprocess.on('SIGTERM', async () => {\n  const stillRunning = await scheduler.stop(10_000);\n  process.exit(stillRunning.length ? 1 : 0);\n});\n",
+      "role": "example"
+    },
+    {
+      "name": "jobScheduler.test.ts",
+      "language": "typescript",
+      "code": "import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';\nimport { existsSync } from 'node:fs';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nimport { afterEach, beforeEach, describe, expect, it } from 'vitest';\nimport { createScheduler, SchedulerError, type Clock, type JobDef } from './jobScheduler';\n\n/** 手動で進める時計。タイマーは時刻の順に発火し、そのつど非同期の処理が落ち着くまで待つ。 */\nfunction fakeClock(start: number) {\n  let now = start;\n  let seq = 0;\n  const timers = new Map<number, { at: number; fn: () => void }>();\n  const delays: number[] = [];\n  const settle = async () => {\n    for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r));\n  };\n  const clock: Clock = {\n    now: () => now,\n    setTimeout: (fn, ms) => {\n      delays.push(ms);\n      const id = ++seq;\n      timers.set(id, { at: now + ms, fn });\n      return id;\n    },\n    clearTimeout: (h) => void timers.delete(h as number),\n  };\n  const advance = async (ms: number) => {\n    await settle(); // 実行中の処理がタイマーを登録し終えてから進める\n    const target = now + ms;\n    for (;;) {\n      const due = [...timers].filter(([, t]) => t.at <= target).sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];\n      if (!due) break;\n      timers.delete(due[0]);\n      now = Math.max(now, due[1].at);\n      due[1].fn();\n      await settle();\n    }\n    now = target;\n    await settle();\n  };\n  return { clock, advance, settle, delays, get now() { return now; } };\n}\nconst T0 = Date.parse('2026-03-01T00:00:00Z');\nlet dir = '';\nbeforeEach(async () => {\n  dir = await mkdtemp(join(tmpdir(), 'jobsched-'));\n});\nafterEach(() => rm(dir, { recursive: true, force: true }));\nconst iso = (ms: number) => new Date(ms).toISOString();\n\ndescribe('予定どおりに動く', () => {\n  it('cron: 日本時間（+540 分）の 3:00 に動き、同じ日に 2 回は動かない', async () => {\n    const f = fakeClock(T0); // 2026-03-01 09:00 JST\n    const ran: string[] = [];\n    const s = createScheduler([{ name: 'nightly', schedule: { cron: '0 3 * * *' }, run: ({ scheduledFor }) => void ran.push(iso(scheduledFor.getTime())) }], { clock: f.clock, tzOffsetMinutes: 540 });\n    await s.start();\n    expect(s.status()[0]!.nextRunAt).toBe('2026-03-01T18:00:00.000Z'); // 3/2 3:00 JST\n    await f.advance(18 * 3600_000 - 1); // 9:00 JST から、次の 3:00 JST まで 18 時間\n    expect(ran).toEqual([]);\n    await f.advance(2);\n    expect(ran).toEqual(['2026-03-01T18:00:00.000Z']);\n    await f.advance(23 * 3600_000);\n    expect(ran).toHaveLength(1);\n    await f.advance(2 * 3600_000);\n    expect(ran).toEqual(['2026-03-01T18:00:00.000Z', '2026-03-02T18:00:00.000Z']);\n    await s.stop(0);\n  });\n  it('一定間隔（everyMs）。実行に時間がかかっても、予定の間隔はずれない', async () => {\n    const f = fakeClock(T0);\n    const starts: number[] = [];\n    const s = createScheduler([{ name: 'tick', schedule: { everyMs: 1000 }, overlap: 'queue', run: async () => { starts.push(f.now); await new Promise((r) => f.clock.setTimeout(() => r(null), 300)); } }], { clock: f.clock });\n    await s.start();\n    await f.advance(3500);\n    expect(starts.map((x) => x - T0)).toEqual([1000, 2000, 3000]);\n    await s.stop(0);\n  });\n  it('長い待ち（来年の cron）でも、タイマーは 1 時間以内に区切られ、32 ビットを超えない', async () => {\n    const f = fakeClock(T0);\n    const s = createScheduler([{ name: 'yearly', schedule: { cron: '0 0 1 1 *' }, run: () => {} }], { clock: f.clock });\n    await s.start();\n    expect(Math.max(...f.delays)).toBeLessThanOrEqual(3_600_000);\n    await f.advance(3 * 86_400_000);\n    expect(Math.max(...f.delays)).toBeLessThanOrEqual(3_600_000);\n    await s.stop(0);\n  });\n  it('実際の時計でも動く（短い間隔）', async () => {\n    let n = 0;\n    const s = createScheduler([{ name: 'real', schedule: { everyMs: 30 }, run: () => void n++ }]);\n    await s.start();\n    await new Promise((r) => setTimeout(r, 300));\n    expect(await s.stop(1000)).toEqual([]);\n    const after = n;\n    expect(after).toBeGreaterThanOrEqual(3);\n    await new Promise((r) => setTimeout(r, 120));\n    expect(n).toBe(after); // 止めたあとは動かない\n  });\n});\n\ndescribe('重複実行の防止・再試行・タイムアウト', () => {\n  it('overlap: skip（既定）: 前の実行が終わっていなければ飛ばし、履歴に残す', async () => {\n    const f = fakeClock(T0);\n    let release!: () => void;\n    let runs = 0;\n    const events: string[] = [];\n    const s = createScheduler([{ name: 'slow', schedule: { everyMs: 100 }, timeoutMs: 100_000, run: () => { runs++; return new Promise<void>((r) => (release = r)); } }], { clock: f.clock, onEvent: (r) => events.push(r.status) });\n    await s.start();\n    await f.advance(350);\n    expect(runs).toBe(1);\n    expect(events.filter((e) => e === 'skipped-overlap')).toHaveLength(2);\n    expect(s.status()[0]!.running).toBe(true);\n    release();\n    await f.settle();\n    expect(s.status()[0]!.running).toBe(false);\n    await s.stop(0);\n  });\n  it('overlap: queue: 終わったあとに順番に実行する（同時には動かない）', async () => {\n    const f = fakeClock(T0);\n    let concurrent = 0;\n    let maxConcurrent = 0;\n    let runs = 0;\n    const s = createScheduler([{ name: 'q', schedule: { everyMs: 100 }, overlap: 'queue', run: async () => { runs++; concurrent++; maxConcurrent = Math.max(maxConcurrent, concurrent); await new Promise((r) => f.clock.setTimeout(() => r(null), 250)); concurrent--; } }], { clock: f.clock });\n    await s.start();\n    await f.advance(1000);\n    expect(maxConcurrent).toBe(1);\n    expect(runs).toBeGreaterThanOrEqual(3);\n    await s.stop(0);\n  });\n  it('再試行: 失敗したら待ち時間（配列なら試行ごと）をおいて再試行し、成功したら止まる。試行回数が引数に渡る', async () => {\n    const f = fakeClock(T0);\n    const attempts: number[] = [];\n    const times: number[] = [];\n    const s = createScheduler([{ name: 'flaky', schedule: { everyMs: 1_000_000 }, retries: { max: 3, backoffMs: [1000, 5000] }, run: ({ attempt }) => { attempts.push(attempt); times.push(f.now - T0); if (attempt < 3) throw new Error(`fail ${attempt}`); } }], { clock: f.clock });\n    await s.start();\n    const p = s.runNow('flaky');\n    await f.advance(1000);\n    await f.advance(5000);\n    const r = await p;\n    expect(attempts).toEqual([1, 2, 3]);\n    expect(times).toEqual([0, 1000, 6000]);\n    expect(r).toMatchObject({ status: 'ok', attempts: 3 });\n    await s.stop(0);\n  });\n  it('再試行をしても失敗したら failed（最後のエラーを記録）。同期で投げても・文字列を投げても扱える', async () => {\n    const f = fakeClock(T0);\n    const s = createScheduler([{ name: 'bad', schedule: { everyMs: 1_000_000 }, retries: { max: 1, backoffMs: 10 }, run: () => { throw 'plain string'; } }, { name: 'bad2', schedule: { everyMs: 1_000_000 }, run: async () => { throw new Error('boom'); } }], { clock: f.clock });\n    const p = s.runNow('bad');\n    await f.advance(20);\n    expect(await p).toMatchObject({ status: 'failed', attempts: 2, error: 'plain string' });\n    expect(await s.runNow('bad2')).toMatchObject({ status: 'failed', attempts: 1, error: 'boom' });\n  });\n  it('タイムアウト: signal が中断され、記録は timeout。ジョブが終わらなくても、スケジューラは待ち続けない', async () => {\n    const f = fakeClock(T0);\n    let aborted = false;\n    const s = createScheduler([{ name: 'hang', schedule: { everyMs: 1_000_000 }, timeoutMs: 500, run: ({ signal }) => { signal.addEventListener('abort', () => (aborted = true)); return new Promise(() => {}); } }], { clock: f.clock });\n    const p = s.runNow('hang');\n    await f.advance(500);\n    expect(await p).toMatchObject({ status: 'timeout', error: expect.stringContaining('タイムアウト') });\n    expect(aborted).toBe(true);\n  });\n  it('停止: 実行中のジョブに中断を伝え、猶予まで待つ。終わらないものは名前を返す', async () => {\n    const f = fakeClock(T0);\n    let sawAbort = false;\n    const s = createScheduler([{ name: 'coop', schedule: { everyMs: 50 }, timeoutMs: 100_000, run: ({ signal }) => new Promise<void>((_, rej) => signal.addEventListener('abort', () => { sawAbort = true; rej(new Error('stopped')); })) }, { name: 'stubborn', schedule: { everyMs: 50 }, timeoutMs: 100_000, run: () => new Promise(() => {}) }], { clock: f.clock });\n    await s.start();\n    await f.advance(60);\n    expect(await s.stop(50)).toEqual(['stubborn']); // 猶予（実際の 50 ミリ秒）まで待って、終わらないものの名前を返す\n    expect(sawAbort).toBe(true);\n  });\n  it('入力の検査: 名前・重複・cron・間隔・再試行の回数', () => {\n    const ok = (o: Partial<JobDef>): JobDef => ({ name: 'x', schedule: { everyMs: 1000 }, run: () => {}, ...o });\n    expect(() => createScheduler([ok({ name: 'a b' })])).toThrow(SchedulerError);\n    expect(() => createScheduler([ok({ name: '../x' })])).toThrow(/ジョブ名/);\n    expect(() => createScheduler([ok({}), ok({})])).toThrow(/重複/);\n    expect(() => createScheduler([ok({ schedule: { cron: 'nope' } })])).toThrow(/cron/);\n    expect(() => createScheduler([ok({ schedule: { cron: '* * * *' } })])).toThrow(/cron/);\n    expect(() => createScheduler([ok({ schedule: { everyMs: 1 } })])).toThrow(/everyMs/);\n    expect(() => createScheduler([ok({ schedule: { everyMs: NaN } })])).toThrow(/everyMs/);\n    expect(() => createScheduler([ok({ retries: { max: 99, backoffMs: 1 } })])).toThrow(/retries/);\n    expect(() => createScheduler([ok({ retries: { max: -1, backoffMs: 1 } })])).toThrow(/retries/);\n    expect(() => createScheduler([ok({})]).runNow('missing')).rejects.toThrow(/ジョブがありません/);\n  });\n  it('二重に start() しない。onEvent が例外を投げても、スケジューラは止まらない', async () => {\n    const f = fakeClock(T0);\n    let n = 0;\n    const s = createScheduler([{ name: 'e', schedule: { everyMs: 100 }, run: () => void n++ }], { clock: f.clock, onEvent: () => { throw new Error('listener bug'); } });\n    await s.start();\n    await expect(s.start()).rejects.toThrow(/すでに/);\n    await f.advance(350);\n    expect(n).toBe(3);\n    await s.stop(0);\n  });\n});\n\ndescribe('履歴・取りこぼし・複数プロセスの排他', () => {\n  it('履歴が JSON Lines で残り、新しい順に読める。壊れた行は無視する', async () => {\n    const f = fakeClock(T0);\n    const historyPath = join(dir, 'sub/h.jsonl');\n    const s = createScheduler([{ name: 'h', schedule: { everyMs: 1_000_000 }, run: () => {} }, { name: 'g', schedule: { everyMs: 1_000_000 }, run: () => { throw new Error('x'); } }], { clock: f.clock, historyPath });\n    await s.runNow('h');\n    await s.runNow('g');\n    await s.runNow('h');\n    expect((await readFile(historyPath, 'utf8')).trim().split('\\n')).toHaveLength(3);\n    await writeFile(historyPath, `${await readFile(historyPath, 'utf8')}{broken line\\n`);\n    expect((await s.history()).map((r) => `${r.job}:${r.status}`)).toEqual(['h:ok', 'g:failed', 'h:ok']);\n    expect((await s.history('g'))[0]!.error).toBe('x');\n    expect(await s.history('h', 1)).toHaveLength(1);\n  });\n  it('catchUp: 止まっていた間の予定は、起動時に 1 回だけ実行する。なければ実行しない', async () => {\n    const historyPath = join(dir, 'h.jsonl');\n    await mkdir(dir, { recursive: true });\n    const old = { job: 'daily', status: 'ok', scheduledFor: '2026-02-26T03:00:00.000Z', startedAt: '2026-02-26T03:00:00.000Z', endedAt: '2026-02-26T03:00:05.000Z', durationMs: 5000, attempts: 1 };\n    await writeFile(historyPath, `${JSON.stringify(old)}\\n`);\n    const f = fakeClock(Date.parse('2026-03-01T12:00:00Z')); // 3 日分の予定を逃した\n    const ran: string[] = [];\n    const def = (catchUp: 'run-once' | 'none'): JobDef => ({ name: 'daily', schedule: { cron: '0 3 * * *' }, catchUp, run: ({ scheduledFor }) => void ran.push(iso(scheduledFor.getTime())) });\n    const none = createScheduler([def('none')], { clock: f.clock, historyPath });\n    await none.start();\n    await f.settle();\n    expect(ran).toEqual([]);\n    await none.stop(0);\n    const once = createScheduler([def('run-once')], { clock: f.clock, historyPath });\n    await once.start();\n    await f.settle();\n    expect(ran).toEqual(['2026-02-27T03:00:00.000Z']); // 1 回だけ（3 回ではない）\n    await once.stop(0);\n    // 履歴が直近なら、取りこぼしはない\n    const f2 = fakeClock(Date.parse('2026-02-26T12:00:00Z'));\n    ran.length = 0;\n    const fresh = createScheduler([def('run-once')], { clock: f2.clock, historyPath });\n    await fresh.start();\n    await f2.settle();\n    expect(ran).toEqual([]);\n    await fresh.stop(0);\n  });\n  it('lockDir: 同じジョブは複数のスケジューラ（プロセス）から同時に動かない。終わればロックは消える', async () => {\n    const f = fakeClock(T0);\n    const lockDir = join(dir, 'locks');\n    const until = async (cond: () => boolean) => {\n      for (let i = 0; i < 200 && !cond(); i++) await new Promise((r) => setTimeout(r, 10)); // 実ファイルの I/O を待つ\n      expect(cond()).toBe(true);\n    };\n    let release!: () => void;\n    let runs = 0;\n    const def: JobDef = { name: 'shared', schedule: { everyMs: 1_000_000 }, run: () => { runs++; return new Promise<void>((r) => (release = r)); } };\n    const a = createScheduler([def], { clock: f.clock, lockDir });\n    const b = createScheduler([def], { clock: f.clock, lockDir });\n    const first = a.runNow('shared');\n    await until(() => runs === 1);\n    expect(existsSync(join(lockDir, 'shared.lock'))).toBe(true);\n    expect(await b.runNow('shared')).toMatchObject({ status: 'skipped-locked' });\n    expect(runs).toBe(1);\n    release();\n    expect((await first).status).toBe('ok');\n    expect(existsSync(join(lockDir, 'shared.lock'))).toBe(false);\n    const again = b.runNow('shared');\n    await until(() => runs === 2);\n    release();\n    expect((await again).status).toBe('ok');\n  });\n  it('落ちたプロセスのロック・長く居座るロックは引き継ぐ。別の台のロックは時間が経つまで引き継がない', async () => {\n    const f = fakeClock(T0);\n    const lockDir = join(dir, 'locks');\n    await mkdir(lockDir, { recursive: true });\n    const { hostname } = await import('node:os');\n    const def: JobDef = { name: 'j', schedule: { everyMs: 1_000_000 }, timeoutMs: 1000, run: () => {} };\n    const s = createScheduler([def], { clock: f.clock, lockDir });\n    // 同じ台で、すでにいないプロセス\n    await writeFile(join(lockDir, 'j.lock'), JSON.stringify({ pid: 2 ** 30, host: hostname(), at: T0 }));\n    expect((await s.runNow('j')).status).toBe('ok');\n    // 別の台のロック（新しい）は尊重する\n    await writeFile(join(lockDir, 'j.lock'), JSON.stringify({ pid: 1, host: 'other-host', at: T0 }));\n    expect((await s.runNow('j')).status).toBe('skipped-locked');\n    // 十分に古くなれば（タイムアウトの 2 倍 + 60 秒）引き継ぐ\n    await f.advance(2 * 1000 + 60_000 + 1);\n    expect((await s.runNow('j')).status).toBe('ok');\n    // 壊れたロックファイルも引き継ぐ\n    await writeFile(join(lockDir, 'j.lock'), 'not json');\n    expect((await s.runNow('j')).status).toBe('ok');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-14T08:14:51.719Z",
+  "updatedAt": "2026-11-14T08:14:51.719Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "常駐プロセスで定期実行するジョブを管理する。cron 式（時差つき）と一定間隔、重複実行の防止（飛ばす / 順番待ち / ロックファイルで複数プロセス間も）、再試行（回数と待ち時間）、タイムアウト（AbortSignal）、履歴（JSON Lines）、止まっていた間の取りこぼしを起動時に 1 回だけ実行、猶予つきの停止を備える。時計は差し替えられる。",
+    "useCases": [
+      "定期実行ジョブのスケジューラ（cron・一定間隔・重複実行の防止・複数プロセスのロック・再試行・タイムアウト・取りこぼしの実行・履歴）が必要な案件の実装で。",
+      "常駐プロセスで定期実行するジョブを管理する。cron 式（時差つき）と一定間隔、重複実行の防止（飛ばす / 順番待ち / ロックファイルで複数プロセス間も）、再試行（回数と待ち時間）、タイムアウト（AbortSignal）、履歴（JSON Lines）、止まっていた間の取りこぼしを起動時に 1 回だけ実行、猶予つきの停止を備える。時計は差し替えられる。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "jobScheduler",
+      "PC操作・自動化",
+      "定期実行",
+      "ジョブスケジューラ",
+      "cron でジョブを実行",
+      "定期的に処理を実行",
+      "バッチ処理",
+      "スケジュール実行",
+      "二重実行を防ぎたい",
+      "タイマー",
+      "夜間バッチ",
+      "定期バックアップ",
+      "scheduler",
+      "cron",
+      "job",
+      "batch",
+      "retry",
+      "lock"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "fs",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "os",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "path",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "jobScheduler.ts",
+        "name": "JobContext",
+        "declaration": "export type JobContext = {\n  name: string;\n  /** 何回目の試行か（1 から）。 */\n  attempt: number;\n  /** この実行がもともと予定されていた時刻。 */\n  scheduledFor: Date;\n  /** タイムアウト・停止で中断されたら発火する。長い処理はこれを見て途中でやめる。 */\n  signal: AbortSignal;\n  log: (message: string) => void;\n};"
+      },
+      {
+        "file": "jobScheduler.ts",
+        "name": "JobDef",
+        "declaration": "export type JobDef = {\n  /** 英数字・. _ - の 64 文字まで。 */\n  name: string;\n  schedule: { cron: string } | { everyMs: number };\n  run: (ctx: JobContext) => unknown | Promise<unknown>;\n  /** 既定 5 分。 */\n  timeoutMs?: number;\n  /** 失敗したときの再試行。max は再試行の回数（最初の 1 回は含まない）。backoffMs は待ち時間（配列なら試行ごと）。 */\n  retries?: { max: number; backoffMs: number | readonly number[] };\n  /** 前の実行が終わっていないとき。既定 skip。 */\n  overlap?: 'skip' | 'queue';\n  /** 'run-once': 止まっていた間に予定があった場合、起動時に 1 回だけ実行する（履歴が必要）。既定 none。 */\n  catchUp?: 'none' | 'run-once';\n};"
+      },
+      {
+        "file": "jobScheduler.ts",
+        "name": "JobStatus",
+        "declaration": "export type JobStatus = 'ok' | 'failed' | 'timeout' | 'aborted' | 'skipped-overlap' | 'skipped-locked';"
+      },
+      {
+        "file": "jobScheduler.ts",
+        "name": "JobRecord",
+        "declaration": "export type JobRecord = { job: string; status: JobStatus; scheduledFor: string; startedAt: string; endedAt: string; durationMs: number; attempts: number; error?: string };"
+      },
+      {
+        "file": "jobScheduler.ts",
+        "name": "Clock",
+        "declaration": "export type Clock = {\n  now: () => number;\n  setTimeout: (fn: () => void, ms: number) => unknown;\n  clearTimeout: (handle: unknown) => void;\n};"
+      },
+      {
+        "file": "jobScheduler.ts",
+        "name": "SchedulerOptions",
+        "declaration": "export type SchedulerOptions = {\n  tzOffsetMinutes?: number;\n  /** 履歴の JSON Lines ファイル。 */\n  historyPath?: string;\n  /** 複数のプロセスで同じジョブを同時に動かさないためのロックファイルの置き場所。 */\n  lockDir?: string;\n  onEvent?: (record: JobRecord) => void;\n  clock?: Clock;\n};"
+      },
+      {
+        "file": "jobScheduler.ts",
+        "name": "SchedulerError",
+        "declaration": "export class SchedulerError"
+      },
+      {
+        "file": "jobScheduler.ts",
+        "name": "createScheduler",
+        "declaration": "export function createScheduler(jobs: readonly JobDef[], options: SchedulerOptions = {});"
+      },
+      {
+        "file": "cron.ts",
+        "name": "CronSchedule",
+        "declaration": "export type CronSchedule = { minute: number[]; hour: number[]; dom: number[]; month: number[]; dow: number[]; domAny: boolean; dowAny: boolean };"
+      },
+      {
+        "file": "cron.ts",
+        "name": "parseCron",
+        "declaration": "export function parseCron(expr: string): CronSchedule;"
+      },
+      {
+        "file": "cron.ts",
+        "name": "nextRun",
+        "declaration": "export function nextRun(expr: string | CronSchedule, from: Date = new Date(), o: { utc?: boolean } = {}): Date | null;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル jobScheduler.ts、cron.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "1 台・1 プロセスで動く前提で、分散ジョブキューではない。ジョブは同じ入力で 2 回動いても壊れないように作る（再試行・取りこぼしの再実行・ロックの引き継ぎで、まれに重複して動きうる）。cron は tzOffsetMinutes の時刻で解釈する。タイムアウト後も、ジョブが実際に終わるまでは実行中として扱う。Node.js 20 以上。ファイルを変更する処理は必ず fsPlan の applyPlan（dry-run → 実行 → undo）を通す。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（jobScheduler.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/jobScheduler.ts",
+    "commit": null,
+    "sha256": "1f1b336203847051b988935842354c6e4851871c465406d05f560e23907bc304",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "jobScheduler.ts",
+      "path": "scripts/catalog/pc-library/jobScheduler.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "cron.ts",
+      "path": "scripts/catalog/pc-library/cron.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "a6ad42534c6f60a397fd5b1dfef95136c59fdd8828e39e26fdbf9d1cf704e3c3",
+    "checkedAt": "2026-11-14T08:16:26.579Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-14T08:16:26.579Z"
+      }
+    ]
+  }
+}

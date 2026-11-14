@@ -1,0 +1,331 @@
+{
+  "schemaVersion": 2,
+  "id": "ccd54892-8769-42e3-a46c-95a0e63ec86b",
+  "title": "重複ファイルの検出と整理の計画（サイズ → 部分ハッシュ → SHA-256。ハードリンクは除外・必ず 1 つ残す）",
+  "description": "中身が同じファイルを見つける。サイズ → 先頭と末尾の部分ハッシュ → 全体の SHA-256 の順に絞り、ハードリンクと空のファイルは対象外、走査後に変わったものは外し、verify で 1 バイトずつの照合もできる。整理の計画は各グループで必ず 1 つ残し（古い・新しい・パスの短い・優先フォルダ）、残りをごみ箱へ移す／別のフォルダへ移す。\n前提・注意: 全体のハッシュの計算は大きなファイルでは時間がかかる（候補にしぼってから読む）。ごみ箱（.fsplan-trash）は走査から除くこと。計画の実行は fsPlan（取り消せる）。Node.js 20 以上。ファイルを変更する処理は必ず fsPlan の applyPlan（dry-run → 実行 → undo）を通す。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 同梱テスト（fsDuplicates.test.ts・14 件）で、先頭末尾が同じで途中だけ違う大きなファイル・ハードリンク・走査後の変更・グループの順序・残す基準・実行と取り消しを実ファイルで検証済み。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "PC操作・自動化",
+    "filesystem",
+    "duplicates",
+    "dedupe",
+    "hash",
+    "sha256",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "fsDuplicates.ts",
+      "language": "typescript",
+      "code": "/**\n * 重複ファイル（中身が同じファイル）を見つけて、整理の計画を作る。\n * 見つけ方: ① サイズが同じ ② 先頭・末尾の一部のハッシュが同じ ③ 全体の SHA-256 が同じ、の順に絞る（大きなファイルを全部読むのは最後の候補だけ）。\n * - ハードリンク（同じ実体）は重複としない（消しても容量は減らないため）。空のファイルは対象外（minSize 既定 1）。\n * - 走査から読み込みまでの間に変わったファイルは外す。verify: true なら、ハッシュが同じでも 1 バイトずつ比べて確かめる。\n * - planDedupe は「どれを残すか」を決めて削除（ごみ箱へ）の計画を返す。各グループで必ず 1 つ残し、全部消すことはない。実行は fsPlan の applyPlan（dry-run → 実行 → 取り消し）。\n */\nimport { createHash } from 'node:crypto';\nimport { createReadStream } from 'node:fs';\nimport { lstat, open } from 'node:fs/promises';\nimport type { FsOp } from './fsPlan';\nimport type { ScanEntry } from './fsScan';\n\nexport type DupGroup = { size: number; hash: string; /** 相対パスの昇順。 */ files: ScanEntry[] };\nexport type DupOptions = {\n  /** これより小さいファイルは対象外（既定 1 = 空のファイルだけ除く）。 */\n  minSize?: number;\n  /** 先頭・末尾から読む大きさ（既定 64KB）。 */\n  quickBytes?: number;\n  /** 1 バイトずつ比べて、同じと確認できたものだけをグループにする。 */\n  verify?: boolean;\n  onProgress?: (info: { stage: 'size' | 'quick' | 'full'; done: number; total: number }) => void;\n  signal?: AbortSignal;\n  /** 読めなかった・途中で変わったファイル。 */\n  onSkip?: (entry: ScanEntry, reason: string) => void;\n};\n\nconst byPath = (a: ScanEntry, b: ScanEntry) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);\nasync function quickHash(abs: string, size: number, n: number): Promise<string> {\n  const h = createHash('sha256').update(String(size));\n  const fh = await open(abs, 'r');\n  try {\n    const buf = Buffer.alloc(Math.min(n, size));\n    await fh.read(buf, 0, buf.length, 0);\n    h.update(buf);\n    if (size > n) {\n      const tail = Buffer.alloc(Math.min(n, size - n));\n      await fh.read(tail, 0, tail.length, size - tail.length); // 先頭と重ならない末尾\n      h.update(tail);\n    }\n  } finally {\n    await fh.close();\n  }\n  return h.digest('hex');\n}\nexport async function fileHash(abs: string, signal?: AbortSignal): Promise<string> {\n  const h = createHash('sha256');\n  for await (const chunk of createReadStream(abs, { signal })) h.update(chunk as Buffer);\n  return h.digest('hex');\n}\n/** 2 つのファイルの中身が同じか、1 バイトずつ比べる。 */\nexport async function sameContent(a: string, b: string): Promise<boolean> {\n  const [sa, sb] = await Promise.all([lstat(a), lstat(b)]);\n  if (sa.size !== sb.size) return false;\n  const [fa, fb] = [await open(a, 'r'), await open(b, 'r')];\n  try {\n    const [ba, bb] = [Buffer.alloc(1 << 20), Buffer.alloc(1 << 20)];\n    for (let pos = 0; pos < sa.size; ) {\n      const [ra, rb] = await Promise.all([fa.read(ba, 0, ba.length, pos), fb.read(bb, 0, bb.length, pos)]);\n      if (ra.bytesRead !== rb.bytesRead || ra.bytesRead === 0 || !ba.subarray(0, ra.bytesRead).equals(bb.subarray(0, rb.bytesRead))) return false;\n      pos += ra.bytesRead;\n    }\n    return true;\n  } finally {\n    await Promise.all([fa.close(), fb.close()]);\n  }\n}\n\n/** 重複を探す（読み取りだけ）。無駄になっている容量が大きい順のグループを返す。 */\nexport async function findDuplicates(entries: readonly ScanEntry[], options: DupOptions = {}): Promise<DupGroup[]> {\n  const minSize = Math.max(1, options.minSize ?? 1);\n  const quick = options.quickBytes ?? 65536;\n  const stop = () => {\n    if (options.signal?.aborted) throw new Error('中断されました');\n  };\n  // ハードリンク（同じ dev:ino）は 1 つにまとめる\n  const seenInode = new Set<string>();\n  const files = [...entries].filter((e) => e.type === 'file' && e.size >= minSize).sort(byPath).filter((e) => {\n    const k = `${e.dev}:${e.ino}`;\n    if (e.ino && seenInode.has(k)) return false;\n    seenInode.add(k);\n    return true;\n  });\n  const bySize = new Map<number, ScanEntry[]>();\n  for (const e of files) bySize.set(e.size, [...(bySize.get(e.size) ?? []), e]);\n  const candidates = [...bySize.values()].filter((g) => g.length > 1);\n  options.onProgress?.({ stage: 'size', done: candidates.length, total: candidates.length });\n\n  const unchanged = async (e: ScanEntry) => {\n    const st = await lstat(e.abs).catch(() => null);\n    if (!st || !st.isFile() || st.size !== e.size || st.mtimeMs !== e.mtimeMs) {\n      options.onSkip?.(e, st ? '走査のあとで変更されました' : '走査のあとで消えました');\n      return false;\n    }\n    return true;\n  };\n  const group = async (list: ScanEntry[], key: (e: ScanEntry) => Promise<string>) => {\n    const m = new Map<string, ScanEntry[]>();\n    for (const e of list) {\n      stop();\n      if (!(await unchanged(e))) continue;\n      try {\n        const k = await key(e);\n        m.set(k, [...(m.get(k) ?? []), e]);\n      } catch (err) {\n        options.onSkip?.(e, (err as Error).message);\n      }\n    }\n    return [...m.entries()].filter(([, g]) => g.length > 1);\n  };\n  const out: DupGroup[] = [];\n  let done = 0;\n  for (const sizeGroup of candidates) {\n    stop();\n    for (const [, quickGroup] of await group(sizeGroup, (e) => quickHash(e.abs, e.size, quick))) {\n      for (const [hash, full] of await group(quickGroup, (e) => fileHash(e.abs, options.signal))) {\n        let members = full;\n        if (options.verify) {\n          const first = members[0]!;\n          members = [first, ...(await Promise.all(members.slice(1).map(async (m) => ((await sameContent(first.abs, m.abs)) ? m : null)))).filter((m): m is ScanEntry => m !== null)];\n        }\n        if (members.length > 1) out.push({ size: sizeGroup[0]!.size, hash, files: members.sort(byPath) });\n      }\n    }\n    options.onProgress?.({ stage: 'full', done: ++done, total: candidates.length });\n  }\n  return out.sort((a, b) => b.size * (b.files.length - 1) - a.size * (a.files.length - 1) || (a.files[0]!.path < b.files[0]!.path ? -1 : 1));\n}\n\nexport type KeepRule = 'oldest' | 'newest' | 'shortestPath' | 'longestPath' | 'first' | { preferUnder: readonly string[]; then?: KeepRule };\nfunction pickKeeper(files: readonly ScanEntry[], rule: KeepRule): ScanEntry {\n  const tie = (a: ScanEntry, b: ScanEntry) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);\n  if (typeof rule === 'object') {\n    const preferred = files.filter((f) => rule.preferUnder.some((p) => f.path === p || f.path.startsWith(`${p.replace(/\\/$/, '')}/`)));\n    return pickKeeper(preferred.length ? preferred : files, rule.then ?? 'first');\n  }\n  const sorted = [...files].sort((a, b) => (rule === 'oldest' ? a.mtimeMs - b.mtimeMs : rule === 'newest' ? b.mtimeMs - a.mtimeMs : rule === 'shortestPath' ? a.path.length - b.path.length : rule === 'longestPath' ? b.path.length - a.path.length : 0) || tie(a, b));\n  return sorted[0]!;\n}\nexport type DedupePlan = { ops: FsOp[]; kept: { keep: ScanEntry; removed: ScanEntry[] }[]; /** 減る容量（バイト）。 */ savedBytes: number };\n/** 整理の計画: 各グループで 1 つ残し、残りを削除（ごみ箱へ）か、別のフォルダへ移す。必ず 1 つ残る。 */\nexport function planDedupe(groups: readonly DupGroup[], options: { keep: KeepRule; action?: 'trash' | 'move'; /** action: 'move' のときの移動先フォルダ（元のパスを残す）。 */ moveTo?: string }): DedupePlan {\n  if (options.action === 'move' && !options.moveTo) throw new Error('action: \"move\" には moveTo が必要です');\n  const ops: FsOp[] = [];\n  const kept: DedupePlan['kept'] = [];\n  let savedBytes = 0;\n  for (const g of groups) {\n    if (g.files.length < 2) continue;\n    const keep = pickKeeper(g.files, options.keep);\n    const removed = g.files.filter((f) => f !== keep);\n    for (const f of removed) ops.push(options.action === 'move' ? { op: 'move', from: f.path, to: `${options.moveTo!.replace(/\\/+$/, '')}/${f.path}` } : { op: 'delete', from: f.path });\n    kept.push({ keep, removed });\n    savedBytes += g.size * removed.length;\n  }\n  return { ops, kept, savedBytes };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "fsScan.ts",
+      "language": "typescript",
+      "code": "/**\n * フォルダを走査してファイルの一覧を作る（読み取りだけ。何も変更しない）。\n * - 絞り込み: glob（* ** ? [abc] {a,b}）の include / exclude、深さ、種類、大きさ、更新日時。\n * - シンボリックリンクはたどらない（一覧には出し、中には入らない）。読めないフォルダは onError に渡して続ける。\n * - 並びは相対パスの昇順で、同じ入力なら同じ結果になる。パスは常に '/' 区切りの相対パス。\n * 重複検出・整理・同期・バックアップの世代管理など、ファイルを扱う処理の入口として使う。\n */\nimport { lstat, readdir, realpath } from 'node:fs/promises';\nimport { join, resolve, sep } from 'node:path';\n\nexport type ScanEntry = {\n  /** 走査の起点からの相対パス（'/' 区切り）。 */\n  path: string;\n  abs: string;\n  size: number;\n  mtimeMs: number;\n  type: 'file' | 'dir' | 'symlink' | 'other';\n  /** 同じ実体（ハードリンク）の判定用。 */\n  dev: number;\n  ino: number;\n};\nexport type ScanOptions = {\n  /** 一致したものだけ（ファイル名だけの glob はどの深さでも、'/' を含む glob は相対パス全体に当てる）。 */\n  include?: readonly string[];\n  /** 一致したものは除く（フォルダが一致したら中も走査しない）。 */\n  exclude?: readonly string[];\n  /** 0 で起点の直下だけ。既定は無制限（最大 64）。 */\n  maxDepth?: number;\n  /** 既定は ['file']。 */\n  types?: readonly ('file' | 'dir' | 'symlink')[];\n  minSize?: number;\n  maxSize?: number;\n  /** この時刻より前・後に更新されたものだけ。 */\n  modifiedBefore?: Date;\n  modifiedAfter?: Date;\n  /** 返す件数の上限（既定 1,000,000。超えたら例外）。 */\n  limit?: number;\n  /** 大文字小文字を区別しない（Windows・macOS のファイルを扱うとき）。 */\n  ignoreCase?: boolean;\n  onError?: (path: string, error: Error) => void;\n  signal?: AbortSignal;\n};\nexport class ScanError extends Error {\n  constructor(message: string) {\n    super(message);\n    this.name = 'ScanError';\n  }\n}\n\ntype Tok = { k: 'lit'; c: string } | { k: 'any' } | { k: 'set'; neg: boolean; items: ([string, string])[] } | { k: 'star' } | { k: 'gstar' } | { k: 'dstar' };\n/** {a,b} を展開する（入れ子可・展開後の数は 64 まで）。 */\nfunction expandBraces(glob: string): string[] {\n  const i = glob.indexOf('{');\n  if (i === -1) return [glob];\n  let depth = 0;\n  let end = -1;\n  const commas: number[] = [];\n  for (let j = i; j < glob.length; j++) {\n    if (glob[j] === '{') depth++;\n    else if (glob[j] === '}' && --depth === 0) {\n      end = j;\n      break;\n    } else if (glob[j] === ',' && depth === 1) commas.push(j);\n  }\n  if (end === -1) throw new ScanError(`glob の { が閉じていません: ${glob}`);\n  const parts: string[] = [];\n  let from = i + 1;\n  for (const c of [...commas, end]) {\n    parts.push(glob.slice(from, c));\n    from = c + 1;\n  }\n  const out = parts.flatMap((p) => expandBraces(glob.slice(0, i) + p + glob.slice(end + 1)));\n  if (out.length > 64) throw new ScanError(`glob の {} の展開が多すぎます: ${glob}`);\n  return out;\n}\nfunction tokenize(glob: string): Tok[][] {\n  return expandBraces(glob).map((p) => {\n    const toks: Tok[] = [];\n    for (let i = 0; i < p.length; i++) {\n      const c = p[i]!;\n      if (c === '*') {\n        if (p[i + 1] === '*') {\n          while (p[i + 1] === '*') i++;\n          if (p[i + 1] === '/') {\n            i++;\n            toks.push({ k: 'dstar' }); // ** / は 0 個以上のフォルダ\n          } else toks.push({ k: 'gstar' });\n        } else if (toks[toks.length - 1]?.k !== 'star') toks.push({ k: 'star' }); // 連続した * は 1 つにまとめる\n      } else if (c === '?') toks.push({ k: 'any' });\n      else if (c === '[') {\n        const end = p.indexOf(']', i + 2);\n        if (end === -1) throw new ScanError(`glob の [ が閉じていません: ${glob}`);\n        let body = p.slice(i + 1, end);\n        const neg = body.startsWith('!') || body.startsWith('^');\n        if (neg) body = body.slice(1);\n        const items: [string, string][] = [];\n        for (let j = 0; j < body.length; j++) {\n          if (body[j + 1] === '-' && j + 2 < body.length) {\n            items.push([body[j]!, body[j + 2]!]);\n            j += 2;\n          } else items.push([body[j]!, body[j]!]);\n        }\n        toks.push({ k: 'set', neg, items });\n        i = end;\n      } else toks.push({ k: 'lit', c });\n    }\n    return toks;\n  });\n}\n/**\n * glob の照合器を作る。* は '/' を除く任意の長さ、** は '/' を含む任意の長さ、** / は 0 個以上のフォルダ、? は '/' を除く 1 文字、[abc] [a-z] [!abc]、{a,b}。\n * 正規表現を使わない（* が続く glob でも、計算量は 入力の長さ × パターンの長さ に収まる）。\n */\nexport function globMatcher(glob: string, ignoreCase = false): (text: string) => boolean {\n  if (!glob || glob.length > 500 || glob.includes('\\0')) throw new ScanError(`glob が不正です: ${glob}`);\n  const fold = (s: string) => (ignoreCase ? s.toLowerCase() : s);\n  const alts = tokenize(glob);\n  return (text) => {\n    if (text.length > 4096) return false;\n    const t = [...fold(text)];\n    return alts.some((toks) => {\n      // dp[j] = パターンの先頭 i 個で、文字列の先頭 j 文字に一致するか\n      let dp: boolean[] = Array(t.length + 1).fill(false);\n      dp[0] = true;\n      for (const tok of toks) {\n        const next: boolean[] = Array(t.length + 1).fill(false);\n        if (tok.k === 'dstar') {\n          // 0 文字、または「何文字か + '/'」\n          let any = false;\n          next[0] = dp[0]!;\n          for (let j = 1; j <= t.length; j++) {\n            any ||= dp[j - 1]!;\n            next[j] = dp[j]! || (t[j - 1] === '/' && any);\n          }\n        } else if (tok.k === 'star' || tok.k === 'gstar') {\n          next[0] = dp[0]!;\n          for (let j = 1; j <= t.length; j++) next[j] = dp[j]! || (next[j - 1]! && (tok.k === 'gstar' || t[j - 1] !== '/'));\n        } else {\n          for (let j = 1; j <= t.length; j++) {\n            if (!dp[j - 1]) continue;\n            const ch = t[j - 1]!;\n            if (tok.k === 'lit') next[j] = ch === fold(tok.c);\n            else if (tok.k === 'any') next[j] = ch !== '/';\n            else {\n              const hit = tok.items.some(([lo, hi]) => ch >= fold(lo) && ch <= fold(hi));\n              next[j] = ch !== '/' && hit !== tok.neg;\n            }\n          }\n        }\n        dp = next;\n      }\n      return dp[t.length]!;\n    });\n  };\n}\nconst toMatcher = (patterns: readonly string[] | undefined, ignoreCase: boolean) => {\n  const list = (patterns ?? []).map((p) => ({ m: globMatcher(p, ignoreCase), full: p.includes('/') }));\n  return list.length ? (rel: string) => list.some(({ m, full }) => m(full ? rel : rel.slice(rel.lastIndexOf('/') + 1))) : null;\n};\n\n/** フォルダを走査する（非同期ジェネレーター。大きなフォルダでも少しずつ処理できる）。 */\nexport async function* scan(root: string, options: ScanOptions = {}): AsyncGenerator<ScanEntry> {\n  const base = resolve(root);\n  const rootStat = await lstat(base).catch(() => null);\n  if (!rootStat?.isDirectory()) throw new ScanError(`フォルダではありません: ${root}`);\n  const include = toMatcher(options.include, options.ignoreCase ?? false);\n  const exclude = toMatcher(options.exclude, options.ignoreCase ?? false);\n  const types = new Set(options.types ?? ['file']);\n  const maxDepth = Math.min(options.maxDepth ?? 64, 64);\n  const limit = options.limit ?? 1_000_000;\n  let count = 0;\n  const before = options.modifiedBefore?.getTime();\n  const after = options.modifiedAfter?.getTime();\n\n  async function* walk(dir: string, rel: string, depth: number): AsyncGenerator<ScanEntry> {\n    if (options.signal?.aborted) throw new ScanError('中断されました');\n    let names: string[];\n    try {\n      names = (await readdir(dir)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));\n    } catch (e) {\n      options.onError?.(rel || '.', e as Error);\n      return;\n    }\n    for (const name of names) {\n      const abs = join(dir, name);\n      const path = rel ? `${rel}/${name}` : name;\n      if (exclude?.(path)) continue;\n      let st;\n      try {\n        st = await lstat(abs);\n      } catch (e) {\n        options.onError?.(path, e as Error);\n        continue;\n      }\n      const type = st.isSymbolicLink() ? 'symlink' : st.isDirectory() ? 'dir' : st.isFile() ? 'file' : 'other';\n      const wanted = type !== 'other' && types.has(type) && (!include || include(path)) && (before === undefined || st.mtimeMs < before) && (after === undefined || st.mtimeMs > after) && (type === 'dir' || ((options.minSize === undefined || st.size >= options.minSize) && (options.maxSize === undefined || st.size <= options.maxSize)));\n      if (wanted) {\n        if (++count > limit) throw new ScanError(`件数が上限（${limit}）を超えました。絞り込んでください`);\n        yield { path, abs, size: st.size, mtimeMs: st.mtimeMs, type, dev: st.dev, ino: st.ino };\n      }\n      if (type === 'dir' && depth < maxDepth) yield* walk(abs, path, depth + 1); // シンボリックリンクの中には入らない\n    }\n  }\n  yield* walk(base, '', 0);\n}\nexport async function scanAll(root: string, options: ScanOptions = {}): Promise<ScanEntry[]> {\n  const out: ScanEntry[] = [];\n  for await (const e of scan(root, options)) out.push(e);\n  return out;\n}\n\nexport const humanSize = (bytes: number) => {\n  const units = ['B', 'KB', 'MB', 'GB', 'TB'];\n  let v = bytes;\n  let i = 0;\n  while (v >= 1024 && i < units.length - 1) {\n    v /= 1024;\n    i++;\n  }\n  return `${i === 0 ? v : v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;\n};\nexport const extensionOf = (path: string) => {\n  const base = path.slice(path.lastIndexOf('/') + 1);\n  const i = base.lastIndexOf('.');\n  return i > 0 ? base.slice(i + 1).toLowerCase() : '';\n};\n/** 一覧の集計: 件数・合計サイズ・拡張子別・大きい順・古い順。 */\nexport function summarize(entries: readonly ScanEntry[], top = 10) {\n  const files = entries.filter((e) => e.type === 'file');\n  const byExtension: Record<string, { count: number; bytes: number }> = {};\n  for (const f of files) {\n    const ext = extensionOf(f.path) || '(なし)';\n    const e = (byExtension[ext] ??= { count: 0, bytes: 0 });\n    e.count++;\n    e.bytes += f.size;\n  }\n  return {\n    files: files.length,\n    dirs: entries.filter((e) => e.type === 'dir').length,\n    bytes: files.reduce((s, f) => s + f.size, 0),\n    byExtension,\n    largest: [...files].sort((a, b) => b.size - a.size || (a.path < b.path ? -1 : 1)).slice(0, top),\n    oldest: [...files].sort((a, b) => a.mtimeMs - b.mtimeMs || (a.path < b.path ? -1 : 1)).slice(0, top),\n  };\n}\n/** 起点の外へ出ていないかの確認用（実パスで比較する。シンボリックリンクを経由して外を指すものを弾く）。 */\nexport async function isInside(root: string, target: string): Promise<boolean> {\n  try {\n    const r = await realpath(root);\n    const t = await realpath(target);\n    return t === r || t.startsWith(r + sep);\n  } catch {\n    return false;\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "fsPlan.ts",
+      "language": "typescript",
+      "code": "/**\n * ファイル操作（移動・コピー・削除・フォルダ作成）を「計画」として扱う。リネーム・仕分け・重複の整理・世代管理・同期は、この計画を作って渡す。\n *\n *   計画を作る → checkPlan（実行前の検査: 範囲外・上書き・衝突・存在しない元） → applyPlan（既定は dry-run） → 取り消し（undo）\n *\n * - 既定は dry-run（何も変更せず、何が起きるかを返す）。実際に実行するには dryRun: false を明示する。\n * - 実行の前に計画全体を検査し、1 つでも問題があれば何も実行しない（途中まで実行された状態にしない）。\n * - 上書きしない。移動・コピー先がすでにあれば拒否（コピーだけは overwrite: true で、既存のものをごみ箱へ退避して置き換える）。\n * - 削除は「ごみ箱フォルダへの移動」（既定は起点の中の .fsplan-trash/日時/）。完全に消すのは permanentDelete: true を明示したときだけ。\n * - すべての操作を日記（journal）に残し、undo で逆順に元へ戻せる。journalPath を渡すと、1 件ごとにファイルへ追記する（途中で止まっても残る）。\n * - 起点（root）の外・'..'・絶対パス・シンボリックリンク経由で外へ出る指定は拒否する。コピー元だけは sourceRoots に挙げたフォルダの絶対パスを許す。\n */\nimport { appendFile, copyFile, cp, lstat, mkdir, readFile, realpath, rename, rm, rmdir, utimes } from 'node:fs/promises';\nimport { constants } from 'node:fs';\nimport { randomBytes } from 'node:crypto';\nimport { dirname, isAbsolute, join, resolve, sep } from 'node:path';\n\nexport type FsOp =\n  | { op: 'mkdir'; to: string }\n  | { op: 'move'; from: string; to: string }\n  /** from は起点の中の相対パス（sourceRoots にあるフォルダの中なら絶対パスも可）。 */\n  | { op: 'copy'; from: string; to: string; overwrite?: boolean; /** コピー元の更新日時を引き継ぐ（同期で、次回また「変更あり」にならないように）。 */ preserveTimes?: boolean }\n  /** ごみ箱へ移す（permanentDelete のときだけ完全に削除）。 */\n  | { op: 'delete'; from: string };\nexport type PlanProblemCode = 'bad_path' | 'outside_root' | 'source_missing' | 'dest_exists' | 'duplicate_dest' | 'case_collision' | 'same_path' | 'into_itself' | 'source_not_allowed' | 'not_file' | 'parent_not_dir' | 'parent_moved';\nexport type PlanProblem = { index: number; code: PlanProblemCode; message: string };\nexport type ApplyOptions = {\n  /** 既定 true。実行するには false を渡す。 */\n  dryRun?: boolean;\n  /** ごみ箱（起点からの相対パス）。既定 .fsplan-trash */\n  trashDir?: string;\n  /** 1 件ごとに日記（JSON Lines）を追記するファイル。 */\n  journalPath?: string;\n  /** コピー元として絶対パスを許すフォルダ。 */\n  sourceRoots?: readonly string[];\n  /** true のとき、delete は完全に削除する（取り消せない）。 */\n  permanentDelete?: boolean;\n  onProgress?: (done: number, total: number, op: FsOp) => void;\n  signal?: AbortSignal;\n};\nexport type JournalEntry = { at: string; op: FsOp; /** ごみ箱へ退避した先（root からの相対）。 */ trashed?: string; /** 実行で作ったフォルダ（root からの相対）。 */ createdDirs?: string[]; /** 上書きで退避した既存のもの。 */ replacedTo?: string };\nexport type ApplyResult = { dryRun: boolean; total: number; journal: JournalEntry[]; /** 実行中に止まったとき。 */ failed?: { index: number; error: string }; preview: string[] };\nexport class PlanError extends Error {\n  constructor(readonly problems: PlanProblem[]) {\n    super(`ファイル操作の計画に問題があります（${problems.length} 件）: ${problems.slice(0, 3).map((p) => `#${p.index + 1} ${p.message}`).join(' / ')}`);\n    this.name = 'PlanError';\n  }\n}\n\nconst DEFAULT_TRASH = '.fsplan-trash';\nconst nfc = (s: string) => s.normalize('NFC');\n/** 相対パスの形を検査して正規化する（'/' 区切り・'..' なし・絶対でない）。不正なら null。 */\nexport function cleanRel(p: unknown): string | null {\n  if (typeof p !== 'string' || !p || p.length > 1024 || /[\\0\\\\]/.test(p) || p.startsWith('/') || /^[A-Za-z]:/.test(p)) return null;\n  const parts = p.split('/').filter((x) => x !== '' && x !== '.');\n  if (!parts.length || parts.some((x) => x === '..')) return null;\n  return parts.join('/');\n}\nconst exists = (abs: string) => lstat(abs).then((s) => s, () => null);\n\n/** 計画を検査する（ファイルシステムは読むだけ）。問題がなければ空の配列。 */\nexport async function checkPlan(root: string, ops: readonly FsOp[], options: ApplyOptions = {}): Promise<PlanProblem[]> {\n  const base = resolve(root);\n  const realBase = await realpath(base).catch(() => null);\n  if (!realBase) return [{ index: 0, code: 'bad_path', message: `起点のフォルダがありません: ${root}` }];\n  const trash = cleanRel(options.trashDir ?? DEFAULT_TRASH) ?? DEFAULT_TRASH;\n  const sourceRoots = await Promise.all((options.sourceRoots ?? []).map((r) => realpath(resolve(r)).catch(() => null)));\n  const problems: PlanProblem[] = [];\n  const virt = new Map<string, boolean>(); // 計画を順に実行したあとの存在（起点からの相対パス）\n  const created = new Map<string, string>(); // この計画が作るパス（小文字・NFC）→ 元の表記\n  const gone: string[] = []; // 移動・削除されて、中のパスが使えなくなったフォルダ\n  const files = new Set<string>(); // この計画がファイルとして置くパス\n  const add = (index: number, code: PlanProblemCode, message: string) => problems.push({ index, code, message });\n  const present = async (rel: string) => {\n    if (virt.has(rel)) return virt.get(rel)!;\n    const v = !!(await exists(join(base, rel)));\n    virt.set(rel, v);\n    return v;\n  };\n  /** 実パスが起点の中か（シンボリックリンクで外へ出ていないか）。まだないパスは、あるところまでの親で見る。 */\n  const inside = async (rel: string) => {\n    let cur = join(base, rel);\n    for (;;) {\n      const r = await realpath(cur).catch(() => null);\n      if (r) return r === realBase || r.startsWith(realBase + sep);\n      const up = dirname(cur);\n      if (up === cur) return false;\n      cur = up;\n    }\n  };\n  const underTrash = (rel: string) => rel === trash || rel.startsWith(`${trash}/`);\n\n  for (const [index, op] of ops.entries()) {\n    const fromRaw = 'from' in op ? op.from : undefined;\n    const toRaw = 'to' in op ? op.to : undefined;\n    let from: string | null = null;\n    if (fromRaw !== undefined) {\n      if (typeof fromRaw === 'string' && isAbsolute(fromRaw)) {\n        if (op.op !== 'copy') {\n          add(index, 'bad_path', `絶対パスを指定できるのはコピー元だけです: ${fromRaw}`);\n          continue;\n        }\n        const real = await realpath(fromRaw).catch(() => null);\n        if (!real || !sourceRoots.some((r) => r && (real === r || real.startsWith(r + sep)))) {\n          add(index, 'source_not_allowed', `コピー元は sourceRoots のフォルダの中にしてください: ${fromRaw}`);\n          continue;\n        }\n        const st = await exists(fromRaw);\n        if (!st?.isFile()) add(index, st ? 'not_file' : 'source_missing', `コピー元のファイルがありません: ${fromRaw}`);\n      } else {\n        from = cleanRel(fromRaw);\n        if (!from || underTrash(from)) {\n          add(index, 'bad_path', `パスが不正です: ${String(fromRaw)}`);\n          continue;\n        }\n        if (!(await inside(from))) {\n          add(index, 'outside_root', `起点の外を指しています（シンボリックリンク）: ${from}`);\n          continue;\n        }\n        if (gone.some((g) => from === g || from!.startsWith(`${g}/`))) {\n          add(index, 'parent_moved', `前の操作で移動・削除されたフォルダの中です: ${from}`);\n          continue;\n        }\n        if (!(await present(from))) {\n          add(index, 'source_missing', `元のファイルがありません: ${from}`);\n          continue;\n        }\n        if (op.op === 'copy' && !(await exists(join(base, from)))?.isFile()) {\n          add(index, 'not_file', `コピーできるのはファイルだけです: ${from}`);\n          continue;\n        }\n      }\n    }\n    let to: string | null = null;\n    if (toRaw !== undefined) {\n      to = cleanRel(toRaw);\n      if (!to || underTrash(to)) {\n        add(index, 'bad_path', `パスが不正です: ${String(toRaw)}`);\n        continue;\n      }\n      if (!(await inside(to))) {\n        add(index, 'outside_root', `起点の外を指しています: ${to}`);\n        continue;\n      }\n      // 親がファイルだったら作れない\n      const parts = to.split('/');\n      let parentBad = false;\n      for (let i = 1; i < parts.length && !parentBad; i++) {\n        const p = parts.slice(0, i).join('/');\n        if (files.has(p)) parentBad = true; // この計画が先にファイルとして置くパス\n        else if (await present(p)) {\n          const st = await exists(join(base, p));\n          if (st && !st.isDirectory()) parentBad = true;\n        }\n      }\n      if (parentBad) {\n        add(index, 'parent_not_dir', `親がフォルダではありません: ${to}`);\n        continue;\n      }\n      if (gone.some((g) => to === g || to!.startsWith(`${g}/`))) {\n        add(index, 'parent_moved', `前の操作で移動・削除されたフォルダの中です: ${to}`);\n        continue;\n      }\n    }\n    switch (op.op) {\n      case 'mkdir':\n        if (await present(to!)) {\n          const st = await exists(join(base, to!));\n          if (st && !st.isDirectory()) add(index, 'dest_exists', `同じ名前のファイルがあります: ${to}`);\n        }\n        virt.set(to!, true);\n        break;\n      case 'delete':\n        if (from) {\n          virt.set(from, false);\n          if ((await exists(join(base, from)))?.isDirectory()) gone.push(from);\n        }\n        break;\n      case 'move':\n      case 'copy': {\n        if (from && from === to) {\n          add(index, 'same_path', `元と先が同じです: ${from}`);\n          break;\n        }\n        if (op.op === 'move' && from && to!.startsWith(`${from}/`)) {\n          add(index, 'into_itself', `自分自身の中へは移動できません: ${from} → ${to}`);\n          break;\n        }\n        const key = nfc(to!).toLowerCase();\n        const other = created.get(key);\n        if (other !== undefined) {\n          add(index, other === to ? 'duplicate_dest' : 'case_collision', other === to ? `同じ移動先が複数あります: ${to}` : `大文字小文字だけが違う移動先が複数あります: ${other} / ${to}`);\n          break;\n        }\n        const overwrite = op.op === 'copy' && op.overwrite === true;\n        if (await present(to!)) {\n          if (!overwrite) {\n            add(index, 'dest_exists', `移動先がすでにあります（上書きしません）: ${to}`);\n            break;\n          }\n        }\n        created.set(key, to!);\n        files.add(to!);\n        virt.set(to!, true);\n        if (op.op === 'move' && from) {\n          virt.set(from, false);\n          if ((await exists(join(base, from)))?.isDirectory()) gone.push(from);\n        }\n        break;\n      }\n    }\n  }\n  return problems;\n}\n\nconst stamp = () => `${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}Z-${randomBytes(2).toString('hex')}`;\nconst describeOp = (op: FsOp) => (op.op === 'mkdir' ? `mkdir  ${op.to}` : op.op === 'delete' ? `delete ${op.from}` : `${op.op.padEnd(6)} ${op.from} -> ${op.to}${op.op === 'copy' && op.overwrite ? ' (上書き)' : ''}`);\n/** 計画を人が読める一覧にする。 */\nexport const formatPlan = (ops: readonly FsOp[]) => ops.map((o, i) => `${String(i + 1).padStart(4)}. ${describeOp(o)}`).join('\\n');\n\nasync function moveFile(src: string, dst: string) {\n  await mkdir(dirname(dst), { recursive: true });\n  try {\n    await rename(src, dst);\n  } catch (e) {\n    if ((e as NodeJS.ErrnoException).code !== 'EXDEV') throw e;\n    await cp(src, dst, { recursive: true, errorOnExist: true, force: false }); // 別のドライブへは、コピーしてから消す\n    await rm(src, { recursive: true });\n  }\n}\n/** なかったフォルダを作り、作ったものを返す（取り消しで空なら消すため）。 */\nasync function ensureDirs(base: string, rel: string): Promise<string[]> {\n  const parts = rel.split('/').slice(0, -1);\n  const made: string[] = [];\n  for (let i = 1; i <= parts.length; i++) {\n    const p = parts.slice(0, i).join('/');\n    if (!(await exists(join(base, p)))) {\n      await mkdir(join(base, p));\n      made.push(p);\n    }\n  }\n  return made;\n}\n\n/**\n * 計画を実行する。既定は dry-run（何も変更せず、実行内容の一覧を返す）。\n * 検査で問題があれば PlanError（何も実行しない）。実行中に問題が起きたら、そこで止めて failed と、ここまでの journal を返す。\n */\nexport async function applyPlan(root: string, ops: readonly FsOp[], options: ApplyOptions = {}): Promise<ApplyResult> {\n  const dryRun = options.dryRun !== false;\n  const base = resolve(root);\n  const problems = await checkPlan(base, ops, options);\n  if (problems.length) throw new PlanError(problems);\n  const preview = ops.map(describeOp);\n  if (dryRun) return { dryRun: true, total: ops.length, journal: [], preview };\n  const trash = cleanRel(options.trashDir ?? DEFAULT_TRASH) ?? DEFAULT_TRASH;\n  const runStamp = stamp();\n  const journal: JournalEntry[] = [];\n  const record = async (e: JournalEntry) => {\n    journal.push(e);\n    if (options.journalPath) await appendFile(options.journalPath, `${JSON.stringify(e)}\\n`);\n  };\n  for (const [index, op] of ops.entries()) {\n    if (options.signal?.aborted) return { dryRun: false, total: ops.length, journal, failed: { index, error: '中断されました' }, preview };\n    try {\n      const entry: JournalEntry = { at: new Date().toISOString(), op };\n      const dest = 'to' in op ? op.to : undefined;\n      const to = dest ? cleanRel(dest)! : undefined;\n      const from = 'from' in op && !isAbsolute(op.from) ? cleanRel(op.from)! : undefined;\n      // 実行の直前にもう一度、状態を確かめる（検査のあとで変わっていないか）\n      if (from && !(await exists(join(base, from)))) throw new Error(`元のファイルがなくなりました: ${from}`);\n      if (op.op === 'mkdir') {\n        const made = await ensureDirs(base, `${to}/x`);\n        entry.createdDirs = made;\n      } else if (op.op === 'delete') {\n        if (options.permanentDelete) await rm(join(base, from!), { recursive: true });\n        else {\n          const t = `${trash}/${runStamp}/${from}`;\n          await mkdir(dirname(join(base, t)), { recursive: true });\n          await moveFile(join(base, from!), join(base, t));\n          entry.trashed = t;\n        }\n      } else {\n        const existing = await exists(join(base, to!));\n        if (existing && !(op.op === 'copy' && op.overwrite)) throw new Error(`移動先がすでにあります: ${to}`);\n        entry.createdDirs = await ensureDirs(base, to!);\n        if (existing) {\n          const t = `${trash}/${runStamp}/${to}`;\n          await mkdir(dirname(join(base, t)), { recursive: true });\n          await moveFile(join(base, to!), join(base, t));\n          entry.replacedTo = t;\n        }\n        if (op.op === 'move') await moveFile(join(base, from!), join(base, to!));\n        else {\n          const src = from ? join(base, from) : op.from;\n          await copyFile(src, join(base, to!), constants.COPYFILE_EXCL);\n          if (op.preserveTimes) {\n            const st = await lstat(src);\n            await utimes(join(base, to!), st.atime, st.mtime);\n          }\n        }\n      }\n      await record(entry);\n      options.onProgress?.(index + 1, ops.length, op);\n    } catch (e) {\n      return { dryRun: false, total: ops.length, journal, failed: { index, error: (e as Error).message }, preview };\n    }\n  }\n  return { dryRun: false, total: ops.length, journal, preview };\n}\n\n/** 日記（JSON Lines）を読む。 */\nexport async function readJournal(path: string): Promise<JournalEntry[]> {\n  return (await readFile(path, 'utf8')).split('\\n').filter(Boolean).map((l) => JSON.parse(l) as JournalEntry);\n}\n/**\n * 実行を取り消す（日記を逆順にたどって元へ戻す）。元の場所にほかのものがあるなど、戻せないものは failed に入れて続ける。\n * ごみ箱へ移した削除・上書きで退避したものも戻る（permanentDelete は戻せない）。\n */\nexport async function undo(root: string, journal: readonly JournalEntry[]): Promise<{ undone: number; failed: { index: number; error: string }[] }> {\n  const base = resolve(root);\n  const failed: { index: number; error: string }[] = [];\n  let undone = 0;\n  for (let i = journal.length - 1; i >= 0; i--) {\n    const e = journal[i]!;\n    try {\n      const op = e.op;\n      const safe = (p: string) => {\n        const c = cleanRel(p);\n        if (!c) throw new Error(`パスが不正です: ${p}`);\n        return c;\n      };\n      if (op.op === 'move') {\n        if (await exists(join(base, safe(op.from)))) throw new Error(`元の場所にすでに何かあります: ${op.from}`);\n        await moveFile(join(base, safe(op.to)), join(base, safe(op.from)));\n      } else if (op.op === 'copy') {\n        await rm(join(base, safe(op.to))); // コピーしてできたものを消す\n        if (e.replacedTo) await moveFile(join(base, safe(e.replacedTo)), join(base, safe(op.to)));\n      } else if (op.op === 'delete') {\n        if (!e.trashed) throw new Error('完全に削除したものは戻せません');\n        if (await exists(join(base, safe(op.from)))) throw new Error(`元の場所にすでに何かあります: ${op.from}`);\n        await moveFile(join(base, safe(e.trashed)), join(base, safe(op.from)));\n      }\n      for (const d of [...(e.createdDirs ?? [])].reverse()) await rmdir(join(base, safe(d))).catch(() => {}); // 空なら消す\n      undone++;\n    } catch (err) {\n      failed.push({ index: i, error: (err as Error).message });\n    }\n  }\n  return { undone, failed };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { applyPlan, formatPlan } from './fsPlan';\nimport { findDuplicates, planDedupe } from './fsDuplicates';\nimport { humanSize, scanAll } from './fsScan';\n\nconst root = process.argv[2] ?? './photos';\nconst entries = await scanAll(root, { exclude: ['.fsplan-trash', '.git'] });\nconst groups = await findDuplicates(entries, { minSize: 1024, verify: true, onSkip: (e, why) => console.warn(`外しました: ${e.path} (${why})`) });\nconsole.log(`${groups.length} グループ`);\n\n// 「backup/ の外のものを残す。なければ一番古いもの」。必ず各グループで 1 つ残る\nconst plan = planDedupe(groups, { keep: { preferUnder: ['original'], then: 'oldest' } });\nconsole.log(formatPlan(plan.ops), `\\n${humanSize(plan.savedBytes)} 減ります`);\n\nawait applyPlan(root, plan.ops); // dry-run。確認してから { dryRun: false, journalPath } で実行（削除はごみ箱へ移るので、undo で戻せる）\n",
+      "role": "example"
+    },
+    {
+      "name": "fsDuplicates.test.ts",
+      "language": "typescript",
+      "code": "import { link, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';\nimport { existsSync } from 'node:fs';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nimport { afterEach, beforeEach, describe, expect, it } from 'vitest';\nimport { fileHash, findDuplicates, planDedupe, sameContent } from './fsDuplicates';\nimport { applyPlan, undo } from './fsPlan';\nimport { scanAll } from './fsScan';\n\nlet root = '';\nconst put = async (rel: string, content: string | Buffer, mtime?: Date) => {\n  await mkdir(join(root, rel, '..'), { recursive: true });\n  await writeFile(join(root, rel), content);\n  if (mtime) await utimes(join(root, rel), mtime, mtime);\n};\nbeforeEach(async () => {\n  root = await mkdtemp(join(tmpdir(), 'fsdup-'));\n});\nafterEach(() => rm(root, { recursive: true, force: true }));\nconst find = async (options = {}) => findDuplicates(await scanAll(root, { exclude: ['.fsplan-trash'] }), options); // ごみ箱（applyPlan が削除の退避先にするフォルダ）は走査から除く\nconst names = (g: { files: { path: string }[] }[]) => g.map((x) => x.files.map((f) => f.path));\n\ndescribe('findDuplicates', () => {\n  it('中身が同じファイルをグループにする（名前・場所が違っても）。サイズだけ同じで中身が違うものは入らない', async () => {\n    await put('a.txt', 'same content');\n    await put('sub/copy of a.txt', 'same content');\n    await put('日本語/資料.txt', 'same content');\n    await put('b.txt', 'other content'); // 同じ長さ（12 文字）で中身が違う\n    await put('c.txt', 'unique');\n    expect(names(await find())).toEqual([['a.txt', 'sub/copy of a.txt', '日本語/資料.txt']]);\n  });\n  it('先頭と末尾が同じで途中だけが違う大きなファイルは、全体のハッシュで見分ける', async () => {\n    const a = Buffer.alloc(300_000, 7);\n    const b = Buffer.from(a);\n    b[150_000] = 8; // 真ん中の 1 バイトだけ違う\n    await put('big1.bin', a);\n    await put('big2.bin', b);\n    await put('big3.bin', a);\n    expect(names(await find({ quickBytes: 1000 }))).toEqual([['big1.bin', 'big3.bin']]);\n  });\n  it('空のファイルは対象外。minSize で小さいものを除ける', async () => {\n    await put('e1', '');\n    await put('e2', '');\n    await put('s1', 'tiny');\n    await put('s2', 'tiny');\n    expect(names(await find())).toEqual([['s1', 's2']]);\n    expect(await find({ minSize: 100 })).toEqual([]);\n  });\n  it('ハードリンク（同じ実体）は重複としない', async () => {\n    await put('orig.txt', 'hardlinked');\n    await link(join(root, 'orig.txt'), join(root, 'link.txt'));\n    expect(await find()).toEqual([]);\n    await put('real-copy.txt', 'hardlinked');\n    expect(names(await find())).toHaveLength(1);\n    expect((await find())[0]!.files).toHaveLength(2); // orig と link は 1 つに数える\n  });\n  it('グループは、無駄になっている容量の大きい順。ハッシュは SHA-256', async () => {\n    await put('s/a', 'x'.repeat(10));\n    await put('s/b', 'x'.repeat(10));\n    await put('l/a', 'y'.repeat(1000));\n    await put('l/b', 'y'.repeat(1000));\n    await put('l/c', 'y'.repeat(1000));\n    const g = await find();\n    expect(g.map((x) => x.size)).toEqual([1000, 10]);\n    expect(g[0]!.hash).toBe(await fileHash(join(root, 'l/a')));\n    expect(g[0]!.hash).toMatch(/^[0-9a-f]{64}$/);\n  });\n  it('走査のあとで変更・削除されたファイルは外す', async () => {\n    await put('a', 'dup');\n    await put('b', 'dup');\n    await put('c', 'dup');\n    const entries = await scanAll(root);\n    await writeFile(join(root, 'b'), 'dup but changed later and longer');\n    await rm(join(root, 'c'));\n    const skipped: string[] = [];\n    const g = await findDuplicates(entries, { onSkip: (e, why) => skipped.push(`${e.path}:${why}`) });\n    expect(g).toEqual([]);\n    expect(skipped.sort()).toEqual(['b:走査のあとで変更されました', 'c:走査のあとで消えました']);\n  });\n  it('verify: 1 バイトずつ比べる（同じものは残る）', async () => {\n    await put('a', 'verify me');\n    await put('b', 'verify me');\n    expect(names(await find({ verify: true }))).toEqual([['a', 'b']]);\n    expect(await sameContent(join(root, 'a'), join(root, 'b'))).toBe(true);\n    await put('c', 'verify mE');\n    expect(await sameContent(join(root, 'a'), join(root, 'c'))).toBe(false);\n    expect(await sameContent(join(root, 'a'), join(root, 'a'))).toBe(true);\n    await put('d', 'short');\n    expect(await sameContent(join(root, 'a'), join(root, 'd'))).toBe(false);\n  });\n  it('進み具合の通知と中断', async () => {\n    for (const n of ['a', 'b']) await put(n, 'dup');\n    const stages: string[] = [];\n    await find({ onProgress: (i: { stage: string }) => stages.push(i.stage) });\n    expect(stages).toEqual(['size', 'full']);\n    const ac = new AbortController();\n    ac.abort();\n    await expect(find({ signal: ac.signal })).rejects.toThrow(/中断/);\n  });\n  it('ディレクトリ・シンボリックリンクは対象外（ファイルだけ）', async () => {\n    await put('a', 'dup');\n    await mkdir(join(root, 'd'));\n    expect(await findDuplicates(await scanAll(root, { types: ['file', 'dir', 'symlink'] }))).toEqual([]);\n  });\n});\n\ndescribe('planDedupe（整理の計画）', () => {\n  const day = (n: number) => new Date(Date.UTC(2020, 0, n));\n  beforeEach(async () => {\n    await put('original/photo.jpg', 'PHOTO', day(5));\n    await put('backup/photo.jpg', 'PHOTO', day(1));\n    await put('tmp/photo (1).jpg', 'PHOTO', day(9));\n    await put('x', 'XX', day(1));\n    await put('y', 'XX', day(1));\n  });\n  it('各グループで必ず 1 つ残し、残りを削除（ごみ箱へ）する計画にする', async () => {\n    const plan = planDedupe(await find(), { keep: 'oldest' });\n    expect(plan.kept.map((k) => k.keep.path)).toEqual(['backup/photo.jpg', 'x']); // 同じ日時なら、パスの昇順で決まる\n    expect(plan.ops).toEqual([{ op: 'delete', from: 'original/photo.jpg' }, { op: 'delete', from: 'tmp/photo (1).jpg' }, { op: 'delete', from: 'y' }]);\n    expect(plan.savedBytes).toBe(5 * 2 + 2);\n    for (const k of plan.kept) expect(k.removed.length).toBeGreaterThan(0);\n  });\n  it('残す基準: 新しい・パスの短い・長い・先頭・優先フォルダ（そのあとの基準）', async () => {\n    const g = await find();\n    const keep = (rule: Parameters<typeof planDedupe>[1]['keep']) => planDedupe(g, { keep: rule }).kept[0]!.keep.path;\n    expect(keep('newest')).toBe('tmp/photo (1).jpg');\n    expect(keep('shortestPath')).toBe('backup/photo.jpg');\n    expect(keep('longestPath')).toBe('original/photo.jpg');\n    expect(keep('first')).toBe('backup/photo.jpg');\n    expect(keep({ preferUnder: ['original'] })).toBe('original/photo.jpg');\n    expect(keep({ preferUnder: ['original/', 'tmp'], then: 'newest' })).toBe('tmp/photo (1).jpg');\n    expect(keep({ preferUnder: ['nowhere'], then: 'oldest' })).toBe('backup/photo.jpg'); // 優先フォルダになければ、そのあとの基準\n    expect(keep({ preferUnder: ['orig'] })).toBe('backup/photo.jpg'); // フォルダ名の一部には一致しない\n  });\n  it('別のフォルダへ移す計画（元のパスを残す）。moveTo が必要', async () => {\n    const plan = planDedupe(await find(), { keep: 'oldest', action: 'move', moveTo: '重複/' });\n    expect(plan.ops[0]).toEqual({ op: 'move', from: 'original/photo.jpg', to: '重複/original/photo.jpg' });\n    expect(() => planDedupe([], { keep: 'oldest', action: 'move' })).toThrow(/moveTo/);\n  });\n  it('実際に実行 → 取り消し（削除はごみ箱へ移るだけ）。残ったものは必ず中身が同じ', async () => {\n    const plan = planDedupe(await find(), { keep: { preferUnder: ['original'], then: 'oldest' } });\n    const r = await applyPlan(root, plan.ops, { dryRun: false });\n    expect(r.failed).toBeUndefined();\n    expect(existsSync(join(root, 'original/photo.jpg'))).toBe(true);\n    expect(existsSync(join(root, 'backup/photo.jpg'))).toBe(false);\n    expect(await find()).toEqual([]); // もう重複はない\n    await undo(root, r.journal);\n    expect(existsSync(join(root, 'backup/photo.jpg'))).toBe(true);\n    expect(existsSync(join(root, 'tmp/photo (1).jpg'))).toBe(true);\n  });\n  it('1 つしかないグループ・空の入力は何もしない', () => {\n    expect(planDedupe([], { keep: 'oldest' })).toEqual({ ops: [], kept: [], savedBytes: 0 });\n    expect(planDedupe([{ size: 1, hash: 'h', files: [] }], { keep: 'oldest' }).ops).toEqual([]);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-14T08:14:51.719Z",
+  "updatedAt": "2026-11-14T08:14:51.719Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "中身が同じファイルを見つける。サイズ → 先頭と末尾の部分ハッシュ → 全体の SHA-256 の順に絞り、ハードリンクと空のファイルは対象外、走査後に変わったものは外し、verify で 1 バイトずつの照合もできる。整理の計画は各グループで必ず 1 つ残し（古い・新しい・パスの短い・優先フォルダ）、残りをごみ箱へ移す／別のフォルダへ移す。",
+    "useCases": [
+      "重複ファイルの検出と整理の計画（サイズ → 部分ハッシュ → SHA-256。ハードリンクは除外・必ず 1 つ残す）が必要な案件の実装で。",
+      "中身が同じファイルを見つける。サイズ → 先頭と末尾の部分ハッシュ → 全体の SHA-256 の順に絞り、ハードリンクと空のファイルは対象外、走査後に変わったものは外し、verify で 1 バイトずつの照合もできる。整理の計画は各グループで必ず 1 つ残し（古い・新しい・パスの短い・優先フォルダ）、残りをごみ箱へ移す／別のフォルダへ移す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "fsDuplicates",
+      "PC操作・自動化",
+      "重複ファイル",
+      "重複ファイルを探して整理",
+      "重複を削除",
+      "同じファイルを探す",
+      "ファイルのハッシュ",
+      "容量を減らしたい",
+      "重複写真",
+      "filesystem",
+      "duplicates",
+      "dedupe",
+      "hash",
+      "sha256"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "crypto",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "fs",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "path",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "fsDuplicates.ts",
+        "name": "DupGroup",
+        "declaration": "export type DupGroup = { size: number; hash: string; /** 相対パスの昇順。 */ files: ScanEntry[] };"
+      },
+      {
+        "file": "fsDuplicates.ts",
+        "name": "DupOptions",
+        "declaration": "export type DupOptions = {\n  /** これより小さいファイルは対象外（既定 1 = 空のファイルだけ除く）。 */\n  minSize?: number;\n  /** 先頭・末尾から読む大きさ（既定 64KB）。 */\n  quickBytes?: number;\n  /** 1 バイトずつ比べて、同じと確認できたものだけをグループにする。 */\n  verify?: boolean;\n  onProgress?: (info: { stage: 'size' | 'quick' | 'full'; done: number; total: number }) => void;\n  signal?: AbortSignal;\n  /** 読めなかった・途中で変わったファイル。 */\n  onSkip?: (entry: ScanEntry, reason: string) => void;\n};"
+      },
+      {
+        "file": "fsDuplicates.ts",
+        "name": "fileHash",
+        "declaration": "export async function fileHash(abs: string, signal?: AbortSignal): Promise<string>;"
+      },
+      {
+        "file": "fsDuplicates.ts",
+        "name": "sameContent",
+        "declaration": "export async function sameContent(a: string, b: string): Promise<boolean>;"
+      },
+      {
+        "file": "fsDuplicates.ts",
+        "name": "findDuplicates",
+        "declaration": "export async function findDuplicates(entries: readonly ScanEntry[], options: DupOptions = {}): Promise<DupGroup[]>;"
+      },
+      {
+        "file": "fsDuplicates.ts",
+        "name": "KeepRule",
+        "declaration": "export type KeepRule = 'oldest' | 'newest' | 'shortestPath' | 'longestPath' | 'first' | { preferUnder: readonly string[]; then?: KeepRule };"
+      },
+      {
+        "file": "fsDuplicates.ts",
+        "name": "DedupePlan",
+        "declaration": "export type DedupePlan = { ops: FsOp[]; kept: { keep: ScanEntry; removed: ScanEntry[] }[]; /** 減る容量（バイト）。 */ savedBytes: number };"
+      },
+      {
+        "file": "fsDuplicates.ts",
+        "name": "planDedupe",
+        "declaration": "export function planDedupe(groups: readonly DupGroup[], options: { keep: KeepRule; action?: 'trash' | 'move'; /** action: 'move' のときの移動先フォルダ（元のパスを残す）。 */ moveTo?: string }): DedupePlan;"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "ScanEntry",
+        "declaration": "export type ScanEntry = {\n  /** 走査の起点からの相対パス（'/' 区切り）。 */\n  path: string;\n  abs: string;\n  size: number;\n  mtimeMs: number;\n  type: 'file' | 'dir' | 'symlink' | 'other';\n  /** 同じ実体（ハードリンク）の判定用。 */\n  dev: number;\n  ino: number;\n};"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "ScanOptions",
+        "declaration": "export type ScanOptions = {\n  /** 一致したものだけ（ファイル名だけの glob はどの深さでも、'/' を含む glob は相対パス全体に当てる）。 */\n  include?: readonly string[];\n  /** 一致したものは除く（フォルダが一致したら中も走査しない）。 */\n  exclude?: readonly string[];\n  /** 0 で起点の直下だけ。既定は無制限（最大 64）。 */\n  maxDepth?: number;\n  /** 既定は ['file']。 */\n  types?: readonly ('file' | 'dir' | 'symlink')[];\n  minSize?: number;\n  maxSize?: number;\n  /** この時刻より前・後に更新されたものだけ。 */\n  modifiedBefore?: Date;\n  modifiedAfter?: Date;\n  /** 返す件数の上限（既定 1,000,000。超えたら例外）。 */\n  limit?: number;\n  /** 大文字小文字を区別しない（Windows・macOS のファイルを扱うとき）。 */\n  ignoreCase?: boolean;\n  onError?: (path: string, error: Error) => void;\n  signal?: AbortSignal;\n};"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "ScanError",
+        "declaration": "export class ScanError"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "globMatcher",
+        "declaration": "export function globMatcher(glob: string, ignoreCase = false): (text: string) => boolean;"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "scan",
+        "declaration": "export async function* scan(root: string, options: ScanOptions = {}): AsyncGenerator<ScanEntry>;"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "scanAll",
+        "declaration": "export async function scanAll(root: string, options: ScanOptions = {}): Promise<ScanEntry[]>;"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "humanSize",
+        "declaration": "export const humanSize"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "extensionOf",
+        "declaration": "export const extensionOf"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "summarize",
+        "declaration": "export function summarize(entries: readonly ScanEntry[], top = 10);"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "isInside",
+        "declaration": "export async function isInside(root: string, target: string): Promise<boolean>;"
+      },
+      {
+        "file": "fsPlan.ts",
+        "name": "FsOp",
+        "declaration": "export type FsOp =\n  | { op: 'mkdir'; to: string }\n  | { op: 'move'; from: string; to: string }\n  /** from は起点の中の相対パス（sourceRoots にあるフォルダの中なら絶対パスも可）。 */\n  | { op: 'copy'; from: string; to: string; overwrite?: boolean; /** コピー元の更新日時を引き継ぐ（同期で、次回また「変更あり」にならないように）。 */ preserveTimes?: boolean }\n  /** ごみ箱へ移す（permanentDelete のときだけ完全に削除）。 */\n  | { op: 'delete'; from: string };"
+      },
+      {
+        "file": "fsPlan.ts",
+        "name": "PlanProblemCode",
+        "declaration": "export type PlanProblemCode = 'bad_path' | 'outside_root' | 'source_missing' | 'dest_exists' | 'duplicate_dest' | 'case_collision' | 'same_path' | 'into_itself' | 'source_not_allowed' | 'not_file' | 'parent_not_dir' | 'parent_moved';"
+      },
+      {
+        "file": "fsPlan.ts",
+        "name": "PlanProblem",
+        "declaration": "export type PlanProblem = { index: number; code: PlanProblemCode; message: string };"
+      },
+      {
+        "file": "fsPlan.ts",
+        "name": "ApplyOptions",
+        "declaration": "export type ApplyOptions = {\n  /** 既定 true。実行するには false を渡す。 */\n  dryRun?: boolean;\n  /** ごみ箱（起点からの相対パス）。既定 .fsplan-trash */\n  trashDir?: string;\n  /** 1 件ごとに日記（JSON Lines）を追記するファイル。 */\n  journalPath?: string;\n  /** コピー元として絶対パスを許すフォルダ。 */\n  sourceRoots?: readonly string[];\n  /** true のとき、delete は完全に削除する（取り消せない）。 */\n  permanentDelete?: boolean;\n  onProgress?: (done: number, total: number, op: FsOp) => void;\n  signal?: AbortSignal;\n};"
+      },
+      {
+        "file": "fsPlan.ts",
+        "name": "JournalEntry",
+        "declaration": "export type JournalEntry = { at: string; op: FsOp; /** ごみ箱へ退避した先（root からの相対）。 */ trashed?: string; /** 実行で作ったフォルダ（root からの相対）。 */ createdDirs?: string[]; /** 上書きで退避した既存のもの。 */ replacedTo?: string };"
+      },
+      {
+        "file": "fsPlan.ts",
+        "name": "ApplyResult",
+        "declaration": "export type ApplyResult = { dryRun: boolean; total: number; journal: JournalEntry[]; /** 実行中に止まったとき。 */ failed?: { index: number; error: string }; preview: string[] };"
+      },
+      {
+        "file": "fsPlan.ts",
+        "name": "PlanError",
+        "declaration": "export class PlanError"
+      },
+      {
+        "file": "fsPlan.ts",
+        "name": "cleanRel",
+        "declaration": "export function cleanRel(p: unknown): string | null;"
+      },
+      {
+        "file": "fsPlan.ts",
+        "name": "checkPlan",
+        "declaration": "export async function checkPlan(root: string, ops: readonly FsOp[], options: ApplyOptions = {}): Promise<PlanProblem[]>;"
+      },
+      {
+        "file": "fsPlan.ts",
+        "name": "formatPlan",
+        "declaration": "export const formatPlan"
+      },
+      {
+        "file": "fsPlan.ts",
+        "name": "applyPlan",
+        "declaration": "export async function applyPlan(root: string, ops: readonly FsOp[], options: ApplyOptions = {}): Promise<ApplyResult>;"
+      },
+      {
+        "file": "fsPlan.ts",
+        "name": "readJournal",
+        "declaration": "export async function readJournal(path: string): Promise<JournalEntry[]>;"
+      },
+      {
+        "file": "fsPlan.ts",
+        "name": "undo",
+        "declaration": "export async function undo(root: string, journal: readonly JournalEntry[]): Promise<{ undone: number; failed: { index: number; error: string }[] }>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル fsDuplicates.ts、fsScan.ts、fsPlan.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "全体のハッシュの計算は大きなファイルでは時間がかかる（候補にしぼってから読む）。ごみ箱（.fsplan-trash）は走査から除くこと。計画の実行は fsPlan（取り消せる）。Node.js 20 以上。ファイルを変更する処理は必ず fsPlan の applyPlan（dry-run → 実行 → undo）を通す。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（fsDuplicates.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/fsDuplicates.ts",
+    "commit": null,
+    "sha256": "3fe883796a4b7c329a72273dfd995681516fae8b9829123de73158e5d0a29a26",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "fsDuplicates.ts",
+      "path": "scripts/catalog/pc-library/fsDuplicates.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "fsScan.ts",
+      "path": "scripts/catalog/pc-library/fsScan.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "fsPlan.ts",
+      "path": "scripts/catalog/pc-library/fsPlan.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "81536a5a47d584277aad6efb0078782271cfe166f3673ba9fd6c16e68f8492fb",
+    "checkedAt": "2026-11-14T08:16:26.566Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-14T08:16:26.566Z"
+      }
+    ]
+  }
+}

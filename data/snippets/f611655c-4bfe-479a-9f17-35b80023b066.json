@@ -1,0 +1,199 @@
+{
+  "schemaVersion": 2,
+  "id": "f611655c-4bfe-479a-9f17-35b80023b066",
+  "title": "ファイル走査（フォルダを再帰的に調べて一覧・集計・絞り込み。glob・深さ・大きさ・更新日時・シンボリックリンクは追わない）",
+  "description": "フォルダを走査して、ファイルの一覧（相対パス・サイズ・更新日時・inode）を作る。glob（* ** ? [] {}）の include / exclude、深さ、種類、大きさ、更新日時で絞り込み、拡張子別・大きい順・古い順に集計できる。読み取りだけで何も変更しない。\n前提・注意: シンボリックリンクはたどらず、読めないフォルダは onError に渡して続ける。glob は正規表現を使わない照合器（* が続いても暴走しない）。Node.js 20 以上。ファイルを変更する処理は必ず fsPlan の applyPlan（dry-run → 実行 → undo）を通す。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 同梱テスト（fsScan.test.ts）で glob の意味・正規表現の暴走（ReDoS）への耐性・深さ・種類・サイズ・更新日時・シンボリックリンク・権限・中断を実ファイルで検証済み。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "PC操作・自動化",
+    "filesystem",
+    "scan",
+    "glob",
+    "directory",
+    "file-list",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "fsScan.ts",
+      "language": "typescript",
+      "code": "/**\n * フォルダを走査してファイルの一覧を作る（読み取りだけ。何も変更しない）。\n * - 絞り込み: glob（* ** ? [abc] {a,b}）の include / exclude、深さ、種類、大きさ、更新日時。\n * - シンボリックリンクはたどらない（一覧には出し、中には入らない）。読めないフォルダは onError に渡して続ける。\n * - 並びは相対パスの昇順で、同じ入力なら同じ結果になる。パスは常に '/' 区切りの相対パス。\n * 重複検出・整理・同期・バックアップの世代管理など、ファイルを扱う処理の入口として使う。\n */\nimport { lstat, readdir, realpath } from 'node:fs/promises';\nimport { join, resolve, sep } from 'node:path';\n\nexport type ScanEntry = {\n  /** 走査の起点からの相対パス（'/' 区切り）。 */\n  path: string;\n  abs: string;\n  size: number;\n  mtimeMs: number;\n  type: 'file' | 'dir' | 'symlink' | 'other';\n  /** 同じ実体（ハードリンク）の判定用。 */\n  dev: number;\n  ino: number;\n};\nexport type ScanOptions = {\n  /** 一致したものだけ（ファイル名だけの glob はどの深さでも、'/' を含む glob は相対パス全体に当てる）。 */\n  include?: readonly string[];\n  /** 一致したものは除く（フォルダが一致したら中も走査しない）。 */\n  exclude?: readonly string[];\n  /** 0 で起点の直下だけ。既定は無制限（最大 64）。 */\n  maxDepth?: number;\n  /** 既定は ['file']。 */\n  types?: readonly ('file' | 'dir' | 'symlink')[];\n  minSize?: number;\n  maxSize?: number;\n  /** この時刻より前・後に更新されたものだけ。 */\n  modifiedBefore?: Date;\n  modifiedAfter?: Date;\n  /** 返す件数の上限（既定 1,000,000。超えたら例外）。 */\n  limit?: number;\n  /** 大文字小文字を区別しない（Windows・macOS のファイルを扱うとき）。 */\n  ignoreCase?: boolean;\n  onError?: (path: string, error: Error) => void;\n  signal?: AbortSignal;\n};\nexport class ScanError extends Error {\n  constructor(message: string) {\n    super(message);\n    this.name = 'ScanError';\n  }\n}\n\ntype Tok = { k: 'lit'; c: string } | { k: 'any' } | { k: 'set'; neg: boolean; items: ([string, string])[] } | { k: 'star' } | { k: 'gstar' } | { k: 'dstar' };\n/** {a,b} を展開する（入れ子可・展開後の数は 64 まで）。 */\nfunction expandBraces(glob: string): string[] {\n  const i = glob.indexOf('{');\n  if (i === -1) return [glob];\n  let depth = 0;\n  let end = -1;\n  const commas: number[] = [];\n  for (let j = i; j < glob.length; j++) {\n    if (glob[j] === '{') depth++;\n    else if (glob[j] === '}' && --depth === 0) {\n      end = j;\n      break;\n    } else if (glob[j] === ',' && depth === 1) commas.push(j);\n  }\n  if (end === -1) throw new ScanError(`glob の { が閉じていません: ${glob}`);\n  const parts: string[] = [];\n  let from = i + 1;\n  for (const c of [...commas, end]) {\n    parts.push(glob.slice(from, c));\n    from = c + 1;\n  }\n  const out = parts.flatMap((p) => expandBraces(glob.slice(0, i) + p + glob.slice(end + 1)));\n  if (out.length > 64) throw new ScanError(`glob の {} の展開が多すぎます: ${glob}`);\n  return out;\n}\nfunction tokenize(glob: string): Tok[][] {\n  return expandBraces(glob).map((p) => {\n    const toks: Tok[] = [];\n    for (let i = 0; i < p.length; i++) {\n      const c = p[i]!;\n      if (c === '*') {\n        if (p[i + 1] === '*') {\n          while (p[i + 1] === '*') i++;\n          if (p[i + 1] === '/') {\n            i++;\n            toks.push({ k: 'dstar' }); // ** / は 0 個以上のフォルダ\n          } else toks.push({ k: 'gstar' });\n        } else if (toks[toks.length - 1]?.k !== 'star') toks.push({ k: 'star' }); // 連続した * は 1 つにまとめる\n      } else if (c === '?') toks.push({ k: 'any' });\n      else if (c === '[') {\n        const end = p.indexOf(']', i + 2);\n        if (end === -1) throw new ScanError(`glob の [ が閉じていません: ${glob}`);\n        let body = p.slice(i + 1, end);\n        const neg = body.startsWith('!') || body.startsWith('^');\n        if (neg) body = body.slice(1);\n        const items: [string, string][] = [];\n        for (let j = 0; j < body.length; j++) {\n          if (body[j + 1] === '-' && j + 2 < body.length) {\n            items.push([body[j]!, body[j + 2]!]);\n            j += 2;\n          } else items.push([body[j]!, body[j]!]);\n        }\n        toks.push({ k: 'set', neg, items });\n        i = end;\n      } else toks.push({ k: 'lit', c });\n    }\n    return toks;\n  });\n}\n/**\n * glob の照合器を作る。* は '/' を除く任意の長さ、** は '/' を含む任意の長さ、** / は 0 個以上のフォルダ、? は '/' を除く 1 文字、[abc] [a-z] [!abc]、{a,b}。\n * 正規表現を使わない（* が続く glob でも、計算量は 入力の長さ × パターンの長さ に収まる）。\n */\nexport function globMatcher(glob: string, ignoreCase = false): (text: string) => boolean {\n  if (!glob || glob.length > 500 || glob.includes('\\0')) throw new ScanError(`glob が不正です: ${glob}`);\n  const fold = (s: string) => (ignoreCase ? s.toLowerCase() : s);\n  const alts = tokenize(glob);\n  return (text) => {\n    if (text.length > 4096) return false;\n    const t = [...fold(text)];\n    return alts.some((toks) => {\n      // dp[j] = パターンの先頭 i 個で、文字列の先頭 j 文字に一致するか\n      let dp: boolean[] = Array(t.length + 1).fill(false);\n      dp[0] = true;\n      for (const tok of toks) {\n        const next: boolean[] = Array(t.length + 1).fill(false);\n        if (tok.k === 'dstar') {\n          // 0 文字、または「何文字か + '/'」\n          let any = false;\n          next[0] = dp[0]!;\n          for (let j = 1; j <= t.length; j++) {\n            any ||= dp[j - 1]!;\n            next[j] = dp[j]! || (t[j - 1] === '/' && any);\n          }\n        } else if (tok.k === 'star' || tok.k === 'gstar') {\n          next[0] = dp[0]!;\n          for (let j = 1; j <= t.length; j++) next[j] = dp[j]! || (next[j - 1]! && (tok.k === 'gstar' || t[j - 1] !== '/'));\n        } else {\n          for (let j = 1; j <= t.length; j++) {\n            if (!dp[j - 1]) continue;\n            const ch = t[j - 1]!;\n            if (tok.k === 'lit') next[j] = ch === fold(tok.c);\n            else if (tok.k === 'any') next[j] = ch !== '/';\n            else {\n              const hit = tok.items.some(([lo, hi]) => ch >= fold(lo) && ch <= fold(hi));\n              next[j] = ch !== '/' && hit !== tok.neg;\n            }\n          }\n        }\n        dp = next;\n      }\n      return dp[t.length]!;\n    });\n  };\n}\nconst toMatcher = (patterns: readonly string[] | undefined, ignoreCase: boolean) => {\n  const list = (patterns ?? []).map((p) => ({ m: globMatcher(p, ignoreCase), full: p.includes('/') }));\n  return list.length ? (rel: string) => list.some(({ m, full }) => m(full ? rel : rel.slice(rel.lastIndexOf('/') + 1))) : null;\n};\n\n/** フォルダを走査する（非同期ジェネレーター。大きなフォルダでも少しずつ処理できる）。 */\nexport async function* scan(root: string, options: ScanOptions = {}): AsyncGenerator<ScanEntry> {\n  const base = resolve(root);\n  const rootStat = await lstat(base).catch(() => null);\n  if (!rootStat?.isDirectory()) throw new ScanError(`フォルダではありません: ${root}`);\n  const include = toMatcher(options.include, options.ignoreCase ?? false);\n  const exclude = toMatcher(options.exclude, options.ignoreCase ?? false);\n  const types = new Set(options.types ?? ['file']);\n  const maxDepth = Math.min(options.maxDepth ?? 64, 64);\n  const limit = options.limit ?? 1_000_000;\n  let count = 0;\n  const before = options.modifiedBefore?.getTime();\n  const after = options.modifiedAfter?.getTime();\n\n  async function* walk(dir: string, rel: string, depth: number): AsyncGenerator<ScanEntry> {\n    if (options.signal?.aborted) throw new ScanError('中断されました');\n    let names: string[];\n    try {\n      names = (await readdir(dir)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));\n    } catch (e) {\n      options.onError?.(rel || '.', e as Error);\n      return;\n    }\n    for (const name of names) {\n      const abs = join(dir, name);\n      const path = rel ? `${rel}/${name}` : name;\n      if (exclude?.(path)) continue;\n      let st;\n      try {\n        st = await lstat(abs);\n      } catch (e) {\n        options.onError?.(path, e as Error);\n        continue;\n      }\n      const type = st.isSymbolicLink() ? 'symlink' : st.isDirectory() ? 'dir' : st.isFile() ? 'file' : 'other';\n      const wanted = type !== 'other' && types.has(type) && (!include || include(path)) && (before === undefined || st.mtimeMs < before) && (after === undefined || st.mtimeMs > after) && (type === 'dir' || ((options.minSize === undefined || st.size >= options.minSize) && (options.maxSize === undefined || st.size <= options.maxSize)));\n      if (wanted) {\n        if (++count > limit) throw new ScanError(`件数が上限（${limit}）を超えました。絞り込んでください`);\n        yield { path, abs, size: st.size, mtimeMs: st.mtimeMs, type, dev: st.dev, ino: st.ino };\n      }\n      if (type === 'dir' && depth < maxDepth) yield* walk(abs, path, depth + 1); // シンボリックリンクの中には入らない\n    }\n  }\n  yield* walk(base, '', 0);\n}\nexport async function scanAll(root: string, options: ScanOptions = {}): Promise<ScanEntry[]> {\n  const out: ScanEntry[] = [];\n  for await (const e of scan(root, options)) out.push(e);\n  return out;\n}\n\nexport const humanSize = (bytes: number) => {\n  const units = ['B', 'KB', 'MB', 'GB', 'TB'];\n  let v = bytes;\n  let i = 0;\n  while (v >= 1024 && i < units.length - 1) {\n    v /= 1024;\n    i++;\n  }\n  return `${i === 0 ? v : v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;\n};\nexport const extensionOf = (path: string) => {\n  const base = path.slice(path.lastIndexOf('/') + 1);\n  const i = base.lastIndexOf('.');\n  return i > 0 ? base.slice(i + 1).toLowerCase() : '';\n};\n/** 一覧の集計: 件数・合計サイズ・拡張子別・大きい順・古い順。 */\nexport function summarize(entries: readonly ScanEntry[], top = 10) {\n  const files = entries.filter((e) => e.type === 'file');\n  const byExtension: Record<string, { count: number; bytes: number }> = {};\n  for (const f of files) {\n    const ext = extensionOf(f.path) || '(なし)';\n    const e = (byExtension[ext] ??= { count: 0, bytes: 0 });\n    e.count++;\n    e.bytes += f.size;\n  }\n  return {\n    files: files.length,\n    dirs: entries.filter((e) => e.type === 'dir').length,\n    bytes: files.reduce((s, f) => s + f.size, 0),\n    byExtension,\n    largest: [...files].sort((a, b) => b.size - a.size || (a.path < b.path ? -1 : 1)).slice(0, top),\n    oldest: [...files].sort((a, b) => a.mtimeMs - b.mtimeMs || (a.path < b.path ? -1 : 1)).slice(0, top),\n  };\n}\n/** 起点の外へ出ていないかの確認用（実パスで比較する。シンボリックリンクを経由して外を指すものを弾く）。 */\nexport async function isInside(root: string, target: string): Promise<boolean> {\n  try {\n    const r = await realpath(root);\n    const t = await realpath(target);\n    return t === r || t.startsWith(r + sep);\n  } catch {\n    return false;\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { humanSize, scanAll, summarize } from './fsScan';\n\n// 1 年以上触っていない 100MB 以上のファイルを、node_modules と .git を除いて探す（一覧を作るだけで、何も変更しない）\nconst big = await scanAll(process.argv[2] ?? '.', {\n  exclude: ['node_modules', '.git'],\n  minSize: 100 * 1024 * 1024,\n  modifiedBefore: new Date(Date.now() - 365 * 86_400_000),\n  onError: (path, e) => console.warn(`読めませんでした: ${path} (${e.message})`),\n});\nfor (const f of big) console.log(humanSize(f.size).padStart(9), f.path);\n\n// 拡張子別・大きい順の集計\nconst s = summarize(await scanAll('.', { exclude: ['node_modules', '.git'] }));\nconsole.log(`${s.files} 件 / ${humanSize(s.bytes)}`, s.byExtension);\n",
+      "role": "example"
+    },
+    {
+      "name": "fsScan.test.ts",
+      "language": "typescript",
+      "code": "import { mkdir, mkdtemp, rm, symlink, utimes, writeFile, chmod } from 'node:fs/promises';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nimport { afterAll, beforeAll, describe, expect, it } from 'vitest';\nimport { extensionOf, globMatcher, humanSize, isInside, scan, scanAll, ScanError, summarize } from './fsScan';\n\nlet root = '';\nconst put = async (rel: string, content: string | number, mtime?: Date) => {\n  const p = join(root, rel);\n  await mkdir(join(p, '..'), { recursive: true });\n  await writeFile(p, typeof content === 'number' ? Buffer.alloc(content, 1) : content);\n  if (mtime) await utimes(p, mtime, mtime);\n};\nbeforeAll(async () => {\n  root = await mkdtemp(join(tmpdir(), 'fsscan-'));\n  await put('a.txt', 'a');\n  await put('b.JPG', 100);\n  await put('docs/readme.md', 'r', new Date('2020-01-01'));\n  await put('docs/deep/x.txt', 'x'.repeat(50), new Date('2024-06-01'));\n  await put('node_modules/pkg/index.js', 'm');\n  await put('日本語/資料 1.pdf', 10);\n  await put('.hidden/y.txt', 'y');\n  await mkdir(join(root, 'empty'), { recursive: true });\n});\nafterAll(() => rm(root, { recursive: true, force: true }));\nconst paths = (xs: { path: string }[]) => xs.map((x) => x.path);\n\ndescribe('globMatcher', () => {\n  const m = (glob: string, text: string, ic = false) => globMatcher(glob, ic)(text);\n  it('* ** ? [] {} の意味', () => {\n    expect(m('*.txt', 'a.txt')).toBe(true);\n    expect(m('*.txt', 'dir/a.txt')).toBe(false); // * は / をまたがない\n    expect(m('**/*.txt', 'a.txt')).toBe(true); // ** / は 0 個以上のフォルダ\n    expect(m('**/*.txt', 'a/b/c.txt')).toBe(true);\n    expect(m('docs/**', 'docs/a/b')).toBe(true);\n    expect(m('a?.txt', 'ab.txt')).toBe(true);\n    expect(m('a?.txt', 'a/.txt')).toBe(false);\n    expect(m('[abc].txt', 'b.txt')).toBe(true);\n    expect(m('[!abc].txt', 'b.txt')).toBe(false);\n    expect(m('*.{jpg,png}', 'x.png')).toBe(true);\n    expect(m('*.{jpg,png}', 'x.gif')).toBe(false);\n    expect(m('a+b(1).txt', 'a+b(1).txt')).toBe(true); // 正規表現の記号は文字として扱う\n    expect(m('a.txt', 'aXtxt')).toBe(false);\n    expect(m('*.JPG', 'x.jpg', true)).toBe(true);\n    expect(m('*.JPG', 'x.jpg')).toBe(false);\n  });\n  it('不正な glob は例外', () => {\n    for (const bad of ['', '[abc', '{a,b', 'a\\0b', 'x'.repeat(501)]) expect(() => globMatcher(bad), bad).toThrow(ScanError);\n  });\n  it('正規表現の暴走（ReDoS）にならない: * が続く・多い glob でも一瞬で終わる', () => {\n    const t = Date.now();\n    expect(m('*'.repeat(30) + 'a', 'b'.repeat(4000))).toBe(false);\n    expect(m('*a'.repeat(40) + 'b', 'a'.repeat(4000))).toBe(false);\n    expect(m('**/'.repeat(10) + 'x', 'a/'.repeat(1000) + 'y')).toBe(false);\n    expect(m('*a*a*a*a*a*a*a*a*b', 'a'.repeat(4000))).toBe(false);\n    expect(m('*a*a*a*a*a*a*a*a*b', 'a'.repeat(4000) + 'b')).toBe(true);\n    expect(Date.now() - t).toBeLessThan(3000);\n    expect(m('*', 'x'.repeat(5000))).toBe(false); // 4096 文字を超える入力は一致なしにする\n  });\n  it('範囲・連続した * ・ ** の位置・{} の入れ子と展開の上限', () => {\n    expect(m('[a-c]x', 'bx')).toBe(true);\n    expect(m('[a-c]x', 'dx')).toBe(false);\n    expect(m('[^a-c]x', 'dx')).toBe(true);\n    expect(m('a**b', 'a/x/b')).toBe(true);\n    expect(m('a***b', 'ab')).toBe(true);\n    expect(m('**', 'any/thing')).toBe(true);\n    expect(m('**/a/**/b', 'a/b')).toBe(true);\n    expect(m('**/a/**/b', 'x/a/y/z/b')).toBe(true);\n    expect(m('x/**/', 'x/')).toBe(true); // ** / は 0 個以上のフォルダ\n    expect(m('x/**/', 'x/a/b/')).toBe(true);\n    expect(m('x/**/y', 'x/y')).toBe(true);\n    expect(m('x/**/y', 'x/a/y')).toBe(true);\n    expect(m('x/**/y', 'xa/y')).toBe(false);\n    expect(m('{a,b{1,2}}.txt', 'b2.txt')).toBe(true);\n    expect(m('{a,b{1,2}}.txt', 'b3.txt')).toBe(false);\n    expect(() => globMatcher('{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}')).toThrow(/多すぎ/);\n    expect(m('日本語/*.pdf', '日本語/資料.pdf')).toBe(true);\n  });\n});\n\ndescribe('scan', () => {\n  it('既定はファイルだけで、相対パスの昇順・「/」区切り', async () => {\n    const all = await scanAll(root);\n    expect(paths(all)).toEqual(['.hidden/y.txt', 'a.txt', 'b.JPG', 'docs/deep/x.txt', 'docs/readme.md', 'node_modules/pkg/index.js', '日本語/資料 1.pdf']);\n    expect(all.find((e) => e.path === 'b.JPG')).toMatchObject({ size: 100, type: 'file' });\n    expect(all.every((e) => e.abs.startsWith(root) && e.ino > 0)).toBe(true);\n    expect(paths(await scanAll(root))).toEqual(paths(await scanAll(root))); // 同じ入力なら同じ結果\n  });\n  it('include / exclude: ファイル名だけの glob はどの深さにも当たり、フォルダの除外は中に入らない', async () => {\n    expect(paths(await scanAll(root, { include: ['*.txt'] }))).toEqual(['.hidden/y.txt', 'a.txt', 'docs/deep/x.txt']);\n    expect(paths(await scanAll(root, { include: ['docs/**/*.txt'] }))).toEqual(['docs/deep/x.txt']);\n    expect(paths(await scanAll(root, { exclude: ['node_modules', '.hidden'], include: ['*.txt', '*.js'] }))).toEqual(['a.txt', 'docs/deep/x.txt']);\n    expect(paths(await scanAll(root, { include: ['*.jpg'], ignoreCase: true }))).toEqual(['b.JPG']);\n    expect(paths(await scanAll(root, { include: ['*.jpg'] }))).toEqual([]);\n    expect(paths(await scanAll(root, { include: ['*.{md,pdf}'] }))).toEqual(['docs/readme.md', '日本語/資料 1.pdf']);\n  });\n  it('深さ・種類・大きさ・更新日時', async () => {\n    expect(paths(await scanAll(root, { maxDepth: 0 }))).toEqual(['a.txt', 'b.JPG']);\n    expect(paths(await scanAll(root, { maxDepth: 1, include: ['*.txt'] }))).toEqual(['.hidden/y.txt', 'a.txt']);\n    expect(paths(await scanAll(root, { types: ['dir'] }))).toEqual(['.hidden', 'docs', 'docs/deep', 'empty', 'node_modules', 'node_modules/pkg', '日本語']);\n    expect(paths(await scanAll(root, { minSize: 50, maxSize: 100 }))).toEqual(['b.JPG', 'docs/deep/x.txt']);\n    expect(paths(await scanAll(root, { modifiedBefore: new Date('2021-01-01'), include: ['docs/**'] }))).toEqual(['docs/readme.md']);\n    expect(paths(await scanAll(root, { modifiedAfter: new Date('2024-01-01'), modifiedBefore: new Date('2025-01-01') }))).toEqual(['docs/deep/x.txt']);\n  });\n  it('シンボリックリンクはたどらない（一覧には出せる）。起点の外のファイルは出てこない', async () => {\n    const outside = await mkdtemp(join(tmpdir(), 'fsscan-out-'));\n    await writeFile(join(outside, 'secret.txt'), 's');\n    await symlink(outside, join(root, 'link-dir'));\n    await symlink(join(outside, 'secret.txt'), join(root, 'link-file'));\n    try {\n      expect(paths(await scanAll(root, { include: ['secret.txt', 'link-*'] }))).toEqual([]);\n      expect(paths(await scanAll(root, { types: ['symlink'] }))).toEqual(['link-dir', 'link-file']);\n      expect(await isInside(root, join(root, 'a.txt'))).toBe(true);\n      expect(await isInside(root, join(root, 'link-file'))).toBe(false); // 実パスで外を指す\n      expect(await isInside(root, join(root, 'link-dir/secret.txt'))).toBe(false);\n      expect(await isInside(root, join(root, 'missing'))).toBe(false);\n    } finally {\n      await rm(join(root, 'link-dir'));\n      await rm(join(root, 'link-file'));\n      await rm(outside, { recursive: true, force: true });\n    }\n  });\n  it('読めないフォルダは onError に渡して続ける（root で実行している環境では権限が効かないため、そのときは省略）', async () => {\n    await mkdir(join(root, 'locked'));\n    await writeFile(join(root, 'locked/z.txt'), 'z');\n    await chmod(join(root, 'locked'), 0o000);\n    const errors: string[] = [];\n    try {\n      const got = paths(await scanAll(root, { include: ['*.txt'], onError: (p) => errors.push(p) }));\n      expect(got).toContain('a.txt');\n      if (process.getuid?.() !== 0) {\n        expect(errors).toEqual(['locked']);\n        expect(got).not.toContain('locked/z.txt');\n      }\n    } finally {\n      await chmod(join(root, 'locked'), 0o755);\n      await rm(join(root, 'locked'), { recursive: true });\n    }\n  });\n  it('起点がフォルダでない・件数の上限・中断は例外', async () => {\n    await expect(scanAll(join(root, 'a.txt'))).rejects.toThrow(/フォルダではありません/);\n    await expect(scanAll(join(root, 'nothing'))).rejects.toThrow(ScanError);\n    await expect(scanAll(root, { limit: 2 })).rejects.toThrow(/上限/);\n    expect((await scanAll(root, { limit: 7 })).length).toBe(7);\n    const ac = new AbortController();\n    ac.abort();\n    await expect(scanAll(root, { signal: ac.signal })).rejects.toThrow(/中断/);\n  });\n  it('ジェネレーターなので、途中でやめられる', async () => {\n    let n = 0;\n    for await (const _ of scan(root)) if (++n === 2) break;\n    expect(n).toBe(2);\n  });\n});\n\ndescribe('集計・補助', () => {\n  it('summarize: 件数・サイズ・拡張子別・大きい順・古い順', async () => {\n    const s = summarize(await scanAll(root, { exclude: ['node_modules'] }), 2);\n    expect(s).toMatchObject({ files: 6, dirs: 0 });\n    expect(s.bytes).toBe(1 + 100 + 1 + 50 + 10 + 1);\n    expect(s.byExtension.txt).toEqual({ count: 3, bytes: 52 });\n    expect(s.byExtension.jpg).toEqual({ count: 1, bytes: 100 }); // 拡張子は小文字にそろえる\n    expect(paths(s.largest)).toEqual(['b.JPG', 'docs/deep/x.txt']);\n    expect(paths(s.oldest)[0]).toBe('docs/readme.md');\n  });\n  it('humanSize / extensionOf', () => {\n    expect([0, 1023, 1024, 1536, 1048576, 5 * 1024 ** 3, 1024 ** 5].map(humanSize)).toEqual(['0 B', '1023 B', '1.0 KB', '1.5 KB', '1.0 MB', '5.0 GB', '1024 TB']);\n    expect(extensionOf('a/b/c.TAR.gz')).toBe('gz');\n    expect(extensionOf('.bashrc')).toBe('');\n    expect(extensionOf('noext')).toBe('');\n    expect(extensionOf('dir.d/file')).toBe('');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-14T08:14:51.719Z",
+  "updatedAt": "2026-11-14T08:14:51.719Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "フォルダを走査して、ファイルの一覧（相対パス・サイズ・更新日時・inode）を作る。glob（* ** ? [] {}）の include / exclude、深さ、種類、大きさ、更新日時で絞り込み、拡張子別・大きい順・古い順に集計できる。読み取りだけで何も変更しない。",
+    "useCases": [
+      "ファイル走査（フォルダを再帰的に調べて一覧・集計・絞り込み。glob・深さ・大きさ・更新日時・シンボリックリンクは追わない）が必要な案件の実装で。",
+      "フォルダを走査して、ファイルの一覧（相対パス・サイズ・更新日時・inode）を作る。glob（* ** ? [] {}）の include / exclude、深さ、種類、大きさ、更新日時で絞り込み、拡張子別・大きい順・古い順に集計できる。読み取りだけで何も変更しない。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "fsScan",
+      "PC操作・自動化",
+      "ファイル一覧",
+      "フォルダ走査",
+      "ディレクトリを再帰的に走査",
+      "ファイルを探す",
+      "大きなファイルを探したい",
+      "古いファイルを探したい",
+      "glob",
+      "ファイルの集計",
+      "拡張子別の集計",
+      "フォルダの容量調査",
+      "filesystem",
+      "scan",
+      "glob",
+      "directory",
+      "file-list"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "fs",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "path",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "fsScan.ts",
+        "name": "ScanEntry",
+        "declaration": "export type ScanEntry = {\n  /** 走査の起点からの相対パス（'/' 区切り）。 */\n  path: string;\n  abs: string;\n  size: number;\n  mtimeMs: number;\n  type: 'file' | 'dir' | 'symlink' | 'other';\n  /** 同じ実体（ハードリンク）の判定用。 */\n  dev: number;\n  ino: number;\n};"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "ScanOptions",
+        "declaration": "export type ScanOptions = {\n  /** 一致したものだけ（ファイル名だけの glob はどの深さでも、'/' を含む glob は相対パス全体に当てる）。 */\n  include?: readonly string[];\n  /** 一致したものは除く（フォルダが一致したら中も走査しない）。 */\n  exclude?: readonly string[];\n  /** 0 で起点の直下だけ。既定は無制限（最大 64）。 */\n  maxDepth?: number;\n  /** 既定は ['file']。 */\n  types?: readonly ('file' | 'dir' | 'symlink')[];\n  minSize?: number;\n  maxSize?: number;\n  /** この時刻より前・後に更新されたものだけ。 */\n  modifiedBefore?: Date;\n  modifiedAfter?: Date;\n  /** 返す件数の上限（既定 1,000,000。超えたら例外）。 */\n  limit?: number;\n  /** 大文字小文字を区別しない（Windows・macOS のファイルを扱うとき）。 */\n  ignoreCase?: boolean;\n  onError?: (path: string, error: Error) => void;\n  signal?: AbortSignal;\n};"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "ScanError",
+        "declaration": "export class ScanError"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "globMatcher",
+        "declaration": "export function globMatcher(glob: string, ignoreCase = false): (text: string) => boolean;"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "scan",
+        "declaration": "export async function* scan(root: string, options: ScanOptions = {}): AsyncGenerator<ScanEntry>;"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "scanAll",
+        "declaration": "export async function scanAll(root: string, options: ScanOptions = {}): Promise<ScanEntry[]>;"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "humanSize",
+        "declaration": "export const humanSize"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "extensionOf",
+        "declaration": "export const extensionOf"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "summarize",
+        "declaration": "export function summarize(entries: readonly ScanEntry[], top = 10);"
+      },
+      {
+        "file": "fsScan.ts",
+        "name": "isInside",
+        "declaration": "export async function isInside(root: string, target: string): Promise<boolean>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル fsScan.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "シンボリックリンクはたどらず、読めないフォルダは onError に渡して続ける。glob は正規表現を使わない照合器（* が続いても暴走しない）。Node.js 20 以上。ファイルを変更する処理は必ず fsPlan の applyPlan（dry-run → 実行 → undo）を通す。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（fsScan.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/fsScan.ts",
+    "commit": null,
+    "sha256": "d3a449caf25c4f242edc77251fe070cdd1511b71a9802b8248688e2a899c9c66",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "fsScan.ts",
+      "path": "scripts/catalog/pc-library/fsScan.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "441fc55b55c26eb8c3198eb86fc0dec638cb76052e53b641549d91690681036e",
+    "checkedAt": "2026-11-14T08:16:26.577Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-14T08:16:26.577Z"
+      }
+    ]
+  }
+}

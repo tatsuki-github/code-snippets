@@ -32,6 +32,10 @@ CIは上記の検証に加え、PRとmainへのpushで変更されたサンプ�
 
 `catalog:verify` は同じfingerprintに対する既存の検証記録を保持して型検査を更新します。変更前の検証は `verificationHistory` に保存し、変更後の成功としては表示しません。`check:integration` に `--no-record` を付けると正本へ記録しません。
 
+## PC の作業を自動化する
+
+ファイル・コマンド・アーカイブ・定期実行の部品として、`fsScan`（走査）・`fsPlan`（計画・dry-run・実行・取り消し）・`fsRename`（一括リネーム・仕分け）・`fsDuplicates`（重複ファイル）・`fsRetention`（世代管理）・`fsSync`（フォルダ同期）・`runCommand`（外部コマンドの安全な実行と ffmpeg・ImageMagick・ssh・rsync などの引数ビルダー）・`zipArchive`（ZIP の作成・安全な展開）・`jobScheduler`（定期実行）があります。ファイルを変更する処理はすべて「計画 → 検査 → dry-run → 実行 → 取り消し」を通ります。依頼別の使い方と、できないことは [skills/pc-automation/SKILL.md](skills/pc-automation/SKILL.md) にあります。
+
 ## アプリ・システムを作る
 
 仕様を書くだけで動く業務システムの部品として `appRuntime`（業務システムの生成実行）があります。データの種類・項目・役割・承認フロー・通知・添付を書くと、ログイン・役割別の権限・SQLite・JSON API・管理画面・楽観ロック・監査ログ・CSV 出力に加えて、ファイルの添付、通知（画面の未読 + メール / Slack 向けの送信待ち）、承認フロー（申請・複数人の承認・却下・履歴・確定後の変更禁止）、ユーザー管理（管理者の画面で追加・招待メール・役割変更・無効化・一時パスワード）、パスワード再設定（本人の変更・メールのリンク）、多要素認証（TOTP・QR コードで登録・リカバリーコード・役割ごとの必須化）が動きます。在庫・顧客・案件・予約・購買申請・稟議・台帳のようなシステムを、仕様の書き換えだけで作り分けます。ほかの種類（API・CLI・バッチ・Bot・データ処理・デスクトップ・自動化）の作り方、独自の業務ルールの足し方、できないことは [skills/app-builder/SKILL.md](skills/app-builder/SKILL.md) にあります。
