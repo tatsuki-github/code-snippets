@@ -56,6 +56,9 @@ const app = createApp({
   secureCookie: process.env.NODE_ENV === 'production', // HTTPS の背後で配信するとき
   // baseUrl と deliver がそろうと、「パスワードを忘れた方」の再設定と、管理者による招待メールが使える（どちらかがなければ無効）。
   // リンクは baseUrl から作る（Host ヘッダーは使わない）。https の URL を渡す。
+  // 多要素認証（TOTP）。本人は /app/mfa で認証アプリを登録できる。requiredRoles の役割は、登録するまでほかの画面を使えない。
+  // 端末をなくして管理者が 1 人だけのときは、サーバーで app.resetMfa('admin') を実行する。
+  mfa: { requiredRoles: ['admin'], issuer: '購買申請' },
   baseUrl: process.env.BASE_URL,
   // 通知・再設定・招待の送信（メール・Slack など）。ここでは送らずに表示するだけ。投げたら失敗として記録され、再試行される。
   deliver: async (m) => {

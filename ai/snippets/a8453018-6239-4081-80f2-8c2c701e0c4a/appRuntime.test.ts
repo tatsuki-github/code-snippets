@@ -1,8 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp, hashPassword, schemaSql, SpecError, verifyPassword, type AppOptions, type AppSpec, type OutboxMessage } from './appRuntime';
 import { checkFile, contentDisposition, safeFilename } from './appFiles';
 import { normalizeEmail, validatePassword } from './appAccounts';
+import { base32Decode, base32Encode, hotp, matchTotp, newRecoveryCode, normalizeRecovery, openSecret, otpauthUri, sealSecret, totp } from './appMfa';
 import { availableTransitions, placeholders, renderTemplate } from './appWorkflow';
 import { can, normalizeSpec, validateField, validateRecord } from './appSpec';
 
@@ -57,7 +58,9 @@ function client(app: { handle: (r: Request) => Promise<Response> }, origin?: str
     async api(method: string, path: string, json?: unknown, csrfOn = true) {
       const res = await c.raw(method, path, { json, csrf: csrfOn });
       const text = await res.text();
-      return { status: res.status, body: text && res.headers.get('content-type')?.includes('json') ? JSON.parse(text) : text, res };
+      const body = text && res.headers.get('content-type')?.includes('json') ? JSON.parse(text) : text;
+      if (body && typeof body === 'object' && typeof body.csrf === 'string' && res.status === 200) csrf = body.csrf; // ブラウザと同じく、応答のトークンを使う（多要素認証の完了でセッションが切り替わる）
+      return { status: res.status, body, res };
     },
     async login(username = 'admin', password = 'admin-password-1') {
       const r = await c.api('POST', '/api/login', { username, password }, false);
@@ -1263,7 +1266,7 @@ describe('ユーザー管理（API）', () => {
     const list = await adm.api('GET', '/api/users');
     expect(list.status).toBe(200);
     expect(JSON.stringify(list.body)).not.toMatch(/password_hash|scrypt\$/);
-    expect(list.body.items[0]).toEqual({ id: 1, username: 'admin', role: 'admin', email: null, active: true, must_change: false, created_at: expect.any(String) });
+    expect(list.body.items[0]).toEqual({ id: 1, username: 'admin', role: 'admin', email: null, active: true, must_change: false, created_at: expect.any(String), mfa: false });
     expect((await adm.api('POST', '/api/users', { username: 'x1234', role: 'viewer', password: 'Tmp-password-1' }, false)).status).toBe(403); // CSRF
   });
   it('作成: 入力の検査・重複（ユーザー名・メールの大文字小文字）', async () => {
@@ -1742,5 +1745,545 @@ describe('既存のデータベースの移行（ユーザー管理・再設定�
     expect((await c.api('GET', '/api/item')).status).toBe(200); // must_change は 0（古いユーザーは制限なし）
     expect((await c.api('POST', '/api/users', { username: 'newbie', role: 'viewer', email: 'DUP@example.com', password: 'Tmp-password-1' })).body.error.fields.email).toMatch(/すでに/); // 索引がなくても、アプリ側で重複を拒否
     expect((db.prepare("SELECT kind FROM outbox").get() as { kind: string }).kind).toBe('notification');
+  });
+});
+
+
+// ======== 多要素認証（TOTP） ========
+const RFC_KEY = new TextEncoder().encode('12345678901234567890');
+describe('TOTP の部品（appMfa）', () => {
+  it('RFC 4226 付録 D の HOTP のテストベクター', () => {
+    expect([0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((c) => hotp(RFC_KEY, c))).toEqual(['755224', '287082', '359152', '969429', '338314', '254676', '287922', '162583', '399871', '520489']);
+  });
+  it('RFC 6238 付録 B の TOTP のテストベクター（SHA-1・8 桁）', () => {
+    for (const [t, expected] of [[59, '94287082'], [1111111109, '07081804'], [1111111111, '14050471'], [1234567890, '89005924'], [2000000000, '69279037'], [20000000000, '65353130']] as const) expect(totp(RFC_KEY, t * 1000, 8), String(t)).toBe(expected);
+  });
+  it('検証: 前後 1 ステップ（30 秒）まで許し、それ以上のずれ・形式違いは拒否する', () => {
+    const t = 1_800_000_015_000;
+    const step = Math.floor(t / 30000);
+    const at = (d: number) => hotp(RFC_KEY, step + d);
+    expect(matchTotp(RFC_KEY, at(0), t)).toBe(step);
+    expect(matchTotp(RFC_KEY, at(-1), t)).toBe(step - 1);
+    expect(matchTotp(RFC_KEY, at(1), t)).toBe(step + 1);
+    expect(matchTotp(RFC_KEY, at(-2), t)).toBeNull();
+    expect(matchTotp(RFC_KEY, at(2), t)).toBeNull();
+    for (const bad of ['', '12345', '1234567', 'abcdef', ' 123456', '12 3456', '١٢٣٤٥٦', at(0) + '0']) expect(matchTotp(RFC_KEY, bad, t), JSON.stringify(bad)).toBeNull();
+  });
+  it('Base32: 往復・大文字小文字・区切り・パディング・不正な文字', () => {
+    for (let n = 0; n <= 25; n++) {
+      const b = Uint8Array.from({ length: n }, (_, i) => (i * 37 + n * 11) & 255);
+      expect([...base32Decode(base32Encode(b))!], String(n)).toEqual([...b]);
+    }
+    expect(base32Encode(RFC_KEY)).toBe('GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ');
+    expect(base32Encode(new TextEncoder().encode('foobar'))).toBe('MZXW6YTBOI'); // RFC 4648
+    expect(new TextDecoder().decode(base32Decode('mzxw 6ytb-oi======')!)).toBe('foobar');
+    for (const bad of ['MZXW1', 'mzxw0', 'MZ XW!', '日本語']) expect(base32Decode(bad), bad).toBeNull();
+  });
+  it('秘密の暗号化: 往復でき、毎回違う暗号文で、改ざん・別の鍵・壊れた値は開けない', () => {
+    const key = 'k'.repeat(40);
+    const a = sealSecret(key, RFC_KEY);
+    const b = sealSecret(key, RFC_KEY);
+    expect(a).not.toBe(b);
+    expect(a.startsWith('v1.')).toBe(true);
+    expect(a).not.toContain(base32Encode(RFC_KEY));
+    expect([...openSecret(key, a)!]).toEqual([...RFC_KEY]);
+    expect(openSecret('j'.repeat(40), a)).toBeNull();
+    const parts = a.split('.');
+    const flip = (x: string) => `${x.slice(0, -2)}${x.endsWith('AA') ? 'BB' : 'AA'}`;
+    expect(openSecret(key, [parts[0], parts[1], parts[2], flip(parts[3]!)].join('.'))).toBeNull(); // 暗号文
+    expect(openSecret(key, [parts[0], parts[1], flip(parts[2]!), parts[3]].join('.'))).toBeNull(); // タグ
+    for (const garbage of ['', 'v1', 'v1...', 'v2.a.b.c', 'plain text', 'v1.!!.??.##']) expect(openSecret(key, garbage), garbage).toBeNull();
+  });
+  it('otpauth の URI: 発行者・アカウントはエンコードされ、区切りを壊せない', () => {
+    const uri = otpauthUri('ABCDEFGH', 'taro@example.com', 'A&B Corp');
+    expect(uri).toBe('otpauth://totp/A%26B%20Corp:taro%40example.com?secret=ABCDEFGH&issuer=A%26B%20Corp&algorithm=SHA1&digits=6&period=30');
+    const evil = otpauthUri('ABCDEFGH', 'x?secret=EVIL&y', 'i:s/s');
+    expect(new URL(evil).searchParams.get('secret')).toBe('ABCDEFGH');
+  });
+  it('リカバリーコード: 形式・紛らわしい文字を含まない・重複しない・入力のゆれを吸収', () => {
+    const codes = new Set(Array.from({ length: 2000 }, () => newRecoveryCode()));
+    expect(codes.size).toBe(2000);
+    for (const c of codes) expect(c).toMatch(/^[A-HJKMNP-Z2-9]{5}-[A-HJKMNP-Z2-9]{5}$/);
+    expect(normalizeRecovery('abcde-fghjk')).toBe('ABCDEFGHJK');
+    expect(normalizeRecovery(' abcde fghjk ')).toBe('ABCDEFGHJK');
+    for (const bad of ['', '123456', 'ABCDE-FGHJ', 'ABCDE-FGHJKL', 'ABCDE-FGHIO', 'ABCDE-0GHJK', 'ABCDE_FGHJK']) expect(normalizeRecovery(bad), bad).toBeNull();
+  });
+});
+
+describe('多要素認証（API）', () => {
+  const T0 = 1_800_000_015_000; // ステップの中ほど（前後のずれに余裕がある）
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(T0);
+  });
+  afterEach(() => vi.useRealTimers());
+  const advance = (steps: number) => vi.setSystemTime(Date.now() + steps * 30000);
+  const codeFor = (secret: string, offset = 0) => totp(base32Decode(secret)!, Date.now() + offset * 30000);
+  const enroll = async (c: ReturnType<typeof client>, password = 'password-12345') => {
+    const e = await c.api('POST', '/api/mfa/enroll', { password });
+    const secret = e.body.secret as string;
+    const done = await c.api('POST', '/api/mfa/confirm', { code: codeFor(secret) });
+    advance(1); // 登録に使ったコードは再利用できない。次のステップへ
+    return { secret, codes: done.body.recovery_codes as string[], enroll: e, done };
+  };
+  const user = async (app: ReturnType<typeof setup3>['app'], name = 'taro1', role = 'clerk') => {
+    const c = await as(app, name, role, `${name}@example.com`);
+    const m = await enroll(c);
+    return { ...m, name };
+  };
+  const loginPending = async (app: ReturnType<typeof setup3>['app'], name = 'taro1') => {
+    const c = client(app);
+    const r = await c.login(name, 'password-12345');
+    return { c, r };
+  };
+
+  it('登録: パスワードの再確認・QR とキー・確認のコード・リカバリーコード。秘密は暗号化され、リカバリーコードはハッシュで保存される', async () => {
+    const { app, db } = setup3();
+    const c = await as(app, 'taro1', 'clerk', 'taro1@example.com');
+    expect((await c.api('GET', '/api/mfa')).body).toEqual({ enabled: false, pending_enrollment: false, recovery_remaining: 0, required: false });
+    expect((await c.api('POST', '/api/mfa/enroll', { password: 'wrong-password-1' })).body.error.fields.password).toBeDefined();
+    expect((await c.api('POST', '/api/mfa/enroll', {})).status).toBe(422);
+    expect((await c.api('POST', '/api/mfa/enroll', { password: 'password-12345' }, false)).status).toBe(403); // CSRF
+    expect((await c.api('POST', '/api/mfa/confirm', { code: '123456' })).body.error.code).toBe('not_pending');
+    const e = await c.api('POST', '/api/mfa/enroll', { password: 'password-12345' });
+    expect(e.status).toBe(200);
+    const secret = e.body.secret as string;
+    expect(secret).toMatch(/^([A-Z2-7]{4} ){7}[A-Z2-7]{4}$/); // 32 文字を 4 文字ごとに
+    expect(e.body.uri).toBe(otpauthUri(secret.replace(/ /g, ''), 'taro1', '在庫管理'));
+    expect(e.body.qr_svg).toMatch(/^<svg /);
+    expect(e.body.qr_svg).not.toMatch(/style=|<script|\son\w+=/i);
+    expect(e.res.headers.get('cache-control')).toBe('no-store');
+    expect((await c.api('GET', '/api/mfa')).body).toMatchObject({ enabled: false, pending_enrollment: true });
+    // 確認前: ログインはまだ普通のまま
+    expect((await client(app).login('taro1', 'password-12345')).body.mfa_required).toBeUndefined();
+    const wrong = await c.api('POST', '/api/mfa/confirm', { code: codeFor(secret, 5) });
+    expect([wrong.status, wrong.body.error.code]).toEqual([401, 'invalid_code']);
+    const ok = await c.api('POST', '/api/mfa/confirm', { code: ` ${codeFor(secret).slice(0, 3)} ${codeFor(secret).slice(3)} ` }); // 空白は無視
+    expect(ok.status).toBe(200);
+    const codes = ok.body.recovery_codes as string[];
+    expect(codes).toHaveLength(10);
+    expect(new Set(codes).size).toBe(10);
+    expect((await c.api('GET', '/api/mfa')).body).toEqual({ enabled: true, pending_enrollment: false, recovery_remaining: 10, required: false });
+    expect((await c.api('POST', '/api/mfa/enroll', { password: 'password-12345' })).body.error.code).toBe('already_enabled');
+    // DB: 秘密も、リカバリーコードも、そのままでは保存されない
+    const dump = JSON.stringify([db.prepare('SELECT * FROM mfa').all(), db.prepare('SELECT * FROM mfa_recovery').all(), db.prepare('SELECT * FROM audit').all(), db.prepare('SELECT * FROM outbox').all()]);
+    expect(dump).not.toContain(secret.replace(/ /g, ''));
+    for (const code of codes) expect(dump, code).not.toContain(code.replace('-', ''));
+    expect((db.prepare("SELECT username, action FROM audit WHERE action = 'mfa_enabled'").all() as unknown[]).length).toBe(1);
+  });
+  it('登録をやり直すと、前の未確認の秘密は使えなくなる', async () => {
+    const { app } = setup3();
+    const c = await as(app, 'taro1', 'clerk');
+    const first = (await c.api('POST', '/api/mfa/enroll', { password: 'password-12345' })).body.secret as string;
+    const second = (await c.api('POST', '/api/mfa/enroll', { password: 'password-12345' })).body.secret as string;
+    expect(second).not.toBe(first);
+    expect((await c.api('POST', '/api/mfa/confirm', { code: codeFor(first) })).status).toBe(401);
+    expect((await c.api('POST', '/api/mfa/confirm', { code: codeFor(second) })).status).toBe(200);
+  });
+  it('登録の途中（未確認）の秘密は 15 分で失効し、画面からも見られなくなる', async () => {
+    const { app } = setup3();
+    const c = await as(app, 'taro1', 'clerk');
+    const secret = (await c.api('POST', '/api/mfa/enroll', { password: 'password-12345' })).body.secret as string;
+    advance(20); // 10 分後
+    expect((await c.raw('GET', '/app/mfa/enroll')).status).toBe(200);
+    advance(12); // 16 分後
+    const gone = await c.raw('GET', '/app/mfa/enroll');
+    expect([gone.status, gone.headers.get('location')]).toEqual([303, '/app/mfa']);
+    expect((await c.api('POST', '/api/mfa/confirm', { code: codeFor(secret) })).body.error.code).toBe('not_pending');
+    expect((await c.api('GET', '/api/mfa')).body).toMatchObject({ enabled: false, pending_enrollment: false });
+    // もう一度始めれば登録できる
+    const again = (await c.api('POST', '/api/mfa/enroll', { password: 'password-12345' })).body.secret as string;
+    expect((await c.api('POST', '/api/mfa/confirm', { code: codeFor(again) })).status).toBe(200);
+  });
+  it('確認すると、ほかのセッションは解除される（登録前に乗っ取られたログインを残さない）', async () => {
+    const { app } = setup3();
+    const a = await as(app, 'taro1', 'clerk');
+    const other = client(app);
+    await other.login('taro1', 'password-12345');
+    await enroll(a);
+    expect((await a.api('GET', '/api/me')).status).toBe(200);
+    expect((await other.api('GET', '/api/me')).status).toBe(401);
+  });
+
+  it('ログイン: パスワードの後は途中のセッション（何も使えない）。コードが合うと新しいセッションに切り替わる', async () => {
+    const { app, db } = setup3();
+    const { secret } = await user(app);
+    const { c, r } = await loginPending(app);
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({ mfa_required: true, csrf: expect.any(String) });
+    expect(r.body.user).toBeUndefined();
+    const pendingSid = c.sid;
+    // 途中のセッションでは何もできない。認証済みとも扱われない
+    for (const path of ['/api/me', '/api/item', '/api/meta', '/api/mfa', '/api/users', '/api/notifications']) {
+      const x = await c.api('GET', path);
+      expect([x.status, x.body.error.code], path).toEqual([401, 'mfa_required']);
+    }
+    expect((await c.api('POST', '/api/item', { sku: 'A', name: 'x' })).status).toBe(401);
+    expect(app.authenticate(new Request('http://app.test/x', { headers: { cookie: `sid=${pendingSid}` } }))).toBeNull();
+    const ui = await c.raw('GET', '/app/item');
+    expect([ui.status, ui.headers.get('location')]).toEqual([303, '/login/mfa']);
+    expect((await c.raw('GET', '/login')).headers.get('location')).toBe('/login/mfa');
+    expect((await c.raw('GET', '/')).headers.get('location')).toBe('/login');
+    // 誤り
+    const bad = await c.api('POST', '/api/login/mfa', { code: '000000' });
+    expect([bad.status, bad.body.error.code]).toEqual([401, 'invalid_code']);
+    expect((await c.api('POST', '/api/login/mfa', {})).status).toBe(401);
+    expect((await c.api('POST', '/api/login/mfa', { code: codeFor(secret) }, false)).status).toBe(403); // CSRF
+    // 正しいコード
+    const ok = await c.api('POST', '/api/login/mfa', { code: codeFor(secret) });
+    expect(ok.status).toBe(200);
+    expect(ok.body).toMatchObject({ user: { username: 'taro1', role: 'clerk' }, method: 'totp', recovery_remaining: 10 });
+    expect(c.sid).not.toBe(pendingSid); // セッションの ID は切り替わる
+    expect((await app.handle(new Request('http://app.test/api/me', { headers: { cookie: `sid=${pendingSid}` } }))).status).toBe(401); // 途中のものは使えない
+    expect((await c.api('GET', '/api/me')).body.mfa).toEqual({ enabled: true, required: false });
+    expect((await c.api('GET', '/api/item')).status).toBe(200);
+    expect(app.authenticate(new Request('http://app.test/x', { headers: { cookie: `sid=${c.sid}` } }))).toMatchObject({ username: 'taro1', mfaEnabled: true });
+    const actions = (db.prepare("SELECT action, detail FROM audit WHERE username = 'taro1' AND action LIKE 'login%' ORDER BY id").all() as { action: string; detail: string | null }[]).slice(-2);
+    expect(actions.map((a) => a.action)).toEqual(['login_password_ok', 'login']);
+    expect(JSON.parse(actions[1]!.detail!)).toEqual({ mfa: 'totp' });
+    expect(JSON.stringify(db.prepare('SELECT * FROM audit').all())).not.toContain(codeFor(secret)); // コードは記録しない
+  });
+  it('同じコードは 2 回使えない。前後 1 ステップは許し、2 ステップ以上のずれは拒否する', async () => {
+    const { app } = setup3();
+    const { secret } = await user(app);
+    const attempt = async (code: string) => {
+      const { c } = await loginPending(app);
+      return c.api('POST', '/api/login/mfa', { code });
+    };
+    const code = codeFor(secret, 0);
+    expect((await attempt(code)).status).toBe(200);
+    expect((await attempt(code)).status).toBe(401); // 同じコードの再利用（リプレイ）
+    expect((await attempt(codeFor(secret, -1))).status).toBe(401); // 使ったステップより前のコードも不可
+    advance(2); // 60 秒後
+    expect((await attempt(codeFor(secret, -1))).status).toBe(200); // 1 ステップ前（時計のずれ）は許す
+    advance(1);
+    expect((await attempt(codeFor(secret, 1))).status).toBe(200); // 1 ステップ先も許す
+    advance(1);
+    expect((await attempt(codeFor(secret, -3))).status).toBe(401); // 3 ステップ前
+    expect((await attempt(codeFor(secret, 2))).status).toBe(401);
+  });
+  it('同じコードを同時に 2 つのログインで送っても、通るのは 1 つだけ', async () => {
+    const { app } = setup3();
+    const { secret } = await user(app);
+    const a = (await loginPending(app)).c;
+    const b = (await loginPending(app)).c;
+    const code = codeFor(secret);
+    const [x, y] = await Promise.all([a.api('POST', '/api/login/mfa', { code }), b.api('POST', '/api/login/mfa', { code })]);
+    expect([x.status, y.status].sort()).toEqual([200, 401]);
+  });
+  it('途中のセッションは 5 分で切れる。1 回のログインで試せるのは 5 回まで', async () => {
+    const { app } = setup3();
+    const { secret } = await user(app);
+    let p = await loginPending(app);
+    advance(11); // 5 分 30 秒後
+    expect((await p.c.api('POST', '/api/login/mfa', { code: codeFor(secret) })).status).toBe(401);
+    expect((await p.c.api('POST', '/api/login/mfa', { code: codeFor(secret) })).body.error.code).toBe('unauthorized');
+    // 4 回までは続けられ、5 回目の失敗でセッションが消える
+    p = await loginPending(app);
+    for (let i = 0; i < 4; i++) expect((await p.c.api('POST', '/api/login/mfa', { code: '000000' })).body.error.code).toBe('invalid_code');
+    const last = await p.c.api('POST', '/api/login/mfa', { code: '000000' });
+    expect([last.status, last.body.error.code]).toEqual([401, 'mfa_restart']);
+    expect((await p.c.api('POST', '/api/login/mfa', { code: codeFor(secret) })).body.error.code).toBe('unauthorized'); // 正しいコードでも、最初からやり直し
+  });
+  it('失敗が続くとユーザーがロックされ、別のログインでも正しいコードが通らない。時間が経てば解ける', async () => {
+    const { app } = setup3();
+    const { secret } = await user(app);
+    const p1 = await loginPending(app);
+    for (let i = 0; i < 5; i++) await p1.c.api('POST', '/api/login/mfa', { code: '000000' });
+    const p2 = await loginPending(app);
+    const locked = await p2.c.api('POST', '/api/login/mfa', { code: codeFor(secret) });
+    expect([locked.status, locked.body.error.code]).toEqual([401, 'mfa_restart']); // ロック中（429）は最初からやり直しにする
+    advance(40); // 20 分後
+    const p3 = await loginPending(app);
+    expect((await p3.c.api('POST', '/api/login/mfa', { code: codeFor(secret) })).status).toBe(200);
+  });
+  it('リカバリーコード: 1 回だけ使え、大文字小文字・区切りは問わない。残りの数が減る', async () => {
+    const { app, db } = setup3();
+    const { codes } = await user(app);
+    const login = async (code: string) => (await loginPending(app)).c.api('POST', '/api/login/mfa', { code });
+    const first = await login(codes[0]!.toLowerCase().replace('-', ' '));
+    expect(first.status).toBe(200);
+    expect(first.body).toMatchObject({ method: 'recovery', recovery_remaining: 9 });
+    expect((await login(codes[0]!)).status).toBe(401); // 2 回目は不可
+    expect((await login(codes[1]!)).status).toBe(200);
+    expect((await login('ABCDE-FGHJK')).status).toBe(401); // 存在しないコード
+    expect((await login('12345')).status).toBe(401);
+    expect(((await db.prepare("SELECT COUNT(*) AS n FROM audit WHERE action = 'mfa_recovery_used'").get()) as { n: number }).n).toBe(2);
+    // 画面からは、使ったあとに MFA の画面へ案内される
+    const ui = await loginPending(app);
+    const html = await (await ui.c.raw('GET', '/login/mfa')).text();
+    const csrf = /name="_csrf" value="([0-9a-f]+)"/.exec(html)![1]!;
+    const res = await app.handle(new Request('http://app.test/login/mfa', { method: 'POST', headers: { host: 'app.test', cookie: `sid=${ui.c.sid}`, 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ _csrf: csrf, code: codes[2]! }).toString() }));
+    expect([res.status, res.headers.get('location')]).toEqual([303, '/app/mfa?recovery=1']);
+  });
+  it('画面: ログイン → コードの入力 → ホーム。CSRF・他サイトの Origin・やり直し（ログアウト）', async () => {
+    const { app } = setup3();
+    const { secret } = await user(app);
+    const form = (sid: string, body: Record<string, string>, extra: Record<string, string> = {}) => app.handle(new Request('http://app.test/login/mfa', { method: 'POST', headers: { host: 'app.test', cookie: `sid=${sid}`, 'content-type': 'application/x-www-form-urlencoded', ...extra }, body: new URLSearchParams(body).toString() }));
+    const res = await app.handle(new Request('http://app.test/login', { method: 'POST', headers: { host: 'app.test', 'content-type': 'application/x-www-form-urlencoded' }, body: 'username=taro1&password=password-12345' }));
+    expect([res.status, res.headers.get('location')]).toEqual([303, '/login/mfa']);
+    const sid = /sid=([0-9a-f]{64})/.exec(res.headers.get('set-cookie')!)![1]!;
+    const page = await (await app.handle(new Request('http://app.test/login/mfa', { headers: { host: 'app.test', cookie: `sid=${sid}` } }))).text();
+    expect(page).toContain('autocomplete="one-time-code"');
+    const csrf = /name="_csrf" value="([0-9a-f]+)"/.exec(page)![1]!;
+    expect((await form(sid, { code: codeFor(secret) })).status).toBe(403); // CSRF なし
+    expect((await form(sid, { _csrf: csrf, code: codeFor(secret) }, { origin: 'https://evil.example.com' })).status).toBe(403);
+    const wrong = await form(sid, { _csrf: csrf, code: '000000' });
+    expect(wrong.status).toBe(401);
+    expect(await wrong.text()).toContain('認証コードが正しくありません');
+    const ok = await form(sid, { _csrf: csrf, code: codeFor(secret) });
+    expect([ok.status, ok.headers.get('location')]).toEqual([303, '/app']);
+    expect(ok.headers.get('set-cookie')).toMatch(/sid=[0-9a-f]{64}; .*HttpOnly.*SameSite=Strict/);
+    // 途中のセッションからのログアウト（最初からやり直す）
+    const p2 = await loginPending(app);
+    const html2 = await (await p2.c.raw('GET', '/login/mfa')).text();
+    const csrf2 = /name="_csrf" value="([0-9a-f]+)"/.exec(html2)![1]!;
+    const out = await app.handle(new Request('http://app.test/logout', { method: 'POST', headers: { host: 'app.test', cookie: `sid=${p2.c.sid}`, 'content-type': 'application/x-www-form-urlencoded' }, body: `_csrf=${csrf2}` }));
+    expect([out.status, out.headers.get('location')]).toEqual([303, '/login']);
+    expect((await p2.c.raw('GET', '/login/mfa')).headers.get('location')).toBe('/login');
+    // コードの画面は、途中のセッションがなければ入れない
+    expect((await client(app).raw('GET', '/login/mfa')).headers.get('location')).toBe('/login');
+    expect((await client(app).api('POST', '/api/login/mfa', { code: '123456' }, false)).status).toBe(401);
+  });
+  it('パスワードの再設定では多要素認証は外れない（再設定のリンクだけでは入れない）。無効化・停止で途中のセッションも消える', async () => {
+    const { app, sent } = setup3();
+    const { secret } = await user(app);
+    await app.flushOutbox();
+    await client(app).api('POST', '/api/password-reset/request', { identifier: 'taro1' }, false);
+    await app.flushOutbox();
+    const t = /token=([0-9a-f]{64})/.exec(sent.at(-1)!.link)![1];
+    expect((await client(app).api('POST', '/api/password-reset/confirm', { token: t, password: 'Brand-new-pass-1' }, false)).status).toBe(200);
+    const c = client(app);
+    expect((await c.login('taro1', 'Brand-new-pass-1')).body.mfa_required).toBe(true); // まだコードが必要
+    expect((await c.api('GET', '/api/me')).status).toBe(401);
+    expect((await c.api('POST', '/api/login/mfa', { code: codeFor(secret) })).status).toBe(200);
+    // 管理者が無効にすると、途中のセッションも消える
+    const adm = await admin(app);
+    const pending = client(app);
+    await pending.login('taro1', 'Brand-new-pass-1');
+    const u = ((await adm.api('GET', '/api/users')).body.items as { id: number; username: string }[]).find((x) => x.username === 'taro1')!;
+    await adm.api('PUT', `/api/users/${u.id}`, { active: false });
+    expect((await pending.api('POST', '/api/login/mfa', { code: codeFor(secret, 1) })).status).toBe(401);
+  });
+
+  it('無効化・リカバリーコードの作り直し: パスワードと認証コードの両方が必要', async () => {
+    const { app } = setup3();
+    const { secret, codes } = await user(app);
+    const c = (await loginPending(app)).c;
+    await c.api('POST', '/api/login/mfa', { code: codeFor(secret) });
+    advance(1);
+    const other = client(app); // ほかの端末
+    await other.login('taro1', 'password-12345');
+    await other.api('POST', '/api/login/mfa', { code: codeFor(secret) });
+    advance(1);
+    for (const path of ['/api/mfa/disable', '/api/mfa/recovery-codes']) {
+      expect((await c.api('POST', path, { password: 'wrong-password-1', code: codeFor(secret) })).status, `${path} pw`).toBe(422);
+      expect((await c.api('POST', path, { password: 'password-12345', code: '000000' })).body.error.code, `${path} code`).toBe('invalid_code');
+      expect((await c.api('POST', path, { code: codeFor(secret) })).status, `${path} no pw`).toBe(422);
+      expect((await c.api('POST', path, { password: 'password-12345' })).status, `${path} no code`).toBe(401);
+      expect((await c.api('POST', path, { password: 'password-12345', code: codeFor(secret) }, false)).status, `${path} csrf`).toBe(403);
+    }
+    advance(6); // ここまでの失敗でロックされないよう時間を進める（失敗は 3 回まで）
+    // 作り直し
+    const re = await c.api('POST', '/api/mfa/recovery-codes', { password: 'password-12345', code: codeFor(secret) });
+    expect(re.status).toBe(200);
+    expect(re.body.recovery_codes).toHaveLength(10);
+    expect(re.body.recovery_codes.some((x: string) => codes.includes(x))).toBe(false);
+    advance(1);
+    const old = (await loginPending(app)).c;
+    expect((await old.api('POST', '/api/login/mfa', { code: codes[0] })).status).toBe(401); // 古いコードは無効
+    const fresh = (await loginPending(app)).c;
+    expect((await fresh.api('POST', '/api/login/mfa', { code: re.body.recovery_codes[0] })).status).toBe(200);
+    // 無効化（リカバリーコードでの確認も可）
+    const off = await c.api('POST', '/api/mfa/disable', { password: 'password-12345', code: re.body.recovery_codes[1] });
+    expect(off.status).toBe(200);
+    expect((await c.api('GET', '/api/mfa')).body).toMatchObject({ enabled: false, recovery_remaining: 0 });
+    expect((await other.api('GET', '/api/me')).status).toBe(401); // ほかの端末は解除
+    expect((await client(app).login('taro1', 'password-12345')).body.mfa_required).toBeUndefined(); // コードなしで入れる
+    expect((await c.api('POST', '/api/mfa/disable', { password: 'password-12345', code: '123456' })).body.error.code).toBe('not_enabled');
+  });
+  it('パスワードの確認の失敗は、パスワード変更と同じ回数でロックされる', async () => {
+    const { app } = setup3();
+    const { secret } = await user(app);
+    const c = (await loginPending(app)).c;
+    await c.api('POST', '/api/login/mfa', { code: codeFor(secret) });
+    for (let i = 0; i < 5; i++) await c.api('POST', '/api/mfa/disable', { password: 'wrong-password-1', code: codeFor(secret) });
+    const r = await c.api('POST', '/api/mfa/disable', { password: 'password-12345', code: codeFor(secret) });
+    expect([r.status, r.body.error.code]).toEqual([429, 'locked']);
+  });
+
+  it('役割ごとの必須化: 登録するまで、登録とパスワード変更以外は使えない', async () => {
+    const { app } = setup3({ mfa: { requiredRoles: ['clerk'] } });
+    const adm = await admin(app); // admin は対象外
+    expect((await adm.api('GET', '/api/item')).status).toBe(200);
+    const c = await as(app, 'taro1', 'clerk');
+    for (const path of ['/api/item', '/api/meta', '/api/notifications']) {
+      const r = await c.api('GET', path);
+      expect([r.status, r.body.error.code], path).toEqual([403, 'mfa_enrollment_required']);
+    }
+    expect((await c.api('GET', '/api/me')).body.mfa).toEqual({ enabled: false, required: true });
+    const ui = await c.raw('GET', '/app/item');
+    expect([ui.status, ui.headers.get('location')]).toEqual([303, '/app/mfa']);
+    expect((await c.raw('GET', '/app')).headers.get('location')).toBe('/app/mfa');
+    const page = await (await c.raw('GET', '/app/mfa')).text();
+    expect(page).toContain('登録が必要です');
+    expect((await c.raw('GET', '/app/password')).status).toBe(200);
+    const m = await enroll(c);
+    expect((await c.api('GET', '/api/item')).status).toBe(200);
+    // 必須の役割は無効にできない
+    const off = await c.api('POST', '/api/mfa/disable', { password: 'password-12345', code: codeFor(m.secret) });
+    expect([off.status, off.body.error.code]).toEqual([409, 'required']);
+    expect(await (await c.raw('GET', '/app/mfa')).text()).toContain('この役割では多要素認証を無効にできません');
+    // 存在しない役割は設定できない
+    expect(() => setup3({ mfa: { requiredRoles: ['ghost'] } })).toThrow(/ghost/);
+  });
+  it('一時パスワードの変更が先、そのあとに多要素認証の登録', async () => {
+    const { app } = setup3({ mfa: { requiredRoles: ['clerk'] } });
+    const adm = await admin(app);
+    await mkUser(adm, { username: 'newbie', role: 'clerk' });
+    const n = client(app);
+    await n.login('newbie', 'Tmp-password-1');
+    expect((await n.api('GET', '/api/mfa')).body.error.code).toBe('password_change_required');
+    expect((await n.raw('GET', '/app')).headers.get('location')).toBe('/app/password');
+    await n.api('POST', '/api/me/password', { current: 'Tmp-password-1', password: 'My-own-secret-9' });
+    expect((await n.api('GET', '/api/item')).body.error.code).toBe('mfa_enrollment_required');
+    expect((await n.api('POST', '/api/mfa/enroll', { password: 'My-own-secret-9' })).status).toBe(200);
+  });
+  it('管理者によるリセット（端末をなくしたとき）: 登録とログインが消え、本人はコードなしで入れる。自分自身・一般ユーザーは不可', async () => {
+    const { app, db } = setup3();
+    const adm = await admin(app);
+    const { secret } = await user(app);
+    const u = ((await adm.api('GET', '/api/users')).body.items as { id: number; username: string; mfa: boolean }[]).find((x) => x.username === 'taro1')!;
+    expect(u.mfa).toBe(true);
+    const loggedIn = (await loginPending(app)).c;
+    await loggedIn.api('POST', '/api/login/mfa', { code: codeFor(secret) });
+    const pending = (await loginPending(app)).c;
+    const ed = await as(app, 'clerk9', 'clerk');
+    expect((await ed.api('POST', `/api/users/${u.id}/mfa-reset`, {})).status).toBe(403);
+    expect((await adm.api('POST', '/api/users/1/mfa-reset', {})).body.error.code).toBe('self');
+    expect((await adm.api('POST', '/api/users/999/mfa-reset', {})).status).toBe(404);
+    expect((await adm.api('POST', `/api/users/${u.id}/mfa-reset`, {}, false)).status).toBe(403);
+    expect((await adm.api('POST', `/api/users/${u.id}/mfa-reset`, {})).status).toBe(200);
+    expect((await loggedIn.api('GET', '/api/me')).status).toBe(401);
+    expect((await pending.api('POST', '/api/login/mfa', { code: codeFor(secret, 1) })).status).toBe(401);
+    expect((await client(app).login('taro1', 'password-12345')).body.mfa_required).toBeUndefined();
+    expect(((await adm.api('GET', `/api/users/${u.id}`)).body as { mfa: boolean }).mfa).toBe(false);
+    expect((db.prepare("SELECT username FROM audit WHERE action = 'mfa_reset'").all() as { username: string }[]).map((r) => r.username)).toEqual(['admin']);
+    expect((db.prepare('SELECT COUNT(*) AS n FROM mfa_recovery WHERE user_id = ?').get(u.id) as { n: number }).n).toBe(0);
+  });
+  it('サーバー側のリセット（resetMfa）: 管理者が 1 人だけで端末をなくしたとき', async () => {
+    const { app } = setup3({ mfa: { requiredRoles: ['admin'] } });
+    const a = client(app);
+    await a.login('admin', 'admin-password-1');
+    const m = await enroll(a, 'admin-password-1');
+    const c = client(app);
+    expect((await c.login('admin', 'admin-password-1')).body.mfa_required).toBe(true);
+    expect(app.resetMfa('ghost')).toBe(false);
+    expect(app.resetMfa('admin')).toBe(true);
+    expect((await c.api('POST', '/api/login/mfa', { code: codeFor(m.secret) })).status).toBe(401); // 途中のセッションも消える
+    const again = client(app);
+    expect((await again.login('admin', 'admin-password-1')).body.user).toBeDefined();
+    expect((await again.api('GET', '/api/item')).body.error.code).toBe('mfa_enrollment_required'); // 必須なので、また登録する
+  });
+  it('アプリの secret を変えると登録済みの認証アプリは読めなくなる。リカバリーコードは使え、リセットで復旧できる', async () => {
+    const db = new DatabaseSync(':memory:');
+    const first = setup3({}, db);
+    const { secret, codes } = await user(first.app);
+    const second = createApp({ spec, db, secret: 'z'.repeat(40), adminPassword: 'admin-password-1' });
+    const c = client(second);
+    expect((await c.login('taro1', 'password-12345')).body.mfa_required).toBe(true);
+    const r = await c.api('POST', '/api/login/mfa', { code: codeFor(secret) });
+    expect([r.status, r.body.error.code]).toEqual([500, 'unreadable']);
+    const rc = client(second);
+    await rc.login('taro1', 'password-12345');
+    expect((await rc.api('POST', '/api/login/mfa', { code: codes[0] })).status).toBe(200);
+    expect(second.resetMfa('taro1')).toBe(true);
+  });
+  it('メールの再設定・無効なユーザーなどとの組み合わせ: 無効なユーザーは途中のセッションも作れない', async () => {
+    const { app, db } = setup3();
+    await user(app);
+    db.exec("UPDATE users SET active = 0 WHERE username = 'taro1'");
+    expect((await client(app).login('taro1', 'password-12345')).status).toBe(401);
+  });
+
+  it('画面: 状態・登録（パスワード → QR → 確認 → リカバリーコード）・無効化・作り直し・管理者のリセット', async () => {
+    const { app } = setup3();
+    const c = await as(app, 'taro1', 'clerk');
+    const adm = await admin(app);
+    const csrfOf = (html: string) => /name="_csrf" value="([0-9a-f]+)"/.exec(html)![1]!;
+    const post = (who: ReturnType<typeof client>, path: string, form: Record<string, string>, csrf: string) => app.handle(new Request(`http://app.test${path}`, { method: 'POST', headers: { host: 'app.test', cookie: `sid=${who.sid}`, 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ _csrf: csrf, ...form }).toString() }));
+    let html = await (await c.raw('GET', '/app/mfa')).text();
+    expect(html).toContain('未登録');
+    expect(html).toContain('href="/app/mfa"'); // ヘッダーのリンク
+    const csrf = csrfOf(html);
+    const badPw = await post(c, '/app/mfa/enroll', { password: 'wrong-password-1' }, csrf);
+    expect(badPw.status).toBe(422);
+    expect(await badPw.text()).toContain('パスワードが違います');
+    const start = await post(c, '/app/mfa/enroll', { password: 'password-12345' }, csrf);
+    expect(start.status).toBe(200);
+    html = await start.text();
+    expect(html).toMatch(/<div class="qr"><svg /);
+    expect(html).toContain('セットアップキー');
+    const secret = /<code>([A-Z2-7 ]+)<\/code>/.exec(html)![1]!;
+    expect(html).toContain('href="otpauth://totp/');
+    expect(await (await c.raw('GET', '/app/mfa/enroll')).text()).toContain(secret); // 途中から再開できる
+    const wrong = await post(c, '/app/mfa/confirm', { code: '000000' }, csrf);
+    expect(wrong.status).toBe(401);
+    expect(await wrong.text()).toContain('認証コードが正しくありません');
+    const done = await post(c, '/app/mfa/confirm', { code: codeFor(secret) }, csrf);
+    expect(done.status).toBe(200);
+    expect(done.headers.get('cache-control')).toBe('no-store');
+    html = await done.text();
+    expect(html).toContain('一度しか表示されません');
+    expect([...html.matchAll(/<li><code>([A-Z2-9]{5}-[A-Z2-9]{5})<\/code><\/li>/g)]).toHaveLength(10);
+    expect((await app.handle(new Request('http://app.test/app/mfa/confirm', { method: 'POST', headers: { host: 'app.test', cookie: `sid=${c.sid}`, 'content-type': 'application/x-www-form-urlencoded' }, body: 'code=1' }))).status).toBe(403);
+    advance(1);
+    html = await (await c.raw('GET', '/app/mfa')).text();
+    expect(html).toContain('<span class="state">有効</span>');
+    expect(html).toContain('リカバリーコードの残り: 10 個');
+    const noCode = await post(c, '/app/mfa/disable', { password: 'password-12345', code: '000000' }, csrf);
+    expect(noCode.status).toBe(401);
+    expect(await noCode.text()).toContain('認証コードが正しくありません');
+    const regen = await post(c, '/app/mfa/recovery-codes', { password: 'password-12345', code: codeFor(secret) }, csrf);
+    expect([...(await regen.text()).matchAll(/<li><code>/g)]).toHaveLength(10);
+    // 管理者の画面: 状態の表示とリセット
+    const u = ((await adm.api('GET', '/api/users')).body.items as { id: number; username: string }[]).find((x) => x.username === 'taro1')!;
+    const userPage = await (await adm.raw('GET', `/app/users/${u.id}`)).text();
+    expect(userPage).toContain('多要素認証をリセット');
+    expect(await (await adm.raw('GET', '/app/users')).text()).toMatch(/<td>有効<\/td><td>\d{4}-/);
+    expect(await (await adm.raw('GET', '/app/users/1')).text()).not.toContain('/mfa-reset"'); // 自分にはリセットのボタンを出さない
+    const reset = await post(adm, `/app/users/${u.id}/mfa-reset`, {}, csrfOf(userPage));
+    expect([reset.status, reset.headers.get('location')]).toEqual([303, `/app/users/${u.id}?done=mfa`]);
+    expect(await (await adm.raw('GET', `/app/users/${u.id}?done=mfa`)).text()).toContain('リセットしました');
+    expect((await post(adm, '/app/users/1/mfa-reset', {}, csrfOf(userPage))).status).toBe(409);
+  });
+  it('MFA の画面にも style 属性・インラインのスクリプトがなく、システム名の文字は URI でもエスケープされる', async () => {
+    const evilSpec = { ...spec, name: '<b>"在庫"&管理' } as AppSpec;
+    const app = createApp({ spec: evilSpec, db: new DatabaseSync(':memory:'), secret: SECRET, adminPassword: 'admin-password-1' });
+    const c = client(app);
+    await c.login();
+    const csrf = c.csrf;
+    const start = await app.handle(new Request('http://app.test/app/mfa/enroll', { method: 'POST', headers: { host: 'app.test', cookie: `sid=${c.sid}`, 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ _csrf: csrf, password: 'admin-password-1' }).toString() }));
+    const html = await start.text();
+    const skeleton = html.replace(/"[^"]*"/g, '""');
+    expect(skeleton).not.toMatch(/<[a-z][^>]*\s(style|on\w+)=|<style|<script/i);
+    expect(html).not.toContain('<b>"在庫"');
+    expect(html).toMatch(/href="otpauth:\/\/totp\/%3Cb%3E/);
+    expect((await c.raw('GET', '/app/mfa')).status).toBe(200);
+    expect((await client(app).raw('GET', '/login')).status).toBe(200);
+  });
+});
+
+describe('既存のデータベースの移行（多要素認証）', () => {
+  it('mfa_ok のない前の版の sessions でも起動でき、ログイン中のセッションはそのまま使える', async () => {
+    const db = new DatabaseSync(':memory:');
+    const first = createApp({ spec, db, secret: SECRET, adminPassword: 'admin-password-1' });
+    const c = client(first);
+    await c.login();
+    // 前の版の sessions（mfa_ok の列がない）に戻す
+    db.exec('ALTER TABLE sessions DROP COLUMN mfa_ok');
+    const second = createApp({ spec, db, secret: SECRET, adminPassword: 'admin-password-1' });
+    expect((db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[]).some((x) => x.name === 'mfa_ok')).toBe(true);
+    expect((await second.handle(new Request('http://app.test/api/me', { headers: { host: 'app.test', cookie: `sid=${c.sid}` } }))).status).toBe(200);
   });
 });

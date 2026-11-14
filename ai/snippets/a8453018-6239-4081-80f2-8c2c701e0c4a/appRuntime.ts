@@ -11,6 +11,7 @@
  * - 添付ファイル: データごとに許可（entity.attachments）。DB に保存し、拡張子の許可リスト・先頭バイトの照合・件数と大きさの上限・常に attachment で配信（CSP sandbox）。
  * - 通知: 画面の通知（未読の数・一覧）と、メール / Slack などへの送信待ち（outbox）。送信は deliver を渡して flushOutbox() を定期実行する（失敗は再試行、記録が残る）。
  * - 承認フロー: 状態の項目は画面・API の更新では変えられず、遷移（申請・承認・却下など）でだけ変わる。役割・複数人の承認・作成者本人の禁止・コメント・履歴・確定後の変更禁止（locked）。
+ * - 多要素認証（TOTP）: 本人が認証アプリ（Google Authenticator など）を登録し、ログイン時にコードを求める。リカバリーコード 10 個・役割ごとの必須化・紛失時の管理者リセット。
  * 複数台構成・外部サービスへの実際の送信（deliver の中身）・帳票は含まない（別の部品と組み合わせる）。
  */
 import { createHash, randomBytes, timingSafeEqual, createHmac } from 'node:crypto';
@@ -18,8 +19,10 @@ import type { DatabaseSync } from 'node:sqlite';
 import { attachmentsOf, can, normalizeSpec, validateRecord, type Action, type AppSpec, type Entity, type NormalizedSpec, type Value } from './appSpec';
 import { checkFile, contentDisposition, FILE_TYPES, extensionOf, safeFilename } from './appFiles';
 import { availableTransitions, renderTemplate } from './appWorkflow';
+import { createMfa, ensureMfaSchema } from './appMfa';
+import { encodeQr, qrToSvg } from './qrCode';
 import { createAccounts, ensureAccountSchema, hashPassword, normalizeEmail, USERNAME_RE, validatePassword, verifyPassword, type MailKind } from './appAccounts';
-import { CSS, dashboard, errorPage, forgotPage, formPage, layout, listPage, loginPage, notificationsPage, passwordPage, resetPage, userFormPage, usersPage, type Ctx, type NotificationRow, type RefLabels, type UserRow } from './appUi';
+import { CSS, dashboard, errorPage, forgotPage, formPage, layout, listPage, loginMfaPage, loginPage, mfaEnrollPage, mfaPage, notificationsPage, passwordPage, recoveryPage, resetPage, userFormPage, usersPage, type Ctx, type NotificationRow, type RefLabels, type UserRow } from './appUi';
 
 export { SpecError, normalizeSpec, validateRecord, type AppSpec } from './appSpec';
 export { hashPassword, validatePassword, verifyPassword } from './appAccounts';
@@ -41,6 +44,10 @@ export type AppOptions = {
   baseUrl?: string;
   /** 1 通の送信を試す回数の上限（既定 5）。 */
   maxDeliveryAttempts?: number;
+  /** 多要素認証。requiredRoles の役割は、登録するまでほかの画面を使えない。issuer は認証アプリに出る名前（既定はシステム名）。 */
+  mfa?: { requiredRoles?: readonly string[]; issuer?: string };
+  /** 時刻（ミリ秒）。テスト用。 */
+  clock?: () => number;
 };
 /** kind: notification（業務の通知）/ password_reset / invite（link はトークンを含む。ログに出さない）。 */
 export type OutboxMessage = { kind: 'notification' | MailKind; to: { username: string; email: string | null; role: string }; subject: string; body: string; link: string };
@@ -53,7 +60,10 @@ export type AppInstance = {
   /** リクエストの大きさの上限（バイト）。サーバーの接続部分でこの値まで読み込む（添付があるデータは大きくなる）。 */
   maxBodyBytes: number;
   /** リクエストのログイン中のユーザー（未ログインは null）。仕様で表せない独自の処理を handle の外側に足すときに使う。 */
-  authenticate: (req: Request) => { id: number; username: string; role: string; csrf: string; mustChangePassword: boolean } | null;
+  /** 多要素認証の確認が済んでいないログイン途中のセッションは null（認証済みではない）。 */
+  authenticate: (req: Request) => { id: number; username: string; role: string; csrf: string; mustChangePassword: boolean; mfaEnabled: boolean } | null;
+  /** サーバー側からの多要素認証のリセット（管理者が 1 人だけで端末をなくしたときなど）。登録を消し、ログインを解除する。 */
+  resetMfa: (username: string) => boolean;
   /** データごとの操作の可否（独自の処理でも同じ権限で判定する）。 */
   can: (role: string, entity: string, action: Action) => boolean;
   spec: NormalizedSpec;
@@ -98,6 +108,8 @@ CREATE TABLE IF NOT EXISTS notifications (id INTEGER PRIMARY KEY AUTOINCREMENT, 
 CREATE INDEX IF NOT EXISTS i_notifications_user ON notifications(user_id, read_at);
 CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, email TEXT, role TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, link TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at TEXT NOT NULL, sent_at TEXT);`);
   ensureAccountSchema(db);
+  ensureMfaSchema(db);
+  for (const r of opts.mfa?.requiredRoles ?? []) if (!spec.roles.some((x) => x.name === r)) throw new Error(`mfa.requiredRoles に存在しない役割があります: ${r}`);
   db.exec(schemaSql(opts.spec));
   for (const e of spec.entities) {
     const have = new Set((db.prepare(`PRAGMA table_info(t_${e.name})`).all() as Row[]).map((r) => String(r.name)));
@@ -139,16 +151,23 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
   const audit = (user: string | null, action: string, entity: string | null, id: number | null, detail?: unknown) =>
     db.prepare('INSERT INTO audit (at, username, action, entity, record_id, detail) VALUES (?, ?, ?, ?, ?, ?)').run(now(), user, action, entity, id, detail === undefined ? null : JSON.stringify(detail));
 
+  const mfa = createMfa({ db, appSecret: opts.secret, now, clock: opts.clock, issuer: (opts.mfa?.issuer ?? spec.name).replace(/[:\r\n]/g, ' '), audit: (actor, action, targetId, detail) => audit(actor, action, 'users', targetId, detail) });
+  const PENDING_MS = 5 * 60_000; // パスワードの確認から、多要素認証のコードを入れるまでの猶予
   type Session = { token: string; user: { id: number; username: string; role: string; mustChange: boolean }; csrf: string };
-  const sessionOf = (req: Request): Session | null => {
+  const lookup = (req: Request, mfaOk: 0 | 1): Session | null => {
     const token = cookieOf(req, 'sid');
     if (!token || !/^[0-9a-f]{64}$/.test(token)) return null;
-    const row = db.prepare('SELECT u.id, u.username, u.role, u.active, u.must_change, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?').get(sha256(token)) as Row | undefined;
-    if (!row || Number(row.expires_at) < Date.now() || !row.active) return null;
+    const row = db.prepare('SELECT u.id, u.username, u.role, u.active, u.must_change, s.expires_at, s.mfa_ok FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?').get(sha256(token)) as Row | undefined;
+    if (!row || Number(row.expires_at) < Date.now() || !row.active || Number(row.mfa_ok) !== mfaOk) return null;
     return { token, user: { id: Number(row.id), username: String(row.username), role: String(row.role), mustChange: row.must_change === 1 }, csrf: csrfOf(token) };
   };
+  /** 認証済み（多要素認証も済み）のセッション。 */
+  const sessionOf = (req: Request): Session | null => lookup(req, 1);
+  /** パスワードは確認済みで、多要素認証のコードを待っているセッション。 */
+  const mfaPendingOf = (req: Request): Session | null => lookup(req, 0);
+  const pendingTries = new Map<string, number>();
   const failures = new Map<string, { n: number; until: number }>();
-  const login = (username: string, password: string): { ok: true; token: string } | { ok: false; status: number; message: string } => {
+  const login = (username: string, password: string): { ok: true; token: string; mfa: boolean } | { ok: false; status: number; message: string } => {
     const key = username.toLowerCase();
     const f = failures.get(key);
     if (f && f.until > Date.now()) return { ok: false, status: 429, message: '失敗が続いたため、しばらくしてからやり直してください' };
@@ -161,9 +180,16 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
     }
     failures.delete(key);
     const token = randomBytes(32).toString('hex');
+    if (mfa.isEnabled(Number(u!.id))) {
+      // 多要素認証が有効なら、コードの確認が済むまでは「途中のセッション」（何も使えない・5 分で切れる）
+      if (pendingTries.size > 10_000) pendingTries.clear(); // 途中のセッションの試行回数の記録が増え続けないように
+      db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at, mfa_ok) VALUES (?, ?, ?, 0)').run(sha256(token), Number(u!.id), Date.now() + PENDING_MS);
+      audit(username, 'login_password_ok', null, null, { mfa: 'pending' });
+      return { ok: true, token, mfa: true };
+    }
     db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)').run(sha256(token), Number(u!.id), Date.now() + ttl);
     audit(username, 'login', null, null);
-    return { ok: true, token };
+    return { ok: true, token, mfa: false };
   };
 
   // ---- ユーザー管理・パスワード再設定
@@ -550,6 +576,9 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
     }
   };
 
+  const qrSvg = (uri: string) => qrToSvg(encodeQr(uri, { ecc: 'M' }), { scale: 5, title: '認証アプリで読み取る QR コード' });
+  const listUsers = () => accounts.list().map((u) => ({ ...u, mfa: mfa.isEnabled(u.id) }));
+
   const handle = async (req: Request): Promise<Response> => {
     try {
       const url = new URL(req.url);
@@ -560,15 +589,17 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
       if (method === 'GET' && path === '/healthz') return json(200, { ok: true });
       const isApi = seg[0] === 'api';
       const s = sessionOf(req);
+      const pend = s ? null : mfaPendingOf(req);
       if (!NO_BODY.has(method) && !sameOrigin(req)) return isApi ? apiError(403, 'forbidden', '別のサイトからの送信は受け付けません') : html(403, layout(spec, 'エラー', '<h1>別のサイトからの送信は受け付けません</h1>'));
       if (!['GET', 'POST', 'PUT', 'DELETE'].includes(method)) return apiError(405, 'method_not_allowed', '許可されていないメソッドです');
       const body = NO_BODY.has(method) ? {} : await readBody(req);
       if (body.error) return isApi ? apiError(400, 'bad_request', body.error) : html(400, layout(spec, 'エラー', `<h1>${body.error}</h1>`));
       const input = (body.json ?? Object.fromEntries(body.form ?? [])) as Row;
       const tokenOk = (given: unknown) => {
-        if (!s || typeof given !== 'string') return false;
+        const cur = s ?? pend;
+        if (!cur || typeof given !== 'string') return false;
         const a = Buffer.from(given);
-        const b = Buffer.from(s.csrf);
+        const b = Buffer.from(cur.csrf);
         return a.length === b.length && timingSafeEqual(a, b);
       };
 
@@ -576,16 +607,48 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
       if (method === 'POST' && (path === '/api/login' || path === '/login')) {
         const r = login(String(input.username ?? ''), String(input.password ?? ''));
         if (!r.ok) return isApi ? apiError(r.status, 'login_failed', r.message) : html(r.status, loginPage(spec, r.message, { canReset: canMail }));
-        const cookie = { 'set-cookie': setCookie(r.token, ttl / 1000) };
+        const cookie = { 'set-cookie': setCookie(r.token, (r.mfa ? PENDING_MS : ttl) / 1000) };
+        if (r.mfa) return isApi ? json(200, { mfa_required: true, csrf: csrfOf(r.token) }, cookie) : redirect('/login/mfa', cookie); // コードの確認が済むまでは、何も使えない
         const user = db.prepare('SELECT username, role FROM users WHERE username = ?').get(String(input.username)) as Row;
         return isApi ? json(200, { user, csrf: csrfOf(r.token) }, cookie) : redirect('/app', cookie);
       }
+      // ---- 多要素認証のコードの確認（パスワードは確認済みの、途中のセッションだけ）
+      if (path === '/login/mfa' || path === '/api/login/mfa') {
+        if (!pend) return isApi ? apiError(401, 'unauthorized', 'ログインが必要です') : redirect('/login');
+        if (method === 'GET' && !isApi) return html(200, loginMfaPage(spec, pend.csrf));
+        if (method !== 'POST') return apiError(405, 'method_not_allowed', '許可されていないメソッドです');
+        if (!tokenOk(req.headers.get('x-csrf-token') ?? input._csrf)) return isApi ? apiError(403, 'csrf', 'CSRF トークンが正しくありません') : html(403, layout(spec, 'エラー', '<h1>画面の有効期限が切れました。最初からやり直してください</h1>'));
+        const key = sha256(pend.token);
+        const r = mfa.verify(pend.user.id, input.code);
+        if (!r.ok) {
+          const tries = (pendingTries.get(key) ?? 0) + 1;
+          pendingTries.set(key, tries);
+          if (tries >= 5 || r.status === 429) {
+            // 1 回のログインで試せるのは 5 回まで。超えたらパスワードの入力からやり直し
+            db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(key);
+            pendingTries.delete(key);
+            const clear = { 'set-cookie': setCookie('', 0) };
+            return isApi ? apiError(401, 'mfa_restart', '失敗が続いたため、パスワードの入力からやり直してください', undefined) : html(401, loginPage(spec, '失敗が続いたため、最初からやり直してください', { canReset: canMail }), clear);
+          }
+          return isApi ? apiError(r.status, r.code, r.message) : html(r.status, loginMfaPage(spec, pend.csrf, r.message));
+        }
+        // 確認できたら、新しいセッションに切り替える（途中のセッションの ID は使い続けない）
+        pendingTries.delete(key);
+        db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(key);
+        const token = randomBytes(32).toString('hex');
+        db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at, mfa_ok) VALUES (?, ?, ?, 1)').run(sha256(token), pend.user.id, Date.now() + ttl);
+        audit(pend.user.username, 'login', null, null, { mfa: r.value.method });
+        const cookie = { 'set-cookie': setCookie(token, ttl / 1000) };
+        const user = { username: pend.user.username, role: pend.user.role };
+        return isApi ? json(200, { user, csrf: csrfOf(token), recovery_remaining: r.value.recovery_remaining, method: r.value.method }, cookie) : redirect(r.value.method === 'recovery' ? '/app/mfa?recovery=1' : '/app', cookie);
+      }
       if (method === 'POST' && (path === '/api/logout' || path === '/logout')) {
         // 他のサイトからのログアウト要求を受け付けない（トークンが正しいときだけ処理する）
-        if (s && !tokenOk(req.headers.get('x-csrf-token') ?? input._csrf)) return isApi ? apiError(403, 'csrf', 'CSRF トークンが正しくありません') : html(403, layout(spec, 'エラー', '<h1>画面の有効期限が切れました。読み込み直してください</h1>', { user: s.user, csrf: s.csrf }));
-        if (s) {
-          db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(s.token));
-          audit(s.user.username, 'logout', null, null);
+        const cur = s ?? pend;
+        if (cur && !tokenOk(req.headers.get('x-csrf-token') ?? input._csrf)) return isApi ? apiError(403, 'csrf', 'CSRF トークンが正しくありません') : html(403, layout(spec, 'エラー', '<h1>画面の有効期限が切れました。読み込み直してください</h1>', { user: cur.user, csrf: cur.csrf }));
+        if (cur) {
+          db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(cur.token));
+          audit(cur.user.username, 'logout', null, null);
         }
         const clear = { 'set-cookie': setCookie('', 0) };
         return isApi ? json(200, { ok: true }, clear) : redirect('/login', clear);
@@ -621,30 +684,67 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
         }
         return html(r.status, resetPage(spec, r.code === 'invalid_token' ? { error: r.message } : { token, fieldError: r.fields?.password }));
       }
-      if (method === 'GET' && path === '/login') return s ? redirect('/app') : html(200, loginPage(spec, undefined, { canReset: canMail }));
+      if (method === 'GET' && path === '/login') return s ? redirect('/app') : pend ? redirect('/login/mfa') : html(200, loginPage(spec, undefined, { canReset: canMail }));
       if (method === 'GET' && path === '/') return redirect(s ? '/app' : '/login');
 
       // ---- ここから先はログインが必要
+      if (!s && pend) return isApi ? apiError(401, 'mfa_required', '多要素認証のコードの入力が必要です') : redirect('/login/mfa');
       if (!s) return isApi ? apiError(401, 'unauthorized', 'ログインが必要です') : redirect('/login');
       // 管理者が設定した一時パスワードのままでは、パスワードの変更以外は使えない
       if (s.user.mustChange && path !== '/app/password' && path !== '/api/me' && path !== '/api/me/password') return isApi ? apiError(403, 'password_change_required', 'パスワードの変更が必要です') : redirect('/app/password');
+      // 多要素認証が必須の役割は、登録するまで、登録に必要な画面とパスワード変更以外を使えない
+      const mfaEnabled = mfa.isEnabled(s.user.id);
+      const mfaRequired = (opts.mfa?.requiredRoles ?? []).includes(s.user.role);
+      if (mfaRequired && !mfaEnabled && !(path === '/app/mfa' || path.startsWith('/app/mfa/') || path === '/api/mfa' || path.startsWith('/api/mfa/') || path === '/api/me' || path === '/app/password' || path === '/api/me/password')) return isApi ? apiError(403, 'mfa_enrollment_required', '多要素認証の登録が必要です') : redirect('/app/mfa');
       if (!NO_BODY.has(method) && !tokenOk(req.headers.get('x-csrf-token') ?? input._csrf)) return isApi ? apiError(403, 'csrf', 'CSRF トークンが正しくありません') : html(403, layout(spec, 'エラー', '<h1>画面の有効期限が切れました。読み込み直してください</h1>', { user: s.user, csrf: s.csrf }));
       const visible = spec.entities.filter((e) => can(spec, s.user.role, e.name, 'read'));
       const unread = Number((db.prepare('SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL').get(s.user.id) as Row).n);
       const isAdmin = s.user.role === 'admin'; // ユーザー管理ができるのは admin の役割だけ（仕様の検証で admin の存在を必須にしている）
       const ctx: Ctx = { user: s.user, csrf: s.csrf, nav: visible, unread, admin: isAdmin };
+      const fail = (r: { status: number; message: string }, back: string) => html(r.status, errorPage(spec, ctx, r.message, back));
       const allow = (e: Entity, a: Action) => can(spec, s.user.role, e.name, a);
       const id = (v: string | undefined) => (v && /^\d{1,15}$/.test(v) ? Number(v) : NaN);
 
       // ---- JSON API
       if (isApi) {
-        if (method === 'GET' && path === '/api/me') return json(200, { user: s.user, csrf: s.csrf });
+        if (method === 'GET' && path === '/api/me') return json(200, { user: s.user, csrf: s.csrf, mfa: { enabled: mfaEnabled, required: mfaRequired } });
         if (method === 'GET' && path === '/api/meta') return json(200, { name: spec.name, entities: visible.map((e) => ({ ...e, can: (['read', 'create', 'update', 'delete'] as Action[]).filter((a) => allow(e, a)) })) });
         if (method === 'GET' && path === '/api/notifications') return json(200, { unread, items: db.prepare('SELECT id, message, link, read_at, created_at FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 100').all(s.user.id) });
         if (method === 'POST' && path === '/api/notifications/read') {
           const ids = Array.isArray(input.ids) ? input.ids.filter((x): x is number => Number.isSafeInteger(x)) : null;
           const r = ids ? (ids.length ? db.prepare(`UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL AND id IN (${ids.map(() => '?').join(',')})`).run(now(), s.user.id, ...ids) : { changes: 0 }) : db.prepare('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL').run(now(), s.user.id);
           return json(200, { updated: Number(r.changes) });
+        }
+        if (seg[1] === 'mfa') {
+          const others = () => db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?').run(s.user.id, sha256(s.token)); // 設定の変更後は、ほかのログインを解除する
+          if (seg.length === 2 && method === 'GET') return json(200, { ...mfa.status(s.user.id), required: mfaRequired });
+          if (seg.length === 3 && method === 'POST') {
+            if (seg[2] === 'enroll') {
+              const pw = accounts.checkPassword(s.user.id, input.password);
+              if (!pw.ok) return apiError(pw.status, pw.code, pw.message, pw.fields);
+              const r = mfa.begin(s.user.id, s.user.username);
+              return r.ok ? json(200, { ...r.value, qr_svg: qrSvg(r.value.uri) }) : apiError(r.status, r.code, r.message);
+            }
+            if (seg[2] === 'confirm') {
+              const r = mfa.confirm(s.user.id, s.user.username, input.code);
+              if (!r.ok) return apiError(r.status, r.code, r.message);
+              others();
+              return json(200, r.value);
+            }
+            if (seg[2] === 'disable' || seg[2] === 'recovery-codes') {
+              if (seg[2] === 'disable' && mfaRequired) return apiError(409, 'required', 'この役割では多要素認証を無効にできません');
+              if (!mfaEnabled) return apiError(409, 'not_enabled', '多要素認証は有効ではありません');
+              const pw = accounts.checkPassword(s.user.id, input.password);
+              if (!pw.ok) return apiError(pw.status, pw.code, pw.message, pw.fields);
+              const v = mfa.verify(s.user.id, input.code);
+              if (!v.ok) return apiError(v.status, v.code, v.message);
+              if (seg[2] === 'recovery-codes') return json(200, { recovery_codes: mfa.regenerate(s.user.id, s.user.username) });
+              mfa.disable(s.user.id, s.user.username);
+              others();
+              return json(200, { ok: true });
+            }
+          }
+          return apiError(404, 'not_found', '存在しない API です');
         }
         if (method === 'POST' && path === '/api/me/password') {
           const r = accounts.changeOwn(s.user.id, input.current, input.password, sha256(s.token));
@@ -653,7 +753,7 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
         if (seg[1] === 'users') {
           if (!isAdmin) return apiError(403, 'forbidden', 'この操作は許可されていません');
           const uid = id(seg[2]);
-          if (seg.length === 2 && method === 'GET') return json(200, { items: accounts.list() });
+          if (seg.length === 2 && method === 'GET') return json(200, { items: listUsers() });
           if (seg.length === 2 && method === 'POST') {
             const r = accounts.create({ username: input.username, password: input.password, role: input.role, email: input.email, mustChange: input.must_change === false ? false : true, invite: input.invite === true }, s.user.username);
             return r.ok ? json(201, r.value) : apiError(r.status, r.code, r.message, r.fields);
@@ -661,7 +761,7 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
           if (seg.length === 3 && !Number.isNaN(uid)) {
             if (method === 'GET') {
               const u = accounts.get(uid);
-              return u ? json(200, u) : apiError(404, 'not_found', 'ユーザーが見つかりません');
+              return u ? json(200, { ...u, mfa: mfa.isEnabled(uid) }) : apiError(404, 'not_found', 'ユーザーが見つかりません');
             }
             if (method === 'PUT') {
               const r = accounts.update(uid, { role: input.role, email: input.email, active: input.active }, s.user);
@@ -669,6 +769,13 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
             }
           }
           if (seg.length === 4 && !Number.isNaN(uid) && method === 'POST') {
+            if (seg[3] === 'mfa-reset') {
+              if (uid === s.user.id) return apiError(409, 'self', '自分の多要素認証は、ここではリセットできません（「多要素認証」から、パスワードとコードを確認して無効にしてください）');
+              if (!accounts.get(uid)) return apiError(404, 'not_found', 'ユーザーが見つかりません');
+              mfa.reset(uid, s.user.username);
+              db.prepare('DELETE FROM sessions WHERE user_id = ?').run(uid);
+              return json(200, { ok: true });
+            }
             const r = seg[3] === 'password' ? accounts.setPassword(uid, input.password, input.must_change !== false, s.user) : seg[3] === 'send-reset' ? accounts.sendReset(uid, s.user.username) : null;
             if (r) return r.ok ? json(200, { ok: true }) : apiError(r.status, r.code, r.message, r.fields);
           }
@@ -772,12 +879,50 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
           return redirect(s.user.mustChange ? '/app' : '/app/password?done=1');
         }
       }
+      if (seg[1] === 'mfa') {
+        const stat = mfa.status(s.user.id);
+        const page = (o: { errors?: Record<string, string>; notice?: string } = {}, status = 200) => html(status, mfaPage(spec, ctx, { ...stat, required: mfaRequired, forced: mfaRequired && !stat.enabled, errors: o.errors, notice: o.notice }), {});
+        const others = () => db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?').run(s.user.id, sha256(s.token));
+        const enrollView = (error?: string, status = 200) => {
+          const p = mfa.pending(s.user.id, s.user.username);
+          return p ? html(status, mfaEnrollPage(spec, ctx, { secret: p.secret, uri: p.uri, svg: qrSvg(p.uri), error })) : redirect('/app/mfa');
+        };
+        if (seg.length === 2 && method === 'GET') return page({ notice: url.searchParams.get('recovery') === '1' ? 'リカバリーコードでログインしました。残りが少ない場合は、新しいコードを作り直してください。' : undefined });
+        if (seg.length === 3 && seg[2] === 'enroll' && method === 'GET') return enrollView();
+        if (seg.length === 3 && method === 'POST') {
+          if (seg[2] === 'enroll') {
+            const pw = accounts.checkPassword(s.user.id, input.password);
+            if (!pw.ok) return page({ errors: { password: pw.fields?.password ?? pw.message } }, pw.status);
+            const r = mfa.begin(s.user.id, s.user.username);
+            return r.ok ? enrollView() : fail(r, '/app/mfa');
+          }
+          if (seg[2] === 'confirm') {
+            const r = mfa.confirm(s.user.id, s.user.username, input.code);
+            if (!r.ok) return r.code === 'not_pending' ? redirect('/app/mfa') : enrollView(r.message, r.status);
+            others();
+            return html(200, recoveryPage(spec, ctx, r.value.recovery_codes));
+          }
+          if (seg[2] === 'disable' || seg[2] === 'recovery-codes') {
+            if (seg[2] === 'disable' && mfaRequired) return fail({ status: 409, message: 'この役割では多要素認証を無効にできません' }, '/app/mfa');
+            if (!stat.enabled) return redirect('/app/mfa');
+            const pw = accounts.checkPassword(s.user.id, input.password);
+            if (!pw.ok) return page({ errors: { [seg[2] === 'disable' ? 'd_password' : 'r_password']: pw.fields?.password ?? pw.message } }, pw.status);
+            const v = mfa.verify(s.user.id, input.code);
+            if (!v.ok) return page({ errors: { [seg[2] === 'disable' ? 'd_code' : 'r_code']: v.message } }, v.status);
+            if (seg[2] === 'recovery-codes') return html(200, recoveryPage(spec, ctx, mfa.regenerate(s.user.id, s.user.username)));
+            mfa.disable(s.user.id, s.user.username);
+            others();
+            return redirect('/app/mfa');
+          }
+        }
+        return html(404, layout(spec, '見つかりません', '<h1>ページが見つかりません</h1>', ctx));
+      }
       if (seg[1] === 'users') {
         if (!isAdmin) return html(403, layout(spec, '権限がありません', '<h1>この操作は許可されていません</h1>', ctx));
         const uform = (u: UserRow | undefined, values: Row, errors: Record<string, string>, extra: { message?: string; done?: string } = {}, status = 200) =>
-          html(status, userFormPage(spec, ctx, { user: u, values: Object.fromEntries(Object.entries(values).map(([k, v]) => [k, String(v ?? '')])), errors, canMail, self: u?.id === s.user.id, ...extra }));
+          html(status, userFormPage(spec, ctx, { user: u, values: Object.fromEntries(Object.entries(values).map(([k, v]) => [k, String(v ?? '')])), errors, canMail, self: u?.id === s.user.id, mfa: u ? mfa.isEnabled(u.id) : false, ...extra }));
         const uid = id(seg[2]);
-        if (seg.length === 2 && method === 'GET') return html(200, usersPage(spec, ctx, accounts.list()));
+        if (seg.length === 2 && method === 'GET') return html(200, usersPage(spec, ctx, listUsers()));
         if (seg.length === 3 && seg[2] === 'new' && method === 'GET') return uform(undefined, {}, {});
         if (seg.length === 2 && method === 'POST') {
           const r = accounts.create({ username: input.username, password: input.password, role: input.role, email: input.email, invite: input.invite === 'true' }, s.user.username);
@@ -786,7 +931,7 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
         }
         const target = Number.isNaN(uid) ? null : accounts.get(uid);
         if (!target) return html(404, layout(spec, '見つかりません', '<h1>ユーザーが見つかりません</h1>', ctx));
-        if (seg.length === 3 && method === 'GET') return uform(target, {}, {}, { done: url.searchParams.get('done') === '1' ? '保存しました' : url.searchParams.get('done') === 'mail' ? '再設定のメールを送信待ちにしました' : url.searchParams.get('done') === 'pw' ? '一時パスワードを設定しました' : undefined });
+        if (seg.length === 3 && method === 'GET') return uform(target, {}, {}, { done: url.searchParams.get('done') === '1' ? '保存しました' : url.searchParams.get('done') === 'mail' ? '再設定のメールを送信待ちにしました' : url.searchParams.get('done') === 'pw' ? '一時パスワードを設定しました' : url.searchParams.get('done') === 'mfa' ? '多要素認証をリセットしました（本人はログインし直します）' : undefined });
         if (seg.length === 3 && method === 'POST') {
           const self = target.id === s.user.id;
           const r = accounts.update(uid, { ...(self ? {} : { role: input.role, active: input.active === 'true' }), email: input.email }, s.user);
@@ -796,6 +941,12 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
         if (seg.length === 4 && seg[3] === 'password' && method === 'POST') {
           const r = accounts.setPassword(uid, input.password, input.must_change === 'true', s.user);
           return r.ok ? redirect(`/app/users/${uid}?done=pw`) : uform(target, {}, r.fields?.password ? { tpassword: r.fields.password } : {}, { message: r.fields ? undefined : r.message }, r.status);
+        }
+        if (seg.length === 4 && seg[3] === 'mfa-reset' && method === 'POST') {
+          if (uid === s.user.id) return uform(target, {}, {}, { message: '自分の多要素認証は、ここではリセットできません（「多要素認証」から、パスワードとコードを確認して無効にしてください）' }, 409);
+          mfa.reset(uid, s.user.username);
+          db.prepare('DELETE FROM sessions WHERE user_id = ?').run(uid);
+          return redirect(`/app/users/${uid}?done=mfa`);
         }
         if (seg.length === 4 && seg[3] === 'send-reset' && method === 'POST') {
           const r = accounts.sendReset(uid, s.user.username);
@@ -811,7 +962,6 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
       const e = byName.get(seg[1] ?? '');
       if (!e) return html(404, layout(spec, '見つかりません', '<h1>ページが見つかりません</h1>', ctx));
       const denied = () => html(403, layout(spec, '権限がありません', '<h1>この操作は許可されていません</h1>', ctx));
-      const fail = (r: { status: number; message: string }, back: string) => html(r.status, errorPage(spec, ctx, r.message, back));
       const form = (values: Row, errors: Record<string, string>, extra: { id?: number; revision?: number; message?: string } = {}, status = 200) => {
         const row = extra.id !== undefined ? getRow(e, extra.id) : undefined;
         const locked = row ? isLocked(e, row) : false;
@@ -909,7 +1059,14 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
     maxBodyBytes,
     authenticate: (req) => {
       const s = sessionOf(req);
-      return s ? { id: s.user.id, username: s.user.username, role: s.user.role, mustChangePassword: s.user.mustChange, csrf: s.csrf } : null;
+      return s ? { id: s.user.id, username: s.user.username, role: s.user.role, mustChangePassword: s.user.mustChange, mfaEnabled: mfa.isEnabled(s.user.id), csrf: s.csrf } : null;
+    },
+    resetMfa: (username) => {
+      const u = db.prepare('SELECT id FROM users WHERE username = ?').get(username) as Row | undefined;
+      if (!u) return false;
+      const had = mfa.reset(Number(u.id), 'operator');
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(Number(u.id));
+      return had;
     },
     can: (role, entity, action) => can(spec, role, entity, action),
     spec,

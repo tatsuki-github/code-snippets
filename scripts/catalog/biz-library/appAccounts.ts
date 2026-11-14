@@ -233,6 +233,22 @@ export function createAccounts(d: AccountDeps) {
       });
     },
 
+    /** 重要な操作の前に、本人のパスワードを確かめ直す（多要素認証の登録・無効化など）。失敗が続くとロックする。 */
+    checkPassword(userId: number, password: unknown): Res {
+      const u = db.prepare('SELECT username, password_hash FROM users WHERE id = ?').get(userId) as Row | undefined;
+      if (!u) return bad(404, 'not_found', 'ユーザーが見つかりません');
+      const key = String(u.username).toLowerCase();
+      const f = pwFailures.get(key);
+      if (f && f.until > Date.now()) return bad(429, 'locked', '失敗が続いたため、しばらくしてからやり直してください');
+      if (typeof password !== 'string' || !verifyPassword(password, String(u.password_hash))) {
+        const n = (f?.n ?? 0) + 1;
+        pwFailures.set(key, { n, until: n >= 5 ? Date.now() + 15 * 60_000 : 0 });
+        return bad(422, 'invalid', '入力に誤りがあります', { password: 'パスワードが違います' });
+      }
+      pwFailures.delete(key);
+      return { ok: true, value: undefined };
+    },
+
     /** ログイン中の本人がパスワードを変える。ほかのセッションは切れる（いまのセッションは残る）。 */
     changeOwn(userId: number, current: unknown, next: unknown, keepTokenHash: string): Res {
       const u = db.prepare('SELECT id, username, password_hash FROM users WHERE id = ?').get(userId) as Row | undefined;
