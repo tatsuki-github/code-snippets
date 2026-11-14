@@ -92,7 +92,7 @@ export const DEFAULT_ROLES: readonly Role[] = [
 ];
 const NAME = /^[a-z][a-z0-9_]{0,39}$/;
 const RESERVED_FIELDS = new Set(['id', 'revision', 'created_at', 'updated_at', 'created_by']);
-const RESERVED_ENTITIES = new Set(['users', 'sessions', 'audit', 'meta', 'login', 'logout', 'me', 'export', 'notifications', 'attachments', 'approvals', 'history', 'outbox']);
+const RESERVED_ENTITIES = new Set(['users', 'sessions', 'audit', 'meta', 'login', 'logout', 'me', 'export', 'notifications', 'attachments', 'approvals', 'history', 'outbox', 'password', 'password_resets']);
 const ACTIONS: readonly Action[] = ['read', 'create', 'update', 'delete'];
 export const FIELD_TYPES: readonly FieldType[] = ['text', 'longtext', 'int', 'number', 'bool', 'date', 'email', 'enum', 'ref'];
 

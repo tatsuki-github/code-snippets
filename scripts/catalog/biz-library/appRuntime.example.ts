@@ -54,13 +54,18 @@ const app = createApp({
   secret,
   adminPassword: process.env.ADMIN_PASSWORD, // ユーザーが 1 人もいない初回だけ使う
   secureCookie: process.env.NODE_ENV === 'production', // HTTPS の背後で配信するとき
-  baseUrl: process.env.BASE_URL, // 通知のリンクの基準（https://app.example.com）
-  // 通知の送信（メール・Slack など）。ここでは送らずに表示するだけ。投げたら失敗として記録され、再試行される。
+  // baseUrl と deliver がそろうと、「パスワードを忘れた方」の再設定と、管理者による招待メールが使える（どちらかがなければ無効）。
+  // リンクは baseUrl から作る（Host ヘッダーは使わない）。https の URL を渡す。
+  baseUrl: process.env.BASE_URL,
+  // 通知・再設定・招待の送信（メール・Slack など）。ここでは送らずに表示するだけ。投げたら失敗として記録され、再試行される。
   deliver: async (m) => {
-    console.log(`通知 → ${m.to.username} <${m.to.email ?? '-'}>: ${m.body} ${m.link}`);
+    // password_reset / invite の link にはトークンが入っている。ログに出さない（本番では本文に入れて送るだけにする）
+    const link = m.kind === 'notification' ? m.link : '（トークン入りのリンク）';
+    console.log(`[${m.kind}] → ${m.to.username} <${m.to.email ?? '-'}>: ${m.subject} / ${m.body} ${link}`);
   },
 });
-// 利用者の追加: app.addUser('tanaka', '10文字以上のパスワード', 'staff', 'tanaka@example.com')
+// 利用者は管理者が画面（/app/users）から追加する（招待メール・一時パスワード）。コードから足すなら:
+// app.addUser('tanaka', '10文字以上のパスワード', 'staff', 'tanaka@example.com', { mustChange: true })
 setInterval(() => void app.flushOutbox().catch(console.error), 30_000); // 送信待ちを定期的に送る（cron でもよい）
 
 // Node の http サーバーへ接続する（本体は Web 標準の Request / Response）。

@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { createApp, hashPassword, schemaSql, SpecError, verifyPassword, type AppOptions, type AppSpec, type OutboxMessage } from './appRuntime';
 import { checkFile, contentDisposition, safeFilename } from './appFiles';
+import { normalizeEmail, validatePassword } from './appAccounts';
 import { availableTransitions, placeholders, renderTemplate } from './appWorkflow';
 import { can, normalizeSpec, validateField, validateRecord } from './appSpec';
 
@@ -187,7 +188,7 @@ describe('認証', () => {
     expect(cookie).not.toMatch(/Secure/);
     const stored = (db.prepare('SELECT token_hash FROM sessions').all() as { token_hash: string }[]).map((x) => x.token_hash);
     expect(stored).not.toContain(c.sid);
-    expect((await c.api('GET', '/api/me')).body.user).toEqual({ id: 1, username: 'admin', role: 'admin' });
+    expect((await c.api('GET', '/api/me')).body.user).toEqual({ id: 1, username: 'admin', role: 'admin', mustChange: false });
   });
   it('authenticate / can: 独自の処理でも同じセッションと権限で判定できる', async () => {
     const { app } = setup();
@@ -896,7 +897,7 @@ describe('通知と送信待ち', () => {
     await move(ed, p.id, 'submit', 1);
     expect(await app.flushOutbox()).toEqual({ sent: 3, failed: 0 }); // admin（新規）+ manager 2 人
     const m = sent.find((x) => x.to.username === 'mg1')!;
-    expect(m).toEqual({ to: { username: 'mg1', email: 'mg1@example.com', role: 'manager' }, subject: '[購入申請] 購入申請', body: `ed1 が「備品」を申請しました（ID ${p.id}）`, link: `https://app.example.com/app/purchase/${p.id}` });
+    expect(m).toEqual({ kind: 'notification', to: { username: 'mg1', email: 'mg1@example.com', role: 'manager' }, subject: '[購入申請] 購入申請', body: `ed1 が「備品」を申請しました（ID ${p.id}）`, link: `https://app.example.com/app/purchase/${p.id}` });
     expect(sent.find((x) => x.to.username === 'mg2')!.to.email).toBeNull();
     expect(await app.flushOutbox()).toEqual({ sent: 0, failed: 0 });
     expect((db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE status = 'sent' AND sent_at IS NOT NULL").get() as { n: number }).n).toBe(3);
@@ -1205,5 +1206,541 @@ describe('既存のデータベースの移行', () => {
     expect((db.prepare('PRAGMA table_info(users)').all() as { name: string }[]).some((c) => c.name === 'email')).toBe(true);
     app.addUser('new-user', 'password-12345', 'manager', 'm@example.com');
     expect((db.prepare("SELECT email FROM users WHERE username = 'old'").get() as { email: unknown }).email).toBeNull();
+  });
+});
+
+
+// ======== ユーザー管理・パスワード再設定 ========
+function setup3(extra: Partial<AppOptions> = {}, db = new DatabaseSync(':memory:')) {
+  const sent: OutboxMessage[] = [];
+  const app = createApp({ spec, db, secret: SECRET, adminPassword: 'admin-password-1', baseUrl: 'https://app.example.com', deliver: (m) => void sent.push(m), ...extra });
+  return { app, db, sent };
+}
+const admin = async (app: ReturnType<typeof setup3>['app']) => {
+  const c = client(app);
+  await c.login();
+  return c;
+};
+const mkUser = async (c: ReturnType<typeof client>, body: Record<string, unknown>) => c.api('POST', '/api/users', { password: 'Tmp-password-1', role: 'viewer', ...body });
+const token = (sent: OutboxMessage[], i = -1) => /token=([0-9a-f]{64})$/.exec(sent.at(i)!.link)![1]!;
+const asked = async (app: ReturnType<typeof setup3>['app'], identifier: string) => {
+  const r = await client(app).api('POST', '/api/password-reset/request', { identifier }, false);
+  return r;
+};
+
+describe('パスワードの規則（appAccounts）', () => {
+  it('長さ・制御文字・ユーザー名と同じ・よくある値・繰り返しを拒否し、よい値は通す', () => {
+    expect(validatePassword('short', 'bob')).toMatch(/10/);
+    expect(validatePassword('x'.repeat(201), 'bob')).toMatch(/200/);
+    expect(validatePassword('あいうえおかきくけこ', 'bob')).toBeNull(); // 文字数で数える（バイト数ではない）
+    expect(validatePassword('abcdefghij\u0000k', 'bob')).toMatch(/使えない/);
+    expect(validatePassword('Tanaka.Taro-01', 'tanaka.taro-01')).toMatch(/ユーザー名/);
+    expect(validatePassword('Password1234', 'bob')).toMatch(/推測/);
+    expect(validatePassword('PASSWORD123', 'bob')).toMatch(/推測/); // 大文字小文字を区別しない
+    expect(validatePassword('aaaaaaaaaaaa', 'bob')).toMatch(/繰り返し/);
+    expect(validatePassword('abababababab', 'bob')).toMatch(/繰り返し/);
+    expect(validatePassword(12345678901, 'bob')).toMatch(/入力/);
+    expect(validatePassword(undefined, 'bob')).toMatch(/入力/);
+    expect(validatePassword('correct-horse-battery', 'bob')).toBeNull();
+  });
+  it('メールアドレス: 小文字にそろえ、不正な形式を拒否し、空は null', () => {
+    expect(normalizeEmail('  Tanaka@Example.COM ')).toEqual({ ok: true, value: 'tanaka@example.com' });
+    expect(normalizeEmail('')).toEqual({ ok: true, value: null });
+    expect(normalizeEmail(undefined)).toEqual({ ok: true, value: null });
+    for (const bad of ['a@b', 'a b@c.com', '<x>@y.com', 'a@b.c"', 123, `${'a'.repeat(250)}@x.com`]) expect(normalizeEmail(bad), String(bad)).toEqual({ ok: false });
+  });
+});
+
+describe('ユーザー管理（API）', () => {
+  it('管理者以外は一覧も作成も更新もできない。一覧にパスワードのハッシュは含まれない', async () => {
+    const { app } = setup3();
+    const adm = await admin(app);
+    const ed = await as(app, 'clerk1', 'clerk');
+    for (const [m, path, body] of [['GET', '/api/users'], ['POST', '/api/users', { username: 'x1234', role: 'viewer', password: 'Tmp-password-1' }], ['GET', '/api/users/1'], ['PUT', '/api/users/1', { role: 'viewer' }], ['POST', '/api/users/1/password', { password: 'Tmp-password-1' }], ['POST', '/api/users/1/send-reset', {}]] as const) {
+      expect((await ed.api(m, path, body)).status, `${m} ${path}`).toBe(403);
+    }
+    expect((await client(app).api('GET', '/api/users')).status).toBe(401);
+    const list = await adm.api('GET', '/api/users');
+    expect(list.status).toBe(200);
+    expect(JSON.stringify(list.body)).not.toMatch(/password_hash|scrypt\$/);
+    expect(list.body.items[0]).toEqual({ id: 1, username: 'admin', role: 'admin', email: null, active: true, must_change: false, created_at: expect.any(String) });
+    expect((await adm.api('POST', '/api/users', { username: 'x1234', role: 'viewer', password: 'Tmp-password-1' }, false)).status).toBe(403); // CSRF
+  });
+  it('作成: 入力の検査・重複（ユーザー名・メールの大文字小文字）', async () => {
+    const { app } = setup3();
+    const adm = await admin(app);
+    const r = await mkUser(adm, { username: 'a b', role: 'nobody', email: 'not-mail', password: 'short' });
+    expect(r.status).toBe(422);
+    expect(Object.keys(r.body.error.fields).sort()).toEqual(['email', 'password', 'role', 'username']);
+    expect((await mkUser(adm, { username: 'taro', password: 'taro' })).body.error.fields.password).toBeDefined();
+    expect((await mkUser(adm, { username: 'taro', password: 'Taro.Taro.1', email: 'Taro@Example.com' })).status).toBe(201);
+    const dupName = await mkUser(adm, { username: 'taro' });
+    expect(dupName.status).toBe(409);
+    expect((await mkUser(adm, { username: 'jiro', email: 'taro@example.COM' })).body.error.fields.email).toMatch(/すでに/);
+    expect((await mkUser(adm, { username: 'jiro', email: ' ' })).status).toBe(201); // 空のメールは「なし」
+    expect(((await adm.api('GET', '/api/users')).body.items as { email: string | null }[]).map((u) => u.email)).toEqual([null, 'taro@example.com', null]); // 小文字で保存
+  });
+  it('管理者が作ったユーザーは最初のログインでパスワードの変更を求められ、変更するまで他は使えない', async () => {
+    const { app } = setup3();
+    const adm = await admin(app);
+    const created = await mkUser(adm, { username: 'newbie', role: 'clerk' });
+    expect(created.body).toMatchObject({ username: 'newbie', must_change: true, active: true });
+    const n = client(app);
+    expect((await n.login('newbie', 'Tmp-password-1')).status).toBe(200);
+    expect((await n.api('GET', '/api/me')).body.user.mustChange).toBe(true);
+    for (const path of ['/api/item', '/api/meta', '/api/notifications', '/api/users']) {
+      const r = await n.api('GET', path);
+      expect([r.status, r.body.error.code], path).toEqual([403, 'password_change_required']);
+    }
+    expect((await n.api('POST', '/api/item', { sku: 'A', name: 'x' })).body.error.code).toBe('password_change_required');
+    const page = await n.raw('GET', '/app/item');
+    expect([page.status, page.headers.get('location')]).toEqual([303, '/app/password']);
+    expect((await n.raw('GET', '/app')).headers.get('location')).toBe('/app/password');
+    expect((await n.raw('GET', '/app/password')).status).toBe(200);
+    expect((await n.api('POST', '/api/me/password', { current: 'Tmp-password-1', password: 'My-own-secret-9' })).status).toBe(200);
+    expect((await n.api('GET', '/api/item')).status).toBe(200);
+    expect((await n.api('GET', '/api/me')).body.user.mustChange).toBe(false);
+    // 変更しなくてよいユーザーも作れる
+    await mkUser(adm, { username: 'steady', must_change: false });
+    const st = client(app);
+    await st.login('steady', 'Tmp-password-1');
+    expect((await st.api('GET', '/api/item')).status).toBe(200);
+  });
+  it('更新: 役割・メール・有効/無効。自分自身の役割変更・無効化は 409', async () => {
+    const { app } = setup3();
+    const adm = await admin(app);
+    const u = (await mkUser(adm, { username: 'taro', must_change: false })).body;
+    expect((await adm.api('PUT', `/api/users/${u.id}`, { role: 'clerk', email: 'taro@example.com' })).body).toMatchObject({ role: 'clerk', email: 'taro@example.com' });
+    expect((await adm.api('PUT', `/api/users/${u.id}`, { role: 'nobody' })).body.error.fields.role).toBeDefined();
+    expect((await adm.api('PUT', `/api/users/${u.id}`, { email: 'bad' })).status).toBe(422);
+    expect((await adm.api('PUT', `/api/users/${u.id}`, { active: 'yes' })).status).toBe(422);
+    expect((await adm.api('PUT', `/api/users/${u.id}`, { email: null })).body.email).toBeNull(); // メールを消す
+    expect((await adm.api('PUT', `/api/users/${u.id}`, {})).status).toBe(200); // 変更なし
+    expect((await adm.api('PUT', '/api/users/999', { role: 'viewer' })).status).toBe(404);
+    expect((await adm.api('PUT', '/api/users/abc', { role: 'viewer' })).status).toBe(404);
+    for (const patch of [{ role: 'viewer' }, { active: false }]) {
+      const self = await adm.api('PUT', '/api/users/1', patch);
+      expect([self.status, self.body.error.code]).toEqual([409, 'self']);
+    }
+    expect((await adm.api('PUT', '/api/users/1', { email: 'admin@example.com' })).status).toBe(200); // 自分のメールは変えられる
+  });
+  it('役割を変えた・無効化したユーザーのログインは解除され、無効なユーザーはログインできない。再有効化できる', async () => {
+    const { app } = setup3();
+    const adm = await admin(app);
+    const u = (await mkUser(adm, { username: 'taro', must_change: false })).body;
+    const t = client(app);
+    await t.login('taro', 'Tmp-password-1');
+    expect((await t.api('POST', '/api/item', { sku: 'A', name: 'x' })).status).toBe(403); // viewer
+    await adm.api('PUT', `/api/users/${u.id}`, { role: 'clerk' });
+    expect((await t.api('GET', '/api/me')).status).toBe(401); // 役割の変更でログインし直し
+    await t.login('taro', 'Tmp-password-1');
+    expect((await t.api('PUT', '/api/item/1', { revision: 1 })).status).toBe(404); // clerk は更新できる（データがないだけ）
+    await adm.api('PUT', `/api/users/${u.id}`, { active: false });
+    expect((await t.api('GET', '/api/me')).status).toBe(401);
+    expect((await client(app).login('taro', 'Tmp-password-1')).status).toBe(401);
+    await adm.api('PUT', `/api/users/${u.id}`, { active: true });
+    expect((await client(app).login('taro', 'Tmp-password-1')).status).toBe(200);
+  });
+  it('最後の管理者を失わない: 互いに無効化しようとした 2 人の管理者のうち、片方だけが成功する', async () => {
+    const { app } = setup3();
+    const a = await admin(app);
+    const b2 = (await mkUser(a, { username: 'admin2', role: 'admin', must_change: false })).body;
+    const b = client(app);
+    await b.login('admin2', 'Tmp-password-1');
+    const [r1, r2] = await Promise.all([a.api('PUT', `/api/users/${b2.id}`, { active: false }), b.api('PUT', '/api/users/1', { active: false })]);
+    expect([r1.status, r2.status].sort()).toEqual([200, 409]);
+    const failed = [r1, r2].find((r) => r.status === 409)!;
+    expect(failed.body.error.code).toBe('last_admin');
+    expect(((await (r1.status === 200 ? a : b).api('GET', '/api/users')).body.items as { role: string; active: boolean }[]).filter((u) => u.role === 'admin' && u.active)).toHaveLength(1);
+  });
+  it('一時パスワードの設定: 規則に合わなければ 422、自分には使えない、設定すると相手のログインが解除され変更が必要になる', async () => {
+    const { app } = setup3();
+    const adm = await admin(app);
+    const u = (await mkUser(adm, { username: 'taro', must_change: false })).body;
+    const t = client(app);
+    await t.login('taro', 'Tmp-password-1');
+    expect((await adm.api('POST', `/api/users/${u.id}/password`, { password: 'weak' })).status).toBe(422);
+    expect((await adm.api('POST', `/api/users/${u.id}/password`, { password: 'taro' })).body.error.fields.password).toBeDefined();
+    expect((await adm.api('POST', '/api/users/1/password', { password: 'Another-pass-99' })).body.error.code).toBe('self');
+    expect((await adm.api('POST', '/api/users/999/password', { password: 'Another-pass-99' })).status).toBe(404);
+    expect((await adm.api('POST', `/api/users/${u.id}/password`, { password: 'Temp-for-taro-7' })).status).toBe(200);
+    expect((await t.api('GET', '/api/me')).status).toBe(401); // いまのログインは解除
+    expect((await client(app).login('taro', 'Tmp-password-1')).status).toBe(401); // 古いパスワードは使えない
+    const again = client(app);
+    expect((await again.login('taro', 'Temp-for-taro-7')).status).toBe(200);
+    expect((await again.api('GET', '/api/me')).body.user.mustChange).toBe(true);
+  });
+  it('監査ログ: 誰が何をしたかは残り、パスワードやトークンは残らない', async () => {
+    const { app, db, sent } = setup3();
+    const adm = await admin(app);
+    const u = (await mkUser(adm, { username: 'taro', email: 'taro@example.com', password: 'Secret-pass-123' })).body;
+    await adm.api('PUT', `/api/users/${u.id}`, { role: 'clerk' });
+    await adm.api('POST', `/api/users/${u.id}/password`, { password: 'Another-secret-77' });
+    await adm.api('POST', `/api/users/${u.id}/send-reset`, {});
+    await app.flushOutbox();
+    const rows = db.prepare("SELECT username, action, entity, record_id, detail FROM audit WHERE entity = 'users' ORDER BY id").all() as { username: string; action: string; record_id: number; detail: string | null }[];
+    expect(rows.map((r) => `${r.username}:${r.action}:${r.record_id}`)).toEqual([`admin:user_create:${u.id}`, `admin:user_update:${u.id}`, `admin:password_set:${u.id}`, `admin:password_reset_sent:${u.id}`]);
+    const all = JSON.stringify(db.prepare('SELECT * FROM audit').all());
+    for (const secret of ['Secret-pass-123', 'Another-secret-77', token(sent), 'scrypt$']) expect(all, secret).not.toContain(secret);
+  });
+});
+
+describe('パスワード変更（本人）', () => {
+  it('現在のパスワード・規則・同じ値の検査。失敗が続くとロックされる', async () => {
+    const { app } = setup3();
+    const c = await as(app, 'taro1', 'clerk');
+    const r = await c.api('POST', '/api/me/password', { current: 'wrong-password-1', password: 'New-password-123' });
+    expect([r.status, r.body.error.fields.current]).toEqual([422, '現在のパスワードが違います']);
+    expect((await c.api('POST', '/api/me/password', { current: 'password-12345', password: 'short' })).body.error.fields.password).toMatch(/10/);
+    expect((await c.api('POST', '/api/me/password', { current: 'password-12345', password: 'password-12345' })).body.error.fields.password).toMatch(/同じ/);
+    expect((await c.api('POST', '/api/me/password', { current: 'password-12345', password: 'taro1' })).status).toBe(422);
+    expect((await c.api('POST', '/api/me/password', { password: 'New-password-123' })).status).toBe(422); // current なし
+    expect((await c.api('POST', '/api/me/password', { current: 'password-12345', password: 'New-password-123' }, false)).status).toBe(403); // CSRF
+    expect((await client(app).api('POST', '/api/me/password', { current: 'x', password: 'y' })).status).toBe(401);
+    for (let i = 0; i < 4; i++) await c.api('POST', '/api/me/password', { current: 'wrong-password-1', password: 'New-password-123' }); // 計 5 回の失敗
+    const locked = await c.api('POST', '/api/me/password', { current: 'password-12345', password: 'New-password-123' });
+    expect([locked.status, locked.body.error.code]).toEqual([429, 'locked']); // 正しくてもロック
+  });
+  it('変更するとほかのセッションは解除され、いまのセッションは残る。古いパスワードは使えない', async () => {
+    const { app, db } = setup3();
+    const a = await as(app, 'taro1', 'clerk');
+    const other = client(app);
+    await other.login('taro1', 'password-12345');
+    expect((await a.api('POST', '/api/me/password', { current: 'password-12345', password: 'New-password-123' })).status).toBe(200);
+    expect((await a.api('GET', '/api/me')).status).toBe(200);
+    expect((await other.api('GET', '/api/me')).status).toBe(401);
+    expect((await client(app).login('taro1', 'password-12345')).status).toBe(401);
+    expect((await client(app).login('taro1', 'New-password-123')).status).toBe(200);
+    expect((db.prepare("SELECT COUNT(*) AS n FROM audit WHERE action = 'password_change' AND username = 'taro1'").get() as { n: number }).n).toBe(1);
+    expect(JSON.stringify(db.prepare('SELECT * FROM audit').all())).not.toContain('New-password-123');
+  });
+});
+
+describe('パスワードの再設定（メール）', () => {
+  it('依頼 → 送信待ち → メール送信 → 設定。リンクは baseUrl から作り、送信後は DB から消える', async () => {
+    const { app, db, sent } = setup3();
+    await as(app, 'taro1', 'clerk', 'Taro@Example.com');
+    const r = await asked(app, 'taro1');
+    expect([r.status, r.body]).toEqual([200, { ok: true }]);
+    const row = db.prepare("SELECT kind, sensitive, status, email FROM outbox WHERE kind = 'password_reset'").get() as Record<string, unknown>;
+    expect(row).toEqual({ kind: 'password_reset', sensitive: 1, status: 'pending', email: 'taro@example.com' });
+    await app.flushOutbox();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ kind: 'password_reset', to: { username: 'taro1', email: 'taro@example.com', role: 'clerk' }, subject: '[在庫管理] パスワードの再設定' });
+    expect(sent[0]!.link).toMatch(/^https:\/\/app\.example\.com\/reset\?token=[0-9a-f]{64}$/);
+    expect(sent[0]!.body).toContain('30 分以内');
+    // 送れたら、トークン入りのリンクは DB に残らない。DB に保存されるのはハッシュだけ
+    const t = token(sent);
+    expect(JSON.stringify(db.prepare('SELECT * FROM outbox').all())).not.toContain(t);
+    for (const table of ['password_resets', 'users', 'sessions', 'audit']) expect(JSON.stringify(db.prepare(`SELECT * FROM ${table}`).all()), table).not.toContain(t);
+    const set = await client(app).api('POST', '/api/password-reset/confirm', { token: t, password: 'Brand-new-pass-1' }, false);
+    expect(set.status).toBe(200);
+    expect((await client(app).login('taro1', 'Brand-new-pass-1')).status).toBe(200);
+  });
+  it('ユーザーの有無・メールの有無・無効にかかわらず応答は同じで、該当しなければメールは作られない', async () => {
+    const { app, db } = setup3();
+    await as(app, 'withmail', 'clerk', 'a@example.com');
+    await as(app, 'nomail', 'clerk');
+    await as(app, 'gone', 'clerk', 'gone@example.com');
+    db.exec("UPDATE users SET active = 0 WHERE username = 'gone'");
+    const results = [];
+    for (const id of ['withmail', 'nomail', 'gone', 'ghost', 'ghost@example.com', "' OR 1=1 --", '', 'x'.repeat(1000), 'GONE@example.com']) results.push(JSON.stringify(await asked(app, id).then((r) => [r.status, r.body])));
+    expect(new Set(results).size).toBe(1);
+    expect((db.prepare('SELECT COUNT(*) AS n FROM outbox').get() as { n: number }).n).toBe(1);
+    expect((await client(app).api('POST', '/api/password-reset/request', {}, false)).status).toBe(200);
+    expect((await client(app).api('POST', '/api/password-reset/request', { identifier: ['a'] }, false)).status).toBe(200);
+  });
+  it('メールアドレスでも依頼できる（大文字小文字は区別しない）', async () => {
+    const { app, db } = setup3();
+    await as(app, 'taro1', 'clerk', 'taro@example.com');
+    await asked(app, 'TARO@Example.com');
+    expect((db.prepare("SELECT username FROM outbox WHERE kind = 'password_reset'").get() as { username: string }).username).toBe('taro1');
+  });
+  it('依頼は同じ相手に 15 分で 3 回まで（超えた分はメールを作らない）。新しい依頼で古いリンクは使えなくなる', async () => {
+    const { app, db, sent } = setup3();
+    await as(app, 'taro1', 'clerk', 'taro@example.com');
+    for (let i = 0; i < 5; i++) await asked(app, 'taro1');
+    expect((db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE kind = 'password_reset'").get() as { n: number }).n).toBe(3);
+    await app.flushOutbox();
+    expect(sent).toHaveLength(3);
+    const [t1, , t3] = sent.map((m) => /token=([0-9a-f]{64})/.exec(m.link)![1]!);
+    expect((await client(app).api('POST', '/api/password-reset/confirm', { token: t1, password: 'Brand-new-pass-1' }, false)).body.error.code).toBe('invalid_token'); // 古いリンク
+    expect((await client(app).api('POST', '/api/password-reset/confirm', { token: t3, password: 'Brand-new-pass-1' }, false)).status).toBe(200);
+  });
+  it('リンクは 1 回だけ・期限つき。規則に合わないパスワードではリンクを使い切らない', async () => {
+    const { app, db, sent } = setup3();
+    await as(app, 'taro1', 'clerk', 'taro@example.com');
+    await asked(app, 'taro1');
+    await app.flushOutbox();
+    const t = token(sent);
+    const confirm = (tk: unknown, password: unknown) => client(app).api('POST', '/api/password-reset/confirm', { token: tk, password }, false);
+    const weak = await confirm(t, 'short');
+    expect([weak.status, weak.body.error.fields.password]).toEqual([422, expect.stringMatching(/10/)]);
+    expect((await confirm(t, 'taro1')).status).toBe(422);
+    for (const bad of ['', 'abc', t.toUpperCase(), `${t}0`, "' OR 1=1 --", null, 123, ['x'], { a: 1 }]) expect((await confirm(bad, 'Brand-new-pass-1')).body.error.code, String(bad)).toBe('invalid_token');
+    expect((await confirm(t, 'Brand-new-pass-1')).status).toBe(200);
+    const reuse = await confirm(t, 'Another-pass-2222');
+    expect([reuse.status, reuse.body.error.code]).toEqual([400, 'invalid_token']);
+    expect((await client(app).login('taro1', 'Brand-new-pass-1')).status).toBe(200); // 2 回目は反映されていない
+    // 期限切れ
+    await asked(app, 'taro1');
+    await app.flushOutbox();
+    db.exec('UPDATE password_resets SET expires_at = 1');
+    expect((await confirm(token(sent), 'Third-new-pass-333')).body.error.code).toBe('invalid_token');
+    expect((await client(app).api('GET', `/reset?token=${token(sent)}`)).status).toBe(200); // 画面は出るが…
+    expect(await (await client(app).raw('GET', `/reset?token=${token(sent)}`)).text()).toContain('リンクが無効か、期限が切れています');
+  });
+  it('設定すると全セッションが解除され、ログインのロックも解ける。要パスワード変更の状態も解ける', async () => {
+    const { app, sent } = setup3();
+    const adm = await admin(app);
+    await mkUser(adm, { username: 'taro1', email: 'taro@example.com', must_change: true });
+    const t = client(app);
+    await t.login('taro1', 'Tmp-password-1');
+    for (let i = 0; i < 5; i++) await client(app).login('taro1', 'wrong-password-1');
+    expect((await client(app).login('taro1', 'Tmp-password-1')).status).toBe(429); // ロック中
+    await asked(app, 'taro1');
+    await app.flushOutbox();
+    expect((await client(app).api('POST', '/api/password-reset/confirm', { token: token(sent), password: 'Brand-new-pass-1' }, false)).status).toBe(200);
+    expect((await t.api('GET', '/api/me')).status).toBe(401);
+    const n = client(app);
+    expect((await n.login('taro1', 'Brand-new-pass-1')).status).toBe(200); // ロックが解けている
+    expect((await n.api('GET', '/api/item')).status).toBe(200); // 変更済みなので制限なし
+  });
+  it('無効にされたユーザーのリンクは使えない', async () => {
+    const { app, sent } = setup3();
+    const adm = await admin(app);
+    const u = (await mkUser(adm, { username: 'taro1', email: 'taro@example.com' })).body;
+    await asked(app, 'taro1');
+    await app.flushOutbox();
+    await adm.api('PUT', `/api/users/${u.id}`, { active: false });
+    expect((await client(app).api('POST', '/api/password-reset/confirm', { token: token(sent), password: 'Brand-new-pass-1' }, false)).body.error.code).toBe('invalid_token');
+  });
+  it('管理者による再設定メールの送信: 条件を満たさなければ 409', async () => {
+    const { app, db, sent } = setup3();
+    const adm = await admin(app);
+    const withMail = (await mkUser(adm, { username: 'taro1', email: 'taro@example.com' })).body;
+    const noMail = (await mkUser(adm, { username: 'jiro1' })).body;
+    expect((await adm.api('POST', `/api/users/${noMail.id}/send-reset`, {})).body.error.code).toBe('no_email');
+    expect((await adm.api('POST', '/api/users/999/send-reset', {})).status).toBe(404);
+    expect((await adm.api('POST', `/api/users/${withMail.id}/send-reset`, {})).status).toBe(200);
+    await app.flushOutbox();
+    expect(sent.at(-1)).toMatchObject({ kind: 'password_reset', to: { username: 'taro1' } });
+    await adm.api('PUT', `/api/users/${withMail.id}`, { active: false });
+    expect((await adm.api('POST', `/api/users/${withMail.id}/send-reset`, {})).body.error.code).toBe('inactive');
+    expect((db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE kind = 'password_reset'").get() as { n: number }).n).toBe(1);
+  });
+  it('招待: パスワードを決めずに作り、メールのリンクから本人が設定する', async () => {
+    const { app, sent } = setup3();
+    const adm = await admin(app);
+    expect((await adm.api('POST', '/api/users', { username: 'guest1', role: 'viewer', invite: true })).body.error.fields.email).toMatch(/必要/);
+    const r = await adm.api('POST', '/api/users', { username: 'guest1', role: 'viewer', email: 'guest@example.com', invite: true });
+    expect(r.status).toBe(201);
+    await app.flushOutbox();
+    expect(sent.at(-1)).toMatchObject({ kind: 'invite', subject: '[在庫管理] 利用開始のご案内', to: { email: 'guest@example.com' } });
+    expect(sent.at(-1)!.body).toContain('72 時間以内');
+    expect((await client(app).login('guest1', 'Tmp-password-1')).status).toBe(401); // 誰も知らないパスワード
+    expect((await client(app).api('POST', '/api/password-reset/confirm', { token: token(sent), password: 'Guest-chosen-pass-1' }, false)).status).toBe(200);
+    expect((await client(app).login('guest1', 'Guest-chosen-pass-1')).status).toBe(200);
+  });
+  it('deliver か baseUrl がなければ、再設定・招待の機能は使えない（Host ヘッダーからはリンクを作らない）', async () => {
+    for (const extra of [{ baseUrl: undefined }, { deliver: undefined }]) {
+      const { app, db } = setup3(extra);
+      await as(app, 'taro1', 'clerk', 'taro@example.com');
+      const adm = await admin(app);
+      expect((await asked(app, 'taro1')).status).toBe(404);
+      expect((await client(app).raw('GET', '/forgot')).status).toBe(404);
+      expect((await client(app).raw('POST', '/forgot', { form: { identifier: 'taro1' }, csrf: false })).status).toBe(404);
+      expect(await (await client(app).raw('GET', '/login')).text()).not.toContain('/forgot');
+      const inv = await adm.api('POST', '/api/users', { username: 'guest1', role: 'viewer', email: 'g@example.com', invite: true });
+      expect([inv.status, inv.body.error.code]).toEqual([409, 'no_mailer']);
+      const u = ((await adm.api('GET', '/api/users')).body.items as { username: string; id: number }[]).find((x) => x.username === 'taro1')!;
+      expect((await adm.api('POST', `/api/users/${u.id}/send-reset`, {})).body.error.code).toBe('no_mailer');
+      expect((db.prepare('SELECT COUNT(*) AS n FROM outbox').get() as { n: number }).n).toBe(0);
+    }
+    // 該当なしの確認: Host ヘッダーを偽装しても、リンクは baseUrl のまま
+    const { app, sent } = setup3();
+    await as(app, 'taro1', 'clerk', 'taro@example.com');
+    await app.handle(new Request('http://evil.example.com/api/password-reset/request', { method: 'POST', headers: { host: 'evil.example.com', 'content-type': 'application/json' }, body: JSON.stringify({ identifier: 'taro1' }) }));
+    await app.flushOutbox();
+    expect(sent.at(-1)!.link.startsWith('https://app.example.com/reset?token=')).toBe(true);
+  });
+  it('他サイトの Origin からの依頼・設定は 403', async () => {
+    const { app } = setup3();
+    for (const [path, body] of [['/api/password-reset/request', { identifier: 'x' }], ['/api/password-reset/confirm', { token: 'x', password: 'y' }]] as const) {
+      const r = await app.handle(new Request(`http://app.test${path}`, { method: 'POST', headers: { host: 'app.test', origin: 'https://evil.example.com', 'content-type': 'application/json' }, body: JSON.stringify(body) }));
+      expect(r.status, path).toBe(403);
+    }
+  });
+  it('送れなかった（失敗した）メールのトークン入りリンクも、期限が過ぎれば DB から消える', async () => {
+    const { app, db } = setup3({ deliver: () => { throw new Error('SMTP down'); } });
+    await as(app, 'taro1', 'clerk', 'taro@example.com');
+    await asked(app, 'taro1');
+    await app.flushOutbox();
+    expect((db.prepare("SELECT status, link FROM outbox WHERE kind = 'password_reset'").get() as { status: string; link: string })).toMatchObject({ status: 'failed', link: expect.stringContaining('token=') });
+    db.exec("UPDATE outbox SET created_at = '2020-01-01T00:00:00.000Z'");
+    await app.flushOutbox();
+    expect((db.prepare("SELECT link, body FROM outbox WHERE kind = 'password_reset'").get() as { link: string; body: string })).toEqual({ link: '[削除済み]', body: '[削除済み]' });
+  });
+});
+
+describe('管理画面（ユーザー・パスワード）', () => {
+  const page = async (c: ReturnType<typeof client>, path: string) => (await c.raw('GET', path)).text();
+  const post = (app: ReturnType<typeof setup3>['app'], c: ReturnType<typeof client> | null, path: string, form: Record<string, string>, csrf?: string) =>
+    app.handle(new Request(`http://app.test${path}`, { method: 'POST', headers: { host: 'app.test', ...(c ? { cookie: `sid=${c.sid}` } : {}), 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ ...(csrf ? { _csrf: csrf } : {}), ...form }).toString() }));
+  const csrfOf = (html: string) => /name="_csrf" value="([0-9a-f]+)"/.exec(html)![1]!;
+
+  it('ログイン画面に「パスワードを忘れた方」が出る（メールを出せる構成のときだけ）', async () => {
+    expect(await (await client(setup3().app).raw('GET', '/login')).text()).toContain('href="/forgot"');
+    expect(await (await client(setup3({ deliver: undefined }).app).raw('GET', '/login')).text()).not.toContain('/forgot');
+  });
+  it('再設定の画面: 依頼は同じ文面。リンクの画面は同一オリジン以外へ referrer を送らず、有効なときだけ入力欄が出る', async () => {
+    const { app, sent } = setup3();
+    await as(app, 'taro1', 'clerk', 'taro@example.com');
+    const known = await (await post(app, null, '/forgot', { identifier: 'taro1' })).text();
+    const unknown = await (await post(app, null, '/forgot', { identifier: 'ghost' })).text();
+    expect(known).toBe(unknown);
+    expect(known).toContain('登録されている場合は');
+    await app.flushOutbox();
+    const t = token(sent);
+    const ok = await client(app).raw('GET', `/reset?token=${t}`);
+    // no-referrer にはしない（ブラウザが送信時の Origin を null にし、Origin の検査でフォームが拒否されるため）
+    expect(ok.headers.get('referrer-policy')).toBe('same-origin');
+    for (const origin of ['null', 'https://evil.example.com']) {
+      const r = await app.handle(new Request('http://app.test/reset', { method: 'POST', headers: { host: 'app.test', origin, 'content-type': 'application/x-www-form-urlencoded' }, body: `token=${t}&password=Brand-new-pass-1` }));
+      expect(r.status, origin).toBe(403);
+    }
+    const html = await ok.text();
+    expect(html).toContain(`name="token" value="${t}"`);
+    expect(html).toContain('autocomplete="new-password"');
+    expect(await (await client(app).raw('GET', `/reset?token=${'0'.repeat(64)}`)).text()).not.toContain('name="token"');
+    const weak = await post(app, null, '/reset', { token: t, password: 'short' });
+    expect(weak.status).toBe(422);
+    expect(await weak.text()).toContain(`name="token" value="${t}"`); // リンクはまだ使える
+    const done = await post(app, null, '/reset', { token: t, password: 'Brand-new-pass-1' });
+    expect(await done.text()).toContain('パスワードを設定しました');
+    const again = await post(app, null, '/reset', { token: t, password: 'Another-pass-2222' });
+    expect(again.status).toBe(400);
+    expect(await again.text()).toContain('リンクが無効か、期限が切れています');
+  });
+  it('ユーザー一覧・追加・編集・一時パスワード・再設定メール（画面）', async () => {
+    const { app, sent } = setup3();
+    const adm = await admin(app);
+    let html = await page(adm, '/app/users');
+    expect(html).toContain('<h1>ユーザー</h1>');
+    expect(html).toContain('href="/app/users/1">admin</a>');
+    const csrf = csrfOf(html);
+    html = await page(adm, '/app/users/new');
+    expect(html).toContain('招待メールを送る');
+    const bad = await post(app, adm, '/app/users', { username: 'a b', role: '', password: 'short' }, csrf);
+    expect(bad.status).toBe(422);
+    const badHtml = await bad.text();
+    expect(badHtml).toContain('role="alert"');
+    expect(badHtml).toContain('aria-invalid="true"');
+    const created = await post(app, adm, '/app/users', { username: 'taro1', role: 'clerk', email: 'taro@example.com', password: 'Tmp-password-123' }, csrf);
+    expect(created.status).toBe(303);
+    const loc = created.headers.get('location')!;
+    html = await page(adm, loc);
+    expect(html).toContain('ユーザー: taro1');
+    expect(html).toContain('再設定のメールを送る');
+    expect(html).toContain('<option value="clerk" selected>');
+    expect((await post(app, adm, `${loc}`, { role: 'viewer', email: 'taro@example.com', active: 'true' }, csrf)).headers.get('location')).toBe(`${loc}?done=1`);
+    // チェックを外して送る（active なし）と無効になる
+    expect((await post(app, adm, `${loc}`, { role: 'viewer', email: 'taro@example.com' }, csrf)).status).toBe(303);
+    expect((await adm.api('GET', `/api/users/2`)).body.active).toBe(false);
+    await post(app, adm, `${loc}`, { role: 'viewer', email: 'taro@example.com', active: 'true' }, csrf);
+    expect(await page(adm, `${loc}?done=1`)).toContain('保存しました');
+    expect((await post(app, adm, `${loc}/password`, { password: 'short' }, csrf)).status).toBe(422);
+    expect((await post(app, adm, `${loc}/password`, { password: 'Temp-for-taro-7', must_change: 'true' }, csrf)).headers.get('location')).toBe(`${loc}?done=pw`);
+    expect((await post(app, adm, `${loc}/send-reset`, {}, csrf)).headers.get('location')).toBe(`${loc}?done=mail`);
+    await app.flushOutbox();
+    expect(sent.at(-1)).toMatchObject({ kind: 'password_reset' });
+    expect((await post(app, adm, `${loc}`, { role: 'viewer' }, 'wrong')).status).toBe(403); // CSRF
+    expect((await adm.raw('GET', '/app/users/999')).status).toBe(404);
+    // 招待（画面）
+    const inv = await post(app, adm, '/app/users', { username: 'guest1', role: 'viewer', email: 'g@example.com', invite: 'true' }, csrf);
+    expect(inv.status).toBe(303);
+    await app.flushOutbox();
+    expect(sent.at(-1)).toMatchObject({ kind: 'invite' });
+  });
+  it('自分の編集画面: 役割と有効はそのまま（送られない）、パスワードは「パスワード変更」へ案内。メールは変えられる', async () => {
+    const { app } = setup3();
+    const adm = await admin(app);
+    const html = await page(adm, '/app/users/1');
+    expect(html).toMatch(/<select id="u-role" name="role" required disabled>/);
+    expect(html).toContain('自分のパスワードは「パスワード変更」から');
+    expect(html).not.toContain('一時パスワードを設定</button>'); // 自分には一時パスワードの設定を出さない
+    expect(html).toMatch(/<input type="checkbox" name="active" value="true" checked disabled>/);
+    const csrf = csrfOf(html);
+    expect((await post(app, adm, '/app/users/1', { email: 'admin@example.com' }, csrf)).status).toBe(303);
+    expect(((await adm.api('GET', '/api/users/1')).body)).toMatchObject({ role: 'admin', active: true, email: 'admin@example.com' });
+  });
+  it('管理者以外にはユーザーの画面もリンクも出ない', async () => {
+    const { app } = setup3();
+    const ed = await as(app, 'clerk1', 'clerk');
+    for (const path of ['/app/users', '/app/users/new', '/app/users/1']) expect((await ed.raw('GET', path)).status, path).toBe(403);
+    const home = await page(ed, '/app');
+    expect(home).not.toContain('href="/app/users"');
+    expect(home).toContain('href="/app/password"');
+    expect(await page(await admin(app), '/app')).toContain('href="/app/users"');
+    expect((await post(app, ed, '/app/users', { username: 'hack1', role: 'admin', password: 'Tmp-password-123' }, csrfOf(home))).status).toBe(403);
+    expect((await ed.api('GET', '/api/users')).status).toBe(403);
+  });
+  it('パスワード変更の画面: 初回は変更を促し、成功するとホームへ。通常は完了の表示', async () => {
+    const { app } = setup3();
+    const adm = await admin(app);
+    await mkUser(adm, { username: 'taro1', role: 'clerk' });
+    const t = client(app);
+    await t.login('taro1', 'Tmp-password-1');
+    let html = await page(t, '/app/password');
+    expect(html).toContain('続けるには、新しいパスワードに変更してください');
+    const csrf = csrfOf(html);
+    const fail = await post(app, t, '/app/password', { current: 'wrong-password-1', password: 'My-own-secret-9' }, csrf);
+    expect(fail.status).toBe(422);
+    expect(await fail.text()).toContain('現在のパスワードが違います');
+    const ok = await post(app, t, '/app/password', { current: 'Tmp-password-1', password: 'My-own-secret-9' }, csrf);
+    expect([ok.status, ok.headers.get('location')]).toEqual([303, '/app']);
+    expect((await t.raw('GET', '/app')).status).toBe(200);
+    html = await page(t, '/app/password');
+    expect(html).not.toContain('続けるには');
+    const again = await post(app, t, '/app/password', { current: 'My-own-secret-9', password: 'Another-secret-10' }, csrf);
+    expect(again.headers.get('location')).toBe('/app/password?done=1');
+    expect(await page(t, '/app/password?done=1')).toContain('パスワードを変更しました');
+  });
+  it('新しい画面にも style 属性・インラインのスクリプトがなく、画面の値はエスケープされる', async () => {
+    const { app, sent } = setup3();
+    const adm = await admin(app);
+    await mkUser(adm, { username: 'taro1', email: 'taro@example.com' });
+    await asked(app, 'taro1');
+    await app.flushOutbox();
+    const t = client(app);
+    await t.login('taro1', 'Tmp-password-1');
+    const pages = [[client(app), '/login'], [client(app), '/forgot'], [client(app), `/reset?token=${token(sent)}`], [client(app), '/reset?token=bad'], [t, '/app/password'], [adm, '/app/users'], [adm, '/app/users/new'], [adm, '/app/users/2']] as const;
+    for (const [c, path] of pages) {
+      const html = await page(c, path);
+      const skeleton = html.replace(/"[^"]*"/g, '""');
+      expect(skeleton, path).not.toMatch(/<[a-z][^>]*\s(style|on\w+)=|<style|<script/i);
+    }
+    const reflected = await (await post(app, null, '/forgot', { identifier: '<script>alert(1)</script>' })).text();
+    expect(reflected).not.toContain('alert(1)'); // 入力した値は画面に出さない
+  });
+});
+
+describe('既存のデータベースの移行（ユーザー管理・再設定）', () => {
+  it('前の版の users・outbox（must_change・kind・sensitive がない）でも起動でき、既存のユーザーはそのままログインできる', async () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, role TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, email TEXT)");
+    db.exec("CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, email TEXT, role TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, link TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at TEXT NOT NULL, sent_at TEXT)");
+    db.prepare("INSERT INTO users (username, password_hash, role, active, created_at, email) VALUES ('old', ?, 'admin', 1, '2026-01-01', 'Dup@example.com')").run(hashPassword('old-password-1'));
+    db.prepare("INSERT INTO users (username, password_hash, role, active, created_at, email) VALUES ('old2', ?, 'viewer', 1, '2026-01-01', 'dup@example.com')").run(hashPassword('old-password-2')); // 大文字小文字だけ違う重複（索引は作れない）
+    db.prepare("INSERT INTO outbox (username, role, subject, body, link, created_at) VALUES ('old', 'admin', 's', 'b', '/x', '2026-01-01')").run();
+    const { app } = setup3({}, db);
+    const cols = (t: string) => (db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name);
+    expect(cols('users')).toEqual(expect.arrayContaining(['must_change', 'password_changed_at']));
+    expect(cols('outbox')).toEqual(expect.arrayContaining(['kind', 'sensitive']));
+    const c = client(app);
+    expect((await c.login('old', 'old-password-1')).status).toBe(200);
+    expect((await c.api('GET', '/api/item')).status).toBe(200); // must_change は 0（古いユーザーは制限なし）
+    expect((await c.api('POST', '/api/users', { username: 'newbie', role: 'viewer', email: 'DUP@example.com', password: 'Tmp-password-1' })).body.error.fields.email).toMatch(/すでに/); // 索引がなくても、アプリ側で重複を拒否
+    expect((db.prepare("SELECT kind FROM outbox").get() as { kind: string }).kind).toBe('notification');
   });
 });

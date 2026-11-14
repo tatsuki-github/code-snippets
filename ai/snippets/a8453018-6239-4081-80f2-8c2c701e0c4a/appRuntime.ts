@@ -13,14 +13,16 @@
  * - 承認フロー: 状態の項目は画面・API の更新では変えられず、遷移（申請・承認・却下など）でだけ変わる。役割・複数人の承認・作成者本人の禁止・コメント・履歴・確定後の変更禁止（locked）。
  * 複数台構成・外部サービスへの実際の送信（deliver の中身）・帳票は含まない（別の部品と組み合わせる）。
  */
-import { createHash, randomBytes, scryptSync, timingSafeEqual, createHmac } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual, createHmac } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { attachmentsOf, can, normalizeSpec, validateRecord, type Action, type AppSpec, type Entity, type NormalizedSpec, type Value } from './appSpec';
 import { checkFile, contentDisposition, FILE_TYPES, extensionOf, safeFilename } from './appFiles';
 import { availableTransitions, renderTemplate } from './appWorkflow';
-import { CSS, dashboard, errorPage, formPage, layout, listPage, loginPage, notificationsPage, type Ctx, type NotificationRow, type RefLabels } from './appUi';
+import { createAccounts, ensureAccountSchema, hashPassword, normalizeEmail, USERNAME_RE, validatePassword, verifyPassword, type MailKind } from './appAccounts';
+import { CSS, dashboard, errorPage, forgotPage, formPage, layout, listPage, loginPage, notificationsPage, passwordPage, resetPage, userFormPage, usersPage, type Ctx, type NotificationRow, type RefLabels, type UserRow } from './appUi';
 
 export { SpecError, normalizeSpec, validateRecord, type AppSpec } from './appSpec';
+export { hashPassword, validatePassword, verifyPassword } from './appAccounts';
 export type AppOptions = {
   spec: AppSpec;
   db: DatabaseSync;
@@ -40,16 +42,18 @@ export type AppOptions = {
   /** 1 通の送信を試す回数の上限（既定 5）。 */
   maxDeliveryAttempts?: number;
 };
-export type OutboxMessage = { to: { username: string; email: string | null; role: string }; subject: string; body: string; link: string };
+/** kind: notification（業務の通知）/ password_reset / invite（link はトークンを含む。ログに出さない）。 */
+export type OutboxMessage = { kind: 'notification' | MailKind; to: { username: string; email: string | null; role: string }; subject: string; body: string; link: string };
 export type AppInstance = {
   handle: (req: Request) => Promise<Response>;
-  addUser: (username: string, password: string, role: string, email?: string) => void;
+  /** ユーザーを追加する（初回の管理者・テスト・取り込み用）。画面と API からは管理者が追加できる。 */
+  addUser: (username: string, password: string, role: string, email?: string, options?: { mustChange?: boolean }) => void;
   /** outbox の未送信・失敗（上限未満）を deliver へ渡す。cron などから定期的に呼ぶ。同時に 2 つは走らない。 */
   flushOutbox: (limit?: number) => Promise<{ sent: number; failed: number }>;
   /** リクエストの大きさの上限（バイト）。サーバーの接続部分でこの値まで読み込む（添付があるデータは大きくなる）。 */
   maxBodyBytes: number;
   /** リクエストのログイン中のユーザー（未ログインは null）。仕様で表せない独自の処理を handle の外側に足すときに使う。 */
-  authenticate: (req: Request) => { id: number; username: string; role: string; csrf: string } | null;
+  authenticate: (req: Request) => { id: number; username: string; role: string; csrf: string; mustChangePassword: boolean } | null;
   /** データごとの操作の可否（独自の処理でも同じ権限で判定する）。 */
   can: (role: string, entity: string, action: Action) => boolean;
   spec: NormalizedSpec;
@@ -60,17 +64,6 @@ const NO_BODY = new Set(['GET', 'HEAD', 'OPTIONS']);
 const MAX_BODY = 1_000_000;
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
-export function hashPassword(password: string): string {
-  const salt = randomBytes(16).toString('hex');
-  return `scrypt$${salt}$${scryptSync(password, salt, 32).toString('hex')}`;
-}
-export function verifyPassword(password: string, stored: string): boolean {
-  const [kind, salt, hash] = stored.split('$');
-  if (kind !== 'scrypt' || !salt || !hash) return false;
-  const a = scryptSync(password, salt, 32);
-  const b = Buffer.from(hash, 'hex');
-  return a.length === b.length && timingSafeEqual(a, b);
-}
 const DUMMY = hashPassword('dummy-password-for-timing');
 
 /** 仕様から作られるテーブルの定義（確認用）。 */
@@ -104,7 +97,7 @@ CREATE INDEX IF NOT EXISTS i_history_record ON history(entity, record_id);
 CREATE TABLE IF NOT EXISTS notifications (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, message TEXT NOT NULL, link TEXT NOT NULL, read_at TEXT, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS i_notifications_user ON notifications(user_id, read_at);
 CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL, email TEXT, role TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, link TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at TEXT NOT NULL, sent_at TEXT);`);
-  if (!(db.prepare('PRAGMA table_info(users)').all() as Row[]).some((r) => r.name === 'email')) db.exec('ALTER TABLE users ADD COLUMN email TEXT');
+  ensureAccountSchema(db);
   db.exec(schemaSql(opts.spec));
   for (const e of spec.entities) {
     const have = new Set((db.prepare(`PRAGMA table_info(t_${e.name})`).all() as Row[]).map((r) => String(r.name)));
@@ -119,12 +112,15 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
   }
   db.exec('DELETE FROM sessions WHERE expires_at < ' + Date.now());
 
-  const addUser = (username: string, password: string, role: string, email?: string) => {
-    if (email !== undefined && !/^[^\s@<>"']+@[^\s@<>"']+\.[^\s@<>"']+$/.test(email)) throw new Error('メールアドレスの形式が正しくありません');
-    if (!/^[A-Za-z0-9._@-]{3,64}$/.test(username)) throw new Error('ユーザー名は英数字と . _ @ - の 3〜64 文字にしてください');
-    if (password.length < 10) throw new Error('パスワードは 10 文字以上にしてください');
+  const addUser = (username: string, password: string, role: string, email?: string, options: { mustChange?: boolean } = {}) => {
+    const mail = normalizeEmail(email);
+    if (!mail.ok) throw new Error('メールアドレスの形式が正しくありません');
+    if (!USERNAME_RE.test(username)) throw new Error('ユーザー名は英数字と . _ @ - の 3〜64 文字にしてください');
+    const bad = validatePassword(password, username);
+    if (bad) throw new Error(bad);
     if (!spec.roles.some((r) => r.name === role)) throw new Error(`存在しない役割です: ${role}`);
-    db.prepare('INSERT INTO users (username, password_hash, role, active, created_at, email) VALUES (?, ?, ?, 1, ?, ?)').run(username, hashPassword(password), role, now(), email ?? null);
+    if (mail.value && db.prepare('SELECT 1 FROM users WHERE lower(email) = ?').get(mail.value)) throw new Error('このメールアドレスはすでに使われています');
+    db.prepare('INSERT INTO users (username, password_hash, role, active, created_at, email, must_change, password_changed_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?)').run(username, hashPassword(password), role, now(), mail.value, options.mustChange ? 1 : 0, now());
   };
   if ((db.prepare('SELECT COUNT(*) AS n FROM users').get() as Row).n === 0) {
     if (!opts.adminPassword) throw new Error('ユーザーがいません。adminPassword（10 文字以上）を渡してください');
@@ -143,13 +139,13 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
   const audit = (user: string | null, action: string, entity: string | null, id: number | null, detail?: unknown) =>
     db.prepare('INSERT INTO audit (at, username, action, entity, record_id, detail) VALUES (?, ?, ?, ?, ?, ?)').run(now(), user, action, entity, id, detail === undefined ? null : JSON.stringify(detail));
 
-  type Session = { token: string; user: { id: number; username: string; role: string }; csrf: string };
+  type Session = { token: string; user: { id: number; username: string; role: string; mustChange: boolean }; csrf: string };
   const sessionOf = (req: Request): Session | null => {
     const token = cookieOf(req, 'sid');
     if (!token || !/^[0-9a-f]{64}$/.test(token)) return null;
-    const row = db.prepare('SELECT u.id, u.username, u.role, u.active, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?').get(sha256(token)) as Row | undefined;
+    const row = db.prepare('SELECT u.id, u.username, u.role, u.active, u.must_change, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?').get(sha256(token)) as Row | undefined;
     if (!row || Number(row.expires_at) < Date.now() || !row.active) return null;
-    return { token, user: { id: Number(row.id), username: String(row.username), role: String(row.role) }, csrf: csrfOf(token) };
+    return { token, user: { id: Number(row.id), username: String(row.username), role: String(row.role), mustChange: row.must_change === 1 }, csrf: csrfOf(token) };
   };
   const failures = new Map<string, { n: number; until: number }>();
   const login = (username: string, password: string): { ok: true; token: string } | { ok: false; status: number; message: string } => {
@@ -169,6 +165,26 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
     audit(username, 'login', null, null);
     return { ok: true, token };
   };
+
+  // ---- ユーザー管理・パスワード再設定
+  const canMail = !!opts.deliver && !!opts.baseUrl; // 再設定・招待のメールを出せる構成（リンクは baseUrl から作る。Host ヘッダーは使わない）
+  const MAIL: Record<MailKind, { subject: string; body: () => string }> = {
+    password_reset: { subject: `[${spec.name}] パスワードの再設定`, body: () => `${spec.name} のパスワード再設定の依頼を受け付けました。\n下のリンクから 30 分以内に新しいパスワードを設定してください。\n心当たりがない場合は、このメールを破棄してください（パスワードは変わりません）。` },
+    invite: { subject: `[${spec.name}] 利用開始のご案内`, body: () => `${spec.name} に招待されました。\n下のリンクから 72 時間以内にパスワードを設定してください。` },
+  };
+  const accounts = createAccounts({
+    db,
+    roles: spec.roles.map((r) => r.name),
+    now,
+    audit: (actor, action, targetId, detail) => audit(actor, action, 'users', targetId, detail),
+    mail: canMail
+      ? (to, kind, linkPath) => {
+          // リンクにトークンが入る。送信できたら flushOutbox が本文とリンクを消す（sensitive）
+          db.prepare("INSERT INTO outbox (username, email, role, subject, body, link, kind, sensitive, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)").run(to.username, to.email, to.role, MAIL[kind].subject, MAIL[kind].body(), linkPath, kind, now());
+        }
+      : undefined,
+  });
+  accounts.purge();
 
   const text = (f: Entity['fields'][number]) => f.searchable ?? (f.type === 'text' || f.type === 'email' || f.type === 'enum');
   const outRow = (e: Entity, r: Row): Row => {
@@ -287,8 +303,9 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
       const rows = db.prepare("SELECT * FROM outbox WHERE status IN ('pending', 'failed') AND attempts < ? ORDER BY id LIMIT ?").all(maxAttempts, Math.max(1, Math.floor(limit))) as Row[];
       for (const r of rows) {
         try {
-          await opts.deliver({ to: { username: String(r.username), email: (r.email as string | null) ?? null, role: String(r.role) }, subject: String(r.subject), body: String(r.body), link: `${(opts.baseUrl ?? '').replace(/\/+$/, '')}${r.link}` });
+          await opts.deliver({ kind: String(r.kind ?? 'notification') as OutboxMessage['kind'], to: { username: String(r.username), email: (r.email as string | null) ?? null, role: String(r.role) }, subject: String(r.subject), body: String(r.body), link: `${(opts.baseUrl ?? '').replace(/\/+$/, '')}${r.link}` });
           db.prepare("UPDATE outbox SET status = 'sent', attempts = attempts + 1, sent_at = ?, last_error = NULL WHERE id = ?").run(now(), Number(r.id));
+          if (r.sensitive === 1) db.prepare("UPDATE outbox SET body = '[削除済み]', link = '[削除済み]' WHERE id = ?").run(Number(r.id)); // 送れたらトークン入りのリンクを残さない
           out.sent++;
         } catch (err) {
           db.prepare("UPDATE outbox SET status = 'failed', attempts = attempts + 1, last_error = ? WHERE id = ?").run(String((err as Error)?.message ?? err).slice(0, 200), Number(r.id));
@@ -298,6 +315,7 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
     } finally {
       flushing = false;
     }
+    db.prepare("UPDATE outbox SET body = '[削除済み]', link = '[削除済み]' WHERE sensitive = 1 AND link <> '[削除済み]' AND created_at < ?").run(new Date(Date.now() - 4 * 86_400_000).toISOString()); // 期限切れのリンクは送れなかったものも消す
     return out;
   };
 
@@ -557,7 +575,7 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
       // ---- ログイン・ログアウト
       if (method === 'POST' && (path === '/api/login' || path === '/login')) {
         const r = login(String(input.username ?? ''), String(input.password ?? ''));
-        if (!r.ok) return isApi ? apiError(r.status, 'login_failed', r.message) : html(r.status, loginPage(spec, r.message));
+        if (!r.ok) return isApi ? apiError(r.status, 'login_failed', r.message) : html(r.status, loginPage(spec, r.message, { canReset: canMail }));
         const cookie = { 'set-cookie': setCookie(r.token, ttl / 1000) };
         const user = db.prepare('SELECT username, role FROM users WHERE username = ?').get(String(input.username)) as Row;
         return isApi ? json(200, { user, csrf: csrfOf(r.token) }, cookie) : redirect('/app', cookie);
@@ -572,15 +590,49 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
         const clear = { 'set-cookie': setCookie('', 0) };
         return isApi ? json(200, { ok: true }, clear) : redirect('/login', clear);
       }
-      if (method === 'GET' && path === '/login') return s ? redirect('/app') : html(200, loginPage(spec));
+      // ---- パスワードの再設定（ログイン不要。依頼は登録の有無にかかわらず同じ応答）
+      if (path === '/api/password-reset/request' && method === 'POST') {
+        if (!canMail) return apiError(404, 'disabled', 'この機能は使えません');
+        accounts.requestReset(input.identifier);
+        return json(200, { ok: true });
+      }
+      if (path === '/api/password-reset/confirm' && method === 'POST') {
+        const r = accounts.confirmReset(input.token, input.password);
+        if (!r.ok) return apiError(r.status, r.code, r.message, r.fields);
+        failures.delete(r.value.username.toLowerCase());
+        return json(200, { ok: true });
+      }
+      if (path === '/forgot' && (method === 'GET' || method === 'POST')) {
+        if (!canMail) return html(404, layout(spec, '見つかりません', '<h1>ページが見つかりません</h1>'));
+        if (method === 'POST') accounts.requestReset(input.identifier);
+        return html(200, forgotPage(spec, method === 'POST'));
+      }
+      if (path === '/reset' && method === 'GET') {
+        const token = url.searchParams.get('token');
+        // referrer-policy は標準の same-origin のまま（no-referrer にすると、ブラウザが送信時の Origin を null にして、フォームが拒否される）
+        return html(200, resetPage(spec, accounts.checkToken(token) ? { token: token! } : {}));
+      }
+      if (path === '/reset' && method === 'POST') {
+        const token = String(input.token ?? '');
+        const r = accounts.confirmReset(token, input.password);
+        if (r.ok) {
+          failures.delete(r.value.username.toLowerCase());
+          return html(200, resetPage(spec, { done: true }));
+        }
+        return html(r.status, resetPage(spec, r.code === 'invalid_token' ? { error: r.message } : { token, fieldError: r.fields?.password }));
+      }
+      if (method === 'GET' && path === '/login') return s ? redirect('/app') : html(200, loginPage(spec, undefined, { canReset: canMail }));
       if (method === 'GET' && path === '/') return redirect(s ? '/app' : '/login');
 
       // ---- ここから先はログインが必要
       if (!s) return isApi ? apiError(401, 'unauthorized', 'ログインが必要です') : redirect('/login');
+      // 管理者が設定した一時パスワードのままでは、パスワードの変更以外は使えない
+      if (s.user.mustChange && path !== '/app/password' && path !== '/api/me' && path !== '/api/me/password') return isApi ? apiError(403, 'password_change_required', 'パスワードの変更が必要です') : redirect('/app/password');
       if (!NO_BODY.has(method) && !tokenOk(req.headers.get('x-csrf-token') ?? input._csrf)) return isApi ? apiError(403, 'csrf', 'CSRF トークンが正しくありません') : html(403, layout(spec, 'エラー', '<h1>画面の有効期限が切れました。読み込み直してください</h1>', { user: s.user, csrf: s.csrf }));
       const visible = spec.entities.filter((e) => can(spec, s.user.role, e.name, 'read'));
       const unread = Number((db.prepare('SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL').get(s.user.id) as Row).n);
-      const ctx: Ctx = { user: s.user, csrf: s.csrf, nav: visible, unread };
+      const isAdmin = s.user.role === 'admin'; // ユーザー管理ができるのは admin の役割だけ（仕様の検証で admin の存在を必須にしている）
+      const ctx: Ctx = { user: s.user, csrf: s.csrf, nav: visible, unread, admin: isAdmin };
       const allow = (e: Entity, a: Action) => can(spec, s.user.role, e.name, a);
       const id = (v: string | undefined) => (v && /^\d{1,15}$/.test(v) ? Number(v) : NaN);
 
@@ -593,6 +645,34 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
           const ids = Array.isArray(input.ids) ? input.ids.filter((x): x is number => Number.isSafeInteger(x)) : null;
           const r = ids ? (ids.length ? db.prepare(`UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL AND id IN (${ids.map(() => '?').join(',')})`).run(now(), s.user.id, ...ids) : { changes: 0 }) : db.prepare('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL').run(now(), s.user.id);
           return json(200, { updated: Number(r.changes) });
+        }
+        if (method === 'POST' && path === '/api/me/password') {
+          const r = accounts.changeOwn(s.user.id, input.current, input.password, sha256(s.token));
+          return r.ok ? json(200, { ok: true }) : apiError(r.status, r.code, r.message, r.fields);
+        }
+        if (seg[1] === 'users') {
+          if (!isAdmin) return apiError(403, 'forbidden', 'この操作は許可されていません');
+          const uid = id(seg[2]);
+          if (seg.length === 2 && method === 'GET') return json(200, { items: accounts.list() });
+          if (seg.length === 2 && method === 'POST') {
+            const r = accounts.create({ username: input.username, password: input.password, role: input.role, email: input.email, mustChange: input.must_change === false ? false : true, invite: input.invite === true }, s.user.username);
+            return r.ok ? json(201, r.value) : apiError(r.status, r.code, r.message, r.fields);
+          }
+          if (seg.length === 3 && !Number.isNaN(uid)) {
+            if (method === 'GET') {
+              const u = accounts.get(uid);
+              return u ? json(200, u) : apiError(404, 'not_found', 'ユーザーが見つかりません');
+            }
+            if (method === 'PUT') {
+              const r = accounts.update(uid, { role: input.role, email: input.email, active: input.active }, s.user);
+              return r.ok ? json(200, r.value) : apiError(r.status, r.code, r.message, r.fields);
+            }
+          }
+          if (seg.length === 4 && !Number.isNaN(uid) && method === 'POST') {
+            const r = seg[3] === 'password' ? accounts.setPassword(uid, input.password, input.must_change !== false, s.user) : seg[3] === 'send-reset' ? accounts.sendReset(uid, s.user.username) : null;
+            if (r) return r.ok ? json(200, { ok: true }) : apiError(r.status, r.code, r.message, r.fields);
+          }
+          return apiError(404, 'not_found', '存在しない API です');
         }
         const e = byName.get(seg[1] ?? '');
         if (!e) return apiError(404, 'not_found', '存在しないデータです');
@@ -684,6 +764,45 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
       // ---- 管理画面
       if (seg[0] !== 'app') return html(404, layout(spec, '見つかりません', '<h1>ページが見つかりません</h1>', ctx));
       if (seg.length === 1 && method === 'GET') return html(200, dashboard(spec, ctx, Object.fromEntries(visible.map((e) => [e.name, Number((db.prepare(`SELECT COUNT(*) AS n FROM t_${e.name}`).get() as Row).n)]))));
+      if (seg[1] === 'password' && seg.length === 2) {
+        if (method === 'GET') return html(200, passwordPage(spec, ctx, { forced: s.user.mustChange, done: url.searchParams.get('done') === '1' }));
+        if (method === 'POST') {
+          const r = accounts.changeOwn(s.user.id, input.current, input.password, sha256(s.token));
+          if (!r.ok) return html(r.status, passwordPage(spec, ctx, { forced: s.user.mustChange, errors: r.fields ?? { current: r.message } }));
+          return redirect(s.user.mustChange ? '/app' : '/app/password?done=1');
+        }
+      }
+      if (seg[1] === 'users') {
+        if (!isAdmin) return html(403, layout(spec, '権限がありません', '<h1>この操作は許可されていません</h1>', ctx));
+        const uform = (u: UserRow | undefined, values: Row, errors: Record<string, string>, extra: { message?: string; done?: string } = {}, status = 200) =>
+          html(status, userFormPage(spec, ctx, { user: u, values: Object.fromEntries(Object.entries(values).map(([k, v]) => [k, String(v ?? '')])), errors, canMail, self: u?.id === s.user.id, ...extra }));
+        const uid = id(seg[2]);
+        if (seg.length === 2 && method === 'GET') return html(200, usersPage(spec, ctx, accounts.list()));
+        if (seg.length === 3 && seg[2] === 'new' && method === 'GET') return uform(undefined, {}, {});
+        if (seg.length === 2 && method === 'POST') {
+          const r = accounts.create({ username: input.username, password: input.password, role: input.role, email: input.email, invite: input.invite === 'true' }, s.user.username);
+          if (r.ok) return redirect(`/app/users/${r.value.id}`);
+          return uform(undefined, { username: input.username, role: input.role, email: input.email }, r.fields ?? {}, { message: r.fields ? undefined : r.message }, r.status);
+        }
+        const target = Number.isNaN(uid) ? null : accounts.get(uid);
+        if (!target) return html(404, layout(spec, '見つかりません', '<h1>ユーザーが見つかりません</h1>', ctx));
+        if (seg.length === 3 && method === 'GET') return uform(target, {}, {}, { done: url.searchParams.get('done') === '1' ? '保存しました' : url.searchParams.get('done') === 'mail' ? '再設定のメールを送信待ちにしました' : url.searchParams.get('done') === 'pw' ? '一時パスワードを設定しました' : undefined });
+        if (seg.length === 3 && method === 'POST') {
+          const self = target.id === s.user.id;
+          const r = accounts.update(uid, { ...(self ? {} : { role: input.role, active: input.active === 'true' }), email: input.email }, s.user);
+          if (r.ok) return redirect(`/app/users/${uid}?done=1`);
+          return uform(target, { role: input.role, email: input.email, active: input.active }, r.fields ?? {}, { message: r.fields ? undefined : r.message }, r.status);
+        }
+        if (seg.length === 4 && seg[3] === 'password' && method === 'POST') {
+          const r = accounts.setPassword(uid, input.password, input.must_change === 'true', s.user);
+          return r.ok ? redirect(`/app/users/${uid}?done=pw`) : uform(target, {}, r.fields?.password ? { tpassword: r.fields.password } : {}, { message: r.fields ? undefined : r.message }, r.status);
+        }
+        if (seg.length === 4 && seg[3] === 'send-reset' && method === 'POST') {
+          const r = accounts.sendReset(uid, s.user.username);
+          return r.ok ? redirect(`/app/users/${uid}?done=mail`) : uform(target, {}, {}, { message: r.message }, r.status);
+        }
+        return html(404, layout(spec, '見つかりません', '<h1>ページが見つかりません</h1>', ctx));
+      }
       if (seg[1] === 'notifications' && seg.length === 2 && method === 'GET') return html(200, notificationsPage(spec, ctx, db.prepare('SELECT id, message, link, read_at, created_at FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 100').all(s.user.id) as unknown as NotificationRow[]));
       if (seg[1] === 'notifications' && seg[2] === 'read' && seg.length === 3 && method === 'POST') {
         db.prepare('UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL').run(now(), s.user.id);
@@ -790,7 +909,7 @@ CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, usernam
     maxBodyBytes,
     authenticate: (req) => {
       const s = sessionOf(req);
-      return s ? { ...s.user, csrf: s.csrf } : null;
+      return s ? { id: s.user.id, username: s.user.username, role: s.user.role, mustChangePassword: s.user.mustChange, csrf: s.csrf } : null;
     },
     can: (role, entity, action) => can(spec, role, entity, action),
     spec,

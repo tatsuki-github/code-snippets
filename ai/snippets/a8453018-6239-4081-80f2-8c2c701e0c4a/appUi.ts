@@ -60,17 +60,17 @@ textarea{min-height:120px}
 
 export const esc = (s: unknown) => String(s ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
-export type Ctx = { user?: { username: string; role: string }; csrf?: string; nav?: readonly Entity[]; active?: string; unread?: number; flash?: { text: string; bad?: boolean } };
+export type Ctx = { user?: { username: string; role: string }; csrf?: string; nav?: readonly Entity[]; active?: string; unread?: number; admin?: boolean; flash?: { text: string; bad?: boolean } };
 
 export function layout(spec: NormalizedSpec, title: string, body: string, c: Ctx = {}): string {
   const nav = c.user
-    ? `<header class="top"><a class="brand" href="/app">${esc(spec.name)}</a><nav class="nav" aria-label="メイン">${(c.nav ?? []).map((e) => `<a href="/app/${e.name}"${c.active === e.name ? ' aria-current="page"' : ''}>${esc(e.label)}</a>`).join('')}</nav><a href="/app/notifications"${c.active === '_notifications' ? ' aria-current="page"' : ''}>通知${c.unread ? `<span class="badge" aria-label="未読 ${c.unread} 件">${c.unread}</span>` : ''}</a><form method="post" action="/logout"><span>${esc(c.user.username)}（${esc(c.user.role)}）</span><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button type="submit">ログアウト</button></form></header>`
+    ? `<header class="top"><a class="brand" href="/app">${esc(spec.name)}</a><nav class="nav" aria-label="メイン">${(c.nav ?? []).map((e) => `<a href="/app/${e.name}"${c.active === e.name ? ' aria-current="page"' : ''}>${esc(e.label)}</a>`).join('')}</nav>${c.admin ? `<a href="/app/users"${c.active === '_users' ? ' aria-current="page"' : ''}>ユーザー</a>` : ''}<a href="/app/notifications"${c.active === '_notifications' ? ' aria-current="page"' : ''}>通知${c.unread ? `<span class="badge" aria-label="未読 ${c.unread} 件">${c.unread}</span>` : ''}</a><form method="post" action="/logout"><span>${esc(c.user.username)}（${esc(c.user.role)}）</span><a href="/app/password"${c.active === '_password' ? ' aria-current="page"' : ''}>パスワード変更</a><input type="hidden" name="_csrf" value="${esc(c.csrf)}"><button type="submit">ログアウト</button></form></header>`
     : '';
   return `<!doctype html>\n<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)} | ${esc(spec.name)}</title><link rel="stylesheet" href="/assets/app.css"></head><body>${nav}<main>${c.flash ? `<div class="flash${c.flash.bad ? ' bad' : ''}" role="status">${esc(c.flash.text)}</div>` : ''}${body}</main></body></html>`;
 }
 
-export const loginPage = (spec: NormalizedSpec, error?: string) =>
-  layout(spec, 'ログイン', `<div class="login card"><h1>${esc(spec.name)}</h1>${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}<form method="post" action="/login" class="edit"><div><label for="u">ユーザー名</label><input id="u" name="username" type="text" autocomplete="username" required autofocus></div><div><label for="p">パスワード</label><input id="p" name="password" type="password" autocomplete="current-password" required></div><button type="submit">ログイン</button></form></div>`);
+export const loginPage = (spec: NormalizedSpec, error?: string, o: { canReset?: boolean; notice?: string } = {}) =>
+  layout(spec, 'ログイン', `<div class="login card"><h1>${esc(spec.name)}</h1>${o.notice ? `<div class="flash" role="status">${esc(o.notice)}</div>` : ''}${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}<form method="post" action="/login" class="edit"><div><label for="u">ユーザー名</label><input id="u" name="username" type="text" autocomplete="username" required autofocus></div><div><label for="p">パスワード</label><input id="p" name="password" type="password" autocomplete="current-password" required></div><button type="submit">ログイン</button></form>${o.canReset ? '<p><a href="/forgot">パスワードを忘れた方</a></p>' : ''}</div>`);
 
 export const dashboard = (spec: NormalizedSpec, c: Ctx, counts: Record<string, number>) =>
   layout(spec, 'ホーム', `<h1>ホーム</h1><div class="cards">${(c.nav ?? []).map((e) => `<a class="card link" href="/app/${e.name}"><div class="muted">${esc(e.label)}</div><div class="n">${counts[e.name] ?? 0}</div></a>`).join('')}</div>`, c);
@@ -166,3 +166,50 @@ export function notificationsPage(spec: NormalizedSpec, c: Ctx, items: readonly 
   );
 }
 export const errorPage = (spec: NormalizedSpec, c: Ctx, message: string, back: string) => layout(spec, 'エラー', `<h1>${esc(message)}</h1><p><a href="${esc(back)}">戻る</a></p>`, c);
+
+const pwField = (id: string, name: string, label: string, err?: string, autocomplete = 'new-password', required = true) =>
+  `<div><label for="${id}">${esc(label)}${required ? '<small>必須</small>' : ''}</label><input id="${id}" name="${name}" type="password" autocomplete="${autocomplete}"${required ? ' required' : ''} minlength="10" maxlength="200"${err ? ` aria-invalid="true" aria-describedby="${id}-e"` : ''}>${err ? `<p class="err" id="${id}-e" role="alert">${esc(err)}</p>` : ''}</div>`;
+const RULE = '<p class="muted">10 文字以上。ユーザー名と同じ・よくある文字列・同じ文字の繰り返しは使えません。</p>';
+
+export const forgotPage = (spec: NormalizedSpec, sent = false) =>
+  layout(spec, 'パスワードの再設定', `<div class="login card"><h1>パスワードの再設定</h1>${sent ? '<div class="flash" role="status">登録されている場合は、再設定の手順をメールでお送りしました。メールが届かないときは、管理者へご連絡ください。</div><p><a href="/login">ログインへ戻る</a></p>' : '<form method="post" action="/forgot" class="edit"><div><label for="i">ユーザー名またはメールアドレス</label><input id="i" name="identifier" type="text" required maxlength="254" autocomplete="username" autofocus></div><button type="submit">再設定のメールを送る</button></form><p><a href="/login">ログインへ戻る</a></p>'}</div>`);
+
+export const resetPage = (spec: NormalizedSpec, o: { token?: string; error?: string; fieldError?: string; done?: boolean }) =>
+  layout(
+    spec,
+    'パスワードの設定',
+    `<div class="login card"><h1>パスワードの設定</h1>${o.done ? '<div class="flash" role="status">パスワードを設定しました。新しいパスワードでログインしてください。</div><p><a class="btn" href="/login">ログインへ</a></p>' : o.token ? `${o.error ? `<p class="err" role="alert">${esc(o.error)}</p>` : ''}<form method="post" action="/reset" class="edit"><input type="hidden" name="token" value="${esc(o.token)}">${pwField('np', 'password', '新しいパスワード', o.fieldError)}${RULE}<button type="submit">設定する</button></form>` : `<p class="err" role="alert">${esc(o.error ?? 'リンクが無効か、期限が切れています。')}</p><p><a href="/forgot">もう一度、再設定を申し込む</a></p>`}</div>`,
+  );
+
+export const passwordPage = (spec: NormalizedSpec, c: Ctx, o: { forced?: boolean; errors?: Record<string, string>; done?: boolean }) =>
+  layout(
+    spec,
+    'パスワード変更',
+    `<h1>パスワード変更</h1>${o.forced ? '<div class="flash bad" role="alert">続けるには、新しいパスワードに変更してください。</div>' : ''}${o.done ? '<div class="flash" role="status">パスワードを変更しました。ほかの端末のログインは解除されました。</div>' : ''}<form method="post" action="/app/password" class="edit"><input type="hidden" name="_csrf" value="${esc(c.csrf)}">${pwField('cp', 'current', '現在のパスワード', o.errors?.current, 'current-password')}${pwField('np', 'password', '新しいパスワード', o.errors?.password)}${RULE}<div class="actions"><button type="submit">変更する</button></div></form>`,
+    { ...c, active: '_password' },
+  );
+
+export type UserRow = { id: number; username: string; role: string; email: string | null; active: boolean; must_change: boolean; created_at: string };
+export const usersPage = (spec: NormalizedSpec, c: Ctx, users: readonly UserRow[]) => {
+  const label = (r: string) => spec.roles.find((x) => x.name === r)?.label ?? r;
+  return layout(
+    spec,
+    'ユーザー',
+    `<h1>ユーザー</h1><div class="bar"><a class="btn" href="/app/users/new">ユーザーを追加</a></div><div class="table-wrap"><table><thead><tr><th scope="col">ユーザー名</th><th scope="col">役割</th><th scope="col">メール</th><th scope="col">状態</th><th scope="col">登録</th></tr></thead><tbody>${users.map((u) => `<tr><td><a href="/app/users/${u.id}">${esc(u.username)}</a></td><td>${esc(label(u.role))}</td><td>${esc(u.email ?? '')}</td><td>${u.active ? '有効' : '無効'}${u.must_change ? '（要パスワード変更）' : ''}</td><td>${esc(u.created_at.slice(0, 10))}</td></tr>`).join('')}</tbody></table></div>`,
+    { ...c, active: '_users' },
+  );
+};
+
+export type UserForm = { user?: UserRow; values: Record<string, string>; errors: Record<string, string>; canMail: boolean; self: boolean; message?: string; done?: string };
+export function userFormPage(spec: NormalizedSpec, c: Ctx, d: UserForm): string {
+  const u = d.user;
+  const csrf = `<input type="hidden" name="_csrf" value="${esc(c.csrf)}">`;
+  const err = (k: string) => (d.errors[k] ? `<p class="err" id="u-${k}-e" role="alert">${esc(d.errors[k])}</p>` : '');
+  const aria = (k: string) => (d.errors[k] ? ` aria-invalid="true" aria-describedby="u-${k}-e"` : '');
+  const roleSel = `<select id="u-role" name="role" required${aria('role')}${d.self ? ' disabled' : ''}>${u ? '' : '<option value=""></option>'}${spec.roles.map((r) => `<option value="${esc(r.name)}"${(d.values.role ?? u?.role) === r.name ? ' selected' : ''}>${esc(r.label ?? r.name)}</option>`).join('')}</select>`;
+  const main = `<form method="post" action="${u ? `/app/users/${u.id}` : '/app/users'}" class="edit">${csrf}${u ? `<div><span class="muted">ユーザー名</span><br><strong>${esc(u.username)}</strong></div>` : `<div><label for="u-username">ユーザー名<small>必須</small></label><input id="u-username" name="username" type="text" required maxlength="64" autocomplete="off" value="${esc(d.values.username)}"${aria('username')}>${err('username')}</div>`}<div><label for="u-role">役割<small>必須</small></label>${roleSel}${d.self ? '<p class="muted">自分自身の役割は変更できません</p>' : ''}${err('role')}</div><div><label for="u-email">メールアドレス</label><input id="u-email" name="email" type="email" maxlength="254" autocomplete="off" value="${esc(d.values.email ?? u?.email)}"${aria('email')}>${err('email')}</div>${u ? `<div><label><input type="checkbox" name="active" value="true"${(d.values.active ?? (u.active ? 'true' : '')) ? ' checked' : ''}${d.self ? ' disabled' : ''}> 有効（外すとログインできなくなり、いまのログインも解除されます）</label>${err('active')}</div>` : `<div>${pwField('u-password', 'password', '初期パスワード', d.errors.password, 'new-password', false)}${RULE}<p class="muted">本人は最初のログインで、パスワードの変更を求められます。</p></div>${d.canMail ? '<div><label><input type="checkbox" name="invite" value="true"> 初期パスワードを設定せず、招待メールを送る（メールアドレスが必要）</label></div>' : ''}`}<div class="actions"><button type="submit">${u ? '保存' : '追加'}</button><a class="btn ghost" href="/app/users">一覧へ戻る</a></div></form>`;
+  const extra = u
+    ? `<section class="panel card" aria-labelledby="pw-h"><h2 id="pw-h">パスワード</h2>${d.done ? `<div class="flash" role="status">${esc(d.done)}</div>` : ''}${d.self ? '<p class="muted">自分のパスワードは「パスワード変更」から変更してください。</p>' : `<form method="post" action="/app/users/${u.id}/password" class="edit">${csrf}${pwField('t-password', 'password', '一時パスワード', d.errors.tpassword)}${RULE}<div><label><input type="checkbox" name="must_change" value="true" checked> 次のログインでパスワードの変更を求める</label></div><div><button type="submit">一時パスワードを設定</button></div><p class="muted">設定すると、このユーザーのログインはすべて解除されます。</p></form>`}${d.canMail && u.email && u.active ? `<form method="post" action="/app/users/${u.id}/send-reset" class="edit">${csrf}<div><button type="submit" class="ghost">再設定のメールを送る</button></div></form>` : ''}</section>`
+    : '';
+  return layout(spec, u ? `ユーザー ${u.username}` : 'ユーザーを追加', `<h1>${u ? `ユーザー: ${esc(u.username)}` : 'ユーザーを追加'}</h1>${d.message ? `<p class="err" role="alert">${esc(d.message)}</p>` : ''}${main}${extra}`, { ...c, active: '_users' });
+}
