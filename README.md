@@ -32,6 +32,15 @@ CIは上記の検証に加え、PRとmainへのpushで変更されたサンプ�
 
 `catalog:verify` は同じfingerprintに対する既存の検証記録を保持して型検査を更新します。変更前の検証は `verificationHistory` に保存し、変更後の成功としては表示しません。`check:integration` に `--no-record` を付けると正本へ記録しません。
 
+## アプリ・システムを作る
+
+仕様を書くだけで動く業務システムの部品として `appRuntime`（業務システムの生成実行）があります。データの種類・項目・役割を書くと、ログイン・役割別の権限・SQLite・JSON API・管理画面・楽観ロック・監査ログ・CSV 出力が動きます。在庫・顧客・案件・予約・申請・台帳のようなシステムを、仕様の書き換えだけで作り分けます。ほかの種類（API・CLI・バッチ・Bot・データ処理・デスクトップ・自動化）の作り方、独自の業務ルールの足し方、できないことは [skills/app-builder/SKILL.md](skills/app-builder/SKILL.md) にあります。
+
+```bash
+# MCP の search_snippets で「業務システムの生成実行」を検索 → get_snippet_files で取得し、example.ts の仕様を書き換える
+APP_SECRET=$(openssl rand -hex 32) ADMIN_PASSWORD=<10文字以上> npx tsx src/main.ts   # http://127.0.0.1:3000
+```
+
 ## サイトを作る
 
 依頼から多ページの静的サイトを作る部品として `siteBuilder`（サイト一式の生成）があります。ページ・区画・テーマ・記事のデータを渡すと、HTML・CSS・`sitemap.xml`・`robots.txt`・`feed.xml`・`404.html`・`_headers` を返します。会社・店舗・クリニック・教室・ポートフォリオ・イベント・採用・ブログなどを、区画の組み合わせとテーマだけで作り分けます。依頼別のページ構成と、静的サイトで足りない要件（フォーム受信・予約・会員・決済など）の扱いは [skills/site-builder/SKILL.md](skills/site-builder/SKILL.md) にあります。
