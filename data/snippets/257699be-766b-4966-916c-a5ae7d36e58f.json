@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 2,
+  "id": "257699be-766b-4966-916c-a5ae7d36e58f",
+  "title": "Azure コンテナ実行（ACR + Container Apps・マネージド ID・HTTPS・自動スケール）",
+  "description": "ACR（管理者ユーザー無効）とマネージド ID による pull、Container Apps（HTTPS のみ・ヘルスチェック・HTTP の同時接続数でスケール）、Log Analytics を作る Terraform モジュール。\n前提・注意: 適用前に terraform plan で作成・変更されるリソースと費用を確認する（NAT・ロードバランサー・DB・Kubernetes は常時課金）。state はリモートバックエンドに暗号化して置く。\n配置先: modules/azure-container-apps/main.tf\n検証: 構文を HCL パーサーで確認し、使っている全リソースの引数名・ブロック名を Terraform Registry の公式プロバイダー文書（azurerm 4.65.0 と 4.81.0）と照合済み（許可する版の範囲の最古と最新の両方）。terraform plan / apply と実クラウドへの適用は未実施。\n出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。",
+  "technologies": [
+    "Terraform",
+    "Azure"
+  ],
+  "category": "Config",
+  "tags": [
+    "インフラ",
+    "terraform",
+    "iac",
+    "azure",
+    "container-apps",
+    "acr",
+    "container",
+    "authored",
+    "scaffold"
+  ],
+  "files": [
+    {
+      "name": "azure-container-apps.tf",
+      "language": "hcl",
+      "code": "# Azure コンテナ実行: ACR（管理者ユーザー無効）+ Container Apps（マネージド ID で pull・HTTPS のみ・自動スケール・ヘルスチェック）+ Log Analytics\nterraform {\n  required_version = \">= 1.6\"\n  required_providers {\n    azurerm = { source = \"hashicorp/azurerm\", version = \">= 4.65, < 5.0\" }\n  }\n}\n\nvariable \"name\" { type = string }\nvariable \"resource_group_name\" { type = string }\nvariable \"location\" { type = string }\nvariable \"infrastructure_subnet_id\" {\n  type        = string\n  default     = null\n  description = \"VNet に統合するなら Microsoft.App/environments を委任した /23 以上のサブネット\"\n}\nvariable \"image_tag\" {\n  type    = string\n  default = \"latest\"\n}\nvariable \"target_port\" {\n  type    = number\n  default = 8080\n}\nvariable \"health_path\" {\n  type    = string\n  default = \"/healthz\"\n}\nvariable \"cpu\" {\n  type    = number\n  default = 0.5\n}\nvariable \"memory\" {\n  type    = string\n  default = \"1Gi\"\n}\nvariable \"min_replicas\" {\n  type    = number\n  default = 1\n}\nvariable \"max_replicas\" {\n  type    = number\n  default = 5\n}\nvariable \"environment\" {\n  type    = map(string)\n  default = {}\n}\nvariable \"external\" {\n  type    = bool\n  default = true\n}\nvariable \"tags\" {\n  type    = map(string)\n  default = {}\n}\n\nlocals {\n  tags     = merge({ ManagedBy = \"terraform\", Stack = var.name }, var.tags)\n  acr_name = substr(replace(lower(\"acr${var.name}\"), \"/[^a-z0-9]/\", \"\"), 0, 50)\n}\n\nresource \"azurerm_log_analytics_workspace\" \"this\" {\n  name                = \"log-${var.name}\"\n  resource_group_name = var.resource_group_name\n  location            = var.location\n  sku                 = \"PerGB2018\"\n  retention_in_days   = 30\n  tags                = local.tags\n}\n\nresource \"azurerm_container_registry\" \"this\" {\n  name                = local.acr_name\n  resource_group_name = var.resource_group_name\n  location            = var.location\n  sku                 = \"Standard\"\n  admin_enabled       = false\n  tags                = local.tags\n}\n\nresource \"azurerm_user_assigned_identity\" \"app\" {\n  name                = \"id-${var.name}\"\n  resource_group_name = var.resource_group_name\n  location            = var.location\n  tags                = local.tags\n}\n\nresource \"azurerm_role_assignment\" \"acr_pull\" {\n  scope                = azurerm_container_registry.this.id\n  role_definition_name = \"AcrPull\"\n  principal_id         = azurerm_user_assigned_identity.app.principal_id\n}\n\nresource \"azurerm_container_app_environment\" \"this\" {\n  name                       = \"cae-${var.name}\"\n  resource_group_name        = var.resource_group_name\n  location                   = var.location\n  log_analytics_workspace_id = azurerm_log_analytics_workspace.this.id\n  infrastructure_subnet_id   = var.infrastructure_subnet_id\n  tags                       = local.tags\n}\n\nresource \"azurerm_container_app\" \"this\" {\n  name                         = \"ca-${var.name}\"\n  resource_group_name          = var.resource_group_name\n  container_app_environment_id = azurerm_container_app_environment.this.id\n  revision_mode                = \"Single\"\n  identity {\n    type         = \"UserAssigned\"\n    identity_ids = [azurerm_user_assigned_identity.app.id]\n  }\n  registry {\n    server   = azurerm_container_registry.this.login_server\n    identity = azurerm_user_assigned_identity.app.id\n  }\n  ingress {\n    external_enabled           = var.external\n    target_port                = var.target_port\n    allow_insecure_connections = false\n    traffic_weight {\n      latest_revision = true\n      percentage      = 100\n    }\n  }\n  template {\n    min_replicas = var.min_replicas\n    max_replicas = var.max_replicas\n    container {\n      name   = \"app\"\n      image  = \"${azurerm_container_registry.this.login_server}/${var.name}:${var.image_tag}\"\n      cpu    = var.cpu\n      memory = var.memory\n      dynamic \"env\" {\n        for_each = var.environment\n        content {\n          name  = env.key\n          value = env.value\n        }\n      }\n      env {\n        name  = \"AZURE_CLIENT_ID\" # DefaultAzureCredential がこの ID を使う\n        value = azurerm_user_assigned_identity.app.client_id\n      }\n      liveness_probe {\n        transport = \"HTTP\"\n        port      = var.target_port\n        path      = var.health_path\n      }\n      readiness_probe {\n        transport = \"HTTP\"\n        port      = var.target_port\n        path      = var.health_path\n      }\n    }\n    http_scale_rule {\n      name                = \"http\"\n      concurrent_requests = \"50\"\n    }\n  }\n  tags       = local.tags\n  depends_on = [azurerm_role_assignment.acr_pull]\n}\n\noutput \"acr_login_server\" { value = azurerm_container_registry.this.login_server }\noutput \"app_fqdn\" { value = azurerm_container_app.this.ingress[0].fqdn }\noutput \"identity_principal_id\" {\n  value       = azurerm_user_assigned_identity.app.principal_id\n  description = \"Key Vault・Storage などへのロール割り当てに使う\"\n}\noutput \"log_analytics_workspace_id\" { value = azurerm_log_analytics_workspace.this.id }\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.md",
+      "language": "markdown",
+      "code": "# azure-container-apps.tf の使い方\n\n1. `modules/azure-container-apps/main.tf` として配置する（モジュールとして呼び出す）。\n2. ルートで provider を設定して、モジュールを呼び出す。\n\n```hcl\nprovider \"azurerm\" {\n  features {}\n  subscription_id = \"00000000-0000-0000-0000-000000000000\" # azurerm 4.x は必須\n}\n\nresource \"azurerm_resource_group\" \"this\" {\n  name     = \"rg-myapp-prod\"\n  location = \"japaneast\"\n}\n\nmodule \"app\" {\n  source                   = \"./modules/azure-container-apps\"\n  name                     = \"myapp-api\"\n  resource_group_name      = azurerm_resource_group.this.name\n  location                 = azurerm_resource_group.this.location\n  infrastructure_subnet_id = module.network.subnet_ids[\"app\"]\n  image_tag                = var.image_tag\n}\n\n# az acr build -r <acr_login_server の名前> -t myapp-api:<tag> .\n```\n\n3. 認証して適用する。\n\n```bash\naz login && az account set --subscription <サブスクリプション ID>\nterraform init\nterraform plan -out tfplan\nterraform apply tfplan\n```\n\n## 注意\n- 初回はイメージがまだないため、先に ACR だけ apply（-target）してイメージを push するか、公開イメージで起動してから切り替える。\n- 秘密情報は Key Vault に置き、マネージド ID で読む（Container Apps のシークレット参照でも可）。\n- state はリモート（S3 / Azure Storage / GCS のバックエンド）に置き、ロックを有効にする。state には秘密情報が含まれうるため、暗号化とアクセス制限をする。\n- `terraform plan` の削除・置き換えは必ず確認する（本番の DB・ストレージ）。\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-15T14:46:27.019Z",
+  "updatedAt": "2026-11-15T14:46:27.019Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "ACR（管理者ユーザー無効）とマネージド ID による pull、Container Apps（HTTPS のみ・ヘルスチェック・HTTP の同時接続数でスケール）、Log Analytics を作る Terraform モジュール。",
+    "useCases": [
+      "Azure コンテナ実行（ACR + Container Apps・マネージド ID・HTTPS・自動スケール）が必要な案件の立ち上げで。",
+      "ACR（管理者ユーザー無効）とマネージド ID による pull、Container Apps（HTTPS のみ・ヘルスチェック・HTTP の同時接続数でスケール）、Log Analytics を作る Terraform モジュール。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え"
+    ],
+    "aliases": [
+      "azure-container-apps.tf",
+      "インフラ",
+      "Azureでコンテナを動かしたい",
+      "Azure Container Appsの構築",
+      "DockerアプリをAzureにデプロイ",
+      "AzureでWebアプリを公開",
+      "AzureをTerraformで構築",
+      "IaC",
+      "インフラのコード化",
+      "terraform",
+      "iac",
+      "azure",
+      "container-apps",
+      "acr",
+      "container"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "配置先: modules/azure-container-apps/main.tf",
+      "対象ツールのバージョンを確認する。"
+    ],
+    "exports": [
+      {
+        "file": "azure-container-apps.tf",
+        "name": "azure-container-apps",
+        "declaration": "# azure-container-apps.tf"
+      }
+    ],
+    "exampleFiles": [
+      "example.md"
+    ],
+    "steps": [
+      "対象プロジェクトの規約・既存の構成を確認する。",
+      "実装ファイル azure-container-apps.tf を配置する（modules/azure-container-apps/main.tf）。",
+      "example.md を参考に組み込む。",
+      "前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。"
+    ],
+    "adaptations": [
+      "名前・パス・ポート・バージョンを対象プロジェクトに合わせる。",
+      "ログ・環境変数・認証の方式を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。"
+    ],
+    "limitations": [
+      "適用前に terraform plan で作成・変更されるリソースと費用を確認する（NAT・ロードバランサー・DB・Kubernetes は常時課金）。state はリモートバックエンドに暗号化して置く。",
+      "構文を HCL パーサーで確認し、使っている全リソースの引数名・ブロック名を Terraform Registry の公式プロバイダー文書（azurerm 4.65.0 と 4.81.0）と照合済み（許可する版の範囲の最古と最新の両方）。terraform plan / apply と実クラウドへの適用は未実施。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド・型検査・テストを実行する。",
+      "example.md の内容を実際に試す。",
+      "本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/scaffold-library/azure-container-apps.tf",
+    "commit": null,
+    "sha256": "cac43a4f49b4ba756ee5e56b2e1f632de3271f3a54822952d573d5fd1201a318",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azure-container-apps.tf",
+      "path": "scripts/catalog/scaffold-library/azure-container-apps.tf",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

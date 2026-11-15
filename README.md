@@ -24,6 +24,7 @@ npm run catalog:test-databricks -- --no-record # Databricks 部品の同梱テ�
 npm run check:examples            # 代表4案件を独立した依存環境で型検査・テスト・ビルド
 npm run check:integration -- --no-record # MCP経由で新規Vite / Next.js / Node環境に導入
 npm run format:check              # 管理アプリと検証コードの書式
+python3 scripts/catalog/terraform-doccheck.py scripts/catalog/scaffold-library # Terraform の引数名を公式文書と照合（要 python-hcl2・ネットワーク）
 ```
 
 ブラウザテストは一時ディレクトリにデータを作り、APIを20180、画面を10083で起動します。`data/snippets/` は書き換えません。管理画面は一覧の概要だけを取得し、コード本文は選択時に取得します。検索はサーバーで本文まで調べ、既定では関連度順、検索語が空の場合は更新順です。保存後は対象の項目だけを更新します。

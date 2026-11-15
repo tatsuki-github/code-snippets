@@ -549,7 +549,7 @@ describe("検索の精度: 短い英数字と確からしさ", () => {
     });
     for (const query of [
       "Kubernetes Operator の開発",
-      "Terraform AWS",
+      "Ansible のプレイブック",
       "ブロックチェーンのスマートコントラクト",
     ]) {
       const results = top(query);
@@ -559,6 +559,8 @@ describe("検索の精度: 短い英数字と確からしさ", () => {
           note: LOW_CONFIDENCE_NOTE,
         });
     }
+    // Terraform のクラウド部品を追加したので、「Terraform AWS」は該当あり（low ではない）
+    expect(top("Terraform AWS")[0]!.match.confidence).not.toBe("low");
     // 製品名（英数字の語）が一致していなければ、一般的な語が当たっていても low
     expect(
       top("Kubernetes の機能を拡張").every(

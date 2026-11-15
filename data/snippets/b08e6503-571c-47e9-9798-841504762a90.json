@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 2,
+  "id": "b08e6503-571c-47e9-9798-841504762a90",
+  "title": "AWS サーバーレス API（Lambda + API Gateway HTTP API・アクセスログ・スロットリング）",
+  "description": "zip から Lambda（arm64・JSON ログ・X-Ray）を作り、API Gateway の HTTP API（CORS・スロットリング・アクセスログ）で公開する Terraform モジュール。\n前提・注意: 適用前に terraform plan で作成・変更されるリソースと費用を確認する（NAT・ロードバランサー・DB・Kubernetes は常時課金）。state はリモートバックエンドに暗号化して置く。\n配置先: modules/aws-lambda-api/main.tf\n検証: 構文を HCL パーサーで確認し、使っている全リソースの引数名・ブロック名を Terraform Registry の公式プロバイダー文書（AWS 6.0.0 と 6.73.0）と照合済み（許可する版の範囲の最古と最新の両方）。terraform plan / apply と実クラウドへの適用は未実施。\n出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。",
+  "technologies": [
+    "Terraform",
+    "AWS"
+  ],
+  "category": "Config",
+  "tags": [
+    "インフラ",
+    "terraform",
+    "iac",
+    "aws",
+    "lambda",
+    "api-gateway",
+    "serverless",
+    "authored",
+    "scaffold"
+  ],
+  "files": [
+    {
+      "name": "aws-lambda-api.tf",
+      "language": "hcl",
+      "code": "# AWS サーバーレス API: Lambda + API Gateway (HTTP API) + アクセスログ + スロットリング\n# コードは事前に作った zip（package_path）を渡す。ログは保持期間つき。関数の権限は基本の実行ロールのみ（必要に応じて追加）。\nterraform {\n  required_version = \">= 1.6\"\n  required_providers {\n    aws = { source = \"hashicorp/aws\", version = \"~> 6.0\" }\n  }\n}\n\nvariable \"name\" { type = string }\nvariable \"package_path\" {\n  type        = string\n  description = \"デプロイする zip のパス\"\n}\nvariable \"handler\" {\n  type    = string\n  default = \"index.handler\"\n}\nvariable \"runtime\" {\n  type    = string\n  default = \"nodejs22.x\"\n}\nvariable \"memory_size\" {\n  type    = number\n  default = 512\n}\nvariable \"timeout\" {\n  type    = number\n  default = 10\n}\nvariable \"environment\" {\n  type    = map(string)\n  default = {}\n}\nvariable \"cors_allow_origins\" {\n  type    = list(string)\n  default = []\n}\nvariable \"throttle_rate\" {\n  type    = number\n  default = 50\n}\nvariable \"throttle_burst\" {\n  type    = number\n  default = 100\n}\nvariable \"log_retention_days\" {\n  type    = number\n  default = 30\n}\nvariable \"tags\" {\n  type    = map(string)\n  default = {}\n}\n\nlocals { tags = merge({ ManagedBy = \"terraform\", Stack = var.name }, var.tags) }\n\ndata \"aws_iam_policy_document\" \"assume\" {\n  statement {\n    actions = [\"sts:AssumeRole\"]\n    principals {\n      type        = \"Service\"\n      identifiers = [\"lambda.amazonaws.com\"]\n    }\n  }\n}\n\nresource \"aws_iam_role\" \"this\" {\n  name               = \"${var.name}-lambda\"\n  assume_role_policy = data.aws_iam_policy_document.assume.json\n  tags               = local.tags\n}\n\nresource \"aws_iam_role_policy_attachment\" \"basic\" {\n  role       = aws_iam_role.this.name\n  policy_arn = \"arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole\"\n}\n\nresource \"aws_cloudwatch_log_group\" \"fn\" {\n  name              = \"/aws/lambda/${var.name}\"\n  retention_in_days = var.log_retention_days\n  tags              = local.tags\n}\n\nresource \"aws_lambda_function\" \"this\" {\n  function_name    = var.name\n  role             = aws_iam_role.this.arn\n  filename         = var.package_path\n  source_code_hash = filebase64sha256(var.package_path)\n  handler          = var.handler\n  runtime          = var.runtime\n  architectures    = [\"arm64\"]\n  memory_size      = var.memory_size\n  timeout          = var.timeout\n  environment { variables = var.environment }\n  logging_config {\n    log_format = \"JSON\"\n    log_group  = aws_cloudwatch_log_group.fn.name\n  }\n  tracing_config { mode = \"Active\" }\n  tags = local.tags\n}\n\nresource \"aws_apigatewayv2_api\" \"this\" {\n  name          = var.name\n  protocol_type = \"HTTP\"\n  dynamic \"cors_configuration\" {\n    for_each = length(var.cors_allow_origins) > 0 ? [1] : []\n    content {\n      allow_origins = var.cors_allow_origins\n      allow_methods = [\"GET\", \"POST\", \"PUT\", \"PATCH\", \"DELETE\", \"OPTIONS\"]\n      allow_headers = [\"content-type\", \"authorization\"]\n      max_age       = 3600\n    }\n  }\n  tags = local.tags\n}\n\nresource \"aws_apigatewayv2_integration\" \"this\" {\n  api_id                 = aws_apigatewayv2_api.this.id\n  integration_type       = \"AWS_PROXY\"\n  integration_uri        = aws_lambda_function.this.invoke_arn\n  payload_format_version = \"2.0\"\n}\n\nresource \"aws_apigatewayv2_route\" \"default\" {\n  api_id    = aws_apigatewayv2_api.this.id\n  route_key = \"$default\"\n  target    = \"integrations/${aws_apigatewayv2_integration.this.id}\"\n}\n\nresource \"aws_cloudwatch_log_group\" \"api\" {\n  name              = \"/aws/apigateway/${var.name}\"\n  retention_in_days = var.log_retention_days\n  tags              = local.tags\n}\n\nresource \"aws_apigatewayv2_stage\" \"default\" {\n  api_id      = aws_apigatewayv2_api.this.id\n  name        = \"$default\"\n  auto_deploy = true\n  default_route_settings {\n    throttling_rate_limit  = var.throttle_rate\n    throttling_burst_limit = var.throttle_burst\n  }\n  access_log_settings {\n    destination_arn = aws_cloudwatch_log_group.api.arn\n    format = jsonencode({\n      requestId = \"$context.requestId\", ip = \"$context.identity.sourceIp\", method = \"$context.httpMethod\"\n      path      = \"$context.path\", status = \"$context.status\", latency = \"$context.responseLatency\", error = \"$context.integrationErrorMessage\"\n    })\n  }\n  tags = local.tags\n}\n\nresource \"aws_lambda_permission\" \"api\" {\n  statement_id  = \"AllowApiGatewayInvoke\"\n  action        = \"lambda:InvokeFunction\"\n  function_name = aws_lambda_function.this.function_name\n  principal     = \"apigateway.amazonaws.com\"\n  source_arn    = \"${aws_apigatewayv2_api.this.execution_arn}/*/*\"\n}\n\noutput \"api_url\" { value = aws_apigatewayv2_api.this.api_endpoint }\noutput \"function_name\" { value = aws_lambda_function.this.function_name }\noutput \"function_role_name\" { value = aws_iam_role.this.name }\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.md",
+      "language": "markdown",
+      "code": "# aws-lambda-api.tf の使い方\n\n1. `modules/aws-lambda-api/main.tf` として配置する（モジュールとして呼び出す）。\n2. ルートで provider を設定して、モジュールを呼び出す。\n\n```hcl\nprovider \"aws\" {\n  region = \"ap-northeast-1\"\n  default_tags { tags = { Project = \"myapp\", Env = \"prod\" } }\n}\n\nmodule \"api\" {\n  source             = \"./modules/aws-lambda-api\"\n  name               = \"myapp-api\"\n  package_path       = \"${path.root}/dist/function.zip\"\n  cors_allow_origins = [\"https://example.com\"]\n}\n```\n\n3. 認証して適用する。\n\n```bash\naws sso login --profile myapp   # または GitHub Actions では aws-github-oidc のロールで\nterraform init\nterraform plan -out tfplan\nterraform apply tfplan\n```\n\n## 注意\n- zip は arm64 用に作る（ネイティブモジュールがある場合）。\n- API は認証なし。必要ならオーソライザー（JWT）を追加する。\n- state はリモート（S3 / Azure Storage / GCS のバックエンド）に置き、ロックを有効にする。state には秘密情報が含まれうるため、暗号化とアクセス制限をする。\n- `terraform plan` の削除・置き換えは必ず確認する（本番の DB・ストレージ）。\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-15T14:46:27.019Z",
+  "updatedAt": "2026-11-15T14:46:27.019Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "zip から Lambda（arm64・JSON ログ・X-Ray）を作り、API Gateway の HTTP API（CORS・スロットリング・アクセスログ）で公開する Terraform モジュール。",
+    "useCases": [
+      "AWS サーバーレス API（Lambda + API Gateway HTTP API・アクセスログ・スロットリング）が必要な案件の立ち上げで。",
+      "zip から Lambda（arm64・JSON ログ・X-Ray）を作り、API Gateway の HTTP API（CORS・スロットリング・アクセスログ）で公開する Terraform モジュール。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え"
+    ],
+    "aliases": [
+      "aws-lambda-api.tf",
+      "インフラ",
+      "AWS Lambdaを作りたい",
+      "サーバーレスAPIをAWSで",
+      "API GatewayとLambda",
+      "AWSでサーバーレス",
+      "AWSをTerraformで構築",
+      "IaC",
+      "インフラのコード化",
+      "terraform",
+      "iac",
+      "aws",
+      "lambda",
+      "api-gateway",
+      "serverless"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "配置先: modules/aws-lambda-api/main.tf",
+      "対象ツールのバージョンを確認する。"
+    ],
+    "exports": [
+      {
+        "file": "aws-lambda-api.tf",
+        "name": "aws-lambda-api",
+        "declaration": "# aws-lambda-api.tf"
+      }
+    ],
+    "exampleFiles": [
+      "example.md"
+    ],
+    "steps": [
+      "対象プロジェクトの規約・既存の構成を確認する。",
+      "実装ファイル aws-lambda-api.tf を配置する（modules/aws-lambda-api/main.tf）。",
+      "example.md を参考に組み込む。",
+      "前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。"
+    ],
+    "adaptations": [
+      "名前・パス・ポート・バージョンを対象プロジェクトに合わせる。",
+      "ログ・環境変数・認証の方式を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。"
+    ],
+    "limitations": [
+      "適用前に terraform plan で作成・変更されるリソースと費用を確認する（NAT・ロードバランサー・DB・Kubernetes は常時課金）。state はリモートバックエンドに暗号化して置く。",
+      "構文を HCL パーサーで確認し、使っている全リソースの引数名・ブロック名を Terraform Registry の公式プロバイダー文書（AWS 6.0.0 と 6.73.0）と照合済み（許可する版の範囲の最古と最新の両方）。terraform plan / apply と実クラウドへの適用は未実施。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド・型検査・テストを実行する。",
+      "example.md の内容を実際に試す。",
+      "本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/scaffold-library/aws-lambda-api.tf",
+    "commit": null,
+    "sha256": "3f3323a6a1d85a53b69dd8a096765b31a27076fa0e3a2ccb959e5e8c8e20b9bf",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "aws-lambda-api.tf",
+      "path": "scripts/catalog/scaffold-library/aws-lambda-api.tf",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

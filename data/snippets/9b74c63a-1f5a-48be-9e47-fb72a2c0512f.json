@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 2,
+  "id": "9b74c63a-1f5a-48be-9e47-fb72a2c0512f",
+  "title": "AWS ネットワーク基盤（VPC・複数 AZ のサブネット・NAT・フローログ・S3 エンドポイント）",
+  "description": "複数 AZ のパブリック/プライベートサブネット、NAT（1 台 or AZ ごと）、VPC フローログ、S3 ゲートウェイエンドポイント、全拒否の既定 SG を作る Terraform モジュール。\n前提・注意: 適用前に terraform plan で作成・変更されるリソースと費用を確認する（NAT・ロードバランサー・DB・Kubernetes は常時課金）。state はリモートバックエンドに暗号化して置く。\n配置先: modules/aws-network/main.tf\n検証: 構文を HCL パーサーで確認し、使っている全リソースの引数名・ブロック名を Terraform Registry の公式プロバイダー文書（AWS 6.0.0 と 6.73.0）と照合済み（許可する版の範囲の最古と最新の両方）。terraform plan / apply と実クラウドへの適用は未実施。\n出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。",
+  "technologies": [
+    "Terraform",
+    "AWS"
+  ],
+  "category": "Config",
+  "tags": [
+    "インフラ",
+    "terraform",
+    "iac",
+    "aws",
+    "vpc",
+    "network",
+    "nat",
+    "authored",
+    "scaffold"
+  ],
+  "files": [
+    {
+      "name": "aws-network.tf",
+      "language": "hcl",
+      "code": "# AWS ネットワーク基盤: VPC・パブリック/プライベートサブネット（複数 AZ）・NAT・フローログ・S3 ゲートウェイエンドポイント\n# 既定のセキュリティグループは全通信を拒否にする。NAT は single_nat_gateway=true で 1 台（安い）、false で AZ ごと（可用性）。\nterraform {\n  required_version = \">= 1.6\"\n  required_providers {\n    aws = { source = \"hashicorp/aws\", version = \"~> 6.0\" }\n  }\n}\n\nvariable \"name\" { type = string }\nvariable \"cidr\" {\n  type    = string\n  default = \"10.0.0.0/16\"\n}\nvariable \"az_count\" {\n  type    = number\n  default = 2\n  validation {\n    condition     = var.az_count >= 2 && var.az_count <= 4\n    error_message = \"az_count は 2〜4。\"\n  }\n}\nvariable \"single_nat_gateway\" {\n  type    = bool\n  default = true\n}\nvariable \"flow_log_retention_days\" {\n  type    = number\n  default = 90\n}\nvariable \"tags\" {\n  type    = map(string)\n  default = {}\n}\n\ndata \"aws_availability_zones\" \"available\" { state = \"available\" }\ndata \"aws_region\" \"current\" {}\n\nlocals {\n  azs  = slice(data.aws_availability_zones.available.names, 0, var.az_count)\n  tags = merge({ ManagedBy = \"terraform\", Stack = var.name }, var.tags)\n}\n\nresource \"aws_vpc\" \"this\" {\n  cidr_block           = var.cidr\n  enable_dns_support   = true\n  enable_dns_hostnames = true\n  tags                 = merge(local.tags, { Name = var.name })\n}\n\n# 既定の SG は使わせない（ルールを空にする）\nresource \"aws_default_security_group\" \"this\" {\n  vpc_id = aws_vpc.this.id\n  tags   = merge(local.tags, { Name = \"${var.name}-default-deny\" })\n}\n\nresource \"aws_subnet\" \"public\" {\n  count                   = var.az_count\n  vpc_id                  = aws_vpc.this.id\n  cidr_block              = cidrsubnet(var.cidr, 4, count.index)\n  availability_zone       = local.azs[count.index]\n  map_public_ip_on_launch = false\n  tags                    = merge(local.tags, { Name = \"${var.name}-public-${local.azs[count.index]}\", Tier = \"public\", \"kubernetes.io/role/elb\" = \"1\" })\n}\n\nresource \"aws_subnet\" \"private\" {\n  count             = var.az_count\n  vpc_id            = aws_vpc.this.id\n  cidr_block        = cidrsubnet(var.cidr, 4, count.index + 8)\n  availability_zone = local.azs[count.index]\n  tags              = merge(local.tags, { Name = \"${var.name}-private-${local.azs[count.index]}\", Tier = \"private\", \"kubernetes.io/role/internal-elb\" = \"1\" })\n}\n\nresource \"aws_internet_gateway\" \"this\" {\n  vpc_id = aws_vpc.this.id\n  tags   = merge(local.tags, { Name = var.name })\n}\n\nresource \"aws_eip\" \"nat\" {\n  count  = var.single_nat_gateway ? 1 : var.az_count\n  domain = \"vpc\"\n  tags   = merge(local.tags, { Name = \"${var.name}-nat-${count.index}\" })\n}\n\nresource \"aws_nat_gateway\" \"this\" {\n  count         = var.single_nat_gateway ? 1 : var.az_count\n  allocation_id = aws_eip.nat[count.index].id\n  subnet_id     = aws_subnet.public[count.index].id\n  tags          = merge(local.tags, { Name = \"${var.name}-nat-${count.index}\" })\n  depends_on    = [aws_internet_gateway.this]\n}\n\nresource \"aws_route_table\" \"public\" {\n  vpc_id = aws_vpc.this.id\n  route {\n    cidr_block = \"0.0.0.0/0\"\n    gateway_id = aws_internet_gateway.this.id\n  }\n  tags = merge(local.tags, { Name = \"${var.name}-public\" })\n}\n\nresource \"aws_route_table_association\" \"public\" {\n  count          = var.az_count\n  subnet_id      = aws_subnet.public[count.index].id\n  route_table_id = aws_route_table.public.id\n}\n\nresource \"aws_route_table\" \"private\" {\n  count  = var.az_count\n  vpc_id = aws_vpc.this.id\n  route {\n    cidr_block     = \"0.0.0.0/0\"\n    nat_gateway_id = aws_nat_gateway.this[var.single_nat_gateway ? 0 : count.index].id\n  }\n  tags = merge(local.tags, { Name = \"${var.name}-private-${count.index}\" })\n}\n\nresource \"aws_route_table_association\" \"private\" {\n  count          = var.az_count\n  subnet_id      = aws_subnet.private[count.index].id\n  route_table_id = aws_route_table.private[count.index].id\n}\n\n# S3 への通信を NAT を通さずに（安く・閉じた経路で）\nresource \"aws_vpc_endpoint\" \"s3\" {\n  vpc_id            = aws_vpc.this.id\n  service_name      = \"com.amazonaws.${data.aws_region.current.region}.s3\"\n  vpc_endpoint_type = \"Gateway\"\n  route_table_ids   = aws_route_table.private[*].id\n  tags              = merge(local.tags, { Name = \"${var.name}-s3\" })\n}\n\n# VPC フローログ（拒否された通信の調査用）\nresource \"aws_cloudwatch_log_group\" \"flow\" {\n  name              = \"/vpc/${var.name}/flow-logs\"\n  retention_in_days = var.flow_log_retention_days\n  tags              = local.tags\n}\n\ndata \"aws_iam_policy_document\" \"flow_assume\" {\n  statement {\n    actions = [\"sts:AssumeRole\"]\n    principals {\n      type        = \"Service\"\n      identifiers = [\"vpc-flow-logs.amazonaws.com\"]\n    }\n  }\n}\n\nresource \"aws_iam_role\" \"flow\" {\n  name               = \"${var.name}-vpc-flow-logs\"\n  assume_role_policy = data.aws_iam_policy_document.flow_assume.json\n  tags               = local.tags\n}\n\ndata \"aws_iam_policy_document\" \"flow\" {\n  statement {\n    actions   = [\"logs:CreateLogStream\", \"logs:PutLogEvents\", \"logs:DescribeLogStreams\"]\n    resources = [\"${aws_cloudwatch_log_group.flow.arn}:*\"]\n  }\n}\n\nresource \"aws_iam_role_policy\" \"flow\" {\n  role   = aws_iam_role.flow.id\n  policy = data.aws_iam_policy_document.flow.json\n}\n\nresource \"aws_flow_log\" \"this\" {\n  vpc_id          = aws_vpc.this.id\n  traffic_type    = \"ALL\"\n  log_destination = aws_cloudwatch_log_group.flow.arn\n  iam_role_arn    = aws_iam_role.flow.arn\n  tags            = local.tags\n}\n\noutput \"vpc_id\" { value = aws_vpc.this.id }\noutput \"vpc_cidr\" { value = aws_vpc.this.cidr_block }\noutput \"public_subnet_ids\" { value = aws_subnet.public[*].id }\noutput \"private_subnet_ids\" { value = aws_subnet.private[*].id }\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.md",
+      "language": "markdown",
+      "code": "# aws-network.tf の使い方\n\n1. `modules/aws-network/main.tf` として配置する（モジュールとして呼び出す）。\n2. ルートで provider を設定して、モジュールを呼び出す。\n\n```hcl\nprovider \"aws\" {\n  region = \"ap-northeast-1\"\n  default_tags { tags = { Project = \"myapp\", Env = \"prod\" } }\n}\n\nmodule \"network\" {\n  source             = \"./modules/aws-network\"\n  name               = \"myapp-prod\"\n  az_count           = 3\n  single_nat_gateway = false # 本番は AZ ごとに NAT\n}\n```\n\n3. 認証して適用する。\n\n```bash\naws sso login --profile myapp   # または GitHub Actions では aws-github-oidc のロールで\nterraform init\nterraform plan -out tfplan\nterraform apply tfplan\n```\n\n## 注意\n- 開発環境は single_nat_gateway = true で NAT 1 台（月数千円の節約）。\n- サブネットの CIDR は /16 を 16 分割（パブリック 0〜、プライベート 8〜）。重なる VPC とピアリングしない。\n- state はリモート（S3 / Azure Storage / GCS のバックエンド）に置き、ロックを有効にする。state には秘密情報が含まれうるため、暗号化とアクセス制限をする。\n- `terraform plan` の削除・置き換えは必ず確認する（本番の DB・ストレージ）。\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-15T14:46:27.019Z",
+  "updatedAt": "2026-11-15T14:46:27.019Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "複数 AZ のパブリック/プライベートサブネット、NAT（1 台 or AZ ごと）、VPC フローログ、S3 ゲートウェイエンドポイント、全拒否の既定 SG を作る Terraform モジュール。",
+    "useCases": [
+      "AWS ネットワーク基盤（VPC・複数 AZ のサブネット・NAT・フローログ・S3 エンドポイント）が必要な案件の立ち上げで。",
+      "複数 AZ のパブリック/プライベートサブネット、NAT（1 台 or AZ ごと）、VPC フローログ、S3 ゲートウェイエンドポイント、全拒否の既定 SG を作る Terraform モジュール。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え"
+    ],
+    "aliases": [
+      "aws-network.tf",
+      "インフラ",
+      "AWSのVPCを作りたい",
+      "AWSのネットワーク構築",
+      "サブネットとNATゲートウェイ",
+      "VPCフローログ",
+      "AWSをTerraformで構築",
+      "IaC",
+      "インフラのコード化",
+      "terraform",
+      "iac",
+      "aws",
+      "vpc",
+      "network",
+      "nat"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "配置先: modules/aws-network/main.tf",
+      "対象ツールのバージョンを確認する。"
+    ],
+    "exports": [
+      {
+        "file": "aws-network.tf",
+        "name": "aws-network",
+        "declaration": "# aws-network.tf"
+      }
+    ],
+    "exampleFiles": [
+      "example.md"
+    ],
+    "steps": [
+      "対象プロジェクトの規約・既存の構成を確認する。",
+      "実装ファイル aws-network.tf を配置する（modules/aws-network/main.tf）。",
+      "example.md を参考に組み込む。",
+      "前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。"
+    ],
+    "adaptations": [
+      "名前・パス・ポート・バージョンを対象プロジェクトに合わせる。",
+      "ログ・環境変数・認証の方式を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。"
+    ],
+    "limitations": [
+      "適用前に terraform plan で作成・変更されるリソースと費用を確認する（NAT・ロードバランサー・DB・Kubernetes は常時課金）。state はリモートバックエンドに暗号化して置く。",
+      "構文を HCL パーサーで確認し、使っている全リソースの引数名・ブロック名を Terraform Registry の公式プロバイダー文書（AWS 6.0.0 と 6.73.0）と照合済み（許可する版の範囲の最古と最新の両方）。terraform plan / apply と実クラウドへの適用は未実施。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド・型検査・テストを実行する。",
+      "example.md の内容を実際に試す。",
+      "本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/scaffold-library/aws-network.tf",
+    "commit": null,
+    "sha256": "1602c4fb969d16af2efff085ac85bda805cab086ea396023b5a0fab899a9b9c7",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "aws-network.tf",
+      "path": "scripts/catalog/scaffold-library/aws-network.tf",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

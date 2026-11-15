@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 2,
+  "id": "549d73ff-7e34-48c7-b26c-83bc47d2a74c",
+  "title": "AWS コンテナ実行（ECR + ECS Fargate + ALB の HTTPS・オートスケール）",
+  "description": "ECR（タグ不変・スキャン）、ECS Fargate のサービス（プライベート・ARM64・読み取り専用ルート）、ALB（HTTPS・HTTP→HTTPS）、CPU のオートスケール、デプロイ失敗時の自動ロールバックを作る Terraform モジュール。\n前提・注意: 適用前に terraform plan で作成・変更されるリソースと費用を確認する（NAT・ロードバランサー・DB・Kubernetes は常時課金）。state はリモートバックエンドに暗号化して置く。\n配置先: modules/aws-ecs-fargate/main.tf\n検証: 構文を HCL パーサーで確認し、使っている全リソースの引数名・ブロック名を Terraform Registry の公式プロバイダー文書（AWS 6.0.0 と 6.73.0）と照合済み（許可する版の範囲の最古と最新の両方）。terraform plan / apply と実クラウドへの適用は未実施。\n出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。",
+  "technologies": [
+    "Terraform",
+    "AWS"
+  ],
+  "category": "Config",
+  "tags": [
+    "インフラ",
+    "terraform",
+    "iac",
+    "aws",
+    "ecs",
+    "fargate",
+    "alb",
+    "ecr",
+    "container",
+    "authored",
+    "scaffold"
+  ],
+  "files": [
+    {
+      "name": "aws-ecs-fargate.tf",
+      "language": "hcl",
+      "code": "# AWS コンテナ実行: ECR + ECS Fargate + ALB（HTTPS・HTTP→HTTPS リダイレクト）+ オートスケール + ログ\n# タスクはプライベートサブネット（公開 IP なし）。ALB だけがインターネットに出る。ECR はタグ不変・プッシュ時スキャン。\nterraform {\n  required_version = \">= 1.6\"\n  required_providers {\n    aws = { source = \"hashicorp/aws\", version = \"~> 6.0\" }\n  }\n}\n\nvariable \"name\" { type = string }\nvariable \"vpc_id\" { type = string }\nvariable \"public_subnet_ids\" { type = list(string) }\nvariable \"private_subnet_ids\" { type = list(string) }\nvariable \"certificate_arn\" {\n  type        = string\n  description = \"ACM 証明書（ALB と同じリージョン）\"\n}\nvariable \"image_tag\" {\n  type    = string\n  default = \"latest\"\n}\nvariable \"container_port\" {\n  type    = number\n  default = 8080\n}\nvariable \"health_check_path\" {\n  type    = string\n  default = \"/healthz\"\n}\nvariable \"cpu\" {\n  type    = number\n  default = 256\n}\nvariable \"memory\" {\n  type    = number\n  default = 512\n}\nvariable \"desired_count\" {\n  type    = number\n  default = 2\n}\nvariable \"max_count\" {\n  type    = number\n  default = 6\n}\nvariable \"environment\" {\n  type        = map(string)\n  default     = {}\n  description = \"秘密でない環境変数\"\n}\nvariable \"secrets\" {\n  type        = map(string)\n  default     = {}\n  description = \"環境変数名 → Secrets Manager / SSM パラメーターの ARN\"\n}\nvariable \"log_retention_days\" {\n  type    = number\n  default = 30\n}\nvariable \"tags\" {\n  type    = map(string)\n  default = {}\n}\n\ndata \"aws_region\" \"current\" {}\nlocals { tags = merge({ ManagedBy = \"terraform\", Stack = var.name }, var.tags) }\n\nresource \"aws_ecr_repository\" \"this\" {\n  name                 = var.name\n  image_tag_mutability = \"IMMUTABLE\"\n  image_scanning_configuration { scan_on_push = true }\n  encryption_configuration { encryption_type = \"AES256\" }\n  tags = local.tags\n}\n\nresource \"aws_ecr_lifecycle_policy\" \"this\" {\n  repository = aws_ecr_repository.this.name\n  policy = jsonencode({ rules = [{\n    rulePriority = 1, description = \"古いイメージは 30 個を残して削除\"\n    selection    = { tagStatus = \"any\", countType = \"imageCountMoreThan\", countNumber = 30 }\n    action       = { type = \"expire\" }\n  }] })\n}\n\nresource \"aws_cloudwatch_log_group\" \"this\" {\n  name              = \"/ecs/${var.name}\"\n  retention_in_days = var.log_retention_days\n  tags              = local.tags\n}\n\nresource \"aws_ecs_cluster\" \"this\" {\n  name = var.name\n  setting {\n    name  = \"containerInsights\"\n    value = \"enabled\"\n  }\n  tags = local.tags\n}\n\ndata \"aws_iam_policy_document\" \"ecs_assume\" {\n  statement {\n    actions = [\"sts:AssumeRole\"]\n    principals {\n      type        = \"Service\"\n      identifiers = [\"ecs-tasks.amazonaws.com\"]\n    }\n  }\n}\n\n# 実行ロール: イメージの取得・ログ・秘密情報の読み取りだけ\nresource \"aws_iam_role\" \"execution\" {\n  name               = \"${var.name}-ecs-execution\"\n  assume_role_policy = data.aws_iam_policy_document.ecs_assume.json\n  tags               = local.tags\n}\n\nresource \"aws_iam_role_policy_attachment\" \"execution\" {\n  role       = aws_iam_role.execution.name\n  policy_arn = \"arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy\"\n}\n\nresource \"aws_iam_role_policy\" \"execution_secrets\" {\n  count = length(var.secrets) > 0 ? 1 : 0\n  role  = aws_iam_role.execution.id\n  policy = jsonencode({ Version = \"2012-10-17\", Statement = [{\n    Effect   = \"Allow\"\n    Action   = [\"secretsmanager:GetSecretValue\", \"ssm:GetParameters\"]\n    Resource = [for arn in values(var.secrets) : arn]\n  }] })\n}\n\n# タスクロール: アプリが AWS を呼ぶ権限（必要なポリシーを利用側で付ける）\nresource \"aws_iam_role\" \"task\" {\n  name               = \"${var.name}-ecs-task\"\n  assume_role_policy = data.aws_iam_policy_document.ecs_assume.json\n  tags               = local.tags\n}\n\nresource \"aws_ecs_task_definition\" \"this\" {\n  family                   = var.name\n  requires_compatibilities = [\"FARGATE\"]\n  network_mode             = \"awsvpc\"\n  cpu                      = var.cpu\n  memory                   = var.memory\n  execution_role_arn       = aws_iam_role.execution.arn\n  task_role_arn            = aws_iam_role.task.arn\n  runtime_platform {\n    operating_system_family = \"LINUX\"\n    cpu_architecture        = \"ARM64\"\n  }\n  container_definitions = jsonencode([{\n    name                   = \"app\"\n    image                  = \"${aws_ecr_repository.this.repository_url}:${var.image_tag}\"\n    essential              = true\n    readonlyRootFilesystem = true\n    portMappings           = [{ containerPort = var.container_port, protocol = \"tcp\" }]\n    environment            = [for k, v in var.environment : { name = k, value = v }]\n    secrets                = [for k, v in var.secrets : { name = k, valueFrom = v }]\n    logConfiguration = {\n      logDriver = \"awslogs\"\n      options = {\n        \"awslogs-group\"         = aws_cloudwatch_log_group.this.name\n        \"awslogs-region\"        = data.aws_region.current.region\n        \"awslogs-stream-prefix\" = \"app\"\n      }\n    }\n  }])\n  tags = local.tags\n}\n\nresource \"aws_security_group\" \"alb\" {\n  name        = \"${var.name}-alb\"\n  description = \"ALB: HTTPS/HTTP from internet\"\n  vpc_id      = var.vpc_id\n  tags        = local.tags\n}\n\nresource \"aws_vpc_security_group_ingress_rule\" \"alb_https\" {\n  security_group_id = aws_security_group.alb.id\n  cidr_ipv4         = \"0.0.0.0/0\"\n  from_port         = 443\n  to_port           = 443\n  ip_protocol       = \"tcp\"\n}\n\nresource \"aws_vpc_security_group_ingress_rule\" \"alb_http\" {\n  security_group_id = aws_security_group.alb.id\n  cidr_ipv4         = \"0.0.0.0/0\"\n  from_port         = 80\n  to_port           = 80\n  ip_protocol       = \"tcp\"\n}\n\nresource \"aws_vpc_security_group_egress_rule\" \"alb_to_tasks\" {\n  security_group_id            = aws_security_group.alb.id\n  referenced_security_group_id = aws_security_group.task.id\n  from_port                    = var.container_port\n  to_port                      = var.container_port\n  ip_protocol                  = \"tcp\"\n}\n\nresource \"aws_security_group\" \"task\" {\n  name        = \"${var.name}-task\"\n  description = \"ECS tasks: only from ALB\"\n  vpc_id      = var.vpc_id\n  tags        = local.tags\n}\n\nresource \"aws_vpc_security_group_ingress_rule\" \"task_from_alb\" {\n  security_group_id            = aws_security_group.task.id\n  referenced_security_group_id = aws_security_group.alb.id\n  from_port                    = var.container_port\n  to_port                      = var.container_port\n  ip_protocol                  = \"tcp\"\n}\n\nresource \"aws_vpc_security_group_egress_rule\" \"task_all\" {\n  security_group_id = aws_security_group.task.id\n  cidr_ipv4         = \"0.0.0.0/0\"\n  ip_protocol       = \"-1\"\n}\n\nresource \"aws_lb\" \"this\" {\n  name                       = substr(var.name, 0, 32)\n  load_balancer_type         = \"application\"\n  internal                   = false\n  security_groups            = [aws_security_group.alb.id]\n  subnets                    = var.public_subnet_ids\n  drop_invalid_header_fields = true\n  enable_deletion_protection = true\n  tags                       = local.tags\n}\n\nresource \"aws_lb_target_group\" \"this\" {\n  name                 = substr(\"${var.name}-tg\", 0, 32)\n  port                 = var.container_port\n  protocol             = \"HTTP\"\n  target_type          = \"ip\"\n  vpc_id               = var.vpc_id\n  deregistration_delay = 30\n  health_check {\n    path                = var.health_check_path\n    matcher             = \"200-399\"\n    interval            = 15\n    healthy_threshold   = 2\n    unhealthy_threshold = 3\n  }\n  tags = local.tags\n}\n\nresource \"aws_lb_listener\" \"https\" {\n  load_balancer_arn = aws_lb.this.arn\n  port              = 443\n  protocol          = \"HTTPS\"\n  ssl_policy        = \"ELBSecurityPolicy-TLS13-1-2-2021-06\"\n  certificate_arn   = var.certificate_arn\n  default_action {\n    type             = \"forward\"\n    target_group_arn = aws_lb_target_group.this.arn\n  }\n}\n\nresource \"aws_lb_listener\" \"http\" {\n  load_balancer_arn = aws_lb.this.arn\n  port              = 80\n  protocol          = \"HTTP\"\n  default_action {\n    type = \"redirect\"\n    redirect {\n      port        = \"443\"\n      protocol    = \"HTTPS\"\n      status_code = \"HTTP_301\"\n    }\n  }\n}\n\nresource \"aws_ecs_service\" \"this\" {\n  name                              = var.name\n  cluster                           = aws_ecs_cluster.this.id\n  task_definition                   = aws_ecs_task_definition.this.arn\n  desired_count                     = var.desired_count\n  launch_type                       = \"FARGATE\"\n  health_check_grace_period_seconds = 60\n  enable_execute_command            = false\n  deployment_circuit_breaker {\n    enable   = true\n    rollback = true\n  }\n  network_configuration {\n    subnets          = var.private_subnet_ids\n    security_groups  = [aws_security_group.task.id]\n    assign_public_ip = false\n  }\n  load_balancer {\n    target_group_arn = aws_lb_target_group.this.arn\n    container_name   = \"app\"\n    container_port   = var.container_port\n  }\n  lifecycle { ignore_changes = [desired_count] } # オートスケールに任せる\n  depends_on = [aws_lb_listener.https]\n  tags       = local.tags\n}\n\nresource \"aws_appautoscaling_target\" \"this\" {\n  service_namespace  = \"ecs\"\n  resource_id        = \"service/${aws_ecs_cluster.this.name}/${aws_ecs_service.this.name}\"\n  scalable_dimension = \"ecs:service:DesiredCount\"\n  min_capacity       = var.desired_count\n  max_capacity       = var.max_count\n}\n\nresource \"aws_appautoscaling_policy\" \"cpu\" {\n  name               = \"${var.name}-cpu\"\n  policy_type        = \"TargetTrackingScaling\"\n  service_namespace  = aws_appautoscaling_target.this.service_namespace\n  resource_id        = aws_appautoscaling_target.this.resource_id\n  scalable_dimension = aws_appautoscaling_target.this.scalable_dimension\n  target_tracking_scaling_policy_configuration {\n    target_value = 60\n    predefined_metric_specification { predefined_metric_type = \"ECSServiceAverageCPUUtilization\" }\n  }\n}\n\noutput \"ecr_repository_url\" { value = aws_ecr_repository.this.repository_url }\noutput \"alb_dns_name\" { value = aws_lb.this.dns_name }\noutput \"alb_zone_id\" { value = aws_lb.this.zone_id }\noutput \"task_role_arn\" { value = aws_iam_role.task.arn }\noutput \"task_security_group_id\" { value = aws_security_group.task.id }\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.md",
+      "language": "markdown",
+      "code": "# aws-ecs-fargate.tf の使い方\n\n1. `modules/aws-ecs-fargate/main.tf` として配置する（モジュールとして呼び出す）。\n2. ルートで provider を設定して、モジュールを呼び出す。\n\n```hcl\nprovider \"aws\" {\n  region = \"ap-northeast-1\"\n  default_tags { tags = { Project = \"myapp\", Env = \"prod\" } }\n}\n\nmodule \"app\" {\n  source             = \"./modules/aws-ecs-fargate\"\n  name               = \"myapp-api\"\n  vpc_id             = module.network.vpc_id\n  public_subnet_ids  = module.network.public_subnet_ids\n  private_subnet_ids = module.network.private_subnet_ids\n  certificate_arn    = aws_acm_certificate.api.arn\n  image_tag          = var.image_tag # CI で git の SHA を渡す\n  environment        = { NODE_ENV = \"production\" }\n  secrets            = { DATABASE_PASSWORD = module.db.master_user_secret_arn }\n}\n```\n\n3. 認証して適用する。\n\n```bash\naws sso login --profile myapp   # または GitHub Actions では aws-github-oidc のロールで\nterraform init\nterraform plan -out tfplan\nterraform apply tfplan\n```\n\n## 注意\n- イメージは ARM64 でビルドする（docker buildx --platform linux/arm64）。x86 なら runtime_platform を X86_64 に。\n- タグは不変（IMMUTABLE）なので latest の上書きはできない。git の SHA をタグにする。\n- readonlyRootFilesystem が true なので、書き込みは /tmp 以外にしない（必要ならボリュームを追加）。\n- ALB は削除保護つき。消すときは enable_deletion_protection を false にして apply してから destroy。\n- state はリモート（S3 / Azure Storage / GCS のバックエンド）に置き、ロックを有効にする。state には秘密情報が含まれうるため、暗号化とアクセス制限をする。\n- `terraform plan` の削除・置き換えは必ず確認する（本番の DB・ストレージ）。\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-15T14:46:27.019Z",
+  "updatedAt": "2026-11-15T14:46:27.019Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "ECR（タグ不変・スキャン）、ECS Fargate のサービス（プライベート・ARM64・読み取り専用ルート）、ALB（HTTPS・HTTP→HTTPS）、CPU のオートスケール、デプロイ失敗時の自動ロールバックを作る Terraform モジュール。",
+    "useCases": [
+      "AWS コンテナ実行（ECR + ECS Fargate + ALB の HTTPS・オートスケール）が必要な案件の立ち上げで。",
+      "ECR（タグ不変・スキャン）、ECS Fargate のサービス（プライベート・ARM64・読み取り専用ルート）、ALB（HTTPS・HTTP→HTTPS）、CPU のオートスケール、デプロイ失敗時の自動ロールバックを作る Terraform モジュール。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え"
+    ],
+    "aliases": [
+      "aws-ecs-fargate.tf",
+      "インフラ",
+      "AWSでコンテナを動かしたい",
+      "ECS Fargateの構築",
+      "Dockerアプリを AWS にデプロイ",
+      "ALBとECS",
+      "AWSでWebアプリを公開",
+      "AWSをTerraformで構築",
+      "IaC",
+      "インフラのコード化",
+      "terraform",
+      "iac",
+      "aws",
+      "ecs",
+      "fargate",
+      "alb",
+      "ecr",
+      "container"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "配置先: modules/aws-ecs-fargate/main.tf",
+      "対象ツールのバージョンを確認する。"
+    ],
+    "exports": [
+      {
+        "file": "aws-ecs-fargate.tf",
+        "name": "aws-ecs-fargate",
+        "declaration": "# aws-ecs-fargate.tf"
+      }
+    ],
+    "exampleFiles": [
+      "example.md"
+    ],
+    "steps": [
+      "対象プロジェクトの規約・既存の構成を確認する。",
+      "実装ファイル aws-ecs-fargate.tf を配置する（modules/aws-ecs-fargate/main.tf）。",
+      "example.md を参考に組み込む。",
+      "前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。"
+    ],
+    "adaptations": [
+      "名前・パス・ポート・バージョンを対象プロジェクトに合わせる。",
+      "ログ・環境変数・認証の方式を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。"
+    ],
+    "limitations": [
+      "適用前に terraform plan で作成・変更されるリソースと費用を確認する（NAT・ロードバランサー・DB・Kubernetes は常時課金）。state はリモートバックエンドに暗号化して置く。",
+      "構文を HCL パーサーで確認し、使っている全リソースの引数名・ブロック名を Terraform Registry の公式プロバイダー文書（AWS 6.0.0 と 6.73.0）と照合済み（許可する版の範囲の最古と最新の両方）。terraform plan / apply と実クラウドへの適用は未実施。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド・型検査・テストを実行する。",
+      "example.md の内容を実際に試す。",
+      "本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/scaffold-library/aws-ecs-fargate.tf",
+    "commit": null,
+    "sha256": "bbe27b50b399ee1687c146ea2c7da759ac7ed094e5bdec9a4e375420909532d9",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "aws-ecs-fargate.tf",
+      "path": "scripts/catalog/scaffold-library/aws-ecs-fargate.tf",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
