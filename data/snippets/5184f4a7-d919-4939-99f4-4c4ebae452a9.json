@@ -1,0 +1,282 @@
+{
+  "schemaVersion": 2,
+  "id": "5184f4a7-d919-4939-99f4-4c4ebae452a9",
+  "title": "アプリの設定・状態の管理（階層設定・保存と版の移行・単一インスタンス・ローテーションログ・クラッシュレポート・OS ごとの保存先）",
+  "description": "CLI・デスクトップ・常駐アプリの土台。設定を既定値 < 設定ファイル < 環境変数 < コマンドラインの順に重ねて型・範囲・選択肢を検証し出どころも返す（loadLayeredConfig）、版つきの設定の保存（原子的な書き込み・移行・壊れたファイルは退避して既定値・新しすぎる版は読まない）、落ちたプロセスのロックを引き継ぐ単一インスタンス、上限で世代を繰り下げ秘密のキーを伏せる JSON ログ、未処理の例外をファイルに残して終了するクラッシュレポート、OS ごとの設定・ログの置き場所（XDG / Application Support / AppData）を備える。\n前提・注意: 設定ファイルは JSON のみ（YAML / TOML は別途）。ロックはローカルのファイルシステム上の 1 台での排他で、ネットワークドライブ上では保証されない。クラッシュレポートは送信まではしない（送る場合は利用者の同意を取る）。uncaughtException のあとはプロセスの状態が壊れている可能性があるので、保存して終了する（exit: false は検証用）。Node.js 20 以上。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 同梱テスト（appState.test.ts・22 件）で、設定の優先順位と出どころ・型と範囲の誤り・__proto__ によるプロトタイプ汚染・30 件同時の原子的な書き込み・25 件同時の update・版の移行（バックアップ・失敗時に元を残す）・壊れたファイルの退避・20 並列と実際の子プロセスの生死でのロック・ログの繰り下げで 1 件も失われないこと・秘密の伏せ字・クラッシュ処理自身が循環参照で落ちる不具合（修正済み）を検証済み。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "PC操作・自動化",
+    "config",
+    "settings",
+    "migration",
+    "lock",
+    "logging",
+    "crash-report",
+    "desktop-app",
+    "cli",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "appState.ts",
+      "language": "typescript",
+      "code": "import { randomBytes } from 'node:crypto';\nimport { appendFile, mkdir, open, readFile, readdir, rename, rm, stat, unlink } from 'node:fs/promises';\nimport { homedir } from 'node:os';\nimport { dirname, join } from 'node:path';\n\n// ================================================================ 設定の階層（既定値 < 設定ファイル < 環境変数 < コマンドライン）\nexport type OptionType = 'string' | 'number' | 'boolean' | 'string[]';\nexport interface OptionSpec {\n  type: OptionType;\n  default?: string | number | boolean | string[];\n  /** 対応する環境変数名。 */\n  env?: string;\n  /** 対応するコマンドラインのフラグ名（先頭の -- は不要）。省略すると設定のキーをそのまま使う。 */\n  flag?: string;\n  choices?: readonly string[];\n  min?: number;\n  max?: number;\n}\nexport type ConfigSchema = Record<string, OptionSpec>;\nexport type ConfigValue = string | number | boolean | string[];\nexport interface LoadedConfig {\n  values: Record<string, ConfigValue | undefined>;\n  /** どこから来た値か（default / file:パス / env:名前 / flag:--名前）。 */\n  sources: Record<string, string>;\n  /** フラグではない引数（サブコマンド・ファイル名など）。`--` 以降はすべてここに入る。 */\n  positionals: string[];\n}\nexport class ConfigError extends Error {\n  constructor(message: string) {\n    super(message);\n    this.name = 'ConfigError';\n  }\n}\nconst BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);\nconst TRUE = /^(1|true|yes|on)$/i;\nconst FALSE = /^(0|false|no|off)$/i;\n\nconst coerce = (key: string, spec: OptionSpec, raw: unknown, source: string): ConfigValue => {\n  const fail = (why: string): never => {\n    throw new ConfigError(`${key}: ${why}（${source}）`);\n  };\n  let v: ConfigValue;\n  switch (spec.type) {\n    case 'string':\n      if (typeof raw !== 'string') return fail('文字列で指定してください');\n      v = raw;\n      break;\n    case 'number': {\n      const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;\n      if (!Number.isFinite(n)) return fail(`数値で指定してください（値: ${JSON.stringify(raw)}）`);\n      if (spec.min !== undefined && n < spec.min) return fail(`${spec.min} 以上にしてください`);\n      if (spec.max !== undefined && n > spec.max) return fail(`${spec.max} 以下にしてください`);\n      v = n;\n      break;\n    }\n    case 'boolean':\n      if (typeof raw === 'boolean') v = raw;\n      else if (typeof raw === 'string' && TRUE.test(raw)) v = true;\n      else if (typeof raw === 'string' && FALSE.test(raw)) v = false;\n      else return fail(`true / false で指定してください（値: ${JSON.stringify(raw)}）`);\n      break;\n    case 'string[]':\n      if (typeof raw === 'string') v = raw.split(',').map((s) => s.trim()).filter(Boolean);\n      else if (Array.isArray(raw) && raw.every((x) => typeof x === 'string')) v = raw as string[];\n      else return fail('文字列の配列で指定してください');\n      break;\n  }\n  if (spec.choices && spec.type !== 'number' && spec.type !== 'boolean') {\n    const list = Array.isArray(v) ? v : [String(v)];\n    const bad = list.find((x) => !spec.choices!.includes(x));\n    if (bad !== undefined) return fail(`次のいずれかにしてください: ${spec.choices.join(' / ')}（値: ${bad}）`);\n  }\n  return v;\n};\n\nexport interface LoadConfigOptions {\n  schema: ConfigSchema;\n  /** 設定ファイル（JSON）。後ろのものが優先。存在しなくてもよい（壊れていたらエラー）。 */\n  files?: string[];\n  env?: Record<string, string | undefined>;\n  argv?: string[];\n  /** 未知のフラグ・設定ファイルの未知のキーをエラーにする（既定 true）。 */\n  strict?: boolean;\n}\n/** 設定を階層的に読み込む。型・範囲・選択肢を検証し、各値の出どころ（sources）を返す。 */\nexport const loadLayeredConfig = async ({ schema, files = [], env = process.env, argv = [], strict = true }: LoadConfigOptions): Promise<LoadedConfig> => {\n  const values: Record<string, ConfigValue | undefined> = Object.create(null);\n  const sources: Record<string, string> = Object.create(null);\n  const keys = Object.keys(schema);\n  for (const k of keys) {\n    if (BAD_KEYS.has(k)) throw new ConfigError(`使えないキー名です: ${k}`);\n    const d = schema[k]!.default;\n    if (d !== undefined) {\n      values[k] = d;\n      sources[k] = 'default';\n    }\n  }\n  for (const file of files) {\n    let text: string;\n    try {\n      text = await readFile(file, 'utf8');\n    } catch (e) {\n      if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;\n      throw new ConfigError(`設定ファイルを読めません: ${file}（${(e as Error).message}）`);\n    }\n    let json: unknown;\n    try {\n      json = JSON.parse(text.replace(/^﻿/, ''));\n    } catch (e) {\n      throw new ConfigError(`設定ファイルの JSON が壊れています: ${file}（${(e as Error).message}）`);\n    }\n    if (json === null || typeof json !== 'object' || Array.isArray(json)) throw new ConfigError(`設定ファイルはオブジェクトで書いてください: ${file}`);\n    for (const [k, raw] of Object.entries(json)) {\n      if (BAD_KEYS.has(k)) continue; // プロトタイプ汚染の防止\n      if (!keys.includes(k)) {\n        if (strict) throw new ConfigError(`未知の設定です: ${k}（${file}）`);\n        continue;\n      }\n      values[k] = coerce(k, schema[k]!, raw, `file:${file}`);\n      sources[k] = `file:${file}`;\n    }\n  }\n  for (const k of keys) {\n    const name = schema[k]!.env;\n    const raw = name ? env[name] : undefined;\n    if (raw !== undefined && raw !== '') {\n      values[k] = coerce(k, schema[k]!, raw, `env:${name}`);\n      sources[k] = `env:${name}`;\n    }\n  }\n  const flagToKey = new Map(keys.map((k) => [schema[k]!.flag ?? k, k]));\n  const positionals: string[] = [];\n  for (let i = 0; i < argv.length; i++) {\n    const arg = argv[i]!;\n    if (arg === '--') {\n      positionals.push(...argv.slice(i + 1));\n      break;\n    }\n    if (!arg.startsWith('--') || arg === '--') {\n      positionals.push(arg);\n      continue;\n    }\n    const eq = arg.indexOf('=');\n    let name = eq === -1 ? arg.slice(2) : arg.slice(2, eq);\n    let inline = eq === -1 ? undefined : arg.slice(eq + 1);\n    let negated = false;\n    if (!flagToKey.has(name) && name.startsWith('no-') && flagToKey.has(name.slice(3)) && schema[flagToKey.get(name.slice(3))!]!.type === 'boolean') {\n      name = name.slice(3);\n      negated = true;\n    }\n    const key = flagToKey.get(name);\n    if (key === undefined) {\n      if (strict) throw new ConfigError(`未知のオプションです: --${name}`);\n      continue;\n    }\n    const spec = schema[key]!;\n    const source = `flag:--${name}`;\n    if (spec.type === 'boolean') {\n      if (negated && inline !== undefined) throw new ConfigError(`--no-${name} に値は付けられません`);\n      values[key] = negated ? false : coerce(key, spec, inline ?? true, source);\n    } else {\n      if (inline === undefined) {\n        const next = argv[i + 1];\n        if (next === undefined) throw new ConfigError(`--${name} に値がありません`);\n        inline = next;\n        i++;\n      }\n      if (spec.type === 'string[]') {\n        const prev = sources[key] === source && Array.isArray(values[key]) ? (values[key] as string[]) : [];\n        values[key] = [...prev, ...(coerce(key, spec, inline, source) as string[])];\n      } else values[key] = coerce(key, spec, inline, source);\n    }\n    sources[key] = source;\n  }\n  return { values, sources, positionals };\n};\n\n/** OS ごとの設定・データ・ログの置き場所（XDG / Application Support / AppData）。 */\nexport const appDirs = (appName: string, { platform = process.platform, env = process.env, home = homedir() }: { platform?: NodeJS.Platform; env?: Record<string, string | undefined>; home?: string } = {}) => {\n  if (!/^[A-Za-z0-9][A-Za-z0-9._ -]*$/.test(appName) || appName.includes('..')) throw new Error(`アプリ名に使えない文字があります: ${JSON.stringify(appName)}`);\n  if (platform === 'win32') {\n    const roaming = env.APPDATA || join(home, 'AppData', 'Roaming');\n    const local = env.LOCALAPPDATA || join(home, 'AppData', 'Local');\n    return { config: join(roaming, appName), data: join(local, appName), logs: join(local, appName, 'logs'), cache: join(local, appName, 'cache') };\n  }\n  if (platform === 'darwin') {\n    const lib = join(home, 'Library');\n    return { config: join(lib, 'Application Support', appName), data: join(lib, 'Application Support', appName), logs: join(lib, 'Logs', appName), cache: join(lib, 'Caches', appName) };\n  }\n  const xdg = (name: string, fallback: string) => (env[name] && env[name]!.startsWith('/') ? env[name]! : join(home, fallback));\n  return { config: join(xdg('XDG_CONFIG_HOME', '.config'), appName), data: join(xdg('XDG_DATA_HOME', '.local/share'), appName), logs: join(xdg('XDG_STATE_HOME', '.local/state'), appName, 'logs'), cache: join(xdg('XDG_CACHE_HOME', '.cache'), appName) };\n};\n\n// ================================================================ 設定の保存（版つき・移行・原子的な書き込み・壊れたファイルの退避）\nexport interface SettingsStoreOptions<T> {\n  path: string;\n  /** アプリが扱う設定の版（1 以上の整数）。 */\n  version: number;\n  defaults: T;\n  /** migrations[n] は「版 n の data → 版 n+1 の data」。 */\n  migrations?: Record<number, (old: any) => any>;\n  /** 読み込んだ値が正しいか。正しくなければエラーの文字列を返す。 */\n  validate?: (value: T) => string | null;\n  now?: () => number;\n}\nexport interface SettingsStore<T> {\n  load(): Promise<{ value: T; warnings: string[] }>;\n  save(value: T): Promise<void>;\n  update(fn: (current: T) => T): Promise<T>;\n}\nexport const atomicWriteFile = async (path: string, data: string, mode = 0o600): Promise<void> => {\n  await mkdir(dirname(path), { recursive: true });\n  const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;\n  const fh = await open(tmp, 'wx', mode);\n  try {\n    await fh.writeFile(data, 'utf8');\n    await fh.sync(); // 電源断でも「空のファイルに置き換わる」ことがないように\n  } catch (e) {\n    await fh.close().catch(() => {});\n    await unlink(tmp).catch(() => {});\n    throw e;\n  }\n  await fh.close();\n  try {\n    await rename(tmp, path);\n  } catch (e) {\n    await unlink(tmp).catch(() => {});\n    throw e;\n  }\n};\nexport const createSettingsStore = <T extends object>(o: SettingsStoreOptions<T>): SettingsStore<T> => {\n  if (!Number.isInteger(o.version) || o.version < 1) throw new Error('version は 1 以上の整数にしてください');\n  const now = o.now ?? Date.now;\n  let chain: Promise<unknown> = Promise.resolve();\n  const serial = <R>(fn: () => Promise<R>): Promise<R> => {\n    const run = chain.then(fn, fn);\n    chain = run.catch(() => {});\n    return run;\n  };\n  const clone = (v: T): T => structuredClone(v);\n  const quarantine = async (why: string): Promise<string> => {\n    const dest = `${o.path}.corrupt-${now()}`;\n    await rename(o.path, dest).catch(() => {});\n    return `設定ファイルが読めなかったため ${dest} に退避し、既定値で起動します（${why}）`;\n  };\n  const load = async (): Promise<{ value: T; warnings: string[] }> => {\n    let text: string;\n    try {\n      text = await readFile(o.path, 'utf8');\n    } catch (e) {\n      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { value: clone(o.defaults), warnings: [] };\n      throw e;\n    }\n    let doc: { version?: unknown; data?: unknown };\n    try {\n      doc = JSON.parse(text.replace(/^﻿/, ''));\n      if (doc === null || typeof doc !== 'object' || typeof doc.version !== 'number' || doc.data === null || typeof doc.data !== 'object') throw new Error('形式が違います');\n    } catch (e) {\n      return { value: clone(o.defaults), warnings: [await quarantine((e as Error).message)] };\n    }\n    const fileVersion = doc.version as number;\n    if (fileVersion > o.version) throw new Error(`設定ファイルの版（${fileVersion}）がこのアプリ（${o.version}）より新しいため読み込めません。新しいアプリで開くか、ファイルを退避してください: ${o.path}`);\n    const warnings: string[] = [];\n    let data: any = doc.data;\n    if (fileVersion < o.version) {\n      await atomicWriteFile(`${o.path}.bak-v${fileVersion}`, text); // 移行の前に元のファイルを残す\n      try {\n        for (let v = fileVersion; v < o.version; v++) {\n          const step = o.migrations?.[v];\n          if (!step) throw new Error(`版 ${v} → ${v + 1} の移行が定義されていません`);\n          data = step(structuredClone(data));\n        }\n      } catch (e) {\n        throw new Error(`設定の移行に失敗しました（元のファイルは ${o.path}.bak-v${fileVersion} にあります）: ${(e as Error).message}`);\n      }\n      warnings.push(`設定を版 ${fileVersion} から ${o.version} へ移行しました`);\n    }\n    const merged = { ...clone(o.defaults), ...data } as T; // 新しく増えた項目は既定値で補う\n    const problem = o.validate?.(merged) ?? null;\n    if (problem) return { value: clone(o.defaults), warnings: [await quarantine(problem)] };\n    if (fileVersion < o.version) await atomicWriteFile(o.path, JSON.stringify({ version: o.version, data: merged }, null, 2) + '\\n');\n    return { value: merged, warnings };\n  };\n  const save = async (value: T): Promise<void> => {\n    const problem = o.validate?.(value) ?? null;\n    if (problem) throw new Error(`保存できない設定です: ${problem}`);\n    await atomicWriteFile(o.path, JSON.stringify({ version: o.version, data: value }, null, 2) + '\\n');\n  };\n  return {\n    load: () => serial(load),\n    save: (v) => serial(() => save(v)),\n    update: (fn) => serial(async () => {\n      const next = fn((await load()).value);\n      await save(next);\n      return next;\n    }),\n  };\n};\n\n// ================================================================ 単一インスタンス（ロックファイル）\nexport interface InstanceLock {\n  acquired: boolean;\n  /** 取れなかったときの、すでに動いているプロセスの PID。 */\n  ownerPid?: number;\n  release(): Promise<void>;\n}\nconst isAlive = (pid: number): boolean => {\n  try {\n    process.kill(pid, 0);\n    return true;\n  } catch (e) {\n    return (e as NodeJS.ErrnoException).code === 'EPERM'; // 権限がなくても存在はしている\n  }\n};\n/** 同じアプリを 2 つ起動しないためのロック。落ちたプロセスのロックは引き継ぎ、壊れたロックも古いものとして扱う。 */\nexport const acquireInstanceLock = async (path: string, { pid = process.pid, alive = isAlive }: { pid?: number; alive?: (pid: number) => boolean } = {}): Promise<InstanceLock> => {\n  await mkdir(dirname(path), { recursive: true });\n  for (let attempt = 0; attempt < 3; attempt++) {\n    try {\n      const fh = await open(path, 'wx', 0o600);\n      await fh.writeFile(String(pid));\n      await fh.close();\n      let released = false;\n      return {\n        acquired: true,\n        release: async () => {\n          if (released) return;\n          released = true;\n          // 自分のロックのときだけ消す（引き継がれていたら触らない）\n          if ((await readFile(path, 'utf8').catch(() => '')).trim() === String(pid)) await unlink(path).catch(() => {});\n        },\n      };\n    } catch (e) {\n      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;\n    }\n    const owner = Number((await readFile(path, 'utf8').catch(() => '')).trim());\n    if (Number.isInteger(owner) && owner > 0 && owner !== pid && alive(owner)) return { acquired: false, ownerPid: owner, release: async () => {} };\n    // 古い（落ちたプロセス・壊れた中身・自分自身の前回分）ロックを片づけて、もう一度取る\n    await unlink(path).catch(() => {});\n  }\n  return { acquired: false, release: async () => {} };\n};\n\n// ================================================================ ローテーションつきログ\nexport type LogLevel = 'debug' | 'info' | 'warn' | 'error';\nconst LEVELS: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };\nexport interface RotatingLoggerOptions {\n  path: string;\n  /** 1 ファイルの上限（バイト）。超える前に切り替える。 */\n  maxBytes?: number;\n  /** 残す世代数（現在のファイルを除く）。 */\n  maxFiles?: number;\n  level?: LogLevel;\n  now?: () => Date;\n  /** 値を伏せるキー（JSON の fields 内の名前。大文字小文字を区別しない）。 */\n  redactKeys?: string[];\n}\nexport interface RotatingLogger {\n  log(level: LogLevel, message: string, fields?: Record<string, unknown>): void;\n  debug(message: string, fields?: Record<string, unknown>): void;\n  info(message: string, fields?: Record<string, unknown>): void;\n  warn(message: string, fields?: Record<string, unknown>): void;\n  error(message: string, fields?: Record<string, unknown>): void;\n  /** 書き込み待ちがすべて終わるのを待つ。 */\n  flush(): Promise<void>;\n}\nconst redact = (value: unknown, keys: Set<string>, depth = 0): unknown => {\n  if (depth > 6) return '[深すぎる]';\n  if (Array.isArray(value)) return value.map((v) => redact(v, keys, depth + 1));\n  if (value instanceof Error) return { name: value.name, message: value.message, stack: value.stack };\n  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, keys.has(k.toLowerCase()) ? '[伏せました]' : redact(v, keys, depth + 1)]));\n  return value;\n};\n/** 1 行 1 件の JSON ログ。上限を超えたら app.log → app.log.1 → app.log.2 … と繰り下げ、古いものを消す。書き込みは順番に行う。 */\nexport const createRotatingLogger = (o: RotatingLoggerOptions): RotatingLogger => {\n  const maxBytes = o.maxBytes ?? 5 * 1024 * 1024;\n  const maxFiles = Math.max(0, o.maxFiles ?? 5);\n  const min = LEVELS[o.level ?? 'info'];\n  const keys = new Set([...(o.redactKeys ?? []), 'password', 'token', 'secret', 'authorization', 'apikey', 'api_key', 'cookie'].map((k) => k.toLowerCase()));\n  const now = o.now ?? (() => new Date());\n  let chain: Promise<void> = Promise.resolve();\n  let size: number | undefined;\n  const rotate = async () => {\n    if (maxFiles === 0) await unlink(o.path).catch(() => {});\n    else {\n      await unlink(`${o.path}.${maxFiles}`).catch(() => {});\n      for (let i = maxFiles - 1; i >= 1; i--) await rename(`${o.path}.${i}`, `${o.path}.${i + 1}`).catch(() => {});\n      await rename(o.path, `${o.path}.1`).catch(() => {});\n    }\n    size = 0;\n  };\n  const write = async (line: string) => {\n    await mkdir(dirname(o.path), { recursive: true });\n    if (size === undefined) size = (await stat(o.path).catch(() => null))?.size ?? 0;\n    const bytes = Buffer.byteLength(line);\n    if (size > 0 && size + bytes > maxBytes) await rotate();\n    await appendFile(o.path, line, { mode: 0o600 });\n    size += bytes;\n  };\n  const log = (level: LogLevel, message: string, fields?: Record<string, unknown>) => {\n    if (LEVELS[level] < min) return;\n    const record = { time: now().toISOString(), level, message: String(message), ...(fields ? { fields: redact(fields, keys) } : {}) };\n    let line: string;\n    try {\n      line = JSON.stringify(record) + '\\n'; // JSON なので、メッセージ内の改行は \\n にエスケープされ、偽のログ行を作れない\n    } catch {\n      line = JSON.stringify({ time: record.time, level, message: String(message), fields: '[文字列にできません]' }) + '\\n';\n    }\n    chain = chain.then(() => write(line)).catch(() => {}); // ログの失敗でアプリを止めない\n  };\n  return { log, debug: (m, f) => log('debug', m, f), info: (m, f) => log('info', m, f), warn: (m, f) => log('warn', m, f), error: (m, f) => log('error', m, f), flush: () => chain };\n};\n\n/** ログの世代ファイル（現在 + .1 … .N）の一覧。 */\nexport const listLogFiles = async (path: string): Promise<string[]> => {\n  const dir = dirname(path);\n  const base = path.slice(dir.length + 1);\n  const names = (await readdir(dir).catch(() => [])).filter((n) => n === base || new RegExp(`^${base.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}\\\\.\\\\d+$`).test(n));\n  return names.sort((a, b) => (a === base ? -1 : b === base ? 1 : Number(a.slice(base.length + 1)) - Number(b.slice(base.length + 1)))).map((n) => join(dir, n));\n};\n\n// ================================================================ クラッシュレポート\nexport interface CrashReport {\n  time: string;\n  kind: 'uncaughtException' | 'unhandledRejection';\n  name: string;\n  message: string;\n  stack?: string;\n  app: { name: string; version: string };\n  runtime: { node: string; platform: string; arch: string };\n}\nexport interface CrashReporterOptions {\n  dir: string;\n  app: { name: string; version: string };\n  /** 保存したあとに呼ぶ（ログ・通知など）。 */\n  onReport?: (report: CrashReport, file: string) => void | Promise<void>;\n  /** 保存後にプロセスを終了する（既定 true。uncaughtException のあとの継続は状態が壊れているので勧めない）。 */\n  exit?: boolean;\n  /** 残すレポートの数（古いものから消す）。 */\n  keep?: number;\n  target?: Pick<NodeJS.Process, 'on' | 'off'>;\n  now?: () => Date;\n  exitFn?: (code: number) => void;\n}\n/** Error 以外が throw されたときの説明文。循環参照・BigInt・toString が例外を投げる値でも、クラッシュ処理自身は落ちない。 */\nconst describeThrown = (v: unknown): string => {\n  if (typeof v === 'string') return v;\n  try {\n    return JSON.stringify(v) ?? String(v);\n  } catch {\n    try {\n      return String(v);\n    } catch {\n      return Object.prototype.toString.call(v);\n    }\n  }\n};\nconst sanitizeStack = (s: string | undefined, home = homedir()): string | undefined => s?.split(home).join('~'); // ユーザー名をレポートに残さない\n/** 未処理の例外・Promise の拒否を、ファイルに残してから終了する。環境変数・引数・ファイル内容は含めない。戻り値は解除する関数。 */\nexport const installCrashReporter = (o: CrashReporterOptions): { uninstall: () => void; report: (kind: CrashReport['kind'], error: unknown) => Promise<string | null> } => {\n  const target = o.target ?? process;\n  const now = o.now ?? (() => new Date());\n  const keep = o.keep ?? 10;\n  let busy = false;\n  const report = async (kind: CrashReport['kind'], error: unknown): Promise<string | null> => {\n    const e = error instanceof Error ? error : new Error(describeThrown(error));\n    const rec: CrashReport = {\n      time: now().toISOString(), kind, name: e.name, message: sanitizeStack(e.message) ?? '', stack: sanitizeStack(e.stack),\n      app: o.app, runtime: { node: process.versions.node, platform: process.platform, arch: process.arch },\n    };\n    const file = join(o.dir, `crash-${rec.time.replace(/[:.]/g, '-')}-${randomBytes(2).toString('hex')}.json`);\n    try {\n      await atomicWriteFile(file, JSON.stringify(rec, null, 2) + '\\n');\n      const old = (await readdir(o.dir)).filter((n) => /^crash-.*\\.json$/.test(n)).sort();\n      for (const n of old.slice(0, Math.max(0, old.length - keep))) await rm(join(o.dir, n), { force: true });\n      await o.onReport?.(rec, file);\n      return file;\n    } catch {\n      return null; // レポートの保存に失敗しても、元の終了処理は続ける\n    }\n  };\n  const handler = (kind: CrashReport['kind']) => async (error: unknown) => {\n    if (busy) return; // 保存中の二重発生は無視（無限ループの防止）\n    busy = true;\n    await report(kind, error);\n    if (o.exit ?? true) (o.exitFn ?? ((c) => process.exit(c)))(1);\n    busy = false;\n  };\n  const onException = handler('uncaughtException');\n  const onRejection = handler('unhandledRejection');\n  target.on('uncaughtException', onException);\n  target.on('unhandledRejection', onRejection);\n  return { uninstall: () => { target.off('uncaughtException', onException); target.off('unhandledRejection', onRejection); }, report };\n};\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { join } from 'node:path';\nimport { acquireInstanceLock, appDirs, createRotatingLogger, createSettingsStore, installCrashReporter, loadLayeredConfig } from './appState';\n\nconst dirs = appDirs('my-app'); // OS ごとの正しい置き場所（~/.config/my-app, ~/Library/Application Support/my-app, %APPDATA%\\my-app）\n\n// 1) 設定: 既定値 < 設定ファイル < 環境変数 < コマンドライン。どこから来たかも分かる\nconst { values, sources, positionals } = await loadLayeredConfig({\n  schema: {\n    port: { type: 'number', default: 8080, env: 'MYAPP_PORT', min: 1, max: 65535 },\n    mode: { type: 'string', default: 'dev', choices: ['dev', 'prod'], env: 'MYAPP_MODE' },\n    verbose: { type: 'boolean', default: false },\n    include: { type: 'string[]' }, // --include a --include b\n  },\n  files: [join(dirs.config, 'config.json'), './myapp.json'],\n  argv: process.argv.slice(2),\n});\nconsole.log(values.port, sources.port, positionals);\n\n// 2) 二重起動の防止（落ちたプロセスのロックは自動で引き継ぐ）\nconst lock = await acquireInstanceLock(join(dirs.data, 'app.lock'));\nif (!lock.acquired) {\n  console.error(`すでに起動しています（PID ${lock.ownerPid}）`);\n  process.exit(1);\n}\n\n// 3) ユーザー設定の保存（版つき・移行・原子的な書き込み・壊れたら退避して既定値）\nconst settings = createSettingsStore({\n  path: join(dirs.config, 'settings.json'),\n  version: 2,\n  defaults: { theme: 'light', fontSize: 14 },\n  migrations: { 1: (old) => ({ ...old, fontSize: old.size ?? 14 }) }, // 版 1 → 2\n});\nconst { value, warnings } = await settings.load();\nwarnings.forEach((w) => console.warn(w));\nawait settings.update((s) => ({ ...s, theme: 'dark' }));\n\n// 4) ログ（5MB ごとに切り替えて 5 世代・パスワードやトークンは伏せる）と、クラッシュレポート\nconst logger = createRotatingLogger({ path: join(dirs.logs, 'app.log'), maxBytes: 5 * 1024 * 1024, maxFiles: 5 });\nlogger.info('起動しました', { port: values.port, token: 'secret-value' }); // token は [伏せました] になる\ninstallCrashReporter({ dir: join(dirs.data, 'crashes'), app: { name: 'my-app', version: '1.0.0' }, onReport: (r) => logger.error('クラッシュ', { message: r.message }) });\n\nprocess.on('SIGINT', async () => {\n  await logger.flush();\n  await lock.release();\n  process.exit(0);\n});\nvoid value;\n",
+      "role": "example"
+    },
+    {
+      "name": "appState.test.ts",
+      "language": "typescript",
+      "code": "import { spawn } from 'node:child_process';\nimport { EventEmitter } from 'node:events';\nimport { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nimport { afterEach, beforeEach, describe, expect, it } from 'vitest';\nimport {\n  ConfigError, acquireInstanceLock, appDirs, atomicWriteFile, createRotatingLogger, createSettingsStore, installCrashReporter, listLogFiles, loadLayeredConfig, type ConfigSchema,\n} from './appState';\n\nlet dir = '';\nbeforeEach(async () => { dir = await mkdtemp(join(tmpdir(), 'appstate-')); });\nafterEach(async () => { await rm(dir, { recursive: true, force: true }); });\n\ndescribe('loadLayeredConfig', () => {\n  const schema: ConfigSchema = {\n    port: { type: 'number', default: 8080, env: 'APP_PORT', min: 1, max: 65535 },\n    mode: { type: 'string', default: 'dev', choices: ['dev', 'prod'], env: 'APP_MODE' },\n    verbose: { type: 'boolean', default: false, env: 'APP_VERBOSE' },\n    include: { type: 'string[]', env: 'APP_INCLUDE' },\n    dryRun: { type: 'boolean', flag: 'dry-run' },\n  };\n  it('優先順位: 既定値 < 設定ファイル（後ろが優先）< 環境変数 < フラグ。出どころも返す', async () => {\n    const f1 = join(dir, 'a.json');\n    const f2 = join(dir, 'b.json');\n    await writeFile(f1, JSON.stringify({ port: 1000, mode: 'prod' }));\n    await writeFile(f2, JSON.stringify({ port: 2000 }));\n    const r = await loadLayeredConfig({ schema, files: [f1, join(dir, 'none.json'), f2], env: { APP_VERBOSE: 'yes', APP_PORT: '3000' }, argv: ['build', '--port', '4000', '--no-verbose', 'x'] });\n    expect(r.values).toMatchObject({ port: 4000, mode: 'prod', verbose: false });\n    expect(r.sources).toMatchObject({ port: 'flag:--port', mode: `file:${f1}`, verbose: 'flag:--verbose' });\n    expect(r.positionals).toEqual(['build', 'x']);\n    const e = await loadLayeredConfig({ schema, files: [f1, f2], env: { APP_PORT: '3000' } });\n    expect([e.values.port, e.sources.port]).toEqual([3000, 'env:APP_PORT']);\n    const d = await loadLayeredConfig({ schema });\n    expect([d.values.port, d.sources.port, d.values.include]).toEqual([8080, 'default', undefined]);\n  });\n  it('フラグの書き方: --k=v・--k v・繰り返し・カンマ・--no-・-- 以降は位置引数・フラグ名の別名', async () => {\n    const r = await loadLayeredConfig({ schema, argv: ['--port=99', '--include', 'a', '--include=b,c', '--dry-run', 'cmd', '--', '--port', '--x'] });\n    expect(r.values).toMatchObject({ port: 99, include: ['a', 'b', 'c'], dryRun: true });\n    expect(r.positionals).toEqual(['cmd', '--port', '--x']);\n    expect((await loadLayeredConfig({ schema, argv: ['--no-dry-run'] })).values.dryRun).toBe(false);\n    expect((await loadLayeredConfig({ schema, env: { APP_INCLUDE: 'x, y,,z' } })).values.include).toEqual(['x', 'y', 'z']);\n  });\n  it('型・範囲・選択肢の誤りは、キーと出どころを含むエラー', async () => {\n    await expect(loadLayeredConfig({ schema, env: { APP_PORT: 'abc' } })).rejects.toThrow(/port: 数値.*env:APP_PORT/);\n    await expect(loadLayeredConfig({ schema, argv: ['--port', '0'] })).rejects.toThrow(/1 以上.*flag:--port/);\n    await expect(loadLayeredConfig({ schema, argv: ['--port', '70000'] })).rejects.toThrow(/65535 以下/);\n    await expect(loadLayeredConfig({ schema, argv: ['--port', ''] })).rejects.toThrow(/数値/);\n    await expect(loadLayeredConfig({ schema, argv: ['--port', 'Infinity'] })).rejects.toThrow(/数値/);\n    await expect(loadLayeredConfig({ schema, env: { APP_MODE: 'staging' } })).rejects.toThrow(/dev \\/ prod.*staging/);\n    await expect(loadLayeredConfig({ schema, env: { APP_VERBOSE: 'maybe' } })).rejects.toThrow(/true \\/ false/);\n    await expect(loadLayeredConfig({ schema, argv: ['--port'] })).rejects.toThrow(/値がありません/);\n    await expect(loadLayeredConfig({ schema, argv: ['--nope'] })).rejects.toThrow(/未知のオプション: ?--nope|未知のオプションです: --nope/);\n    await expect(loadLayeredConfig({ schema, argv: ['--no-dry-run=1'] })).rejects.toThrow(ConfigError);\n    expect((await loadLayeredConfig({ schema, argv: ['--nope'], strict: false })).values.port).toBe(8080);\n  });\n  it('設定ファイルが壊れている・配列・未知のキー・型違いはエラー。__proto__ は無視して汚染しない', async () => {\n    const f = join(dir, 'c.json');\n    await writeFile(f, '{ broken');\n    await expect(loadLayeredConfig({ schema, files: [f] })).rejects.toThrow(/JSON が壊れて/);\n    await writeFile(f, '[1]');\n    await expect(loadLayeredConfig({ schema, files: [f] })).rejects.toThrow(/オブジェクト/);\n    await writeFile(f, '{\"unknown\": 1}');\n    await expect(loadLayeredConfig({ schema, files: [f] })).rejects.toThrow(/未知の設定/);\n    await writeFile(f, '{\"port\": \"8080\"}');\n    expect((await loadLayeredConfig({ schema, files: [f] })).values.port).toBe(8080); // 数字の文字列は受け付ける\n    await writeFile(f, '{\"port\": true}');\n    await expect(loadLayeredConfig({ schema, files: [f] })).rejects.toThrow(/port/);\n    await writeFile(f, '{\"__proto__\": {\"polluted\": true}, \"mode\": \"prod\"}');\n    const r = await loadLayeredConfig({ schema, files: [f] });\n    expect(r.values.mode).toBe('prod');\n    expect(({} as Record<string, unknown>).polluted).toBeUndefined();\n    expect(Object.getPrototypeOf(r.values)).toBeNull();\n    await writeFile(f, '\\uFEFF{\"mode\":\"prod\"}');\n    expect((await loadLayeredConfig({ schema, files: [f] })).values.mode).toBe('prod');\n    const evil = JSON.parse('{\"__proto__\": {\"type\": \"string\"}}') as ConfigSchema; // 自分のキーとしての __proto__\n    await expect(loadLayeredConfig({ schema: evil })).rejects.toThrow(/使えないキー名/);\n  });\n});\n\ndescribe('appDirs', () => {\n  it('OS ごとの場所。XDG は絶対パスだけ尊重。不正なアプリ名は拒否', () => {\n    expect(appDirs('app', { platform: 'linux', env: {}, home: '/home/u' })).toEqual({ config: '/home/u/.config/app', data: '/home/u/.local/share/app', logs: '/home/u/.local/state/app/logs', cache: '/home/u/.cache/app' });\n    expect(appDirs('app', { platform: 'linux', env: { XDG_CONFIG_HOME: '/x', XDG_DATA_HOME: 'relative' }, home: '/home/u' })).toMatchObject({ config: '/x/app', data: '/home/u/.local/share/app' });\n    expect(appDirs('app', { platform: 'darwin', env: {}, home: '/Users/u' })).toMatchObject({ config: '/Users/u/Library/Application Support/app', logs: '/Users/u/Library/Logs/app' });\n    const win = appDirs('app', { platform: 'win32', env: { APPDATA: 'C:\\\\R', LOCALAPPDATA: 'C:\\\\L' }, home: 'C:\\\\Users\\\\u' });\n    expect([win.config, win.data].join('|')).toMatch(/R.*app\\|.*L.*app/);\n    for (const bad of ['', '../x', 'a/b', 'a\\\\b', '..', '.hidden', 'a\\nb']) expect(() => appDirs(bad), bad).toThrow(/アプリ名/);\n  });\n});\n\ndescribe('atomicWriteFile と createSettingsStore', () => {\n  const opts = (extra = {}) => ({ path: join(dir, 'cfg', 'settings.json'), version: 1, defaults: { theme: 'light', size: 12 }, ...extra });\n  it('原子的な書き込み: 一時ファイルが残らず、権限は 0600、同時の書き込みでも壊れない', async () => {\n    const p = join(dir, 'x', 'f.txt');\n    await Promise.all(Array.from({ length: 30 }, (_, i) => atomicWriteFile(p, `value-${i}`.repeat(1000))));\n    const text = await readFile(p, 'utf8');\n    expect(text).toMatch(/^(value-\\d+)+$/);\n    expect(new Set(text.match(/value-\\d+/g)).size).toBe(1); // 別々の書き込みが混ざらない\n    expect(await readdir(join(dir, 'x'))).toEqual(['f.txt']);\n    if (process.platform !== 'win32') expect((await stat(p)).mode & 0o777).toBe(0o600);\n  });\n  it('ファイルがなければ既定値（呼び出し側が変更しても既定値は汚れない）。保存して読み戻せる', async () => {\n    const s = createSettingsStore(opts());\n    const { value, warnings } = await s.load();\n    expect([value, warnings]).toEqual([{ theme: 'light', size: 12 }, []]);\n    value.theme = 'MUTATED';\n    expect((await s.load()).value.theme).toBe('light');\n    await s.save({ theme: 'dark', size: 16 });\n    expect((await createSettingsStore(opts()).load()).value).toEqual({ theme: 'dark', size: 16 });\n    expect(JSON.parse(await readFile(opts().path, 'utf8'))).toEqual({ version: 1, data: { theme: 'dark', size: 16 } });\n  });\n  it('update は直列に実行され、同時に呼んでも更新が失われない', async () => {\n    const s = createSettingsStore({ path: join(dir, 'n.json'), version: 1, defaults: { n: 0 } });\n    await Promise.all(Array.from({ length: 25 }, () => s.update((c) => ({ n: c.n + 1 }))));\n    expect((await s.load()).value.n).toBe(25);\n  });\n  it('古い版は、元ファイルを .bak-vN に残して順に移行する。新しく増えた項目は既定値で補う', async () => {\n    const p = join(dir, 'm.json');\n    await writeFile(p, JSON.stringify({ version: 1, data: { size: 20 } }));\n    const s = createSettingsStore({ path: p, version: 3, defaults: { fontSize: 14, theme: 'light', lang: 'ja' }, migrations: { 1: (o) => ({ fontSize: o.size }), 2: (o) => ({ ...o, theme: 'dark' }) } });\n    const r = await s.load();\n    expect(r.value).toEqual({ fontSize: 20, theme: 'dark', lang: 'ja' });\n    expect(r.warnings[0]).toMatch(/版 1 から 3/);\n    expect(JSON.parse(await readFile(`${p}.bak-v1`, 'utf8')).data).toEqual({ size: 20 });\n    expect(JSON.parse(await readFile(p, 'utf8')).version).toBe(3);\n    expect((await s.load()).warnings).toEqual([]); // 2 回目は移行しない\n  });\n  it('移行が定義されていない・失敗する場合は、元のファイルを残してエラー。新しすぎる版は読まない', async () => {\n    const p = join(dir, 'm2.json');\n    await writeFile(p, JSON.stringify({ version: 1, data: { a: 1 } }));\n    await expect(createSettingsStore({ path: p, version: 2, defaults: {} }).load()).rejects.toThrow(/移行が定義されていません/);\n    await expect(createSettingsStore({ path: p, version: 2, defaults: {}, migrations: { 1: () => { throw new Error('boom'); } } }).load()).rejects.toThrow(/boom/);\n    expect(JSON.parse(await readFile(p, 'utf8')).version).toBe(1); // 失敗しても元のまま\n    await writeFile(p, JSON.stringify({ version: 9, data: {} }));\n    await expect(createSettingsStore({ path: p, version: 2, defaults: {} }).load()).rejects.toThrow(/新しい/);\n    expect(JSON.parse(await readFile(p, 'utf8')).version).toBe(9); // 新しい版のファイルは書き換えない\n  });\n  it('壊れた・形式違い・検証に失敗したファイルは、退避して既定値で起動する（データを消さない）', async () => {\n    const p = join(dir, 'bad.json');\n    for (const [i, content] of ['{ not json', '[]', '{\"version\":\"1\",\"data\":{}}', '{\"version\":1,\"data\":null}', JSON.stringify({ version: 1, data: { size: -5 } })].entries()) {\n      await writeFile(p, content);\n      const s = createSettingsStore({ path: p, version: 1, defaults: { size: 12 }, validate: (v) => (v.size < 0 ? 'size は 0 以上' : null), now: () => 1000 + i });\n      const r = await s.load();\n      expect(r.value).toEqual({ size: 12 });\n      expect(r.warnings[0]).toMatch(/退避/);\n      expect(await readFile(`${p}.corrupt-${1000 + i}`, 'utf8')).toBe(content);\n    }\n    await expect(createSettingsStore({ path: p, version: 1, defaults: { size: 1 }, validate: () => 'ng' }).save({ size: 1 })).rejects.toThrow(/保存できない/);\n    expect(() => createSettingsStore({ path: p, version: 0, defaults: {} })).toThrow(/version/);\n  });\n});\n\ndescribe('acquireInstanceLock', () => {\n  it('2 つ目は取れず、解除すれば取れる。release は何度呼んでもよい', async () => {\n    const p = join(dir, 'l', 'app.lock');\n    const a = await acquireInstanceLock(p);\n    expect(a.acquired).toBe(true);\n    const b = await acquireInstanceLock(p, { pid: process.pid + 1, alive: () => true });\n    expect([b.acquired, b.ownerPid]).toEqual([false, process.pid]);\n    await b.release(); // 取れなかった側の release はロックを消さない\n    expect((await acquireInstanceLock(p, { pid: process.pid + 2, alive: () => true })).acquired).toBe(false);\n    await a.release();\n    await a.release();\n    const c = await acquireInstanceLock(p, { pid: process.pid + 3 });\n    expect(c.acquired).toBe(true);\n    await c.release();\n  });\n  it('落ちたプロセス・壊れた中身・空のロックは引き継ぐ。引き継がれたあとの古い release は新しいロックを消さない', async () => {\n    const p = join(dir, 'app.lock');\n    await writeFile(p, '999999');\n    expect((await acquireInstanceLock(p, { pid: 5, alive: () => false })).acquired).toBe(true);\n    for (const junk of ['', 'abc', '-3', '1.5']) {\n      await writeFile(p, junk);\n      const l = await acquireInstanceLock(p, { pid: 7, alive: () => true });\n      expect(l.acquired, JSON.stringify(junk)).toBe(true);\n      await l.release();\n    }\n    await writeFile(p, '100');\n    const old = await acquireInstanceLock(p, { pid: 100, alive: () => true }); // 自分自身の前回分\n    expect(old.acquired).toBe(true);\n    await writeFile(p, '200'); // 別のプロセスが引き継いだ\n    await old.release();\n    expect((await readFile(p, 'utf8')).trim()).toBe('200');\n  });\n  it('実際に複数のプロセスから同時に取りにいっても、取れるのは 1 つだけ', async () => {\n    const p = join(dir, 'race.lock');\n    const results = await Promise.all(Array.from({ length: 20 }, (_, i) => acquireInstanceLock(p, { pid: 1_000_000 + i, alive: () => true })));\n    expect(results.filter((r) => r.acquired)).toHaveLength(1);\n  });\n  it('実際の子プロセスの生死で判定する', async () => {\n    const p = join(dir, 'real.lock');\n    const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},30000)']);\n    await writeFile(p, String(child.pid));\n    const held = await acquireInstanceLock(p);\n    expect([held.acquired, held.ownerPid]).toEqual([false, child.pid]);\n    child.kill('SIGKILL');\n    await new Promise((r) => child.once('exit', r));\n    expect((await acquireInstanceLock(p)).acquired).toBe(true);\n  });\n});\n\ndescribe('createRotatingLogger', () => {\n  const rows = async (p: string) => (await readFile(p, 'utf8')).trim().split('\\n').map((l) => JSON.parse(l));\n  it('JSON Lines で書く。レベルの絞り込み・秘密のキーを伏せる（入れ子・配列・Error）・改行を含むメッセージでも 1 行', async () => {\n    const p = join(dir, 'logs', 'app.log');\n    const log = createRotatingLogger({ path: p, level: 'info', now: () => new Date('2026-01-02T03:04:05Z'), redactKeys: ['ssn'] });\n    log.debug('見えない');\n    log.info('開始\\nFAKE {\"level\":\"error\"}', { user: 'a', password: 'pw', nested: { Token: 't', ssn: '1', list: [{ apiKey: 'k', ok: 1 }] }, err: new Error('oops') });\n    log.error('失敗');\n    await log.flush();\n    const r = await rows(p);\n    expect(r).toHaveLength(2);\n    expect(r[0]).toMatchObject({ time: '2026-01-02T03:04:05.000Z', level: 'info', message: '開始\\nFAKE {\"level\":\"error\"}' });\n    expect(r[0].fields).toMatchObject({ user: 'a', password: '[伏せました]', nested: { Token: '[伏せました]', ssn: '[伏せました]', list: [{ apiKey: '[伏せました]', ok: 1 }] }, err: { name: 'Error', message: 'oops' } });\n    expect(JSON.stringify(r)).not.toContain('\"pw\"');\n    expect((await readFile(p, 'utf8')).split('\\n').filter(Boolean)).toHaveLength(2);\n  });\n  it('循環参照や BigInt でも落ちない。ログの失敗（書けない場所）でも例外を投げない', async () => {\n    const p = join(dir, 'c.log');\n    const log = createRotatingLogger({ path: p });\n    const a: Record<string, unknown> = {};\n    a.self = a;\n    log.info('循環', a);\n    log.info('bigint', { n: 10n });\n    await log.flush();\n    expect((await rows(p)).map((r) => r.message)).toEqual(['循環', 'bigint']);\n    await writeFile(join(dir, 'file'), 'x');\n    const bad = createRotatingLogger({ path: join(dir, 'file', 'sub', 'a.log') }); // 親がファイル\n    bad.info('x');\n    await expect(bad.flush()).resolves.toBeUndefined();\n  });\n  it('上限を超えると app.log → .1 → .2 と繰り下げ、maxFiles を超えた古いものを消す。1 件も失われない', async () => {\n    const p = join(dir, 'r', 'app.log');\n    const log = createRotatingLogger({ path: p, maxBytes: 300, maxFiles: 3 });\n    for (let i = 0; i < 40; i++) log.info(`message-${String(i).padStart(3, '0')}`);\n    await log.flush();\n    const files = await listLogFiles(p);\n    expect(files.map((f) => f.slice(p.length))).toEqual(['', '.1', '.2', '.3']);\n    for (const f of files) expect((await stat(f)).size).toBeLessThanOrEqual(300);\n    const all = (await Promise.all(files.reverse().map(rows))).flat().map((r) => r.message);\n    expect(all.at(-1)).toBe('message-039'); // 新しいものほど現在のファイル側\n    expect(all).toEqual([...all].sort()); // 順序が保たれる\n    expect(new Set(all).size).toBe(all.length); // 重複がない\n    expect(all.length).toBeGreaterThan(5);\n    expect(await readdir(join(dir, 'r'))).toHaveLength(4);\n  });\n  it('maxFiles: 0 は世代を残さない。再起動しても既存のサイズから続ける。1 件が上限より大きくても書く', async () => {\n    const p = join(dir, 'z.log');\n    const a = createRotatingLogger({ path: p, maxBytes: 200, maxFiles: 0 });\n    for (let i = 0; i < 20; i++) a.info(`m${i}`);\n    await a.flush();\n    expect(await listLogFiles(p)).toEqual([p]);\n    expect((await stat(p)).size).toBeLessThanOrEqual(200);\n    const b = createRotatingLogger({ path: p, maxBytes: 200, maxFiles: 1 }); // 再起動\n    for (let i = 0; i < 10; i++) b.info(`n${i}`);\n    await b.flush();\n    expect((await listLogFiles(p)).length).toBe(2);\n    const big = createRotatingLogger({ path: join(dir, 'big.log'), maxBytes: 50 });\n    big.info('x'.repeat(500));\n    await big.flush();\n    expect((await rows(join(dir, 'big.log')))[0].message).toHaveLength(500);\n  });\n});\n\ndescribe('installCrashReporter', () => {\n  const make = (extra: object = {}) => {\n    const target = new EventEmitter() as unknown as NodeJS.Process;\n    const exits: number[] = [];\n    const reported: string[] = [];\n    const r = installCrashReporter({ dir: join(dir, 'crashes'), app: { name: 'app', version: '1.2.3' }, target, exitFn: (c) => exits.push(c), onReport: (rep, f) => { reported.push(f); void rep; }, ...extra });\n    return { target, exits, reported, ...r };\n  };\n  const files = async () => (await readdir(join(dir, 'crashes'))).sort();\n  it('未処理の例外と Promise の拒否をファイルに残してから終了コード 1。ホームのパスは ~ に置き換える', async () => {\n    const m = make();\n    const err = new Error(`failed at ${process.env.HOME ?? '/root'}/secret/project`);\n    (m.target as unknown as EventEmitter).emit('uncaughtException', err);\n    await new Promise((r) => setTimeout(r, 100));\n    expect(m.exits).toEqual([1]);\n    const [f] = await files();\n    const rec = JSON.parse(await readFile(join(dir, 'crashes', f!), 'utf8'));\n    expect(rec).toMatchObject({ kind: 'uncaughtException', name: 'Error', app: { name: 'app', version: '1.2.3' }, runtime: { node: process.versions.node } });\n    expect(JSON.stringify(rec)).not.toContain(process.env.HOME ?? '/root/');\n    expect(m.reported).toHaveLength(1);\n    const m2 = make();\n    (m2.target as unknown as EventEmitter).emit('unhandledRejection', 'plain string reason');\n    await new Promise((r) => setTimeout(r, 100));\n    const recs = await Promise.all((await files()).map(async (n) => JSON.parse(await readFile(join(dir, 'crashes', n), 'utf8'))));\n    expect(recs.map((r) => r.kind).sort()).toEqual(['uncaughtException', 'unhandledRejection']);\n    expect(recs.find((r) => r.kind === 'unhandledRejection').message).toBe('plain string reason');\n  });\n  it('環境変数・引数は含まない。exit: false なら終了しない。古いレポートは keep 件だけ残す。uninstall で解除', async () => {\n    process.env.CRASH_TEST_SECRET = 'super-secret-value';\n    const m = make({ exit: false, keep: 3 });\n    for (let i = 0; i < 6; i++) {\n      (m.target as unknown as EventEmitter).emit('uncaughtException', new Error(`e${i}`));\n      await new Promise((r) => setTimeout(r, 30));\n    }\n    expect(m.exits).toEqual([]);\n    const names = await files();\n    expect(names).toHaveLength(3);\n    for (const n of names) expect(await readFile(join(dir, 'crashes', n), 'utf8')).not.toContain('super-secret-value');\n    m.uninstall();\n    (m.target as unknown as EventEmitter).emit('uncaughtException', new Error('after'));\n    await new Promise((r) => setTimeout(r, 50));\n    expect(await files()).toEqual(names);\n    delete process.env.CRASH_TEST_SECRET;\n  });\n  it('レポートの保存に失敗しても終了処理は続く。循環した値・undefined を投げられても落ちない', async () => {\n    await writeFile(join(dir, 'crashes'), 'file'); // dir がファイル → 保存できない\n    const m = make();\n    (m.target as unknown as EventEmitter).emit('uncaughtException', new Error('x'));\n    await new Promise((r) => setTimeout(r, 100));\n    expect(m.exits).toEqual([1]);\n    await rm(join(dir, 'crashes'));\n    await mkdir(join(dir, 'crashes'));\n    const m2 = make({ exit: false });\n    const circ: Record<string, unknown> = {};\n    circ.self = circ;\n    for (const v of [undefined, null, circ, 42, 10n, { toString() { throw new Error('bad'); } }, Object.create(null)]) expect(await m2.report('uncaughtException', v)).toMatch(/crash-/);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-15T03:51:24.967Z",
+  "updatedAt": "2026-11-15T03:52:28.651Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "CLI・デスクトップ・常駐アプリの土台。設定を既定値 < 設定ファイル < 環境変数 < コマンドラインの順に重ねて型・範囲・選択肢を検証し出どころも返す（loadLayeredConfig）、版つきの設定の保存（原子的な書き込み・移行・壊れたファイルは退避して既定値・新しすぎる版は読まない）、落ちたプロセスのロックを引き継ぐ単一インスタンス、上限で世代を繰り下げ秘密のキーを伏せる JSON ログ、未処理の例外をファイルに残して終了するクラッシュレポート、OS ごとの設定・ログの置き場所（XDG / Application Support / AppData）を備える。",
+    "useCases": [
+      "アプリの設定・状態の管理（階層設定・保存と版の移行・単一インスタンス・ローテーションログ・クラッシュレポート・OS ごとの保存先）が必要な案件の実装で。",
+      "CLI・デスクトップ・常駐アプリの土台。設定を既定値 < 設定ファイル < 環境変数 < コマンドラインの順に重ねて型・範囲・選択肢を検証し出どころも返す（loadLayeredConfig）、版つきの設定の保存（原子的な書き込み・移行・壊れたファイルは退避して既定値・新しすぎる版は読まない）、落ちたプロセスのロックを引き継ぐ単一インスタンス、上限で世代を繰り下げ秘密のキーを伏せる JSON ログ、未処理の例外をファイルに残して終了するクラッシュレポート、OS ごとの設定・ログの置き場所（XDG / Application Support / AppData）を備える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "appState",
+      "PC操作・自動化",
+      "設定ファイルを階層的に読み込む",
+      "環境変数と設定のマージ",
+      "アプリの設定を保存",
+      "設定のマイグレーション",
+      "シングルインスタンスで起動",
+      "ログファイルのローテーション",
+      "クラッシュレポート",
+      "二重起動を防ぐ",
+      "アプリの保存先ディレクトリ",
+      "設定ファイルの版管理",
+      "config",
+      "settings",
+      "migration",
+      "lock",
+      "logging",
+      "crash-report",
+      "desktop-app",
+      "cli"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "crypto",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "fs",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "os",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "path",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "appState.ts",
+        "name": "OptionType",
+        "declaration": "export type OptionType = 'string' | 'number' | 'boolean' | 'string[]';"
+      },
+      {
+        "file": "appState.ts",
+        "name": "OptionSpec",
+        "declaration": "export interface OptionSpec {\n  type: OptionType;\n  default?: string | number | boolean | string[];\n  /** 対応する環境変数名。 */\n  env?: string;\n  /** 対応するコマンドラインのフラグ名（先頭の -- は不要）。省略すると設定のキーをそのまま使う。 */\n  flag?: string;\n  choices?: readonly string[];\n  min?: number;\n  max?: number;\n}"
+      },
+      {
+        "file": "appState.ts",
+        "name": "ConfigSchema",
+        "declaration": "export type ConfigSchema = Record<string, OptionSpec>;"
+      },
+      {
+        "file": "appState.ts",
+        "name": "ConfigValue",
+        "declaration": "export type ConfigValue = string | number | boolean | string[];"
+      },
+      {
+        "file": "appState.ts",
+        "name": "LoadedConfig",
+        "declaration": "export interface LoadedConfig {\n  values: Record<string, ConfigValue | undefined>;\n  /** どこから来た値か（default / file:パス / env:名前 / flag:--名前）。 */\n  sources: Record<string, string>;\n  /** フラグではない引数（サブコマンド・ファイル名など）。`--` 以降はすべてここに入る。 */\n  positionals: string[];\n}"
+      },
+      {
+        "file": "appState.ts",
+        "name": "ConfigError",
+        "declaration": "export class ConfigError"
+      },
+      {
+        "file": "appState.ts",
+        "name": "LoadConfigOptions",
+        "declaration": "export interface LoadConfigOptions {\n  schema: ConfigSchema;\n  /** 設定ファイル（JSON）。後ろのものが優先。存在しなくてもよい（壊れていたらエラー）。 */\n  files?: string[];\n  env?: Record<string, string | undefined>;\n  argv?: string[];\n  /** 未知のフラグ・設定ファイルの未知のキーをエラーにする（既定 true）。 */\n  strict?: boolean;\n}"
+      },
+      {
+        "file": "appState.ts",
+        "name": "loadLayeredConfig",
+        "declaration": "export const loadLayeredConfig"
+      },
+      {
+        "file": "appState.ts",
+        "name": "appDirs",
+        "declaration": "export const appDirs"
+      },
+      {
+        "file": "appState.ts",
+        "name": "SettingsStoreOptions",
+        "declaration": "export interface SettingsStoreOptions<T> {\n  path: string;\n  /** アプリが扱う設定の版（1 以上の整数）。 */\n  version: number;\n  defaults: T;\n  /** migrations[n] は「版 n の data → 版 n+1 の data」。 */\n  migrations?: Record<number, (old: any) => any>;\n  /** 読み込んだ値が正しいか。正しくなければエラーの文字列を返す。 */\n  validate?: (value: T) => string | null;\n  now?: () => number;\n}"
+      },
+      {
+        "file": "appState.ts",
+        "name": "SettingsStore",
+        "declaration": "export interface SettingsStore<T> {\n  load(): Promise<{ value: T; warnings: string[] }>;\n  save(value: T): Promise<void>;\n  update(fn: (current: T) => T): Promise<T>;\n}"
+      },
+      {
+        "file": "appState.ts",
+        "name": "atomicWriteFile",
+        "declaration": "export const atomicWriteFile"
+      },
+      {
+        "file": "appState.ts",
+        "name": "createSettingsStore",
+        "declaration": "export const createSettingsStore"
+      },
+      {
+        "file": "appState.ts",
+        "name": "InstanceLock",
+        "declaration": "export interface InstanceLock {\n  acquired: boolean;\n  /** 取れなかったときの、すでに動いているプロセスの PID。 */\n  ownerPid?: number;\n  release(): Promise<void>;\n}"
+      },
+      {
+        "file": "appState.ts",
+        "name": "acquireInstanceLock",
+        "declaration": "export const acquireInstanceLock"
+      },
+      {
+        "file": "appState.ts",
+        "name": "LogLevel",
+        "declaration": "export type LogLevel = 'debug' | 'info' | 'warn' | 'error';"
+      },
+      {
+        "file": "appState.ts",
+        "name": "RotatingLoggerOptions",
+        "declaration": "export interface RotatingLoggerOptions {\n  path: string;\n  /** 1 ファイルの上限（バイト）。超える前に切り替える。 */\n  maxBytes?: number;\n  /** 残す世代数（現在のファイルを除く）。 */\n  maxFiles?: number;\n  level?: LogLevel;\n  now?: () => Date;\n  /** 値を伏せるキー（JSON の fields 内の名前。大文字小文字を区別しない）。 */\n  redactKeys?: string[];\n}"
+      },
+      {
+        "file": "appState.ts",
+        "name": "RotatingLogger",
+        "declaration": "export interface RotatingLogger {\n  log(level: LogLevel, message: string, fields?: Record<string, unknown>): void;\n  debug(message: string, fields?: Record<string, unknown>): void;\n  info(message: string, fields?: Record<string, unknown>): void;\n  warn(message: string, fields?: Record<string, unknown>): void;\n  error(message: string, fields?: Record<string, unknown>): void;\n  /** 書き込み待ちがすべて終わるのを待つ。 */\n  flush(): Promise<void>;\n}"
+      },
+      {
+        "file": "appState.ts",
+        "name": "createRotatingLogger",
+        "declaration": "export const createRotatingLogger"
+      },
+      {
+        "file": "appState.ts",
+        "name": "listLogFiles",
+        "declaration": "export const listLogFiles"
+      },
+      {
+        "file": "appState.ts",
+        "name": "CrashReport",
+        "declaration": "export interface CrashReport {\n  time: string;\n  kind: 'uncaughtException' | 'unhandledRejection';\n  name: string;\n  message: string;\n  stack?: string;\n  app: { name: string; version: string };\n  runtime: { node: string; platform: string; arch: string };\n}"
+      },
+      {
+        "file": "appState.ts",
+        "name": "CrashReporterOptions",
+        "declaration": "export interface CrashReporterOptions {\n  dir: string;\n  app: { name: string; version: string };\n  /** 保存したあとに呼ぶ（ログ・通知など）。 */\n  onReport?: (report: CrashReport, file: string) => void | Promise<void>;\n  /** 保存後にプロセスを終了する（既定 true。uncaughtException のあとの継続は状態が壊れているので勧めない）。 */\n  exit?: boolean;\n  /** 残すレポートの数（古いものから消す）。 */\n  keep?: number;\n  target?: Pick<NodeJS.Process, 'on' | 'off'>;\n  now?: () => Date;\n  exitFn?: (code: number) => void;\n}"
+      },
+      {
+        "file": "appState.ts",
+        "name": "installCrashReporter",
+        "declaration": "export const installCrashReporter"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル appState.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "設定ファイルは JSON のみ（YAML / TOML は別途）。ロックはローカルのファイルシステム上の 1 台での排他で、ネットワークドライブ上では保証されない。クラッシュレポートは送信まではしない（送る場合は利用者の同意を取る）。uncaughtException のあとはプロセスの状態が壊れている可能性があるので、保存して終了する（exit: false は検証用）。Node.js 20 以上。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（appState.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/appState.ts",
+    "commit": null,
+    "sha256": "3b18a0341ddc96e44da12f501b7f632c55172638c0260de3325dedb70f7054ba",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "appState.ts",
+      "path": "scripts/catalog/pc-library/appState.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "3b741ea2356ba9a121f8355c7edb21a5a4f08e45c16c53f6b57ead0505e05844",
+    "checkedAt": "2026-11-15T03:59:05.306Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-15T03:59:05.306Z"
+      }
+    ]
+  }
+}

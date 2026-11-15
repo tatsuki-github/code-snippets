@@ -548,7 +548,7 @@ describe("検索の精度: 短い英数字と確からしさ", () => {
       confidence: "high",
     });
     for (const query of [
-      "Chrome拡張機能",
+      "Kubernetes Operator の開発",
       "Terraform AWS",
       "ブロックチェーンのスマートコントラクト",
     ]) {

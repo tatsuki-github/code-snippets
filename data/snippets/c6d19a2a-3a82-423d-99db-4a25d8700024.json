@@ -1,0 +1,285 @@
+{
+  "schemaVersion": 2,
+  "id": "c6d19a2a-3a82-423d-99db-4a25d8700024",
+  "title": "CLI の部品（色付き出力・日本語の表示幅と表・進捗バー・対話の質問・標準入力・終了コードとエラー処理・シェル補完）",
+  "description": "コマンドラインツールを作る土台。NO_COLOR / FORCE_COLOR / 非 TTY を尊重した色、全角・絵文字を 2 桁と数える表示幅と表（日本語でも桁がそろう）、TTY では行を書き換え CI のログでは間引いて出す進捗、既定値・検証・やり直し・EOF を扱う対話（ask / confirm / select）、巨大でも一定のメモリで読む標準入力、終了コードの定数と例外を 1 行にする runMain（| head の EPIPE も静かに終了）、bash / zsh / fish の補完スクリプトの生成（シェルへの注入を防ぐ）を備える。\n前提・注意: 引数の解析は appState の loadLayeredConfig（または既存の引数解析の部品）を使う。パスワードの入力の非表示（raw mode）・矢印キーの選択・スピナーの凝った表示は含まない。補完は名前の候補だけ（引数の値の補完は対象外）。Node.js 20 以上。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 同梱テスト（cliTerminal.test.ts・19 件）で、色の優先順位・入れ子の色・ANSI 除去の暴走・全角と結合文字の幅・表の桁・進捗の間引き（浮動小数点の誤差で 1 行欠ける不具合を修正済み）・対話の EOF と並行呼び出し・1 バイトずつ分割した入力・runMain・実際の bash での補完を検証済み。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "PC操作・自動化",
+    "cli",
+    "terminal",
+    "prompt",
+    "progress",
+    "stdin",
+    "completion",
+    "ansi",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "cliTerminal.ts",
+      "language": "typescript",
+      "code": "import { createInterface } from 'node:readline';\nimport type { Readable, Writable } from 'node:stream';\n\n// ---------------------------------------------------------------- 色（NO_COLOR / FORCE_COLOR / 非 TTY を尊重）\nexport interface ColorEnv {\n  env?: Record<string, string | undefined>;\n  isTTY?: boolean;\n}\n/** 色を出してよいか。NO_COLOR（空でない）→ なし、FORCE_COLOR（0 以外）→ あり、TERM=dumb → なし、それ以外は TTY のときだけ。 */\nexport const supportsColor = ({ env = process.env, isTTY = process.stdout.isTTY }: ColorEnv = {}): boolean => {\n  if (env.NO_COLOR) return false;\n  if (env.FORCE_COLOR !== undefined && env.FORCE_COLOR !== '' && env.FORCE_COLOR !== '0' && env.FORCE_COLOR !== 'false') return true;\n  if (env.TERM === 'dumb') return false;\n  return Boolean(isTTY);\n};\n\nconst CODES = { bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39], magenta: [35, 39], cyan: [36, 39], gray: [90, 39] } as const;\nexport type Style = keyof typeof CODES;\nexport type Colors = Record<Style, (text: string) => string>;\n/** 入れ子にしても壊れない（内側の終了コードのあとに外側を再開する）色付け。enabled が false なら何もしない。 */\nexport const createColors = (enabled: boolean): Colors => {\n  const out = {} as Colors;\n  for (const [name, [open, close]] of Object.entries(CODES) as [Style, readonly [number, number]][]) {\n    const o = `\\u001b[${open}m`;\n    const c = `\\u001b[${close}m`;\n    out[name] = enabled ? (text) => `${o}${String(text).split(c).join(c + o)}${c}` : (text) => String(text);\n  }\n  return out;\n};\n\n/** ANSI のエスケープ（色・カーソル・OSC のハイパーリンク）を取り除く。 */\nexport const stripAnsi = (s: string): string => s.replace(/\\u001b\\[[0-?]*[ -/]*[@-~]|\\u001b\\][^\\u0007\\u001b]*(?:\\u0007|\\u001b\\\\)/g, '');\n\n// ---------------------------------------------------------------- 表示幅（日本語・絵文字は 2 桁）\nconst isWide = (cp: number): boolean =>\n  (cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf) || (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) ||\n  (cp >= 0xfe30 && cp <= 0xfe6f) || (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f300 && cp <= 0x1f64f) ||\n  (cp >= 0x1f900 && cp <= 0x1f9ff) || (cp >= 0x20000 && cp <= 0x3fffd);\nconst charWidth = (ch: string): number => {\n  const cp = ch.codePointAt(0)!;\n  if (cp < 32 || (cp >= 0x7f && cp < 0xa0)) return 0;\n  if (/^[\\p{M}​-‍︀-️]$/u.test(ch)) return 0;\n  return isWide(cp) ? 2 : 1;\n};\n/** 端末での表示幅（ANSI は数えない。全角・絵文字は 2、結合文字・ゼロ幅は 0）。 */\nexport const visibleWidth = (s: string): number => {\n  let w = 0;\n  for (const ch of stripAnsi(s)) w += charWidth(ch);\n  return w;\n};\n/** 表示幅で右側を空白で埋める。 */\nexport const padEndWidth = (s: string, width: number): string => s + ' '.repeat(Math.max(0, width - visibleWidth(s)));\n/** 表示幅が width に収まるように切り詰める（全角の途中では切らない）。ANSI は取り除く。 */\nexport const truncateWidth = (s: string, width: number, ellipsis = '…'): string => {\n  const plain = stripAnsi(s);\n  if (visibleWidth(plain) <= width) return plain;\n  const room = Math.max(0, width - visibleWidth(ellipsis));\n  let out = '';\n  let w = 0;\n  for (const ch of plain) {\n    const cw = charWidth(ch);\n    if (w + cw > room) break;\n    out += ch;\n    w += cw;\n  }\n  return out + ellipsis;\n};\n\nexport interface TableOptions {\n  header?: string[];\n  align?: ('left' | 'right')[];\n  maxColWidth?: number;\n  gap?: string;\n}\n/** 日本語を含んでも桁がそろう表。セル内の改行は空白にする。 */\nexport const renderTable = (rows: (string | number | null | undefined)[][], { header, align = [], maxColWidth = 60, gap = '  ' }: TableOptions = {}): string => {\n  const clean = (v: unknown) => truncateWidth(String(v ?? '').replace(/[\\r\\n\\t]+/g, ' '), maxColWidth);\n  const all = [...(header ? [header] : []), ...rows].map((r) => r.map(clean));\n  const cols = Math.max(0, ...all.map((r) => r.length));\n  const widths = Array.from({ length: cols }, (_, i) => Math.max(0, ...all.map((r) => visibleWidth(r[i] ?? ''))));\n  return all\n    .map((r) => widths.map((w, i) => {\n      const cell = r[i] ?? '';\n      return align[i] === 'right' ? ' '.repeat(w - visibleWidth(cell)) + cell : padEndWidth(cell, w);\n    }).join(gap).trimEnd())\n    .join('\\n');\n};\n\n// ---------------------------------------------------------------- 数値の整形・進捗\nexport const formatBytes = (n: number): string => {\n  if (!Number.isFinite(n) || n < 0) return '?';\n  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];\n  let v = n;\n  let i = 0;\n  while (v >= 1024 && i < units.length - 1) {\n    v /= 1024;\n    i++;\n  }\n  return `${i === 0 ? v : v.toFixed(v < 10 ? 2 : v < 100 ? 1 : 0)} ${units[i]}`;\n};\nexport const formatDuration = (ms: number): string => {\n  if (!Number.isFinite(ms) || ms < 0) return '?';\n  const s = Math.round(ms / 1000);\n  if (s < 60) return `${s}秒`;\n  const m = Math.floor(s / 60);\n  if (m < 60) return `${m}分${String(s % 60).padStart(2, '0')}秒`;\n  return `${Math.floor(m / 60)}時間${String(m % 60).padStart(2, '0')}分`;\n};\n/** 例: `[=======>            ] 35%  7/20`。total が 0・current が範囲外・NaN でも壊れない。 */\nexport const renderProgressBar = (current: number, total: number, { width = 30, label = '' }: { width?: number; label?: string } = {}): string => {\n  const cur = total > 0 && Number.isFinite(current) ? Math.min(total, Math.max(0, current)) : 0;\n  const filled = total > 0 ? Math.floor((cur * width) / total) : 0; // 整数で計算（0.29 * 100 が 28.999… になるため）\n  const head = filled < width && filled > 0 ? '>' : '';\n  const bar = '='.repeat(Math.max(0, filled - head.length)) + head + ' '.repeat(Math.max(0, width - filled));\n  const pct = `${total > 0 ? Math.floor((cur * 100) / total) : 0}%`.padStart(4);\n  return `${label ? label + ' ' : ''}[${bar}]${pct}  ${Math.min(Math.max(0, current || 0), total)}/${total}`;\n};\n\nexport interface ProgressOptions {\n  out?: Writable;\n  isTTY?: boolean;\n  total: number;\n  label?: string;\n  width?: number;\n  /** 非 TTY（CI のログ）では、この割合（%）ごとに 1 行だけ出す。 */\n  stepPercent?: number;\n  now?: () => number;\n  /** TTY での再描画の最小間隔（ms）。 */\n  minIntervalMs?: number;\n}\n/** TTY では同じ行を書き換え、非 TTY（ログ・パイプ）では改行つきで間引いて出す。 */\nexport class Progress {\n  private last = -Infinity;\n  private lastPct = -1;\n  private done = false;\n  constructor(private readonly o: ProgressOptions) {}\n  update(current: number): void {\n    if (this.done) return;\n    const { total } = this.o;\n    const out = this.o.out ?? process.stderr;\n    const tty = this.o.isTTY ?? Boolean((out as { isTTY?: boolean }).isTTY);\n    const now = (this.o.now ?? Date.now)();\n    const pct = total > 0 ? Math.floor((Math.min(Math.max(current, 0), total) * 100) / total) : 0; // 整数で計算（29/100*100 が 28.999… になるため）\n    if (tty) {\n      if (now - this.last < (this.o.minIntervalMs ?? 80) && current < total) return;\n      this.last = now;\n      out.write(`\\r\\u001b[2K${renderProgressBar(current, total, { width: this.o.width, label: this.o.label })}`);\n    } else {\n      const step = this.o.stepPercent ?? 10;\n      if (pct - this.lastPct < step && current < total) return;\n      this.lastPct = pct;\n      out.write(`${renderProgressBar(current, total, { width: this.o.width, label: this.o.label })}\\n`);\n    }\n  }\n  /** 最後に行を確定する（TTY では改行を出す）。 */\n  finish(): void {\n    if (this.done) return;\n    this.done = true;\n    const out = this.o.out ?? process.stderr;\n    if (this.o.isTTY ?? Boolean((out as { isTTY?: boolean }).isTTY)) out.write('\\n');\n  }\n}\n\n// ---------------------------------------------------------------- 対話（入力・出力を差し替えられる）\nexport class PromptClosedError extends Error {\n  constructor(question: string) {\n    super(`入力が終了しました（質問: ${question}）。非対話の実行では --yes や引数で値を渡してください。`);\n    this.name = 'PromptClosedError';\n  }\n}\nexport interface Prompter {\n  ask(question: string, options?: { default?: string; validate?: (v: string) => string | null; maxAttempts?: number }): Promise<string>;\n  confirm(question: string, options?: { default?: boolean }): Promise<boolean>;\n  select<T extends string>(question: string, choices: readonly T[], options?: { default?: T }): Promise<T>;\n  close(): void;\n}\n/** 1 行ずつ読む対話。入力が終わったら（EOF）既定値があればそれを返し、なければ PromptClosedError。 */\nexport const createPrompter = ({ input = process.stdin, output = process.stdout }: { input?: Readable; output?: Writable } = {}): Prompter => {\n  const rl = createInterface({ input, terminal: false });\n  const queue: string[] = [];\n  const waiters: ((v: string | null) => void)[] = [];\n  let closed = false;\n  rl.on('line', (line) => {\n    const w = waiters.shift();\n    if (w) w(line);\n    else queue.push(line);\n  });\n  rl.on('close', () => {\n    closed = true;\n    for (const w of waiters.splice(0)) w(null);\n  });\n  const next = (): Promise<string | null> => {\n    if (queue.length) return Promise.resolve(queue.shift()!);\n    if (closed) return Promise.resolve(null);\n    return new Promise((resolve) => waiters.push(resolve));\n  };\n  const ask: Prompter['ask'] = async (question, { default: def, validate, maxAttempts = 3 } = {}) => {\n    for (let attempt = 0; attempt < maxAttempts; attempt++) {\n      output.write(`${question}${def !== undefined ? ` [${def}]` : ''}: `);\n      const line = await next();\n      if (line === null) {\n        output.write('\\n');\n        if (def !== undefined) return def;\n        throw new PromptClosedError(question);\n      }\n      const value = line.trim() === '' && def !== undefined ? def : line.trim();\n      const err = validate?.(value) ?? null;\n      if (err === null) return value;\n      output.write(`  ${err}\\n`);\n    }\n    throw new Error(`入力が ${maxAttempts} 回続けて正しくありませんでした（質問: ${question}）。`);\n  };\n  return {\n    ask,\n    async confirm(question, { default: def } = {}) {\n      const hint = def === undefined ? 'y/n' : def ? 'Y/n' : 'y/N';\n      const answer = await ask(`${question} (${hint})`, {\n        default: def === undefined ? undefined : def ? 'y' : 'n',\n        validate: (v) => (/^(y|yes|はい|n|no|いいえ)$/i.test(v) ? null : 'y か n で答えてください'),\n      });\n      return /^(y|yes|はい)$/i.test(answer);\n    },\n    async select(question, choices, { default: def } = {}) {\n      output.write(`${question}\\n${choices.map((c, i) => `  ${i + 1}) ${c}`).join('\\n')}\\n`);\n      const defIndex = def === undefined ? undefined : String(choices.indexOf(def) + 1);\n      const answer = await ask('番号', {\n        default: defIndex,\n        validate: (v) => (/^\\d+$/.test(v) && Number(v) >= 1 && Number(v) <= choices.length ? null : `1〜${choices.length} の番号で答えてください`),\n      });\n      return choices[Number(answer) - 1]!;\n    },\n    close: () => rl.close(),\n  };\n};\n\n/** 標準入力（パイプ）を全部読む。上限を超えたら例外にして、メモリを使い切らない。 */\nexport const readAllInput = async (input: Readable = process.stdin, { maxBytes = 64 * 1024 * 1024 }: { maxBytes?: number } = {}): Promise<string> => {\n  const decoder = new TextDecoder('utf-8');\n  let total = 0;\n  let text = '';\n  for await (const chunk of input as AsyncIterable<Buffer | string>) {\n    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;\n    total += buf.length;\n    if (total > maxBytes) throw new Error(`入力が上限（${formatBytes(maxBytes)}）を超えました。`);\n    text += decoder.decode(buf, { stream: true });\n  }\n  return (text + decoder.decode()).replace(/^﻿/, '');\n};\n/** 標準入力を 1 行ずつ処理する（巨大な入力でもメモリは一定）。 */\nexport async function* readInputLines(input: Readable = process.stdin): AsyncGenerator<string> {\n  const rl = createInterface({ input, crlfDelay: Infinity });\n  let first = true;\n  for await (const line of rl) {\n    yield first ? line.replace(/^﻿/, '') : line;\n    first = false;\n  }\n}\n\n// ---------------------------------------------------------------- 終了コードとエラーの扱い\nexport const EXIT = { OK: 0, FAILURE: 1, USAGE: 2, NO_INPUT: 66, UNAVAILABLE: 69, SOFTWARE: 70, IO_ERROR: 74, TEMP_FAIL: 75, NO_PERM: 77, CONFIG: 78, SIGINT: 130, SIGTERM: 143 } as const;\n/** 終了コードを指定できるエラー（使い方の誤りは USAGE など）。 */\nexport class CliError extends Error {\n  constructor(message: string, readonly exitCode: number = EXIT.FAILURE, readonly hint?: string) {\n    super(message);\n    this.name = 'CliError';\n  }\n}\nexport interface RunMainOptions {\n  err?: Writable;\n  exit?: (code: number) => void;\n  debug?: boolean;\n  name?: string;\n}\n/** main を実行し、例外を 1 行のメッセージと終了コードにする（DEBUG ならスタックも）。パイプが閉じられた（| head）EPIPE は静かに終わる。 */\nexport const runMain = async (main: () => Promise<number | void>, { err = process.stderr, exit = (c) => process.exit(c), debug = Boolean(process.env.DEBUG), name = '' }: RunMainOptions = {}): Promise<void> => {\n  try {\n    const code = await main();\n    exit(typeof code === 'number' ? code : EXIT.OK);\n  } catch (e) {\n    const error = e as NodeJS.ErrnoException;\n    if (error?.code === 'EPIPE') return exit(EXIT.OK);\n    const prefix = name ? `${name}: ` : '';\n    if (e instanceof CliError) {\n      err.write(`${prefix}${e.message}\\n${e.hint ? `  ヒント: ${e.hint}\\n` : ''}`);\n      if (debug && e.stack) err.write(`${e.stack}\\n`);\n      return exit(e.exitCode);\n    }\n    err.write(`${prefix}予期しないエラー: ${error?.message ?? String(e)}\\n`);\n    if (debug && error?.stack) err.write(`${error.stack}\\n`);\n    exit(EXIT.FAILURE);\n  }\n};\n\n// ---------------------------------------------------------------- シェル補完（bash / zsh / fish）\nexport interface CompletionSpec {\n  name: string;\n  options?: string[];\n  commands?: { name: string; options?: string[] }[];\n}\nconst SAFE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;\nconst safeWord = (w: string): string => {\n  const bare = w.replace(/^-{1,2}/, '');\n  if (!SAFE.test(bare) || !/^-{0,2}[A-Za-z0-9]/.test(w)) throw new Error(`補完に使えない名前です: ${JSON.stringify(w)}`);\n  return w;\n};\n/** 補完スクリプトを生成する。名前は英数字・ . _ : - だけ許し、シェルへの注入を防ぐ。 */\nexport const generateCompletion = (shell: 'bash' | 'zsh' | 'fish', spec: CompletionSpec): string => {\n  const name = safeWord(spec.name);\n  const top = (spec.options ?? []).map(safeWord);\n  const cmds = (spec.commands ?? []).map((c) => ({ name: safeWord(c.name), options: (c.options ?? []).map(safeWord) }));\n  const fn = `_${name.replace(/[^A-Za-z0-9_]/g, '_')}_complete`;\n  if (shell === 'fish') {\n    return [\n      `complete -c ${name} -f`,\n      ...(top.length ? [`complete -c ${name} -n '__fish_use_subcommand' -a '${top.join(' ')}'`] : []),\n      ...cmds.map((c) => `complete -c ${name} -n '__fish_use_subcommand' -a '${c.name}'`),\n      ...cmds.filter((c) => c.options.length).map((c) => `complete -c ${name} -n '__fish_seen_subcommand_from ${c.name}' -a '${c.options.join(' ')}'`),\n      '',\n    ].join('\\n');\n  }\n  const cases = cmds.map((c) => `    ${c.name}) opts=\"${[...c.options, ...top].join(' ')}\" ;;`).join('\\n');\n  const body = [\n    `${fn}() {`,\n    '  local cur=\"${COMP_WORDS[COMP_CWORD]}\" cmd=\"${COMP_WORDS[1]}\" opts=\"\"',\n    `  if [ \"$COMP_CWORD\" -le 1 ]; then opts=\"${[...cmds.map((c) => c.name), ...top].join(' ')}\"`,\n    '  else',\n    '    case \"$cmd\" in',\n    cases,\n    `      *) opts=\"${top.join(' ')}\" ;;`,\n    '    esac',\n    '  fi',\n    '  COMPREPLY=( $(compgen -W \"$opts\" -- \"$cur\") )',\n    '}',\n  ].join('\\n');\n  return shell === 'bash' ? `${body}\\ncomplete -F ${fn} ${name}\\n` : `#compdef ${name}\\nautoload -U +X bashcompinit && bashcompinit\\n${body}\\ncomplete -F ${fn} ${name}\\n`;\n};\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { CliError, EXIT, Progress, createColors, createPrompter, generateCompletion, renderTable, runMain, supportsColor } from './cliTerminal';\n\nconst c = createColors(supportsColor()); // NO_COLOR・パイプ・TERM=dumb では自動で色なし\nawait runMain(async () => {\n  const prompter = createPrompter();\n  const name = await prompter.ask('名前', { default: 'world', validate: (v) => (v.length > 20 ? '20 文字以内で' : null) });\n  const ok = await prompter.confirm(`${name} に挨拶しますか`, { default: true }); // 非対話（入力が終わった）ときは既定値\n  prompter.close();\n  if (!ok) throw new CliError('中止しました', EXIT.FAILURE, '--yes で確認を省略できます');\n  console.log(c.green(`こんにちは、${name}`));\n  console.log(renderTable([['りんご', 120], ['みかん', 80]], { header: ['品名', '価格'], align: ['left', 'right'] }));\n  const progress = new Progress({ total: 100, label: '処理中' }); // TTY は 1 行を書き換え、ログでは 10% ごとに 1 行\n  for (let i = 0; i <= 100; i += 5) progress.update(i);\n  progress.finish();\n  console.log(generateCompletion('bash', { name: 'mytool', commands: [{ name: 'build', options: ['--watch'] }, { name: 'test' }] }).slice(0, 60));\n}, { name: 'mytool' }); // 例外は 1 行のメッセージと終了コードに。| head で閉じられても静かに終わる\n",
+      "role": "example"
+    },
+    {
+      "name": "cliTerminal.test.ts",
+      "language": "typescript",
+      "code": "import { spawnSync } from 'node:child_process';\nimport { PassThrough, Readable, Writable } from 'node:stream';\nimport { describe, expect, it } from 'vitest';\nimport {\n  CliError, EXIT, Progress, PromptClosedError, createColors, createPrompter, formatBytes, formatDuration, generateCompletion, padEndWidth,\n  readAllInput, readInputLines, renderProgressBar, renderTable, runMain, stripAnsi, supportsColor, truncateWidth, visibleWidth,\n} from './cliTerminal';\n\nconst sink = () => {\n  const chunks: string[] = [];\n  const w = new Writable({ write(c, _e, cb) { chunks.push(String(c)); cb(); } });\n  return Object.assign(w, { text: () => chunks.join('') });\n};\nconst feed = (...lines: string[]) => Readable.from([lines.map((l) => l + '\\n').join('')]);\n\ndescribe('色', () => {\n  it('NO_COLOR・FORCE_COLOR・TERM=dumb・TTY の優先順位', () => {\n    expect(supportsColor({ env: {}, isTTY: true })).toBe(true);\n    expect(supportsColor({ env: {}, isTTY: false })).toBe(false);\n    expect(supportsColor({ env: { NO_COLOR: '1' }, isTTY: true })).toBe(false);\n    expect(supportsColor({ env: { NO_COLOR: '' }, isTTY: true })).toBe(true); // 空の NO_COLOR は無視（仕様どおり）\n    expect(supportsColor({ env: { FORCE_COLOR: '1' }, isTTY: false })).toBe(true);\n    expect(supportsColor({ env: { FORCE_COLOR: '0' }, isTTY: true })).toBe(true);\n    expect(supportsColor({ env: { NO_COLOR: '1', FORCE_COLOR: '1' }, isTTY: true })).toBe(false);\n    expect(supportsColor({ env: { TERM: 'dumb' }, isTTY: true })).toBe(false);\n  });\n  it('無効なら素の文字列。有効なら入れ子でも内側のあとに外側を再開し、stripAnsi で元に戻る', () => {\n    expect(createColors(false).red('x')).toBe('x');\n    const c = createColors(true);\n    expect(c.red('x')).toBe('\\u001b[31mx\\u001b[39m');\n    const nested = c.red(`a${c.green('b')}c`);\n    expect(nested).toBe('\\u001b[31ma\\u001b[32mb\\u001b[39m\\u001b[31mc\\u001b[39m');\n    expect(stripAnsi(nested)).toBe('abc');\n    expect(stripAnsi('\\u001b]8;;http://x\\u0007link\\u001b]8;;\\u0007 \\u001b[2K\\u001b[1;31mR\\u001b[0m')).toBe('link R');\n  });\n  it('stripAnsi は巨大な壊れた入力でも暴走しない', () => {\n    const t = Date.now();\n    stripAnsi('\\u001b['.repeat(100000) + '\\u001b]' + 'x'.repeat(100000));\n    expect(Date.now() - t).toBeLessThan(1000);\n  });\n});\n\ndescribe('表示幅と表', () => {\n  it('全角・絵文字は 2、結合文字・ゼロ幅・ANSI は 0', () => {\n    expect(visibleWidth('abc')).toBe(3);\n    expect(visibleWidth('日本語')).toBe(6);\n    expect(visibleWidth('ｱｲｳ')).toBe(3); // 半角カナ\n    expect(visibleWidth('Ａ')).toBe(2); // 全角英字\n    expect(visibleWidth('é')).toBe(1); // e + 結合アクセント\n    expect(visibleWidth('😀')).toBe(2);\n    expect(visibleWidth('\\u001b[31m赤\\u001b[39m')).toBe(2);\n    expect(visibleWidth('a​b')).toBe(2);\n  });\n  it('パディングと切り詰め（全角の途中では切らない）', () => {\n    expect(padEndWidth('日本', 6)).toBe('日本  ');\n    expect(truncateWidth('日本語テキスト', 7)).toBe('日本語…'); // 6 + 1\n    expect(truncateWidth('日本語テキスト', 6)).toBe('日本…'); // 4 + 1（5 桁目で全角が入らない）\n    expect(truncateWidth('abc', 10)).toBe('abc');\n    expect(visibleWidth(truncateWidth('あいうえお'.repeat(10), 9))).toBeLessThanOrEqual(9);\n  });\n  it('表: 日本語でも列がそろい、右寄せ・ヘッダー・改行つきセル・列数の不揃いを扱う', () => {\n    const t = renderTable([['りんご', 120], ['ばなな\\nジュース', 5], ['x']], { header: ['品名', '価格'], align: ['left', 'right'] });\n    expect(t.split('\\n')).toEqual(['品名             価格', 'りんご            120', 'ばなな ジュース     5', 'x']);\n    const widths = t.split('\\n').slice(0, 3).map((l) => visibleWidth(l));\n    expect(new Set(widths).size).toBe(1); // 日本語を含んでも各行の表示幅がそろう\n    expect(renderTable([])).toBe('');\n  });\n});\n\ndescribe('整形・進捗', () => {\n  it('バイト数と時間', () => {\n    expect([0, 1023, 1024, 1536, 1048576, 10 * 1024 ** 3, -1, NaN].map(formatBytes)).toEqual(['0 B', '1023 B', '1.00 KB', '1.50 KB', '1.00 MB', '10.0 GB', '?', '?']);\n    expect([0, 59_400, 61_000, 3_725_000, -1].map(formatDuration)).toEqual(['0秒', '59秒', '1分01秒', '1時間02分', '?']);\n  });\n  it('進捗バー: 0・途中・100%・範囲外・total 0・NaN', () => {\n    expect(renderProgressBar(0, 10, { width: 10 })).toBe('[          ]  0%  0/10');\n    expect(renderProgressBar(5, 10, { width: 10 })).toBe('[====>     ] 50%  5/10');\n    expect(renderProgressBar(10, 10, { width: 10 })).toBe('[==========]100%  10/10');\n    expect(renderProgressBar(99, 10, { width: 10 })).toBe('[==========]100%  10/10');\n    expect(renderProgressBar(-5, 10, { width: 10 })).toBe('[          ]  0%  0/10');\n    expect(renderProgressBar(3, 0, { width: 4 })).toBe('[    ]  0%  0/0');\n    expect(renderProgressBar(NaN, 10, { width: 4 })).toBe('[    ]  0%  0/10');\n    for (let i = 0; i <= 100; i++) expect(stripAnsi(renderProgressBar(i, 100, { width: 20 })).indexOf(']'), `i=${i}`).toBe(21); // 棒の幅は常に一定\n  });\n  it('非 TTY は 10% ごとに 1 行だけ、TTY は行を書き換え、間隔で間引き、最後に改行', () => {\n    const log = sink();\n    const p = new Progress({ out: log, isTTY: false, total: 100, width: 10 });\n    for (let i = 0; i <= 100; i++) p.update(i);\n    p.finish();\n    const lines = log.text().trim().split('\\n');\n    expect(lines).toHaveLength(11); // 9%・19%・…・99%・100%（29/100*100 の浮動小数点の誤差で 1 行欠けないこと）\n    expect(lines.map((l) => l.match(/(\\d+)%/)![1])).toEqual(['9', '19', '29', '39', '49', '59', '69', '79', '89', '99', '100']);\n    expect(lines.at(-1)).toContain('100%');\n    const tty = sink();\n    let t = 0;\n    const q = new Progress({ out: tty, isTTY: true, total: 10, width: 10, now: () => t, minIntervalMs: 100 });\n    q.update(1); t += 10; q.update(2); t += 10; q.update(3); t += 200; q.update(4); q.update(10); q.finish(); q.update(1);\n    expect(tty.text().match(/\\r/g)).toHaveLength(3); // 1 回目・200ms 後・100% は間隔に関係なく\n    expect(tty.text().endsWith('\\n')).toBe(true);\n    expect(tty.text()).toContain('\\u001b[2K');\n  });\n});\n\ndescribe('対話', () => {\n  it('ask: 既定値・検証のやり直し・空入力', async () => {\n    const out = sink();\n    const p = createPrompter({ input: feed('', 'abc', '', '123', '12'), output: out });\n    expect(await p.ask('名前', { default: 'world' })).toBe('world');\n    expect(await p.ask('名前')).toBe('abc');\n    expect(await p.ask('数字', { validate: (v) => (/^\\d+$/.test(v) ? null : '数字で') })).toBe('123'); // '' → エラー → '123'\n    expect(out.text()).toContain('名前 [world]: ');\n    expect(out.text()).toContain('  数字で');\n    p.close();\n  });\n  it('検証に続けて失敗したら例外。EOF は既定値があれば既定値、なければ PromptClosedError', async () => {\n    const p = createPrompter({ input: feed('a', 'b', 'c'), output: sink() });\n    await expect(p.ask('x', { validate: () => 'ng', maxAttempts: 3 })).rejects.toThrow(/3 回/);\n    const q = createPrompter({ input: Readable.from([]), output: sink() });\n    expect(await q.ask('値', { default: 'd' })).toBe('d');\n    await expect(q.ask('値')).rejects.toBeInstanceOf(PromptClosedError);\n    expect(await q.confirm('続けますか', { default: true })).toBe(true);\n    expect(await q.confirm('続けますか', { default: false })).toBe(false);\n    await expect(q.confirm('続けますか')).rejects.toThrow(PromptClosedError);\n  });\n  it('confirm と select', async () => {\n    const p = createPrompter({ input: feed('y', 'N', 'maybe', 'はい', '2', '9', '1', ''), output: sink() });\n    expect(await p.confirm('a')).toBe(true);\n    expect(await p.confirm('b', { default: true })).toBe(false);\n    expect(await p.confirm('c')).toBe(true); // maybe → やり直し → はい\n    expect(await p.select('色は', ['red', 'green', 'blue'] as const)).toBe('green');\n    expect(await p.select('色は', ['red', 'green', 'blue'] as const)).toBe('red'); // 9 → やり直し → 1\n    expect(await p.select('色は', ['red', 'green', 'blue'] as const, { default: 'blue' })).toBe('blue');\n  });\n  it('入力が先に溜まっていても、遅れて質問しても順番どおりに受け取る', async () => {\n    const input = new PassThrough();\n    const p = createPrompter({ input, output: sink() });\n    input.write('one\\ntwo\\n');\n    await new Promise((r) => setTimeout(r, 20));\n    expect(await p.ask('1')).toBe('one');\n    const pending = p.ask('2');\n    const pending3 = p.ask('3'); // 並行して呼んでも順番に割り当てられる\n    input.write('three\\n');\n    expect(await pending).toBe('two');\n    expect(await pending3).toBe('three');\n  });\n});\n\ndescribe('標準入力', () => {\n  it('全部読む（BOM 除去・マルチバイトがチャンクをまたいでも壊れない・上限）', async () => {\n    const bytes = Buffer.from('﻿日本語のテキスト');\n    const chunks = Array.from(bytes, (b) => Buffer.from([b])); // 1 バイトずつ\n    expect(await readAllInput(Readable.from(chunks))).toBe('日本語のテキスト');\n    await expect(readAllInput(Readable.from([Buffer.alloc(100)]), { maxBytes: 50 })).rejects.toThrow(/上限/);\n  });\n  it('1 行ずつ（CRLF・BOM・最後の改行なし）', async () => {\n    const lines: string[] = [];\n    for await (const l of readInputLines(Readable.from(['﻿a\\r\\nb\\n', 'c']))) lines.push(l);\n    expect(lines).toEqual(['a', 'b', 'c']);\n  });\n});\n\ndescribe('runMain と終了コード', () => {\n  const run = async (main: () => Promise<number | void>, opts: { debug?: boolean } = {}) => {\n    const err = sink();\n    const codes: number[] = [];\n    await runMain(main, { err, exit: (c) => codes.push(c), name: 'tool', ...opts });\n    return { codes, err: err.text() };\n  };\n  it('正常終了は 0、数値を返せばそれ、CliError はメッセージ・ヒント・コード', async () => {\n    expect((await run(async () => {})).codes).toEqual([0]);\n    expect((await run(async () => 3)).codes).toEqual([3]);\n    const r = await run(async () => { throw new CliError('引数が足りません', EXIT.USAGE, '--help を見てください'); });\n    expect(r.codes).toEqual([2]);\n    expect(r.err).toBe('tool: 引数が足りません\\n  ヒント: --help を見てください\\n');\n  });\n  it('予期しない例外は 1 行（DEBUG のときだけスタック）。EPIPE は静かに 0', async () => {\n    const a = await run(async () => { throw new Error('boom'); });\n    expect(a.codes).toEqual([1]);\n    expect(a.err).toBe('tool: 予期しないエラー: boom\\n');\n    expect((await run(async () => { throw new Error('boom'); }, { debug: true })).err).toContain('at ');\n    expect((await run(async () => { throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }); })).codes).toEqual([0]);\n    expect((await run(async () => { throw 'string' as unknown as Error; })).err).toContain('string');\n  });\n});\n\ndescribe('シェル補完', () => {\n  const spec = { name: 'mytool', options: ['--help', '--version'], commands: [{ name: 'build', options: ['--watch', '--out'] }, { name: 'test', options: ['--coverage'] }, { name: 'init' }] };\n  const bashComplete = (script: string, words: string[]): string[] => {\n    const cword = words.length - 1;\n    const r = spawnSync('bash', ['-c', `${script}\\nCOMP_WORDS=(${words.map((w) => `'${w}'`).join(' ')}); COMP_CWORD=${cword}; _mytool_complete; printf '%s\\\\n' \"\\${COMPREPLY[@]}\"`], { encoding: 'utf8' });\n    expect(r.status, r.stderr).toBe(0);\n    return r.stdout.split('\\n').filter(Boolean);\n  };\n  it('bash: 実際の bash でサブコマンドとオプションが補完される', () => {\n    const s = generateCompletion('bash', spec);\n    expect(bashComplete(s, ['mytool', 'b'])).toEqual(['build']);\n    expect(bashComplete(s, ['mytool', ''])).toEqual(['build', 'test', 'init', '--help', '--version']);\n    expect(bashComplete(s, ['mytool', 'build', '--w'])).toEqual(['--watch']);\n    expect(bashComplete(s, ['mytool', 'test', '--'])).toEqual(['--coverage', '--help', '--version']); // 全体のオプションも使える\n    expect(bashComplete(s, ['mytool', 'init', '--v'])).toEqual(['--version']);\n    expect(spawnSync('bash', ['-n'], { input: s }).status).toBe(0);\n  });\n  it('zsh / fish の出力の形と、シェルへの注入になる名前の拒否', () => {\n    expect(generateCompletion('zsh', spec)).toMatch(/^#compdef mytool\\n/);\n    expect(generateCompletion('fish', spec)).toContain(\"complete -c mytool -n '__fish_seen_subcommand_from build' -a '--watch --out'\");\n    for (const bad of ['a b', 'x;rm -rf /', '$(id)', '`id`', \"a'b\", 'a\"b', '', '-', '--', 'a\\nb', '../x']) {\n      expect(() => generateCompletion('bash', { name: 'ok', commands: [{ name: bad }] }), bad).toThrow(/補完に使えない/);\n      expect(() => generateCompletion('fish', { name: 'ok', options: [bad] }), bad).toThrow();\n    }\n    expect(() => generateCompletion('bash', { name: 'x y' })).toThrow();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-15T03:51:24.967Z",
+  "updatedAt": "2026-11-15T03:57:11.809Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "コマンドラインツールを作る土台。NO_COLOR / FORCE_COLOR / 非 TTY を尊重した色、全角・絵文字を 2 桁と数える表示幅と表（日本語でも桁がそろう）、TTY では行を書き換え CI のログでは間引いて出す進捗、既定値・検証・やり直し・EOF を扱う対話（ask / confirm / select）、巨大でも一定のメモリで読む標準入力、終了コードの定数と例外を 1 行にする runMain（| head の EPIPE も静かに終了）、bash / zsh / fish の補完スクリプトの生成（シェルへの注入を防ぐ）を備える。",
+    "useCases": [
+      "CLI の部品（色付き出力・日本語の表示幅と表・進捗バー・対話の質問・標準入力・終了コードとエラー処理・シェル補完）が必要な案件の実装で。",
+      "コマンドラインツールを作る土台。NO_COLOR / FORCE_COLOR / 非 TTY を尊重した色、全角・絵文字を 2 桁と数える表示幅と表（日本語でも桁がそろう）、TTY では行を書き換え CI のログでは間引いて出す進捗、既定値・検証・やり直し・EOF を扱う対話（ask / confirm / select）、巨大でも一定のメモリで読む標準入力、終了コードの定数と例外を 1 行にする runMain（| head の EPIPE も静かに終了）、bash / zsh / fish の補完スクリプトの生成（シェルへの注入を防ぐ）を備える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "cliTerminal",
+      "PC操作・自動化",
+      "対話式のプロンプト",
+      "進捗バーを表示",
+      "色付きのターミナル出力",
+      "標準入力からパイプで受け取る",
+      "終了コードの設計",
+      "シェル補完スクリプト",
+      "日本語の表を表示",
+      "cli",
+      "terminal",
+      "prompt",
+      "progress",
+      "stdin",
+      "completion",
+      "ansi"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "readline",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "stream",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "cliTerminal.ts",
+        "name": "ColorEnv",
+        "declaration": "export interface ColorEnv {\n  env?: Record<string, string | undefined>;\n  isTTY?: boolean;\n}"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "supportsColor",
+        "declaration": "export const supportsColor"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "Style",
+        "declaration": "export type Style = keyof typeof CODES;"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "Colors",
+        "declaration": "export type Colors = Record<Style, (text: string) => string>;"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "createColors",
+        "declaration": "export const createColors"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "stripAnsi",
+        "declaration": "export const stripAnsi"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "visibleWidth",
+        "declaration": "export const visibleWidth"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "padEndWidth",
+        "declaration": "export const padEndWidth"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "truncateWidth",
+        "declaration": "export const truncateWidth"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "TableOptions",
+        "declaration": "export interface TableOptions {\n  header?: string[];\n  align?: ('left' | 'right')[];\n  maxColWidth?: number;\n  gap?: string;\n}"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "renderTable",
+        "declaration": "export const renderTable"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "formatBytes",
+        "declaration": "export const formatBytes"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "formatDuration",
+        "declaration": "export const formatDuration"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "renderProgressBar",
+        "declaration": "export const renderProgressBar"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "ProgressOptions",
+        "declaration": "export interface ProgressOptions {\n  out?: Writable;\n  isTTY?: boolean;\n  total: number;\n  label?: string;\n  width?: number;\n  /** 非 TTY（CI のログ）では、この割合（%）ごとに 1 行だけ出す。 */\n  stepPercent?: number;\n  now?: () => number;\n  /** TTY での再描画の最小間隔（ms）。 */\n  minIntervalMs?: number;\n}"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "Progress",
+        "declaration": "export class Progress"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "PromptClosedError",
+        "declaration": "export class PromptClosedError"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "Prompter",
+        "declaration": "export interface Prompter {\n  ask(question: string, options?: { default?: string; validate?: (v: string) => string | null; maxAttempts?: number }): Promise<string>;\n  confirm(question: string, options?: { default?: boolean }): Promise<boolean>;\n  select<T extends string>(question: string, choices: readonly T[], options?: { default?: T }): Promise<T>;\n  close(): void;\n}"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "createPrompter",
+        "declaration": "export const createPrompter"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "readAllInput",
+        "declaration": "export const readAllInput"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "readInputLines",
+        "declaration": "export async function* readInputLines(input: Readable = process.stdin): AsyncGenerator<string>;"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "EXIT",
+        "declaration": "export const EXIT"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "CliError",
+        "declaration": "export class CliError"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "RunMainOptions",
+        "declaration": "export interface RunMainOptions {\n  err?: Writable;\n  exit?: (code: number) => void;\n  debug?: boolean;\n  name?: string;\n}"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "runMain",
+        "declaration": "export const runMain"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "CompletionSpec",
+        "declaration": "export interface CompletionSpec {\n  name: string;\n  options?: string[];\n  commands?: { name: string; options?: string[] }[];\n}"
+      },
+      {
+        "file": "cliTerminal.ts",
+        "name": "generateCompletion",
+        "declaration": "export const generateCompletion"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル cliTerminal.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "引数の解析は appState の loadLayeredConfig（または既存の引数解析の部品）を使う。パスワードの入力の非表示（raw mode）・矢印キーの選択・スピナーの凝った表示は含まない。補完は名前の候補だけ（引数の値の補完は対象外）。Node.js 20 以上。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（cliTerminal.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/cliTerminal.ts",
+    "commit": null,
+    "sha256": "4069218c556a0da4861015409516dbb3d5c35e1cb71acfd3e61bcbaebf6c8bab",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "cliTerminal.ts",
+      "path": "scripts/catalog/pc-library/cliTerminal.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "c2eb26c8a3ffe8c3637689540da1ba205f80bf49debd91d240707e57b890410d",
+    "checkedAt": "2026-11-15T03:59:05.360Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-15T03:59:05.360Z"
+      }
+    ]
+  }
+}
