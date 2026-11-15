@@ -1,0 +1,178 @@
+{
+  "schemaVersion": 2,
+  "id": "06512b1b-63b4-4794-ae57-771f3cd0679e",
+  "title": "Garmin Personal API（2026年10月開始・自分のデータの読み取り：睡眠・HRV・Body Battery・歩数・体重・アクティビティと元のFITファイル）",
+  "description": "Garmin Connect の設定で発行した個人用 API キー（申請・審査なし）を 24 時間の Bearer トークンに交換して使う、読み取り専用のクライアント。キー → トークン（応答は JWT の文字列。exp を読んで期限前に取り直し・並行でも 1 回・401 は 1 回だけ取り直す）、26 の経路（日次の歩数・ストレス・水分・睡眠・HRV・心拍・Body Battery・SpO2・体重・VO2max・食事・フィットネス年齢・心拍ゾーン・アクティビティの検索/詳細/元ファイルのダウンロードなど）を日付つきの関数で提供する。日付は実在する YYYY-MM-DD だけを受け付け、ID はパスへ入れる前に検証し、長い期間は上限ごとに分けて連結し、429 は Retry-After に従う。\n前提・注意: キーは本人のデータ専用（共有・販売・第三者への提供は規約で禁止）。画面に 1 度しか出ないので、環境変数やキーチェーンに保存し、ログ・リポジトリへ入れない。有効期限は 30/90/180/365 日で、同時に有効なキーは 1 つ（作り直すと古いキーは無効）。読み取り専用（ワークアウトの送信などは事業者向けの API）。Garmin はレート制限を公表しておらず、いつでも変更・制限しうる。期間の上限（歩数・ストレス 28 日、睡眠・Body Battery 31 日など）は第三者の報告で、公式 Swagger で確認する。応答の項目名は未検証のため JSON をそのまま返す（公式の Swagger で確認）。API 経由の FIT は一部の項目（VO2max・回復時間など）が除かれるとの報告がある。training readiness・training status などは取得できないとの報告がある。経路は公式の Python クライアントに基づく。実際の Garmin への接続は未検証。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 同梱テスト（garminPersonalApi.test.ts）で、キー → トークンの形式（POST・ApiKey ヘッダー・JWT の文字列）と再利用・期限前の取り直し・並行で 1 回・401 の再試行、無効なキーの例外にキーが含まれないこと、主要な経路とパラメーターが公式クライアントと一致すること、存在しない日付・不正な ID・パスの注入の拒否、期間の分割、ページングと打ち切り、ZIP のダウンロード（空・過大）、429 の Retry-After を疑似 fetch で検証済み。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "Web・API連携",
+    "garmin",
+    "personal-api",
+    "fitness",
+    "health",
+    "sleep",
+    "hrv",
+    "fit-file",
+    "wearable",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "garminPersonalApi.ts",
+      "language": "typescript",
+      "code": "/**\n * Garmin Connect「Personal API」クライアント（2026-10 開始・自分のデータの読み取り専用・fetch だけ・依存なし）。\n * Garmin Connect の設定ページで発行した API キーを、24 時間の Bearer トークンに交換して使う（申請・審査なし）。\n * 経路は Garmin 公式の Python クライアント（garmin/connect-personal-api-python）に合わせてある。応答の項目名は\n * 公式の Swagger で確認すること（ここでは JSON をそのまま返す）。キーは本人だけが使える（共有・販売は規約で禁止）。\n */\nexport const PERSONAL_API_BASE = 'https://personal.connectapi.garmin.com';\nexport const TOKEN_PATH = '/personalapitoken-service/personal-api/personal-api-key/token';\n\nexport class GarminPersonalError extends Error {\n  constructor(message: string, readonly status: number, readonly body?: string) { super(message); this.name = 'GarminPersonalError'; }\n}\n\nexport interface BearerToken { accessToken: string; /** UNIX 秒（JWT の exp） */ expiresAt: number }\n\n/** JWT の exp を読む（署名は検証しない。有効期限の判断だけに使う）。 */\nexport function jwtExpiration(jwt: string): number {\n  const part = jwt.split('.')[1];\n  if (!part) throw new Error('トークンが JWT の形式ではありません');\n  const exp = (JSON.parse(atob(part.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(part.length / 4) * 4, '='))) as { exp?: unknown }).exp;\n  if (typeof exp !== 'number') throw new Error('トークンに exp がありません');\n  return exp;\n}\n\nconst DATE = /^\\d{4}-\\d{2}-\\d{2}$/;\n/** 'YYYY-MM-DD'（または Date）に正規化する。存在しない日付（2026-02-30 など）は拒否する。 */\nexport function isoDate(d: string | Date): string {\n  const s = typeof d === 'string' ? d : d.toISOString().slice(0, 10);\n  const t = new Date(s + 'T00:00:00Z');\n  if (!DATE.test(s) || Number.isNaN(t.getTime()) || t.toISOString().slice(0, 10) !== s) throw new RangeError(`日付は YYYY-MM-DD の実在する日で指定してください: ${s}`);\n  return s;\n}\n/** [start, end]（両端を含む）を最大 maxDays 日ずつに分ける。 */\nexport function splitDates(start: string | Date, end: string | Date, maxDays: number): [string, string][] {\n  const a = new Date(isoDate(start) + 'T00:00:00Z').getTime(), b = new Date(isoDate(end) + 'T00:00:00Z').getTime();\n  if (b < a) throw new RangeError('end は start 以降にしてください');\n  const out: [string, string][] = [];\n  for (let s = a; s <= b; s += maxDays * 86400_000) out.push([new Date(s).toISOString().slice(0, 10), new Date(Math.min(s + (maxDays - 1) * 86400_000, b)).toISOString().slice(0, 10)]);\n  return out;\n}\n\nexport interface PersonalApiOptions {\n  /** 発行したキー。画面に 1 度しか出ない。環境変数やキーチェーンから渡し、ログ・リポジトリへ入れない。 */\n  apiKey: string;\n  baseUrl?: string;\n  fetch?: typeof fetch;\n  now?: () => number;\n  /** 保存してあるトークンがあれば渡す。 */\n  token?: BearerToken;\n  /** トークンを取り直したら呼ばれる（ファイル等へキャッシュする）。 */\n  onToken?: (t: BearerToken) => void | Promise<void>;\n  /** 失効のこの秒数前に取り直す（既定 300）。 */\n  refreshMarginSec?: number;\n  maxRetries?: number;\n  sleep?: (ms: number) => Promise<void>;\n}\ntype Query = Record<string, string | number | boolean | undefined>;\n\nexport class GarminPersonalClient {\n  private token?: BearerToken;\n  private pending: Promise<BearerToken> | null = null;\n  private readonly f: typeof fetch;\n  constructor(private readonly o: PersonalApiOptions) {\n    if (!o.apiKey) throw new Error('apiKey が空です');\n    this.token = o.token; this.f = o.fetch ?? fetch;\n  }\n  private now() { return Math.floor((this.o.now?.() ?? Date.now()) / 1000); }\n  private base() { return (this.o.baseUrl ?? PERSONAL_API_BASE).replace(/\\/+$/, ''); }\n\n  /** キー → トークン（応答は JSON ではなく JWT の文字列そのもの）。 */\n  async obtainToken(): Promise<BearerToken> {\n    this.pending ??= (async () => {\n      try {\n        const res = await this.f(this.base() + TOKEN_PATH, { method: 'POST', headers: { authorization: `ApiKey ${this.o.apiKey}`, accept: '*/*' } });\n        const text = (await res.text()).trim();\n        if (res.status === 401 || res.status === 403) throw new GarminPersonalError('API キーが無効か期限切れです。Garmin Connect の設定で新しいキーを作成してください（キーは 1 つだけ有効）', res.status);\n        if (!res.ok || !text) throw new GarminPersonalError(`トークンの取得に失敗しました (${res.status})`, res.status);\n        const t = { accessToken: text, expiresAt: jwtExpiration(text) };\n        await this.o.onToken?.(t);\n        this.token = t;\n        return t;\n      } finally { this.pending = null; }\n    })();\n    return this.pending;\n  }\n  private async bearer(): Promise<string> {\n    if (this.token && this.token.expiresAt - this.now() > (this.o.refreshMarginSec ?? 300)) return this.token.accessToken;\n    return (await this.obtainToken()).accessToken;\n  }\n\n  private async send(path: string, query: Query | undefined, accept: string): Promise<Response> {\n    const url = new URL(this.base() + path);\n    for (const [k, v] of Object.entries(query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));\n    let renewed = false;\n    for (let attempt = 0; ; attempt++) {\n      const res = await this.f(url, { headers: { authorization: `Bearer ${await this.bearer()}`, accept } });\n      if (res.status === 401 && !renewed) { renewed = true; this.token = undefined; continue; }\n      if ((res.status === 429 || res.status === 503) && attempt < (this.o.maxRetries ?? 2)) {\n        const ra = Number(res.headers.get('retry-after'));\n        await (this.o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))))(Math.min(Number.isFinite(ra) && ra >= 0 ? ra * 1000 : 2 ** attempt * 1000, 60_000));\n        continue;\n      }\n      if (!res.ok) throw new GarminPersonalError(`Garmin Personal API エラー ${res.status} GET ${path}`, res.status, (await res.text().catch(() => '')).slice(0, 500));\n      return res;\n    }\n  }\n  /** 任意の GET（未対応の経路用）。空の応答は null。 */\n  async get<T = unknown>(path: string, query?: Query): Promise<T | null> {\n    const text = await (await this.send(path, query, 'application/json')).text();\n    return text ? (JSON.parse(text) as T) : null;\n  }\n\n  // ---- 日ごと・期間（日付は YYYY-MM-DD・両端を含む） ----\n  dailySteps(start: string | Date, end: string | Date) { return this.get(`/usersummary-service/stats/steps/daily/${isoDate(start)}/${isoDate(end)}`); }\n  dailyStress(start: string | Date, end: string | Date) { return this.get(`/usersummary-service/stats/stress/daily/${isoDate(start)}/${isoDate(end)}`); }\n  dailyHydration(start: string | Date, end: string | Date) { return this.get(`/usersummary-service/stats/hydration/daily/${isoDate(start)}/${isoDate(end)}`); }\n  /** 応答は { data: [...] } 形式（1 日でも）。 */\n  dailySummaries(start: string | Date, end: string | Date) { return this.get('/usersummary-service/v2/dailysummaries', { startDate: isoDate(start), endDate: isoDate(end) }); }\n  weightMeasurements(start: string | Date, end: string | Date) { return this.get(`/weight-service/weight/range/${isoDate(start)}/${isoDate(end)}`, { includeAll: true }); }\n  weightGoals(start: string | Date, end: string | Date) { return this.get(`/goal-service/goal/user/effective/weightgoal/${isoDate(start)}/${isoDate(end)}`); }\n  sleep(date: string | Date) { return this.get('/sleep-service/sleep/dailySleep', { date: isoDate(date) }); }\n  sleepSummaries(start: string | Date, end: string | Date) { return this.get('/sleep-service/sleep/dailySleepSummariesByDate', { startDate: isoDate(start), endDate: isoDate(end) }); }\n  bodyBattery(start: string | Date, end: string | Date, chunks?: number) { return this.get('/wellness-service/wellness/bodyBattery/reports/daily', { startDate: isoDate(start), endDate: isoDate(end), chunks }); }\n  heartRate(date: string | Date) { return this.get('/wellness-service/wellness/dailyHeartRate', { date: isoDate(date) }); }\n  hrv(date: string | Date) { return this.get(`/hrv-service/hrv/${isoDate(date)}`); }\n  hrvSummaries(start: string | Date, end: string | Date) { return this.get(`/hrv-service/hrv/daily/${isoDate(start)}/${isoDate(end)}`); }\n  vo2max(start: string | Date, end: string | Date, sport?: string) { return this.get(`/metrics-service/metrics/maxmet/daily/${isoDate(start)}/${isoDate(end)}`, { sport }); }\n  spo2(date: string | Date) { return this.get(`/wellness-service/wellness/daily/spo2acclimation/${isoDate(date)}`); }\n  fitnessAge(date: string | Date) { return this.get(`/fitnessage-service/fitnessage/v2/${isoDate(date)}`); }\n  foodLogs(date: string | Date) { return this.get(`/nutrition-service/food/logs/${isoDate(date)}`); }\n  menstrualSummary(date: string | Date) { return this.get(`/periodichealth-service/menstrualcycle/summary/${isoDate(date)}`); }\n  heartRateZones() { return this.get('/biometric-service/heartRateZones/v2'); }\n  profileSettings() { return this.get('/userprofile-service/userprofile/settings'); }\n  wellnessActivitySummaries(start: string | Date, end: string | Date) { return this.get(`/wellnessactivity-service/activity/summary/range/${isoDate(start)}/${isoDate(end)}`); }\n\n  // ---- アクティビティ ----\n  activityTypes() { return this.get('/activity-service/activity/activityTypes/simple'); }\n  /** start は 0 始まりの位置、limit は件数。activityType は activityTypes() の親の種類キー。 */\n  searchActivities(q: { start?: number; limit?: number; startDate?: string | Date; endDate?: string | Date; activityType?: string } = {}) {\n    return this.get('/activitylist-service/activities/search/activities', { start: q.start ?? 0, limit: q.limit ?? 20, startDate: q.startDate ? isoDate(q.startDate) : undefined, endDate: q.endDate ? isoDate(q.endDate) : undefined, activityType: q.activityType });\n  }\n  /** 全件を順に返す（件数が limit 未満で終わる）。maxItems で打ち切れる。 */\n  async *iterateActivities(q: { startDate?: string | Date; endDate?: string | Date; activityType?: string; pageSize?: number; maxItems?: number } = {}): AsyncGenerator<Record<string, unknown>> {\n    const limit = q.pageSize ?? 50; let n = 0;\n    for (let start = 0; ; start += limit) {\n      const page = (await this.searchActivities({ ...q, start, limit })) as Record<string, unknown>[] | null;\n      for (const a of page ?? []) { if (q.maxItems !== undefined && n >= q.maxItems) return; n++; yield a; }\n      if (!page || page.length < limit) return;\n    }\n  }\n  async getActivity(id: number | string) { return this.get(`/activity-service/activity/${positiveId(id)}`); }\n  async activityWorkouts(id: number | string) { return this.get(`/activity-service/activity/${positiveId(id)}/workouts`); }\n  /** 元のファイル（ZIP の中に FIT）をバイト列で返す。 */\n  async downloadActivity(id: number | string, o: { maxBytes?: number } = {}): Promise<Uint8Array> {\n    const res = await this.send(`/download-service/files/activity/${positiveId(id)}`, undefined, 'application/zip, application/x-zip-compressed, application/octet-stream');\n    const buf = new Uint8Array(await res.arrayBuffer());\n    if (!buf.length) throw new GarminPersonalError('ダウンロードの内容が空です', res.status);\n    if (buf.length > (o.maxBytes ?? 100 * 1024 * 1024)) throw new GarminPersonalError('ダウンロードが大きすぎます', res.status);\n    return buf;\n  }\n\n  /** 期間が API の上限を超えても、maxDays 日ずつに分けて連結する（steps / stress は 28 日・sleep / body battery は 31 日が上限と報告されている）。 */\n  async rangeChunked<T = unknown>(fn: (s: string, e: string) => Promise<unknown>, start: string | Date, end: string | Date, maxDays = 28): Promise<T[]> {\n    const out: T[] = [];\n    for (const [s, e] of splitDates(start, end, maxDays)) {\n      const r = await fn(s, e);\n      if (Array.isArray(r)) out.push(...(r as T[])); else if (r && Array.isArray((r as { data?: unknown }).data)) out.push(...((r as { data: T[] }).data)); else if (r != null) out.push(r as T);\n    }\n    return out;\n  }\n}\nconst positiveId = (id: number | string) => {\n  const s = String(id);\n  if (!/^[1-9]\\d{0,18}$/.test(s)) throw new RangeError('activity_id は正の整数で指定してください'); // パスの組み立てへ変な文字を入れさせない\n  return s;\n};\n\n/** ZIP（ストア・Deflate なし）の最初のエントリ名を読む。FIT の取り出しは ZIP の部品（zipArchive）か fit-file-parser で。 */\nexport const looksLikeZip = (b: Uint8Array) => b.length > 4 && b[0] === 0x50 && b[1] === 0x4b;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { GarminPersonalClient, splitDates } from './garminPersonalApi';\n\n// 1) Garmin Connect（Web）の設定 → Personal API Key でキーを作る（画面に 1 度だけ表示。有効期限 30/90/180/365 日・同時に 1 つ）\n// 2) 環境変数で渡す（リポジトリ・ログへ入れない）:  GARMIN_PERSONAL_API_KEY=…\nconst garmin = new GarminPersonalClient({ apiKey: process.env.GARMIN_PERSONAL_API_KEY! }); // トークン（24 時間）は自動で取り直す\n\nconsole.log(await garmin.dailySummaries('2026-11-01', '2026-11-07')); // { data: [...] }\nconsole.log(await garmin.sleepSummaries('2026-11-01', '2026-11-07'));\nconsole.log(await garmin.hrv('2026-11-07'));\n\n// 長い期間は上限（28〜31 日）ごとに分けて連結する\nconst steps = await garmin.rangeChunked((s, e) => garmin.dailySteps(s, e), '2026-01-01', '2026-11-07', 28);\nconsole.log(steps.length, splitDates('2026-01-01', '2026-11-07', 28).length, '回に分けて取得');\n\n// アクティビティ: 一覧 → 詳細 → 元の FIT（ZIP）\nfor await (const a of garmin.iterateActivities({ startDate: '2026-11-01', maxItems: 5 })) console.log(a.activityId, a.activityName);\nconst zip = await garmin.downloadActivity(123456789); // 変な ID は拒否される\nconsole.log(zip.length, 'bytes');\n",
+      "role": "example"
+    },
+    {
+      "name": "garminPersonalApi.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { GarminPersonalClient, GarminPersonalError, TOKEN_PATH, isoDate, jwtExpiration, looksLikeZip, splitDates } from './garminPersonalApi';\n\nconst b64 = (o: unknown) => btoa(JSON.stringify(o)).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');\nconst jwt = (exp: number) => `${b64({ alg: 'none' })}.${b64({ exp })}.sig`;\nconst json = (b: unknown, s = 200, h: Record<string, string> = {}) => new Response(JSON.stringify(b), { status: s, headers: h });\n\n/** キー → トークン、それ以外はデータ。呼び出しを記録する疑似サーバー。 */\nconst server = (data: (u: URL, headers: Headers) => Response, o: { exp?: number } = {}) => {\n  const log: { url: string; auth: string | null; accept: string | null; method: string }[] = [];\n  let tokens = 0;\n  const fetch = (async (u: any, init: any = {}) => {\n    const url = new URL(String(u)); const h = new Headers(init.headers);\n    log.push({ url: url.pathname + url.search, auth: h.get('authorization'), accept: h.get('accept'), method: init.method ?? 'GET' });\n    if (url.pathname === TOKEN_PATH) { tokens++; return new Response(jwt(o.exp ?? 10_000_000) + '\\n', { status: 200 }); }\n    return data(url, h);\n  }) as any;\n  return { fetch, log, get tokens() { return tokens; } };\n};\nconst mk = (s: ReturnType<typeof server>, extra = {}) => new GarminPersonalClient({ apiKey: 'KEY', fetch: s.fetch, now: () => 0, ...extra });\n\ndescribe('トークン', () => {\n  it('キー → トークン（応答は JWT の文字列そのもの）。使い回し、期限前に取り直す', async () => {\n    const s = server(() => json({ data: [] }), { exp: 1000 });\n    const saved: number[] = [];\n    let now = 0;\n    const c = new GarminPersonalClient({ apiKey: 'KEY', fetch: s.fetch, now: () => now * 1000, onToken: (t) => { saved.push(t.expiresAt); } });\n    await c.dailySummaries('2026-11-01', '2026-11-02'); await c.dailySummaries('2026-11-01', '2026-11-02');\n    expect(s.tokens).toBe(1);\n    expect(s.log[0]).toMatchObject({ method: 'POST', auth: 'ApiKey KEY' });\n    expect(s.log[1]!.auth).toBe(`Bearer ${jwt(1000)}`);\n    now = 800; await c.dailySummaries('2026-11-01', '2026-11-02'); // 残り 200 秒 < 300 秒 → 取り直し\n    expect(s.tokens).toBe(2); expect(saved).toEqual([1000, 1000]);\n  });\n  it('並行でもトークン取得は 1 回。401 は 1 回だけ取り直して再試行', async () => {\n    let n = 0;\n    const s = server(() => (++n === 1 ? json({}, 401) : json({ ok: 1 })));\n    const c = mk(s);\n    expect(await c.get('/x')).toEqual({ ok: 1 }); expect(s.tokens).toBe(2);\n    const s3 = server(() => json([])); const c3 = mk(s3); await Promise.all([c3.profileSettings(), c3.heartRateZones(), c3.activityTypes()]);\n    expect(s3.tokens).toBe(1);\n  });\n  it('キーが無効なら分かりやすい例外（キーは文言に含めない）', async () => {\n    const f = (async () => new Response('no', { status: 401 })) as any;\n    const e: any = await new GarminPersonalClient({ apiKey: 'SECRETKEY', fetch: f }).dailySteps('2026-11-01', '2026-11-02').catch((x: any) => x);\n    expect(e).toBeInstanceOf(GarminPersonalError); expect(e.message).toContain('新しいキー'); expect(JSON.stringify(e.message)).not.toContain('SECRETKEY');\n    expect(() => new GarminPersonalClient({ apiKey: '' })).toThrow();\n  });\n  it('JWT の exp の読み取り', () => {\n    expect(jwtExpiration(jwt(123))).toBe(123);\n    expect(() => jwtExpiration('abc')).toThrow(); expect(() => jwtExpiration(`a.${b64({})}.c`)).toThrow(/exp/);\n  });\n});\n\ndescribe('経路と日付', () => {\n  it('公式クライアントと同じ経路・パラメーター', async () => {\n    const s = server(() => json({}));\n    const c = mk(s);\n    await c.dailySteps('2026-11-01', '2026-11-07'); await c.sleep('2026-11-07'); await c.bodyBattery('2026-11-01', '2026-11-07', 4);\n    await c.vo2max('2026-11-01', '2026-11-07', 'running'); await c.weightMeasurements('2026-11-01', '2026-11-07'); await c.hrv('2026-11-07');\n    await c.searchActivities({ limit: 5, activityType: 'running', startDate: '2026-11-01' });\n    const paths = s.log.slice(1).map((l) => l.url);\n    expect(paths).toContain('/usersummary-service/stats/steps/daily/2026-11-01/2026-11-07');\n    expect(paths).toContain('/sleep-service/sleep/dailySleep?date=2026-11-07');\n    expect(paths).toContain('/wellness-service/wellness/bodyBattery/reports/daily?startDate=2026-11-01&endDate=2026-11-07&chunks=4');\n    expect(paths).toContain('/metrics-service/metrics/maxmet/daily/2026-11-01/2026-11-07?sport=running');\n    expect(paths).toContain('/weight-service/weight/range/2026-11-01/2026-11-07?includeAll=true');\n    expect(paths).toContain('/hrv-service/hrv/2026-11-07');\n    expect(paths).toContain('/activitylist-service/activities/search/activities?start=0&limit=5&startDate=2026-11-01&activityType=running');\n  });\n  it('存在しない日付・不正な ID・パスの注入を拒否する', async () => {\n    const c = mk(server(() => json({})));\n    expect(() => isoDate('2026-02-30')).toThrow(); expect(() => isoDate('2026-2-3')).toThrow(); expect(isoDate(new Date('2026-11-07T10:00:00Z'))).toBe('2026-11-07');\n    expect(() => c.dailySteps('2026-11-01/../../x', '2026-11-02')).toThrow();\n    for (const id of ['0', '-1', '1/../../x', '12a', '1.5', '']) await expect(c.getActivity(id)).rejects.toThrow();\n  });\n  it('期間の分割は両端を含み、端数も落とさない', () => {\n    expect(splitDates('2026-11-01', '2026-11-10', 4)).toEqual([['2026-11-01', '2026-11-04'], ['2026-11-05', '2026-11-08'], ['2026-11-09', '2026-11-10']]);\n    expect(splitDates('2026-11-01', '2026-11-01', 28)).toEqual([['2026-11-01', '2026-11-01']]);\n    expect(() => splitDates('2026-11-02', '2026-11-01', 28)).toThrow();\n  });\n  it('rangeChunked は区間ごとに呼び、配列と { data } を連結する', async () => {\n    const c = mk(server(() => json({})));\n    const calls: string[] = [];\n    const r = await c.rangeChunked(async (s, e) => { calls.push(`${s}~${e}`); return calls.length === 1 ? { data: [1, 2] } : [3]; }, '2026-11-01', '2026-11-10', 5);\n    expect(calls).toEqual(['2026-11-01~2026-11-05', '2026-11-06~2026-11-10']); expect(r).toEqual([1, 2, 3]);\n  });\n});\n\ndescribe('一覧・ダウンロード・再試行', () => {\n  it('iterateActivities はページ終端と maxItems で止まる', async () => {\n    const starts: number[] = [];\n    const s = server((u) => { const st = Number(u.searchParams.get('start')); starts.push(st); return json(Array.from({ length: st < 4 ? 2 : 1 }, (_, i) => ({ activityId: st + i }))); });\n    const all: unknown[] = []; for await (const a of mk(s).iterateActivities({ pageSize: 2 })) all.push((a as any).activityId);\n    expect(all).toEqual([0, 1, 2, 3, 4]);\n    const some: unknown[] = []; for await (const a of mk(s).iterateActivities({ pageSize: 2, maxItems: 3 })) some.push((a as any).activityId);\n    expect(some).toEqual([0, 1, 2]);\n  });\n  it('ダウンロードは ZIP のバイト列（空・過大は例外）', async () => {\n    const zip = new Uint8Array([0x50, 0x4b, 3, 4, 9]);\n    const s = server(() => new Response(zip, { status: 200 }));\n    const b = await mk(s).downloadActivity(123);\n    expect(looksLikeZip(b)).toBe(true); expect(s.log.at(-1)!.accept).toContain('application/zip');\n    await expect(mk(s).downloadActivity(123, { maxBytes: 2 })).rejects.toThrow(/大きすぎ/);\n    await expect(mk(server(() => new Response(null, { status: 200 }))).downloadActivity(123)).rejects.toThrow(/空/);\n  });\n  it('429 は Retry-After に従い、上限で例外', async () => {\n    const waits: number[] = []; let n = 0;\n    const s = server(() => (++n < 2 ? json({}, 429, { 'retry-after': '2' }) : json({ ok: true })));\n    expect(await mk(s, { sleep: async (ms: number) => { waits.push(ms); } }).get('/x')).toEqual({ ok: true }); expect(waits).toEqual([2000]);\n    const e: any = await mk(server(() => json({}, 429)), { sleep: async () => {}, maxRetries: 1 }).get('/x').catch((x: any) => x);\n    expect(e.status).toBe(429);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-15T14:06:14.994Z",
+  "updatedAt": "2026-11-15T14:08:01.040Z",
+  "revision": 3,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Garmin Connect の設定で発行した個人用 API キー（申請・審査なし）を 24 時間の Bearer トークンに交換して使う、読み取り専用のクライアント。キー → トークン（応答は JWT の文字列。exp を読んで期限前に取り直し・並行でも 1 回・401 は 1 回だけ取り直す）、26 の経路（日次の歩数・ストレス・水分・睡眠・HRV・心拍・Body Battery・SpO2・体重・VO2max・食事・フィットネス年齢・心拍ゾーン・アクティビティの検索/詳細/元ファイルのダウンロードなど）を日付つきの関数で提供する。日付は実在する YYYY-MM-DD だけを受け付け、ID はパスへ入れる前に検証し、長い期間は上限ごとに分けて連結し、429 は Retry-After に従う。",
+    "useCases": [
+      "Garmin Personal API（2026年10月開始・自分のデータの読み取り：睡眠・HRV・Body Battery・歩数・体重・アクティビティと元のFITファイル）が必要な案件の実装で。",
+      "Garmin Connect の設定で発行した個人用 API キー（申請・審査なし）を 24 時間の Bearer トークンに交換して使う、読み取り専用のクライアント。キー → トークン（応答は JWT の文字列。exp を読んで期限前に取り直し・並行でも 1 回・401 は 1 回だけ取り直す）、26 の経路（日次の歩数・ストレス・水分・睡眠・HRV・心拍・Body Battery・SpO2・体重・VO2max・食事・フィットネス年齢・心拍ゾーン・アクティビティの検索/詳細/元ファイルのダウンロードなど）を日付つきの関数で提供する。日付は実在する YYYY-MM-DD だけを受け付け、ID はパスへ入れる前に検証し、長い期間は上限ごとに分けて連結し、429 は Retry-After に従う。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "garminPersonalApi",
+      "Web・API連携",
+      "Garminの個人用APIキーを使いたい",
+      "Garmin Personal API",
+      "自分のGarminデータをAPIで取得",
+      "Garminの睡眠やHRVを取り込む",
+      "Garminのアクティビティの元ファイルFITをダウンロード",
+      "Garmin Body Batteryを取得",
+      "個人用のGarminダッシュボードを作る",
+      "Garminの最近リリースされたAPI",
+      "garmin",
+      "personal-api",
+      "fitness",
+      "health",
+      "sleep",
+      "hrv",
+      "fit-file",
+      "wearable"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "garminPersonalApi.ts",
+        "name": "PERSONAL_API_BASE",
+        "declaration": "export const PERSONAL_API_BASE"
+      },
+      {
+        "file": "garminPersonalApi.ts",
+        "name": "TOKEN_PATH",
+        "declaration": "export const TOKEN_PATH"
+      },
+      {
+        "file": "garminPersonalApi.ts",
+        "name": "GarminPersonalError",
+        "declaration": "export class GarminPersonalError"
+      },
+      {
+        "file": "garminPersonalApi.ts",
+        "name": "BearerToken",
+        "declaration": "export interface BearerToken { accessToken: string; /** UNIX 秒（JWT の exp） */ expiresAt: number }"
+      },
+      {
+        "file": "garminPersonalApi.ts",
+        "name": "jwtExpiration",
+        "declaration": "export function jwtExpiration(jwt: string): number;"
+      },
+      {
+        "file": "garminPersonalApi.ts",
+        "name": "isoDate",
+        "declaration": "export function isoDate(d: string | Date): string;"
+      },
+      {
+        "file": "garminPersonalApi.ts",
+        "name": "splitDates",
+        "declaration": "export function splitDates(start: string | Date, end: string | Date, maxDays: number): [string, string][];"
+      },
+      {
+        "file": "garminPersonalApi.ts",
+        "name": "PersonalApiOptions",
+        "declaration": "export interface PersonalApiOptions {\n  /** 発行したキー。画面に 1 度しか出ない。環境変数やキーチェーンから渡し、ログ・リポジトリへ入れない。 */\n  apiKey: string;\n  baseUrl?: string;\n  fetch?: typeof fetch;\n  now?: () => number;\n  /** 保存してあるトークンがあれば渡す。 */\n  token?: BearerToken;\n  /** トークンを取り直したら呼ばれる（ファイル等へキャッシュする）。 */\n  onToken?: (t: BearerToken) => void | Promise<void>;\n  /** 失効のこの秒数前に取り直す（既定 300）。 */\n  refreshMarginSec?: number;\n  maxRetries?: number;\n  sleep?: (ms: number) => Promise<void>;\n}"
+      },
+      {
+        "file": "garminPersonalApi.ts",
+        "name": "GarminPersonalClient",
+        "declaration": "export class GarminPersonalClient"
+      },
+      {
+        "file": "garminPersonalApi.ts",
+        "name": "looksLikeZip",
+        "declaration": "export const looksLikeZip"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル garminPersonalApi.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "キーは本人のデータ専用（共有・販売・第三者への提供は規約で禁止）。画面に 1 度しか出ないので、環境変数やキーチェーンに保存し、ログ・リポジトリへ入れない。有効期限は 30/90/180/365 日で、同時に有効なキーは 1 つ（作り直すと古いキーは無効）。読み取り専用（ワークアウトの送信などは事業者向けの API）。Garmin はレート制限を公表しておらず、いつでも変更・制限しうる。期間の上限（歩数・ストレス 28 日、睡眠・Body Battery 31 日など）は第三者の報告で、公式 Swagger で確認する。応答の項目名は未検証のため JSON をそのまま返す（公式の Swagger で確認）。API 経由の FIT は一部の項目（VO2max・回復時間など）が除かれるとの報告がある。training readiness・training status などは取得できないとの報告がある。経路は公式の Python クライアントに基づく。実際の Garmin への接続は未検証。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（garminPersonalApi.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/garminPersonalApi.ts",
+    "commit": null,
+    "sha256": "5d553c9746e425cb237f61724206f9bfeb329ea9c560f88c5814f05c48dc9981",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "garminPersonalApi.ts",
+      "path": "scripts/catalog/pc-library/garminPersonalApi.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

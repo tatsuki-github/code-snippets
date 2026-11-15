@@ -76,6 +76,9 @@ const cases: [string, RegExp][] = [
   ['GarminのAPIで睡眠や歩数を取得したい', /Garmin Connect API 連携/],
   ['ガーミンのwebhookを受け取りたい', /Garmin Connect API 連携/],
   ['ウェアラブルの健康データをAPIで取り込みたい', /Garmin Connect API 連携/],
+  ['Garminの個人用APIキーで自分のデータを取得したい', /Garmin Personal API/],
+  ['Garminの睡眠やHRVを自分のアプリに取り込みたい', /Garmin Personal API/],
+  ['最近リリースされたGarminのAPIを使いたい', /Garmin Personal API/],
   // 複合部品（業務システム・サイト）が、単機能の依頼を横取りしないこと
   ['QRコードを生成したい', /QR コードの生成/],
   ['LPを作る', /ランディングページ/],
