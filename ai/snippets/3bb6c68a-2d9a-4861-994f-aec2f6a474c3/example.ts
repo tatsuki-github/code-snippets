@@ -30,5 +30,6 @@ const code = await runCli(spec, process.argv.slice(2), async ({ command, options
     return 0;
   }
   io.stdout(`${(positionals.files as string[]).length} 個のファイルを${options.dryRun ? '検査' : '取り込み'}しました`);
+  return 0;
 }, { stdout: (t) => console.log(t), stderr: (t) => console.error(t) });
 process.exitCode = code;

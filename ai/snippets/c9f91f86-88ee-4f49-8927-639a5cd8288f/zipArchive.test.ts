@@ -304,8 +304,6 @@ describe('壊れた・悪意のある入力', () => {
       c[at] = c[at]! ^ 0xff;
       return c;
     };
-    const first = readZip(valid)[0]!;
-    void first;
     // ファイルデータの途中の 1 バイト
     const dataStart = 30 + 'a.txt'.length + 9;
     expect(() => readZip(flip(dataStart + 2))[0]!.data()).toThrow(ZipError);

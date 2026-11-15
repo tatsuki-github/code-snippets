@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { CatalogStore, projectRoot } from '../backend/src/catalog/store';
@@ -19,4 +19,21 @@ describe('authored snippets are in sync with their source files', async () => {
       }
     });
   }
+});
+
+// 複数のライブラリに同じ名前で置いた部品（jwt.ts・passwordHash.ts・cron.ts など）は、片方だけ直して食い違わないこと
+describe('library files shared across libraries stay identical', () => {
+  const libraries = ['biz-library', 'pc-library', 'scaffold-library', 'ui-library', 'lang-library', 'databricks-library'];
+  const owners = new Map<string, string[]>();
+  for (const lib of libraries) {
+    const dir = join(projectRoot, 'scripts/catalog', lib);
+    for (const name of readdirSync(dir).filter((n) => /\.(tsx?|py)$/.test(n))) owners.set(name, [...(owners.get(name) ?? []), lib]);
+  }
+  const shared = [...owners].filter(([, libs]) => libs.length > 1);
+  it('件数', () => expect(shared.length).toBeGreaterThan(0));
+  for (const [name, libs] of shared)
+    it(name, () => {
+      const [first, ...rest] = libs.map((lib) => readFileSync(join(projectRoot, 'scripts/catalog', lib, name), 'utf8'));
+      for (const [i, code] of rest.entries()) expect(code, `${libs[0]}/${name} と ${libs[i + 1]}/${name} が異なる`).toBe(first);
+    });
 });

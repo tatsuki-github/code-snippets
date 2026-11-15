@@ -1,8 +1,8 @@
 # エージェントの記憶管理（履歴の要約圧縮・事実の選択）
 
 ID: acd6e20e-d25a-46e6-a68d-9223c5cb136f
-Revision: 2
-Fingerprint: 2b89d90b853461e7a3f88d787a36f1ebcf4b11b0107e767fd33ad99c88749ab4
+Revision: 3
+Fingerprint: ea3c8e5b69daed9389b3dd35d34759ef3fca82eaa763f45c6426e8738d9f3f91
 
 ## 用途
 履歴が予算超過のとき古い部分を要約に置換、利用者ごとの事実を関連度・重要度・新しさで選んで system へ入れる。
@@ -59,7 +59,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/agentMemory.ts",
     "commit": null,
-    "sha256": "3c4397bbf8db021888b18935ea83edfe580b85521d094b206c21ea29ddae7ec2",
+    "sha256": "5fbce734858b7cea95c529080f7d163ecef08ce5abaceff75435d3b0161e9434",
     "modified": false
   },
   "provenance": [

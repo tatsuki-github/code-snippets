@@ -1,8 +1,8 @@
 # Retry（Java）
 
 ID: dbcc075f-4816-48b9-bd01-a2b3feb727af
-Revision: 1
-Fingerprint: 805ce12e69995b9ee0930f07373ed9b150ed44dd327d2058012a61a020adede3
+Revision: 2
+Fingerprint: 53d61f5180f6f9127151e42ca3ce18351209b08340171cb4aa50cde57b2a016e
 
 ## 用途
 指数バックオフとジッターで Callable を再試行する。
@@ -14,9 +14,9 @@ Fingerprint: 805ce12e69995b9ee0930f07373ed9b150ed44dd327d2058012a61a020adede3
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-- java.time.Duration;: 対応バージョン未確認 (builtin) 標準ライブラリ。
-- java.util.concurrent.Callable;: 対応バージョン未確認 (builtin) 標準ライブラリ。
-- java.util.concurrent.ThreadLocalRandom;: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- java.time.Duration: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- java.util.concurrent.Callable: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- java.util.concurrent.ThreadLocalRandom: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Java の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

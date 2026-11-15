@@ -2,6 +2,38 @@ import { useEffect, useRef, useState } from "react";
 import type { Snippet } from "../../../shared/snippet";
 import { ReuseFields } from "./ReuseFields";
 import { FiPlus, FiTrash2, FiX } from "react-icons/fi";
+const languages: [value: string, label: string][] = [
+  ["typescript", "TypeScript"],
+  ["tsx", "TSX"],
+  ["javascript", "JavaScript / JSX"],
+  ["css", "CSS"],
+  ["json", "JSON"],
+  ["markup", "HTML"],
+  ["python", "Python"],
+  ["sql", "SQL"],
+  ["shell", "Shell"],
+  ["powershell", "PowerShell"],
+  ["go", "Go"],
+  ["yaml", "YAML"],
+  ["docker", "Dockerfile"],
+  ["rust", "Rust"],
+  ["java", "Java"],
+  ["kotlin", "Kotlin"],
+  ["ruby", "Ruby"],
+  ["php", "PHP"],
+  ["csharp", "C#"],
+  ["swift", "Swift"],
+  ["c", "C"],
+  ["cpp", "C++"],
+  ["toml", "TOML"],
+  ["scss", "SCSS"],
+  ["markdown", "Markdown"],
+];
+/** 一覧にない言語（カタログの tsx など）も、そのまま表示・保持する。選択肢になければ先頭の TypeScript と表示されてしまうため。 */
+const languageOptions = (current: string) =>
+  languages.some(([value]) => value === current)
+    ? languages
+    : [...languages, [current, current] as [string, string]];
 type Props = {
   initial: Snippet;
   categories: string[];
@@ -254,36 +286,18 @@ export function SnippetEditor({
                       })
                     }
                   >
-                    <option value="typescript">TypeScript / TSX</option>
-                    <option value="javascript">JavaScript / JSX</option>
-                    <option value="css">CSS</option>
-                    <option value="json">JSON</option>
-                    <option value="markup">HTML</option>
-                    <option value="python">Python</option>
-                    <option value="sql">SQL</option>
-                    <option value="shell">Shell</option>
-                    <option value="powershell">PowerShell</option>
-                    <option value="go">Go</option>
-                    <option value="yaml">YAML</option>
-                    <option value="docker">Dockerfile</option>
-                    <option value="rust">Rust</option>
-                    <option value="java">Java</option>
-                    <option value="kotlin">Kotlin</option>
-                    <option value="ruby">Ruby</option>
-                    <option value="php">PHP</option>
-                    <option value="csharp">C#</option>
-                    <option value="swift">Swift</option>
-                    <option value="c">C</option>
-                    <option value="cpp">C++</option>
-                    <option value="toml">TOML</option>
-                    <option value="scss">SCSS</option>
-                    <option value="markdown">Markdown</option>
+                    {languageOptions(f.language).map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
                   </select>
                 </label>
                 {draft.files.length > 1 && (
                   <button
                     type="button"
                     className="icon-btn danger"
+                    aria-label={`${f.name || "ファイル"}を削除`}
                     onClick={() =>
                       setDraft({
                         ...draft,

@@ -9,13 +9,19 @@ export class ApiError extends Error {
     readonly status: number,
   ) {
     super(message);
+    this.name = "ApiError";
   }
 }
 export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch("/api" + path, options);
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new ApiError(body.error || "操作に失敗しました", response.status);
+    // プロキシや落ちたサーバーは JSON 以外（HTML・空）を返すことがある
+    const body: unknown = await response.json().catch(() => null);
+    const message =
+      body && typeof body === "object" && "error" in body
+        ? String(body.error)
+        : "";
+    throw new ApiError(message || "操作に失敗しました", response.status);
   }
   return response.status === 204 ? (undefined as T) : response.json();
 }

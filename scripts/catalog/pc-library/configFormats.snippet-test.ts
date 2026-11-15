@@ -264,16 +264,13 @@ describe('YAML ランダムに壊した入力（両方が受理したら値が�
     }
     const exp = oracle(docs);
     if (!exp) return;
-    let onlyMine = 0, onlyPy = 0, valueDiff: string[] = [];
+    const valueDiff: string[] = [];
     docs.forEach((t, i) => {
       const m = mine(t);
-      if (m.ok && !exp[i]!.ok) onlyMine++;
-      else if (!m.ok && exp[i]!.ok) onlyPy++;
-      else if (m.ok && !same(m.v, exp[i]!.v) && !/(^|[\s{,\[])\? /m.test(t)) valueDiff.push(`${JSON.stringify(t)}\n  自分: ${JSON.stringify(m.v)}\n  Py: ${JSON.stringify(exp[i]!.v)}`);
+      // 受理する範囲の差（片方だけが読める文書）は許容し、両方が読めた文書の値だけを比べる
+      if (m.ok && exp[i]!.ok && !same(m.v, exp[i]!.v) && !/(^|[\s{,\[])\? /m.test(t)) valueDiff.push(`${JSON.stringify(t)}\n  自分: ${JSON.stringify(m.v)}\n  Py: ${JSON.stringify(exp[i]!.v)}`);
     });
-    expect(valueDiff.slice(0, 3)).toEqual([]); // 値の違いは 0（受理する範囲の差 onlyMine / onlyPy は許容）
-    void onlyMine;
-    void onlyPy;
+    expect(valueDiff.slice(0, 3)).toEqual([]);
   });
 });
 
@@ -314,6 +311,10 @@ describe('安全性と上限（TOML・YAML 共通）', () => {
     expect(() => parseYaml('['.repeat(200) + ']'.repeat(200))).toThrow(/深すぎ/);
     expect(() => parseYaml(Array.from({ length: 200 }, (_, i) => ' '.repeat(i) + 'a:').join('\n'))).toThrow(/深すぎ/);
     expect(() => parseToml('a = ' + '['.repeat(200) + ']'.repeat(200))).toThrow(/深すぎ/);
+    // インライン表の中でも深さを数える（数えないと {a={a=...}} でスタックが溢れる）
+    expect(() => parseToml('a = ' + '{b='.repeat(100_000) + '1' + '}'.repeat(100_000))).toThrow(/深すぎ/);
+    // ブロック形式のマップの奥に置いたフロー形式も、外側からの深さで数える
+    expect(() => parseYaml(Array.from({ length: 60 }, (_, i) => ' '.repeat(i) + 'a:').join('\n') + '\n' + ' '.repeat(60) + '['.repeat(10) + ']'.repeat(10))).toThrow(/深すぎ/);
     expect(() => parseToml('a = 1\n'.repeat(10), { maxLength: 20 })).toThrow(/大きすぎ/);
     expect(() => parseYaml('a: 1\n'.repeat(10), { maxLength: 20 })).toThrow(/大きすぎ/);
     expect(() => parseYaml('a: 1\na: 2')).toThrow(/重複/);

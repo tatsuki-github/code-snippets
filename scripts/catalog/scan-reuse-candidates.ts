@@ -18,7 +18,6 @@ const SCAN_ROOTS = process.env.SCAN_ROOTS
       .filter((e) => e.isDirectory() && !/^(Library|Downloads|Applications|Movies|Music|Pictures|Public|\.[^/]*)$/.test(e.name))
       .map((e) => join(HOME, e.name));
 const SELF = join(projectRoot);
-const SCAN_ROOT = WORK_ROOT;
 const relOf = (full: string) => (full.startsWith(WORK_ROOT + '/') ? relative(WORK_ROOT, full) : relative(HOME, full));
 const REPORT_DIR = join(projectRoot, 'reports');
 const ALLOWED_EXT = new Set(['.ts', '.tsx', '.js', '.jsx', '.py', '.sh', '.ps1', '.sql', '.go']);

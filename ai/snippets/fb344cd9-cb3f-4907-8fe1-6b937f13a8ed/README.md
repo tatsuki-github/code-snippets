@@ -1,8 +1,8 @@
 # chatMessageTimeline
 
 ID: fb344cd9-cb3f-4907-8fe1-6b937f13a8ed
-Revision: 1
-Fingerprint: 68fe41644d09f0eda5e92a156f8a9cd22df9faf22e3c4bf17f880239f122e4d8
+Revision: 2
+Fingerprint: d63fd626e8b0e887b0d83b0b11350423b2303c05d04eda2b89d54c9b1a06eed6
 
 ## 用途
 チャット画面の「自分のメッセージ」タイムラインと、履歴アンカーへのジャンプ用。
@@ -13,9 +13,9 @@ Fingerprint: 68fe41644d09f0eda5e92a156f8a9cd22df9faf22e3c4bf17f880239f122e4d8
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: browser; SSR: compatible
 
-- 必要な標準APIが実行環境にあることを確認する。
+- ブラウザで使用する（window / document / navigator などの DOM API を使う）。
 
 ## 配置する実装
 - chatMessageTimeline.ts

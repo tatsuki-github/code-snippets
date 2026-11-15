@@ -1,8 +1,8 @@
 # 汎用 HTTP クライアント（再試行・指数バックオフ・Retry-After・タイムアウト・レート制限・サーキットブレーカー・ページング・GraphQL・冪等キー）
 
 ID: 08433add-099f-4adf-b52a-29c201b06e98
-Revision: 2
-Fingerprint: 73465caa25ee6fdc3bade2b346adc3a99e50b2bbdf6a3c61a948d1f5dccc03b4
+Revision: 3
+Fingerprint: f3221856eff4f62fdc35cd787f1fd4968dcd2e70f460b1031b427c216f99d17f
 
 ## 用途
 fetch だけで動く API クライアント。冪等なメソッドは 408 / 425 / 429 / 5xx と通信エラーを指数バックオフ + フルジッターで再試行し、Retry-After（秒・日付）に従う。POST は冪等キー（Idempotency-Key・再試行でも同じ値）を付けたときだけ再試行する。1 回ごとのタイムアウト（本文の読み込み中も）、トークンバケットのレート制限、サーキットブレーカー（開く・半開き・閉じる）、応答の大きさの上限、baseUrl と別のオリジンへの送信の拒否、page / offset / cursor / Link ヘッダーのページング（無限ループの検出）、GraphQL（errors を例外に）を備える。

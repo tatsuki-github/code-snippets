@@ -55,7 +55,7 @@ export async function verifyJwt<T extends JwtPayload = JwtPayload>(token: string
   const parts = typeof token === 'string' ? token.split('.') : [];
   if (parts.length !== 3 || parts.some((p) => !p)) throw new JwtError('malformed', 'token must have three parts');
   const [h, p, s] = parts as [string, string, string];
-  let header: { alg?: unknown };
+  let header: { alg?: unknown; crit?: unknown };
   let payload: T;
   try {
     header = JSON.parse(dec.decode(fromB64u(h)));
@@ -65,6 +65,8 @@ export async function verifyJwt<T extends JwtPayload = JwtPayload>(token: string
     throw new JwtError('malformed', 'invalid JSON');
   }
   if (!header || header.alg !== 'HS256') throw new JwtError('bad_algorithm', 'only HS256 is accepted');
+  // crit は「この拡張を理解できなければ拒否せよ」という指定（RFC 7515 4.1.11）。理解する拡張はないので、あれば拒否する
+  if (header.crit !== undefined) throw new JwtError('malformed', 'unsupported critical header');
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new JwtError('malformed', 'payload must be an object');
   // subtle.verify は定数時間比較。署名を先に検証してから claim を信用する。
   const ok = await crypto.subtle.verify('HMAC', await hmacKey(secret, 'verify'), fromB64u(s) as BufferSource, enc.encode(`${h}.${p}`));

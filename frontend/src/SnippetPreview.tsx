@@ -16,8 +16,9 @@ export function SnippetPreview({ files }: { files: FileItem[] }) {
       signal: controller.signal,
     })
       .then(async (r) => {
-        const value = await r.json();
-        if (!r.ok) throw Error(value.error || "プレビューの生成に失敗しました");
+        const value = await r.json().catch(() => ({}));
+        if (!r.ok || typeof value.html !== "string")
+          throw Error(value.error || "プレビューの生成に失敗しました");
         if (!controller.signal.aborted)
           setState({ status: "ready", html: value.html });
       })

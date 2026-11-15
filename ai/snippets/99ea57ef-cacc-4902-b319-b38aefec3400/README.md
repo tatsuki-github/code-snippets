@@ -1,8 +1,8 @@
 # imeHandler
 
 ID: 99ea57ef-cacc-4902-b319-b38aefec3400
-Revision: 1
-Fingerprint: 13be754f94f45f0a6cb6f1839b9ed7ed417fb06ee947502a6050b694c3c71836
+Revision: 2
+Fingerprint: 48923c040f5c88a072f763accfdbd36d0b8379d9c64222438152c6c6e480fec2
 
 ## 用途
 Initialize global IME handling for all inputs and textareas
@@ -13,9 +13,9 @@ Initialize global IME handling for all inputs and textareas
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: browser; SSR: compatible
 
-- 必要な標準APIが実行環境にあることを確認する。
+- ブラウザで使用する（window / document / navigator などの DOM API を使う）。
 
 ## 配置する実装
 - imeHandler.ts

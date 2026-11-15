@@ -23,7 +23,7 @@ describe('jwt', () => {
     expect(await code(verifyJwt(t, SECRET, { now: 1_000_000_007_000, audience: 'y' }))).toBe('bad_audience');
     expect(await code(verifyJwt(t, 'y'.repeat(40), { now: 1_000_000_007_000 }))).toBe('bad_signature');
     expect(await code(signJwt({}, 'short'))).toBe('weak_secret');
-    const [h, p, s] = t.split('.');
+    const [h, , s] = t.split('.');
     const forged = b64u(Buffer.from(JSON.stringify({ sub: 'admin', iss: 'a', aud: 'x' })));
     expect(await code(verifyJwt(`${h}.${forged}.${s}`, SECRET, { now: 1_000_000_007_000 }))).toBe('bad_signature');
   });
@@ -32,6 +32,11 @@ describe('jwt', () => {
     expect(await code(verifyJwt(none, SECRET))).toBe('malformed');
     const hs512 = `${b64u(Buffer.from('{"alg":"HS512"}'))}.${b64u(Buffer.from('{"sub":"a"}'))}.xxxx`;
     expect(await code(verifyJwt(hs512, SECRET))).toBe('bad_algorithm');
+    // crit の拡張は理解できないので、署名が正しくても受け付けない
+    const head = b64u(Buffer.from('{"alg":"HS256","crit":["exp"],"exp":1}'));
+    const body = b64u(Buffer.from(JSON.stringify({ sub: 'a', exp: 9_999_999_999 })));
+    const crit = `${head}.${body}.${b64u(createHmac('sha256', SECRET).update(`${head}.${body}`).digest())}`;
+    expect(await code(verifyJwt(crit, SECRET))).toBe('malformed');
     for (const bad of ['', 'a.b', 'a.b.c.d', '!!.!!.!!', `${b64u(Buffer.from('not json'))}.${b64u(Buffer.from('{}'))}.x`]) expect(await code(verifyJwt(bad, SECRET))).toMatch(/malformed|bad_algorithm/);
   });
   it('requireExp: exp の無いトークンを拒否する', async () => {

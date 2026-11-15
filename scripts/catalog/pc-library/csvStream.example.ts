@@ -1,7 +1,7 @@
 import { createWriteStream } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
-import { aggregateRows, parseCsvStream, readCsvFile, serializeCsv } from './csvStream';
+import { aggregateRows, readCsvFile, serializeCsv } from './csvStream';
 
 // 1) 巨大な CSV を 1 行ずつ処理する（メモリは 1 行ぶん）。Excel の日本語 CSV は encoding: 'shift_jis'
 let n = 0;

@@ -27,7 +27,6 @@ function withSummary(summary: string, recent: Turn[]): Turn[] {
 
 export type Fact = { id: string; text: string; importance: 1 | 2 | 3 | 4 | 5; createdAt: number; lastUsedAt?: number; expiresAt?: number };
 
-const tokens = (s: string) => new Set(s.normalize('NFKC').toLowerCase().match(/[a-z0-9]+|[぀-ヿ一-鿿]{1,}/g) ?? []);
 const bigrams = (s: string) => { const t = s.normalize('NFKC').toLowerCase().replace(/\s+/g, ''); const out = new Set<string>(); for (let i = 0; i < t.length - 1; i++) out.add(t.slice(i, i + 2)); return out; };
 
 /** 質問に関係する事実を選ぶ。点数 = 関連度(文字 2-gram の一致率) + 重要度 + 新しさ。期限切れは除外。budgetTokens に収まる分だけ上位から返す。 */

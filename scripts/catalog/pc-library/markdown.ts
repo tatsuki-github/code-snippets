@@ -321,11 +321,10 @@ const parseBlocks = (input: string, o: Required<Pick<MarkdownOptions, 'html' | '
     }
     return false;
   };
-  const addChild = (type: BlockType, offs: number): Block => {
+  const addChild = (type: BlockType): Block => {
     while (!canContain(tip, type)) finalize(tip);
     const b = new Block(type);
     b.startLine = lineNumber;
-    void offs;
     if (depthOf(tip) > o.maxDepth) throw new RangeError('入れ子が深すぎます');
     tip.append(b);
     tip = b;
@@ -380,7 +379,7 @@ const parseBlocks = (input: string, o: Required<Pick<MarkdownOptions, 'html' | '
       advanceOffset(1, false);
       if (peek(offset) === ' ' || peek(offset) === '\t') advanceOffset(1, true);
       closeUnmatchedBlocks();
-      addChild('block_quote', nextNonspace);
+      addChild('block_quote');
       return 1;
     }
     const rest = line.slice(nextNonspace);
@@ -389,7 +388,7 @@ const parseBlocks = (input: string, o: Required<Pick<MarkdownOptions, 'html' | '
       advanceNextNonspace();
       advanceOffset(m[0].length, false);
       closeUnmatchedBlocks();
-      const b = addChild('heading', nextNonspace);
+      const b = addChild('heading');
       b.level = m[0].trim().length;
       const text = line.slice(offset).replace(/^[ \t]*#+[ \t]*$/, '').replace(/[ \t]+#+[ \t]*$/, '');
       b.content = text.trim();
@@ -399,7 +398,7 @@ const parseBlocks = (input: string, o: Required<Pick<MarkdownOptions, 'html' | '
     if (!indented && (m = reCodeFence.exec(rest))) {
       const fenceLength = m[0].length;
       closeUnmatchedBlocks();
-      const b = addChild('code_block', nextNonspace);
+      const b = addChild('code_block');
       b.fenced = true;
       b.fenceLength = fenceLength;
       b.fenceChar = m[0][0]!;
@@ -413,7 +412,7 @@ const parseBlocks = (input: string, o: Required<Pick<MarkdownOptions, 'html' | '
         if (!HTML_BLOCK_OPEN[ty - 1]!.test(rest)) continue;
         if (ty === 7 && container.type === 'paragraph') continue; // 7 番目の種類は、段落を中断できない
         closeUnmatchedBlocks();
-        const hb = addChild('html_block', offset);
+        const hb = addChild('html_block');
         hb.htmlType = ty;
         return 2;
       }
@@ -453,7 +452,7 @@ const parseBlocks = (input: string, o: Required<Pick<MarkdownOptions, 'html' | '
     }
     if (!indented && reThematic.test(rest)) {
       closeUnmatchedBlocks();
-      addChild('thematic_break', nextNonspace);
+      addChild('thematic_break');
       advanceOffset(line.length - offset, false);
       return 2;
     }
@@ -461,17 +460,17 @@ const parseBlocks = (input: string, o: Required<Pick<MarkdownOptions, 'html' | '
     if (data) {
       closeUnmatchedBlocks();
       if (tip.type !== 'list' || !listsMatch(tip.listData!, data)) {
-        const l = addChild('list', nextNonspace);
+        const l = addChild('list');
         l.listData = data;
       }
-      const item = addChild('item', nextNonspace);
+      const item = addChild('item');
       item.listData = data;
       return 1;
     }
     if (indented && (tip.type !== 'paragraph' || refOnly(tip, line.slice(nextNonspace))) && !blank) {
       advanceOffset(4, true);
       closeUnmatchedBlocks();
-      addChild('code_block', offset);
+      addChild('code_block');
       return 2;
     }
     return 0;
@@ -628,7 +627,7 @@ const parseBlocks = (input: string, o: Required<Pick<MarkdownOptions, 'html' | '
           continue;
         }
         if (t !== 'paragraph') {
-          container = addChild('paragraph', offset);
+          container = addChild('paragraph');
           advanceNextNonspace();
         }
         addLine();
@@ -686,16 +685,12 @@ interface Delim {
   prev: Delim | null;
   next: Delim | null;
 }
-type Node = { t: 'html'; v: string };
 const renderInline = (src: string, ctx: InlineCtx): string => {
-  const nodes: (string | { delim: Delim } | { open: string; close: string; idx: number })[] = [];
   // 出力は、文字列の列と、強調の開閉を後で差し込む位置の印で作る
-  const out: string[] = [];
   type Item = { kind: 'text'; html: string } | { kind: 'delim'; d: Delim } | { kind: 'open'; html: string } | { kind: 'close'; html: string } | { kind: 'bracket'; html: string };
   const items: Item[] = [];
   const delims: Delim[] = [];
   const brackets: { image: boolean; start: number; itemIndex: number; active: boolean; bracketAfter: boolean; delimBottom: number; hadDelim: number }[] = [];
-  void nodes; void out;
   let pos = 0;
   const n = src.length;
   const itemHtml = (it: Item): string => (it.kind === 'delim' ? it.d.before.join('') + escapeHtml(it.d.text) + it.d.after.join('') : it.html);
@@ -704,7 +699,6 @@ const renderInline = (src: string, ctx: InlineCtx): string => {
     if (last && last.kind === 'text') last.html += s;
     else items.push({ kind: 'text', html: s });
   };
-  const plainOf = (from: number): string => items.slice(from).map((it) => (it.kind === 'text' ? it.html.replace(/<[^>]*>/g, '') : it.kind === 'delim' ? escapeHtml(it.d.text) : '')).join('');
   const parseLinkDest = (s: string, i: number): { dest: string; end: number } | null => {
     if (s[i] === '<') {
       let j = i + 1;
@@ -989,11 +983,7 @@ const renderInline = (src: string, ctx: InlineCtx): string => {
           pushText(']');
           break;
         }
-        const inner = items.splice(op.itemIndex + 1);
-        // 内側の強調を処理する
-        const savedItems = items.length;
-        void savedItems;
-        for (const it of inner) items.push(it);
+        // 内側の強調を処理してから、[ のあとの項目をリンク・画像の中身として取り出す
         processEmphasis(delims.splice(op.delimBottom));
         const innerItems = items.splice(op.itemIndex + 1);
         const innerHtml = innerItems.map(itemHtml).join('');
@@ -1004,7 +994,6 @@ const renderInline = (src: string, ctx: InlineCtx): string => {
         if (op.image) {
           const alt = innerHtml.replace(/<[^>]*>/g, '');
           items.push({ kind: 'text', html: safe ? `<img src="${escapeHtml(encodeUrl(href))}" alt="${alt}"${ttl} />` : `<img src="" alt="${alt}"${ttl} />` });
-          void plainOf;
         } else {
           items.push({ kind: 'text', html: safe ? `<a href="${escapeHtml(encodeUrl(href))}"${ttl}>${innerHtml}</a>` : `<a href=""${ttl}>${innerHtml}</a>` });
           for (const b of brackets) if (!b.image) b.active = false; // リンクの中にリンクは作れない

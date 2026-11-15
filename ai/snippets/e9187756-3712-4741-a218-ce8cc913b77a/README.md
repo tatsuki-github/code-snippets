@@ -1,8 +1,8 @@
 # walkSourceFiles
 
 ID: e9187756-3712-4741-a218-ce8cc913b77a
-Revision: 1
-Fingerprint: 8638f887fdde18dad260cc4aa25b3794518ea371f0b59ca409254317f9a24201
+Revision: 2
+Fingerprint: 488a17dc3a69680bf74d97ab0c41f1de1c9f91945bf140d87c2d6a64abda879d
 
 ## 用途
 walkSourceFiles.ts の再利用可能な処理。
@@ -13,10 +13,10 @@ walkSourceFiles.ts の再利用可能な処理。
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: node; SSR: compatible
 - fs: 対応バージョン未確認 (builtin) Node.js builtin
 - path: 対応バージョン未確認 (builtin) Node.js builtin
-- 必要な標準APIが実行環境にあることを確認する。
+- Node.js で使用する（node: の組み込みモジュールを使う）。
 
 ## 配置する実装
 - walkSourceFiles.ts

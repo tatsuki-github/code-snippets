@@ -7,7 +7,7 @@ import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { CatalogStore, projectRoot } from '../../backend/src/catalog/store';
+import { CatalogStore } from '../../backend/src/catalog/store';
 import { analyzeFiles } from '../../backend/src/catalog/analyze';
 import { normalizeSnippet } from '../../shared/snippet';
 

@@ -31,7 +31,7 @@ describe('jwt', () => {
     expect(await code(verifyJwt(t, SECRET, { now: 1_000_000_007_000, audience: 'y' }))).toBe('bad_audience');
     expect(await code(verifyJwt(t, 'y'.repeat(40), { now: 1_000_000_007_000 }))).toBe('bad_signature');
     expect(await code(signJwt({}, 'short'))).toBe('weak_secret');
-    const [h, p, s] = t.split('.');
+    const [h, , s] = t.split('.');
     const forged = b64u(Buffer.from(JSON.stringify({ sub: 'admin', iss: 'a', aud: 'x' })));
     expect(await code(verifyJwt(`${h}.${forged}.${s}`, SECRET, { now: 1_000_000_007_000 }))).toBe('bad_signature');
   });

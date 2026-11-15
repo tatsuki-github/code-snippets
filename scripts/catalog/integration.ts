@@ -1,7 +1,7 @@
 /** Fresh Vite/Next/Node consumers, populated through the public stdio MCP tools. */
 import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/client";

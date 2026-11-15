@@ -403,9 +403,8 @@ class Evaluator {
     this.steps += n;
     if (this.steps > this.maxSteps) throw new JsonPathError('評価の計算量が上限を超えました（クエリが重すぎます）');
   }
-  run(q: Query, current: Json | null, start: Node): Node[] {
+  run(q: Query, start: Node): Node[] {
     let nodes: Node[] = [start];
-    void current;
     for (const seg of q.segments) {
       const next: Node[] = [];
       for (const n of nodes) {
@@ -483,7 +482,7 @@ class Evaluator {
     }
   }
   nodesOf(q: Query, cur: Node): Node[] {
-    return this.run(q, null, q.root === '$' ? { value: this.root, path: '$' } : cur);
+    return this.run(q, q.root === '$' ? { value: this.root, path: '$' } : cur);
   }
   logical(e: Logical, cur: Node): boolean {
     switch (e.k) {
@@ -548,7 +547,7 @@ export const compileJsonPath = (path: string, { maxResults = 100_000, maxSteps =
   const q = new Parser(path).parseTop();
   const query = (doc: Json): Node[] => {
     const ev = new Evaluator(doc, maxResults, maxSteps);
-    return ev.run(q, null, { value: doc, path: '$' });
+    return ev.run(q, { value: doc, path: '$' });
   };
   return { query, values: (doc) => query(doc).map((n) => n.value) };
 };

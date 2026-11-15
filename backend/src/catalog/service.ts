@@ -5,12 +5,7 @@ import { fingerprint, verificationState } from "./analyze";
 import { CatalogStore, CatalogError } from "./store";
 import { placementPlan } from "./placement";
 import { rangesHaveCommonVersion } from "./versions";
-import {
-  adaptFiles,
-  importPathFor,
-  finalName,
-  type Conventions,
-} from "./conventions";
+import { adaptFiles, type Conventions } from "./conventions";
 import {
   runtimeAllows,
   runtimeSupport,
@@ -177,12 +172,19 @@ export function search(
   } = {},
 ) {
   const language = options.language?.toLowerCase();
+  // 検証状態はコード全体のハッシュから求めるので、1 回の検索の中では部品ごとに 1 回だけ計算する
+  const states = new Map<Snippet, ReturnType<typeof verificationState>>();
+  const stateOf = (s: Snippet) => {
+    let state = states.get(s);
+    if (state === undefined) states.set(s, (state = verificationState(s)));
+    return state;
+  };
   const candidates = snippets.filter(
     (s) =>
       (!options.readiness || s.reuse.status === options.readiness) &&
       (!options.category || s.category === options.category) &&
       (!options.runtime || runtimeAllows(s, options.runtime)) &&
-      (!options.verifiedOnly || verificationState(s) === "current") &&
+      (!options.verifiedOnly || stateOf(s) === "current") &&
       (!options.hasTests || testFileNames(s).length > 0) &&
       (!language ||
         s.files.some(
@@ -195,7 +197,7 @@ export function search(
   );
   // 関連度が同じなら、検証済み・テスト同梱・採用実績のある部品を先に出す
   const prior = (s: Snippet) =>
-    (verificationState(s) === "current" ? 2 : 0) +
+    (stateOf(s) === "current" ? 2 : 0) +
     (testFileNames(s).length ? 1 : 0) +
     Math.min(options.usage?.[s.id]?.projects ?? 0, 5) * 0.2;
   return rankSnippets(candidates, query, prior)

@@ -9,6 +9,7 @@ import { normalizeSnippet } from '../shared/snippet';
 import { CatalogStore } from '../backend/src/catalog/store';
 import { CatalogService, compatibility, guide, search } from '../backend/src/catalog/service';
 import { placementPlan } from '../backend/src/catalog/placement';
+import { analyzeFiles } from '../backend/src/catalog/analyze';
 import { rangesHaveCommonVersion } from '../backend/src/catalog/versions';
 
 const sample=()=>normalizeSnippet({
@@ -29,6 +30,20 @@ describe('cross-project reuse',()=>{
     const candidates=[name,...['.ts','.tsx','.js','.jsx'].map(ext=>name+ext),base+'.ts',base+'.tsx'];
     expect(s.files.some(file=>candidates.includes(file.name)),`${s.title}: ${f.name} imports ${ref.fileName}`).toBe(true);
    }
+  }
+ });
+ it('lists dependencies by package or module name, not by raw import syntax',async()=>{
+  // Go の import ( や "sync"、Java の java.util.List; のような構文の断片を依存にしない
+  for(const s of await new CatalogStore().list())for(const d of s.reuse.dependencies)
+   expect(d.name,`${s.title}: ${JSON.stringify(d.name)}`).toMatch(/^(@[\w.-]+\/)?[\w.-]+(\/[\w.@-]+)*$/);
+ });
+ it('does not label a snippet whose main file imports node: modules as browser or universal',async()=>{
+  // 同梱の補助ファイル（httpClient の mockServer など）は対象外。主の実装ファイルが node: を使うならブラウザでは動かない
+  for(const s of await new CatalogStore().list()){
+   const main=s.files.find(f=>f.role==='implementation');
+   if(s.reuse.runtime==='node'||!main)continue;
+   const nodeImports=analyzeFiles([main]).imports.filter(x=>x.startsWith('node:'));
+   expect(nodeImports,`${s.title}（${s.reuse.runtime}）`).toEqual([]);
   }
  });
  it('filters readiness before falling back to partial search matches',()=>{

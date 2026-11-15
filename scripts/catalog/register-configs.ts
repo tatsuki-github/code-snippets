@@ -5,7 +5,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, extname, join, relative } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { CatalogStore } from '../../backend/src/catalog/store';
 import { analyzeFiles } from '../../backend/src/catalog/analyze';

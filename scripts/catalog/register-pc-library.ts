@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { CatalogStore, projectRoot } from '../../backend/src/catalog/store';
 import { analyzeFiles } from '../../backend/src/catalog/analyze';
 import { normalizeSnippet } from '../../shared/snippet';
+import { keepVerification, sameAuthored } from './authored';
 
 type Spec = {
   name: string; title: string; purpose: string; group: 'pc' | 'data' | 'api' | 'ai'; /** 実装ファイルのあるライブラリ（既定 pc-library）。同じライブラリの部品（xmlLite など）を同梱したいときに指定する。 */ lib?: 'pc-library' | 'biz-library';
@@ -85,7 +86,7 @@ for (const s of SPECS) {
       `前提・注意: ${s.caution}`,
       usesSqlite ? `動作環境: ${sqliteRequirement}` : s.env ? s.env : isGas ? '動作環境: Google Apps Script（V8）。外部ライブラリ不要。' : node ? '動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。' : '動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。',
       `検証: ${s.verification ?? '単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。'}`,
-      '出典: 本リポジトリで作成（scripts/catalog/pc-library）。',
+      `出典: 本リポジトリで作成（scripts/catalog/${lib}）。`,
     ].join('\n'),
     technologies: s.tech ?? ['TypeScript'], category: 'Utilities', tags: [...(isGas ? ['javascript', 'gas'] : ['typescript']), GROUP_LABEL[s.group], ...s.tags, 'authored'],
     files: [impl, ...extras, example, ...testFiles], favorite: prev?.favorite ?? false, createdAt: prev?.createdAt ?? now, updatedAt: now, revision: prev ? prev.revision + 1 : 1,
@@ -104,9 +105,9 @@ for (const s of SPECS) {
     source: { path: rel, commit: null, sha256: createHash('sha256').update([impl, ...extras].map((f) => f.code).join('\n')).digest('hex'), modified: false },
     provenance: [impl, ...extras].map((f) => ({ file: f.name, path: `scripts/catalog/${lib}/${f.name}`, commit: null, note: '本リポジトリで作成。' })),
   });
-  if (prev && JSON.stringify(prev.files) === JSON.stringify(snippet.files) && prev.description === snippet.description && JSON.stringify(prev.reuse.exports) === JSON.stringify(snippet.reuse.exports) && JSON.stringify(prev.reuse.dependencies) === JSON.stringify(snippet.reuse.dependencies) && JSON.stringify(prev.reuse.limitations) === JSON.stringify(snippet.reuse.limitations) && JSON.stringify(prev.reuse.requirements) === JSON.stringify(snippet.reuse.requirements) && prev.title === snippet.title && JSON.stringify(prev.tags) === JSON.stringify(snippet.tags) && JSON.stringify(prev.reuse.aliases) === JSON.stringify(snippet.reuse.aliases) && JSON.stringify(prev.reuse.useCases) === JSON.stringify(snippet.reuse.useCases)) continue;
-  await store.write(snippet);
+  if (sameAuthored(prev, snippet)) continue;
+  await store.write(keepVerification(prev, snippet));
   if (prev) updated++;
   else added++;
 }
-console.log(`updated ${updated}, registered ${added} business/AI snippets`);
+console.log(`updated ${updated}, registered ${added} PC automation snippets`);

@@ -1,8 +1,8 @@
 # exploreUrl
 
 ID: ce580e2c-f6e4-4de1-9dcd-d636ebf3055d
-Revision: 1
-Fingerprint: f083b08bae4024b577d6e31212403bf6bc56e44b43d17d5e9bbe8016eb827fa5
+Revision: 2
+Fingerprint: 64a7ee5010df0502a3966531c8e5686f7bf1f418fe1eeb7d644186f4607ff510
 
 ## 用途
 Exploration state mirrored in the page URL for reload / share.
@@ -14,9 +14,9 @@ Exploration state mirrored in the page URL for reload / share.
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: browser; SSR: compatible
 
-- 必要な標準APIが実行環境にあることを確認する。
+- ブラウザで使用する（window / document / navigator などの DOM API を使う）。
 
 ## 配置する実装
 - exploreUrl.ts

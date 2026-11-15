@@ -1,8 +1,8 @@
 # ZIP の作成・読み取り・安全な展開（日本語名・Shift_JIS の古い ZIP・Zip Slip と圧縮爆弾とシンボリックリンクの防止）
 
 ID: c9f91f86-88ee-4f49-8927-639a5cd8288f
-Revision: 2
-Fingerprint: fa2a00277fae2192caf5aae4bb18d68e1db34846dcfcab06295d3dddaa14482a
+Revision: 3
+Fingerprint: 2ed18ad377f148ad7fd7fbd71165bb899e4c1ea38bf983342012db7d7c41fc39
 
 ## 用途
 外部ライブラリなしで ZIP を作成（deflate / 無圧縮・UTF-8 名・UTC の更新日時・権限・フォルダ）、読み取り（CRC とサイズを確認・UTF-8 フラグのない古い ZIP は Shift_JIS）、安全に展開する。展開は外へ出るパス（../ ・絶対・ドライブ文字）・展開先のシンボリックリンク経由の書き込み・ZIP 内のシンボリックリンク・圧縮爆弾（合計・1 ファイル・倍率の上限）・上書き・特殊な権限ビットを防ぐ。

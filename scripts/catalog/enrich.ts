@@ -1,7 +1,6 @@
 /** Idempotent v1 -> v2 enrichment. Existing v2 author edits are never overwritten. */
 import { readFile,readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { CatalogStore } from '../../backend/src/catalog/store';
 import { analyzeFiles } from '../../backend/src/catalog/analyze';
 import { normalizeSnippet } from '../../shared/snippet';

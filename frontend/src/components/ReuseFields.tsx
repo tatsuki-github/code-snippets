@@ -89,7 +89,8 @@ export function ReuseFields({
           onChange={(e) =>
             onChange({
               ...value,
-              exampleFiles: e.target.value.split("\n").filter(Boolean),
+              // 入力中の空行は残す（ここで取り除くと Enter で次の行に進めない）。保存時にスキーマが空行を取り除く
+              exampleFiles: e.target.value.split("\n"),
             })
           }
         />
@@ -205,8 +206,8 @@ export function ReuseSummary({ value }: { value: Reuse }) {
       </p>
       <h4>依存関係</h4>
       <ul>
-        {value.dependencies.map((d) => (
-          <li key={d.name}>
+        {value.dependencies.map((d, i) => (
+          <li key={`${i}:${d.name}`}>
             {d.name} {d.range ?? "互換バージョン未確認"} — {d.notes}
           </li>
         ))}

@@ -31,7 +31,8 @@ const settings = createSettingsStore({
   migrations: { 1: (old) => ({ ...old, fontSize: old.size ?? 14 }) }, // 版 1 → 2
 });
 const { value, warnings } = await settings.load();
-warnings.forEach((w) => console.warn(w));
+warnings.forEach((w) => console.warn(w)); // 壊れた設定ファイルは既定値に戻し、理由を warnings で返す
+console.log('テーマ', value.theme, '文字の大きさ', value.fontSize);
 await settings.update((s) => ({ ...s, theme: 'dark' }));
 
 // 4) ログ（5MB ごとに切り替えて 5 世代・パスワードやトークンは伏せる）と、クラッシュレポート
@@ -44,4 +45,3 @@ process.on('SIGINT', async () => {
   await lock.release();
   process.exit(0);
 });
-void value;

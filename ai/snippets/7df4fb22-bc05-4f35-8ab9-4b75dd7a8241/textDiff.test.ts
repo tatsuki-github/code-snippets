@@ -59,7 +59,6 @@ describe('diffSequences（最小の編集）', () => {
 
 describe('unifiedDiff（GNU diff -u・patch と照合）', () => {
   const sh = (cmd: string, args: string[], cwd: string, input?: string) => spawnSync(cmd, args, { cwd, input, encoding: 'utf8' });
-  const hunksOf = (d: string) => d.split('\n').filter((l) => !l.startsWith('---') && !l.startsWith('+++')).join('\n');
   it('形式: ヘッダー・ハンクの範囲（1 行は省略・0 行は直前の行）・文脈 3 行・近いハンクは結合・改行なし', () => {
     expect(unifiedDiff('a\nb\nc\n', 'a\nb\nc\n')).toBe('');
     expect(unifiedDiff('a\nb\nc\n', 'a\nX\nc\n', { oldName: 'old', newName: 'new' })).toBe('--- old\n+++ new\n@@ -1,3 +1,3 @@\n a\n-b\n+X\n c\n');
@@ -103,8 +102,6 @@ describe('unifiedDiff（GNU diff -u・patch と照合）', () => {
         expect(readFileSync(join(dir, 'p.txt'), 'utf8'), JSON.stringify({ a, bText, mine })).toBe(bText);
         // GNU diff の出力を、自分の applyUnifiedDiff で適用
         expect(applyUnifiedDiff(a, gnu), JSON.stringify({ a, bText, gnu })).toBe(bText);
-        // ハンクの本文は、同じ編集なら一致する（GNU は最小にならない場合があるので、一致しないときは数だけ見る）
-        void hunksOf;
       }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });

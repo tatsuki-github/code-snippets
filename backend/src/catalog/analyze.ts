@@ -105,9 +105,39 @@ function analyzeTextFile(
   imports: Set<string>,
 ): void {
   const lines = file.code.split(/\r?\n/);
+  const ext = file.name.slice(file.name.lastIndexOf(".") + 1);
+  let goBlock = false;
   for (const line of lines) {
     const trimmed = line.trim();
-    if (file.name.endsWith(".py")) {
+    if (ext === "go") {
+      // import "fmt" / import str "strings" / import ( ... ) の各行（別名・_・. つき）
+      if (goBlock) {
+        if (trimmed.startsWith(")")) goBlock = false;
+        const spec = trimmed.match(/^(?:[\w.]+\s+)?"([^"]+)"/);
+        if (spec) imports.add(spec[1]!);
+        continue;
+      }
+      if (/^import\s*\($/.test(trimmed)) {
+        goBlock = true;
+        continue;
+      }
+      const single = trimmed.match(/^import\s+(?:[\w.]+\s+)?"([^"]+)"/);
+      if (single) {
+        imports.add(single[1]!);
+        continue;
+      }
+    }
+    if (ext === "java" || ext === "kt" || ext === "swift") {
+      // import java.util.List; / import static a.B.c; / import kotlinx.coroutines.* / import Foundation
+      const jvm = trimmed.match(
+        /^import\s+(?:static\s+)?([\w.]+?)(?:\.\*)?\s*(?:as\s+\w+)?;?$/,
+      );
+      if (jvm) {
+        imports.add(jvm[1]!);
+        continue;
+      }
+    }
+    if (ext === "py") {
       // Python: `import os, sys as s` はカンマ区切りで複数のモジュール。`from a.b import c` は a.b
       const from = trimmed.match(/^from\s+(\S+)\s+import\b/);
       const plain = !from && trimmed.match(/^import\s+(.+)$/);
@@ -122,16 +152,6 @@ function analyzeTextFile(
         }
         continue;
       }
-    }
-    const pyImport = trimmed.match(/^(?:from\s+(\S+)\s+import|import\s+(\S+))/);
-    if (pyImport) {
-      imports.add((pyImport[1] || pyImport[2]).replace(/\.+$/, ""));
-      continue;
-    }
-    const goImport = trimmed.match(/^import\s+(?:\(\s*)?"([^"]+)"/);
-    if (goImport) {
-      imports.add(goImport[1]);
-      continue;
     }
     const def = trimmed.match(/^(?:async\s+)?def\s+([A-Za-z_][\w]*)\s*\(/);
     if (def) {

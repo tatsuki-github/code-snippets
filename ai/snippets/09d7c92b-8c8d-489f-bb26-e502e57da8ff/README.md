@@ -1,8 +1,8 @@
 # Twilio SMS ステータスコールバックの検証と状態更新判定
 
 ID: 09d7c92b-8c8d-489f-bb26-e502e57da8ff
-Revision: 1
-Fingerprint: 9a175ae8b4f80518ab8f1a62ae6354b04f52eb18223d241b01556dac4e83422c
+Revision: 2
+Fingerprint: 0a98dca287cf1b65859f96eceb7dd901d48eedda02a23fe18212e07c06f32652
 
 ## 用途
 設定済みの公開 URL とフォームから署名を検証し、同じ SID の途中状態の逆戻りや終端状態の競合を判定する。

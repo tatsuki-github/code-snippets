@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { CatalogStore, projectRoot } from '../../backend/src/catalog/store';
 import { analyzeFiles } from '../../backend/src/catalog/analyze';
 import { normalizeSnippet } from '../../shared/snippet';
+import { keepVerification, sameAuthored } from './authored';
 
 type Spec = {
   main: string; extra?: string[]; example: string; tests: string[]; title: string; purpose: string;
@@ -113,8 +114,8 @@ for (const s of SPECS) {
     source: { path: rel, commit: null, sha256: createHash('sha256').update([impl, ...extras].map((f) => f.code).join('\n')).digest('hex'), modified: false },
     provenance: [impl, ...extras].map((f) => ({ file: f.name, path: `scripts/catalog/databricks-library/${f.name}`, commit: null, note: '本リポジトリで作成。' })),
   });
-  if (prev && JSON.stringify(prev.files) === JSON.stringify(snippet.files) && prev.description === snippet.description && JSON.stringify(prev.reuse) === JSON.stringify(snippet.reuse) && JSON.stringify(prev.tags) === JSON.stringify(snippet.tags)) continue;
-  await store.write(snippet);
+  if (sameAuthored(prev, snippet)) continue;
+  await store.write(keepVerification(prev, snippet));
   if (prev) updated++;
   else added++;
 }

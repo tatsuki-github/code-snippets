@@ -178,7 +178,6 @@ describe('通貨の換算（Python の decimal と照合）', () => {
   it('ランダムな金額・レート・通貨・丸めの 6000 件を、Python の Fraction と Decimal で独立に計算した結果と照合', () => {
     const r = rng(8);
     const codes = ['USD', 'JPY', 'EUR', 'KWD', 'GBP'];
-    const digits: Record<string, number> = { USD: 2, JPY: 0, EUR: 2, KWD: 3, GBP: 2 };
     const modes: Rounding[] = ['half-up', 'half-even', 'down', 'up', 'floor', 'ceil'];
     const dec = (maxInt: number, maxFrac: number) => `${r() < 0.15 ? '-' : ''}${Math.floor(r() * maxInt)}.${String(Math.floor(r() * 10 ** maxFrac)).padStart(maxFrac, '0')}`;
     const cases = Array.from({ length: 6000 }, () => ({

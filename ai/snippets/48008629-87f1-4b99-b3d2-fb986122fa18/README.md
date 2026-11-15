@@ -1,8 +1,8 @@
 # TOML と YAML の安全な読み取り（TOML 1.0・YAML 1.2 の設定ファイルの範囲・アンカーとマージキー・複数文書・上限つき）
 
 ID: 48008629-87f1-4b99-b3d2-fb986122fa18
-Revision: 2
-Fingerprint: dd2ec32ddaa0717628648e66837c3ff1c0e8e1135fd23b50c07869bd33c18bfe
+Revision: 3
+Fingerprint: 9618ed30daf50cd0d92e09d54621496081550c961649d5136a6592d29024025a
 
 ## 用途
 TOML（v1.0 の全構文: 表・表の配列・インライン表・ドット付きキー・複数行文字列・日時・16 進 / 8 進 / 2 進・64 ビット整数の範囲）と、YAML 1.2 の設定ファイルでよく使う範囲（ブロック・フローの形式・各種の文字列と折り返し・ブロックスカラー | > と chomping・コメント・アンカー・エイリアス・<< による継承（merge key）・複数文書）を外部ライブラリなしで読む。タグによるオブジェクト生成・コード実行はせず（!!python/... は拒否）、YAML 爆弾・深い入れ子・巨大な文書・重複キー・__proto__ に対処する。エラーは行番号つき。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/pc-library/configFormats.ts",
     "commit": null,
-    "sha256": "0f13a725f1771b61fad4b2bbcc90d594529452275403e386ad014fd8b88a3c30",
+    "sha256": "7215bdc4680199c7ffeda8551f39efe9af1669c65596489e777581b3961a8dbb",
     "modified": false
   },
   "provenance": [

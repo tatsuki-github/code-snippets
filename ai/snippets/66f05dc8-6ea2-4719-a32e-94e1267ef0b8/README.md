@@ -1,8 +1,8 @@
 # slugify（Go）
 
 ID: 66f05dc8-6ea2-4719-a32e-94e1267ef0b8
-Revision: 1
-Fingerprint: e0f5d5605630f268eb7c058f74dfc9c0492f3e045fb62deb5f72b0e110646277
+Revision: 2
+Fingerprint: 4a276a34623b1995f89341220097a40b93bba02b94221fdcc634bc7c78e27fe0
 
 ## 用途
 文字列を URL 向けスラッグへ変換する（Unicode 文字を保持）。
@@ -14,7 +14,8 @@ Fingerprint: e0f5d5605630f268eb7c058f74dfc9c0492f3e045fb62deb5f72b0e110646277
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-- (: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- strings: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- unicode: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Go の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

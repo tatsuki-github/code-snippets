@@ -189,6 +189,13 @@ export function rankSnippets(
     const frequency = pool.filter((entry) => entry.scores[index] >= 2).length;
     return 1 + Math.log((pool.length + 1) / (frequency + 1));
   });
+  // prior は比較のたびに呼ぶと重い（検証状態の計算でコード全体のハッシュを取る）ので、部品ごとに 1 回だけ計算する
+  const priors = new Map<Snippet, number>();
+  const priorOf = (snippet: Snippet) => {
+    let value = priors.get(snippet);
+    if (value === undefined) priors.set(snippet, (value = prior(snippet)));
+    return value;
+  };
   return pool
     .map(({ exact, scores, ...entry }) => ({
       ...entry,
@@ -207,7 +214,7 @@ export function rankSnippets(
         (useSegments ? b.score - a.score : b.hits - a.hits) ||
         b.score - a.score ||
         b.hits - a.hits ||
-        prior(b.snippet) - prior(a.snippet) ||
+        priorOf(b.snippet) - priorOf(a.snippet) ||
         a.snippet.title.localeCompare(b.snippet.title, "ja") ||
         a.snippet.id.localeCompare(b.snippet.id),
     );

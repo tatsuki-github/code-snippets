@@ -192,6 +192,7 @@ for (const c of final) {
   };
   const isHook = /^use[A-Z]/.test(stem);
   const hasReact = analyzed.imports.some((i) => i === 'react' || i.startsWith('react-dom'));
+  const usesNode = analyzed.imports.some((i) => i.startsWith('node:'));
   const rel = relOf(c.main);
   const commit = gitCommit(c.main);
   const lead = mainFile.code.match(/\/\*\*([\s\S]*?)\*\//)?.[1]?.split(/\r?\n/).map((l) => l.replace(/^\s*\*\s?/, '').trim()).find((l) => l && !l.startsWith('@'));
@@ -220,10 +221,10 @@ for (const c of final) {
       useCases: [`${stem} の処理を他プロジェクトで再利用するとき。`, purpose],
       notFor: ['アプリ固有の配線・画面全体の代替'],
       aliases: [stem, isHook ? 'フック' : '共通処理', 'hook'].filter(Boolean),
-      runtime: hasReact ? 'browser' : 'universal',
+      runtime: hasReact ? 'browser' : usesNode ? 'node' : 'universal',
       ssr: hasReact ? 'client-only' : 'compatible',
       dependencies: [...deps.values()],
-      requirements: [hasReact ? 'React 18以上が必要。' : '必要な標準APIが実行環境にあることを確認する。'],
+      requirements: [hasReact ? 'React 18以上が必要。' : usesNode ? 'Node.js で使用する（node: の組み込みモジュールを使う）。' : '必要な標準APIが実行環境にあることを確認する。'],
       exports: analyzed.exports,
       exampleFiles: ['Example.ts'],
       steps: ['対象アプリのルールと既存実装を確認する。', `同梱ファイル(${files.map((f) => f.name).join(', ')})を同じディレクトリに配置する。`, 'Example.ts を参考に呼び出す。'],

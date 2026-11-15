@@ -1,8 +1,8 @@
 # executionHydration
 
 ID: 070cae01-cadd-47d6-b615-848f5eb4e474
-Revision: 1
-Fingerprint: f535786e3034706e3a66fec91645d3fb5fd61db0602b2f62d9978ee7562c0d28
+Revision: 2
+Fingerprint: b558800947af326e070f33e417ad0b56e51b638e944a4d54aaebf793dce777db
 
 ## 用途
 executionHydration.ts の再利用可能な処理。
@@ -13,9 +13,9 @@ executionHydration.ts の再利用可能な処理。
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: browser; SSR: compatible
 
-- 必要な標準APIが実行環境にあることを確認する。
+- ブラウザで使用する（window / document / navigator などの DOM API を使う）。
 
 ## 配置する実装
 - executionHydration.ts

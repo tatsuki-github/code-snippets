@@ -170,25 +170,17 @@ export function createServer(directory?: string) {
     title: 'スニペットを使って実装する',
     description: '既存の構成を確認し、部品選びから正常系・失敗時の実行確認まで進めるための依頼テンプレート。',
     argsSchema: z.object({ task: z.string().trim().min(1).max(6000) }),
-  }, ({ task }) => ({
-    messages: [{
-      role: 'user',
-      content: {
-        type: 'text',
-        text: [
-          '以下の案件を対象リポジトリに実装してください。',
-          '1. リポジトリの指示・既存実装・テストを読み、入出力と受け入れ条件を決める。',
-          '2. 必要な機能ごとにsearch_snippetsで検索し、readiness、言語、実行環境、用途を確認する。',
-          '3. 採用候補をまとめてget_integration_bundle（format:compact）で照合する。利用先の依存一覧をtarget.packages、ロックファイル等で確認できた実バージョンをtarget.packageVersionsに渡す。競合・配置・制約・未確認の条件を確認する。',
-          '4. manifestのfingerprintを使い、get_snippet_filesで実装と使用例を取得する（利用先のファイル名規約・テストランナーはconventionsに渡す）。相対importを保ち、既存構成に合わせて実装する。同梱テスト（tests）があれば取得して実行する。',
-          '5. 実際の入口から正常系、境界値、失敗時を検証する。使用した部品、調整点、実行したテストと未確認事項を記録する。',
-          '',
-          '案件の依頼内容',
-          task,
-        ].join('\n'),
-      },
-    }],
-  }));
+  }, ({ task }) => promptOf([
+    '以下の案件を対象リポジトリに実装してください。',
+    '1. リポジトリの指示・既存実装・テストを読み、入出力と受け入れ条件を決める。',
+    '2. 必要な機能ごとにsearch_snippetsで検索し、readiness、言語、実行環境、用途を確認する。',
+    '3. 採用候補をまとめてget_integration_bundle（format:compact）で照合する。利用先の依存一覧をtarget.packages、ロックファイル等で確認できた実バージョンをtarget.packageVersionsに渡す。競合・配置・制約・未確認の条件を確認する。',
+    '4. manifestのfingerprintを使い、get_snippet_filesで実装と使用例を取得する（利用先のファイル名規約・テストランナーはconventionsに渡す）。相対importを保ち、既存構成に合わせて実装する。同梱テスト（tests）があれば取得して実行する。',
+    '5. 実際の入口から正常系、境界値、失敗時を検証する。使用した部品、調整点、実行したテストと未確認事項を記録する。',
+    '',
+    '案件の依頼内容',
+    task,
+  ]));
 
   return server;
 }

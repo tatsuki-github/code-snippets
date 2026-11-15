@@ -1,7 +1,7 @@
 # XML ⇄ JSON の変換（属性は @名前・本文は #text・同名の子は配列・DOCTYPE と ENTITY を拒否）
 
 ID: 19e46c06-3a04-48d7-97e6-3f54f0e17349
-Revision: 1
+Revision: 2
 Fingerprint: d484e9de49178b7a22320bdc40da894a485e88413a17733f744bb87180beeba8
 
 ## 用途

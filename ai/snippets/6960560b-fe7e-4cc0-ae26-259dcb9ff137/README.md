@@ -1,8 +1,8 @@
 # Slugify（Java）
 
 ID: 6960560b-fe7e-4cc0-ae26-259dcb9ff137
-Revision: 1
-Fingerprint: 9e166ea99aee822aab84625332cc64e939ffbff866ad7677b5b163ecae1d950f
+Revision: 2
+Fingerprint: eabca8923054ecb2d4e967ec686723d421bf035a736f0f9ad3b45ff2f723027b
 
 ## 用途
 文字列を URL 向けスラッグへ変換する（アクセント除去）。
@@ -14,9 +14,9 @@ Fingerprint: 9e166ea99aee822aab84625332cc64e939ffbff866ad7677b5b163ecae1d950f
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-- java.text.Normalizer;: 対応バージョン未確認 (builtin) 標準ライブラリ。
-- java.util.Locale;: 対応バージョン未確認 (builtin) 標準ライブラリ。
-- java.util.regex.Pattern;: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- java.text.Normalizer: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- java.util.Locale: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- java.util.regex.Pattern: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Java の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

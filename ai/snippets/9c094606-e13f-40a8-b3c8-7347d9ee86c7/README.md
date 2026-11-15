@@ -1,8 +1,8 @@
 # S3 マルチパートアップロードの分割・パート署名・完了リスト
 
 ID: 9c094606-e13f-40a8-b3c8-7347d9ee86c7
-Revision: 1
-Fingerprint: aeb532fe1447016d02f92c3f5e292fa43f3e1bf171f2aef74dbbcd5b66ec0b7a
+Revision: 2
+Fingerprint: 6d116a88c2c72c7c444489fe31eee10b7a395ddf9d2e43f8de09fe07eb32b666
 
 ## 用途
 S3 の上限に収まるバイト範囲を計算し、UploadId と PartNumber を含む PUT URL を署名する。全 ETag を検査して完了用リストにする。

@@ -1,8 +1,8 @@
 # resolveScanRoot
 
 ID: ea0ae944-8df0-4bd7-9e51-36ef09912b5e
-Revision: 1
-Fingerprint: 646722e8d12db29502fed5a80e30b98f24e0d592908df770b0d03867ecd1c4a0
+Revision: 2
+Fingerprint: bb022b7394b5a487a90e3bb33dac54a073711d4a41797b8c0aea271ea69736a6
 
 ## 用途
 SCAN_ROOT: process.cwd() からの相対、または絶対パス。
@@ -13,10 +13,10 @@ SCAN_ROOT: process.cwd() からの相対、または絶対パス。
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: node; SSR: compatible
 - fs: 対応バージョン未確認 (builtin) Node.js builtin
 - path: 対応バージョン未確認 (builtin) Node.js builtin
-- 必要な標準APIが実行環境にあることを確認する。
+- Node.js で使用する（node: の組み込みモジュールを使う）。
 
 ## 配置する実装
 - resolveScanRoot.ts

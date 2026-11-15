@@ -1,8 +1,8 @@
 # JSONPath（RFC 9535）の検索（子・子孫・ワイルドカード・添字・スライス・フィルター・length / count / match / search / value・正規化パス）
 
 ID: 357b8a61-298e-4c21-a58e-d95f0fee3172
-Revision: 1
-Fingerprint: e690e64111ad3938c0fe538ec572eb2b146bc9d0b641f4202e39310f6721ec0d
+Revision: 2
+Fingerprint: 0c20399d15d211c82ad6ec2c724a5763f585bc7271278d992463ed33c88b7842
 
 ## 用途
 RFC 9535 の JSONPath を、構文の誤り（位置つき）と型（関数の引数と結果）を検査して解析し、文書から値と正規化パス（$['store']['book'][0]）を文書の順で返す。名前・添字（負の値）・ワイルドカード・スライス（負のステップ）・フィルター（比較・論理 && || !・存在テスト・入れ子・絶対クエリ）・子孫（..）・複数セレクター・関数 length / count / match / search / value に対応し、__proto__ でのプロトタイプ汚染・結果数と計算量の上限・深い文書でのスタックあふれ・巨大な入れ子の式に対処する。
@@ -57,7 +57,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/pc-library/jsonPath.ts",
     "commit": null,
-    "sha256": "e890633ff9fa7099be2825e58a63a04b29f9b83966a0759c4aafbb12a034b6b7",
+    "sha256": "bbe12c0a984c0cb5df84293f089bba9f23aa3b0a3d893987ce997613c50b9a38",
     "modified": false
   },
   "provenance": [

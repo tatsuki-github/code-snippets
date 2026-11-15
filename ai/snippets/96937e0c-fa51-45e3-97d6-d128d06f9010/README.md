@@ -1,8 +1,8 @@
 # html
 
 ID: 96937e0c-fa51-45e3-97d6-d128d06f9010
-Revision: 1
-Fingerprint: da76f3ce0a21460b6586e7faa5dccb580d8160fbe674d852fa7240267ae86108
+Revision: 2
+Fingerprint: a2ae2232aa1cf1256b06a6b7e188d10536581f69a6c916bd8025a0e8996f869c
 
 ## 用途
 html.ts の再利用可能な処理。
@@ -13,9 +13,9 @@ html.ts の再利用可能な処理。
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: browser; SSR: compatible
 
-- 必要な標準APIが実行環境にあることを確認する。
+- ブラウザで使用する（window / document / navigator などの DOM API を使う）。
 
 ## 配置する実装
 - html.ts

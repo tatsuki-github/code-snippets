@@ -1,8 +1,8 @@
 # vitestJsdomConfig
 
 ID: f54c00c4-9645-4bf2-91b3-ab337997ed56
-Revision: 1
-Fingerprint: 58c2cc5c6ba0b30c8001bbb71f07fcd950deb1958b11457ccf1520ad7722b241
+Revision: 2
+Fingerprint: e7491d38b8f7945e6953c3503b913ca26925731bb457fb685cb6bb240985f514
 
 ## 用途
 jsdom 環境で React を試験する Vitest 設定。
@@ -13,7 +13,7 @@ jsdom 環境で React を試験する Vitest 設定。
 - 内容を確認せずそのまま本番へ適用すること
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: node; SSR: compatible
 - path: 対応バージョン未確認 (runtime) 元コードに依存。
 - url: 対応バージョン未確認 (runtime) 元コードに依存。
 - vitest: 対応バージョン未確認 (runtime) 元コードに依存。

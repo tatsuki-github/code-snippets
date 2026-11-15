@@ -1,8 +1,8 @@
 # richClipboardCopy
 
 ID: 2c5895da-4a60-46fa-9082-f2a1ee6d9aee
-Revision: 1
-Fingerprint: 13dea5ce8ceead7b72509ccbcc9083cc4cd0f533125be6bc1f5261820131f76e
+Revision: 2
+Fingerprint: d26fb57c1fe8a428c5e776bffd5278e4367688326be653150615c1e5671a76fd
 
 ## 用途
 Markdown source used for plain-text clipboard (preserves ``` fences and line breaks).
@@ -13,9 +13,9 @@ Markdown source used for plain-text clipboard (preserves ``` fences and line bre
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: browser; SSR: compatible
 
-- 必要な標準APIが実行環境にあることを確認する。
+- ブラウザで使用する（window / document / navigator などの DOM API を使う）。
 
 ## 配置する実装
 - richClipboardCopy.ts

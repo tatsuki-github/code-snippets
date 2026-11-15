@@ -3,7 +3,7 @@ import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { applyPlan, checkPlan, cleanRel, formatPlan, PlanError, readJournal, undo, type FsOp, type PlanProblemCode } from './fsPlan';
+import { applyPlan, checkPlan, cleanRel, formatPlan, PlanError, readJournal, undo, type FsOp } from './fsPlan';
 
 let root = '';
 let outside = '';

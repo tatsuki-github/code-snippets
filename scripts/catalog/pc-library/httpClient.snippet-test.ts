@@ -129,7 +129,7 @@ describe('再試行（実際の HTTP サーバーで）', () => {
     expect(mock.requests).toHaveLength(1);
     mock.on('GET', '/503', { status: 503 });
     const ctl2 = new AbortController();
-    const client = createHttpClient({ baseUrl: mock.url, sleep: (ms, s) => new Promise((_, rej) => { setTimeout(() => ctl2.abort(new Error('during backoff')), 10); s?.addEventListener('abort', () => rej(s.reason)); }) });
+    const client = createHttpClient({ baseUrl: mock.url, sleep: (_ms, s) => new Promise((_, rej) => { setTimeout(() => ctl2.abort(new Error('during backoff')), 10); s?.addEventListener('abort', () => rej(s.reason)); }) });
     await expect(client.get('/503', { signal: ctl2.signal })).rejects.toThrow('during backoff');
     await expect(fast().client.get('/503', { signal: AbortSignal.abort(new Error('already')) })).rejects.toThrow('already');
   });
@@ -243,7 +243,7 @@ describe('サーキットブレーカー', () => {
     expect(b.state).toBe('open');
     t = 400;
     expect(() => b.before()).toThrow(CircuitOpenError);
-    expect((() => { try { b.before(); } catch (e) { return (e as CircuitOpenError).retryAfterMs; } })()).toBe(600);
+    expect((() => { try { b.before(); } catch (e) { return (e as CircuitOpenError).retryAfterMs; } return undefined; })()).toBe(600);
     t = 1000;
     expect(b.state).toBe('half-open');
     b.before(); // 試験の 1 件

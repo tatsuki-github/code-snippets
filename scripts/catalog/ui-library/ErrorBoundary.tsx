@@ -22,23 +22,23 @@ interface State {
 const sameKeys = (a: unknown[] = [], b: unknown[] = []) => a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
 
 export class ErrorBoundary extends Component<ErrorBoundaryProps, State> {
-  state: State = { error: null };
+  override state: State = { error: null };
 
   static getDerivedStateFromError(error: Error): State {
     return { error };
   }
 
-  componentDidCatch(error: Error, info: ErrorInfo) {
+  override componentDidCatch(error: Error, info: ErrorInfo) {
     this.props.onError?.(error, info);
   }
 
-  componentDidUpdate(prev: ErrorBoundaryProps) {
+  override componentDidUpdate(prev: ErrorBoundaryProps) {
     if (this.state.error && !sameKeys(prev.resetKeys, this.props.resetKeys)) this.reset();
   }
 
   reset = () => this.setState({ error: null });
 
-  render() {
+  override render() {
     const { error } = this.state;
     if (!error) return this.props.children;
     const { fallback } = this.props;

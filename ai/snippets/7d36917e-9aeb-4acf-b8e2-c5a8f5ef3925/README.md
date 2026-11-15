@@ -1,8 +1,8 @@
 # walkEnvFiles
 
 ID: 7d36917e-9aeb-4acf-b8e2-c5a8f5ef3925
-Revision: 1
-Fingerprint: c5b754f6023769982df4cf8fbc93677077b5bf391a6f6aa999182b1712bcd031
+Revision: 2
+Fingerprint: 22f711b094a5063276e7fa9adcfbd11106776084b4f53cb8ca0d669d5e444d68
 
 ## 用途
 walkEnvFiles.ts の再利用可能な処理。
@@ -13,10 +13,10 @@ walkEnvFiles.ts の再利用可能な処理。
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: node; SSR: compatible
 - fs: 対応バージョン未確認 (builtin) Node.js builtin
 - path: 対応バージョン未確認 (builtin) Node.js builtin
-- 必要な標準APIが実行環境にあることを確認する。
+- Node.js で使用する（node: の組み込みモジュールを使う）。
 
 ## 配置する実装
 - walkEnvFiles.ts

@@ -1,8 +1,8 @@
 # エラーバウンダリー
 
 ID: 121d79f0-a8dc-4f28-89a0-d27d8a390dc3
-Revision: 1
-Fingerprint: d510fbff9d9041b52946eae6ce5f5aa01176e286c8d3a9f716835472602c7f09
+Revision: 2
+Fingerprint: c9b27ccb92a5898595341aa07323ece54d612b1e003409f3fabc913c6890b5b9
 
 ## 用途
 描画エラーを捕捉して再試行 UI を表示する境界コンポーネント。
@@ -57,7 +57,7 @@ Runtime: browser; SSR: client-only
   "source": {
     "path": "scripts/catalog/ui-library/ErrorBoundary.tsx",
     "commit": null,
-    "sha256": "2b28b757e359a792f9e883067e5216daf5b36aba49ff8694ff74e78525fc312a",
+    "sha256": "a3e7d3b1bb31db33e572f3f724d53b10479d5c7259aca40082479e9ee935ffea",
     "modified": false
   },
   "provenance": [

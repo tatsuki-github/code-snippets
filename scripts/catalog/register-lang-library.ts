@@ -9,6 +9,7 @@ import { extname, join } from 'node:path';
 import { CatalogStore, projectRoot } from '../../backend/src/catalog/store';
 import { analyzeFiles } from '../../backend/src/catalog/analyze';
 import { normalizeSnippet } from '../../shared/snippet';
+import { keepVerification, sameAuthored } from './authored';
 
 type Lang = { dir: string; tech: string; language: string; runtime: 'node' | 'universal'; run: string; verified: string };
 const LANGS: Record<string, Lang> = {
@@ -114,8 +115,8 @@ for (const s of SPECS) {
     source: { path: rel, commit: null, sha256: createHash('sha256').update(impls.map((f) => f.code).join('\n')).digest('hex'), modified: false },
     provenance: impls.map((f) => ({ file: f.name, path: `scripts/catalog/lang-library/${L.dir}/${f.name}`, commit: null, note: '本リポジトリで作成。' })),
   });
-  if (prev && JSON.stringify(prev.files) === JSON.stringify(snippet.files) && prev.description === snippet.description) continue;
-  await store.write(snippet);
+  if (sameAuthored(prev, snippet)) continue;
+  await store.write(keepVerification(prev, snippet));
   if (prev) updated++;
   else added++;
 }

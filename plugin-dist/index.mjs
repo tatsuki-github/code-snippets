@@ -10672,9 +10672,9 @@ ${lanes.join("\n")}
               return process.memoryUsage().heapUsed;
             },
             getFileSize(path) {
-              const stat2 = statSync(path);
-              if (stat2 == null ? void 0 : stat2.isFile()) {
-                return stat2.size;
+              const stat3 = statSync(path);
+              if (stat3 == null ? void 0 : stat3.isFile()) {
+                return stat3.size;
               }
               return 0;
             },
@@ -10892,19 +10892,19 @@ ${lanes.join("\n")}
                 if (entry === "." || entry === "..") {
                   continue;
                 }
-                let stat2;
+                let stat3;
                 if (typeof dirent === "string" || dirent.isSymbolicLink()) {
                   const name = combinePaths(path, entry);
-                  stat2 = statSync(name);
-                  if (!stat2) {
+                  stat3 = statSync(name);
+                  if (!stat3) {
                     continue;
                   }
                 } else {
-                  stat2 = dirent;
+                  stat3 = dirent;
                 }
-                if (stat2.isFile()) {
+                if (stat3.isFile()) {
                   files.push(entry);
-                } else if (stat2.isDirectory()) {
+                } else if (stat3.isDirectory()) {
                   directories.push(entry);
                 }
               }
@@ -10919,15 +10919,15 @@ ${lanes.join("\n")}
             return matchFiles(path, extensions, excludes, includes, useCaseSensitiveFileNames2, process.cwd(), depth, getAccessibleFileSystemEntries, realpath);
           }
           function fileSystemEntryExists(path, entryKind) {
-            const stat2 = statSync(path);
-            if (!stat2) {
+            const stat3 = statSync(path);
+            if (!stat3) {
               return false;
             }
             switch (entryKind) {
               case 0:
-                return stat2.isFile();
+                return stat3.isFile();
               case 1:
-                return stat2.isDirectory();
+                return stat3.isDirectory();
               default:
                 return false;
             }
@@ -248236,6 +248236,12 @@ function rankSnippets(snippets, query, prior = () => 0) {
     const frequency = pool.filter((entry) => entry.scores[index2] >= 2).length;
     return 1 + Math.log((pool.length + 1) / (frequency + 1));
   });
+  const priors = /* @__PURE__ */ new Map();
+  const priorOf = (snippet) => {
+    let value = priors.get(snippet);
+    if (value === void 0) priors.set(snippet, value = prior(snippet));
+    return value;
+  };
   return pool.map(({ exact, scores, ...entry }) => ({
     ...entry,
     exact,
@@ -248247,7 +248253,7 @@ function rankSnippets(snippets, query, prior = () => 0) {
       0
     )
   })).sort(
-    (a, b) => Number(b.exact) - Number(a.exact) || (useSegments ? b.score - a.score : b.hits - a.hits) || b.score - a.score || b.hits - a.hits || prior(b.snippet) - prior(a.snippet) || a.snippet.title.localeCompare(b.snippet.title, "ja") || a.snippet.id.localeCompare(b.snippet.id)
+    (a, b) => Number(b.exact) - Number(a.exact) || (useSegments ? b.score - a.score : b.hits - a.hits) || b.score - a.score || b.hits - a.hits || priorOf(b.snippet) - priorOf(a.snippet) || a.snippet.title.localeCompare(b.snippet.title, "ja") || a.snippet.id.localeCompare(b.snippet.id)
   );
 }
 
@@ -248326,9 +248332,37 @@ function analyzeTsFile(file2, exports, imports) {
 }
 function analyzeTextFile(file2, exports, imports) {
   const lines2 = file2.code.split(/\r?\n/);
+  const ext = file2.name.slice(file2.name.lastIndexOf(".") + 1);
+  let goBlock = false;
   for (const line of lines2) {
     const trimmed = line.trim();
-    if (file2.name.endsWith(".py")) {
+    if (ext === "go") {
+      if (goBlock) {
+        if (trimmed.startsWith(")")) goBlock = false;
+        const spec = trimmed.match(/^(?:[\w.]+\s+)?"([^"]+)"/);
+        if (spec) imports.add(spec[1]);
+        continue;
+      }
+      if (/^import\s*\($/.test(trimmed)) {
+        goBlock = true;
+        continue;
+      }
+      const single = trimmed.match(/^import\s+(?:[\w.]+\s+)?"([^"]+)"/);
+      if (single) {
+        imports.add(single[1]);
+        continue;
+      }
+    }
+    if (ext === "java" || ext === "kt" || ext === "swift") {
+      const jvm = trimmed.match(
+        /^import\s+(?:static\s+)?([\w.]+?)(?:\.\*)?\s*(?:as\s+\w+)?;?$/
+      );
+      if (jvm) {
+        imports.add(jvm[1]);
+        continue;
+      }
+    }
+    if (ext === "py") {
       const from = trimmed.match(/^from\s+(\S+)\s+import\b/);
       const plain = !from && trimmed.match(/^import\s+(.+)$/);
       if (from) {
@@ -248342,16 +248376,6 @@ function analyzeTextFile(file2, exports, imports) {
         }
         continue;
       }
-    }
-    const pyImport = trimmed.match(/^(?:from\s+(\S+)\s+import|import\s+(\S+))/);
-    if (pyImport) {
-      imports.add((pyImport[1] || pyImport[2]).replace(/\.+$/, ""));
-      continue;
-    }
-    const goImport = trimmed.match(/^import\s+(?:\(\s*)?"([^"]+)"/);
-    if (goImport) {
-      imports.add(goImport[1]);
-      continue;
     }
     const def = trimmed.match(/^(?:async\s+)?def\s+([A-Za-z_][\w]*)\s*\(/);
     if (def) {
@@ -248423,6 +248447,7 @@ import {
   readFile,
   writeFile,
   rename,
+  stat,
   unlink
 } from "node:fs/promises";
 import { resolve, join, dirname } from "node:path";
@@ -248596,6 +248621,7 @@ var CatalogError = class extends Error {
   constructor(message, status = 400) {
     super(message);
     this.status = status;
+    this.name = "CatalogError";
   }
   status;
 };
@@ -248605,18 +248631,33 @@ var CatalogStore = class {
   }
   directory;
   queue = Promise.resolve();
+  /**
+   * 読み込み済みの部品。ファイルの更新日時（ナノ秒）・大きさ・inode が変わらない限り、JSON の解析と検証をやり直さない
+   * （検索のたびに約 1000 件・15MB を読み直すと、1 回あたり数百 ms かかるため）。
+   * 呼び出し側が結果を書き換えてもキャッシュが汚れないよう、返すのは複製。
+   */
+  cache = /* @__PURE__ */ new Map();
   path(id2) {
     if (!snippetId.test(id2)) throw new CatalogError("ID\u306E\u5F62\u5F0F\u304C\u4E0D\u6B63\u3067\u3059");
     return join(this.directory, id2 + ".json");
   }
   async get(id2) {
+    const file2 = this.path(id2);
     try {
-      return normalizeSnippet(
-        JSON.parse(await readFile(this.path(id2), "utf8"))
+      const st = await stat(file2, { bigint: true });
+      const key = `${st.mtimeNs}:${st.size}:${st.ino}`;
+      const cached2 = this.cache.get(id2);
+      if (cached2?.key === key) return structuredClone(cached2.snippet);
+      const snippet = normalizeSnippet(
+        JSON.parse(await readFile(file2, "utf8"))
       );
+      this.cache.set(id2, { key, snippet });
+      return structuredClone(snippet);
     } catch (e) {
-      if (e.code === "ENOENT")
+      if (e.code === "ENOENT") {
+        this.cache.delete(id2);
         throw new CatalogError("\u30B9\u30CB\u30DA\u30C3\u30C8\u304C\u3042\u308A\u307E\u305B\u3093", 404);
+      }
       throw e;
     }
   }
@@ -248651,6 +248692,7 @@ var CatalogStore = class {
     try {
       await writeFile(temp, JSON.stringify(s, null, 2) + "\n");
       await rename(temp, target2);
+      this.cache.delete(s.id);
     } finally {
       await unlink(temp).catch(() => {
       });
@@ -248704,6 +248746,7 @@ var CatalogStore = class {
       if (old.revision !== revision)
         throw new CatalogError("\u5225\u306E\u753B\u9762\u3067\u66F4\u65B0\u3055\u308C\u3066\u3044\u307E\u3059", 409);
       await unlink(this.path(id2));
+      this.cache.delete(id2);
     });
   }
 };
@@ -248935,7 +248978,7 @@ function runtimeAllows(snippet, runtime2) {
 }
 
 // backend/src/catalog/examples.ts
-import { readdir as readdir2, readFile as readFile2, stat } from "node:fs/promises";
+import { readdir as readdir2, readFile as readFile2, stat as stat2 } from "node:fs/promises";
 import { join as join2, resolve as resolve2, sep } from "node:path";
 var tokens = (text) => [
   ...new Set(
@@ -249018,7 +249061,7 @@ var RecipeCatalog = class {
           status: 400
         });
       const full = resolve2(base, path);
-      if (!full.startsWith(base + sep) || !await stat(full).then(
+      if (!full.startsWith(base + sep) || !await stat2(full).then(
         (s) => s.isFile(),
         () => false
       ))
@@ -249156,12 +249199,18 @@ function summary(s, target2) {
 }
 function search(snippets, query = "", options = {}) {
   const language = options.language?.toLowerCase();
+  const states = /* @__PURE__ */ new Map();
+  const stateOf = (s) => {
+    let state = states.get(s);
+    if (state === void 0) states.set(s, state = verificationState(s));
+    return state;
+  };
   const candidates = snippets.filter(
-    (s) => (!options.readiness || s.reuse.status === options.readiness) && (!options.category || s.category === options.category) && (!options.runtime || runtimeAllows(s, options.runtime)) && (!options.verifiedOnly || verificationState(s) === "current") && (!options.hasTests || testFileNames(s).length > 0) && (!language || s.files.some(
+    (s) => (!options.readiness || s.reuse.status === options.readiness) && (!options.category || s.category === options.category) && (!options.runtime || runtimeAllows(s, options.runtime)) && (!options.verifiedOnly || stateOf(s) === "current") && (!options.hasTests || testFileNames(s).length > 0) && (!language || s.files.some(
       (file2) => file2.role === "implementation" && (file2.language.toLowerCase() === language || language === "typescript" && file2.language.toLowerCase() === "tsx")
     ))
   );
-  const prior = (s) => (verificationState(s) === "current" ? 2 : 0) + (testFileNames(s).length ? 1 : 0) + Math.min(options.usage?.[s.id]?.projects ?? 0, 5) * 0.2;
+  const prior = (s) => (stateOf(s) === "current" ? 2 : 0) + (testFileNames(s).length ? 1 : 0) + Math.min(options.usage?.[s.id]?.projects ?? 0, 5) * 0.2;
   return rankSnippets(candidates, query, prior).slice(0, Math.max(1, Math.min(20, options.limit ?? 10))).map((entry) => ({
     ...summary(entry.snippet, options.target),
     freshness: freshness(entry.snippet, options.now),
@@ -249618,25 +249667,17 @@ function createServer(directory) {
     title: "\u30B9\u30CB\u30DA\u30C3\u30C8\u3092\u4F7F\u3063\u3066\u5B9F\u88C5\u3059\u308B",
     description: "\u65E2\u5B58\u306E\u69CB\u6210\u3092\u78BA\u8A8D\u3057\u3001\u90E8\u54C1\u9078\u3073\u304B\u3089\u6B63\u5E38\u7CFB\u30FB\u5931\u6557\u6642\u306E\u5B9F\u884C\u78BA\u8A8D\u307E\u3067\u9032\u3081\u308B\u305F\u3081\u306E\u4F9D\u983C\u30C6\u30F3\u30D7\u30EC\u30FC\u30C8\u3002",
     argsSchema: external_exports.object({ task: external_exports.string().trim().min(1).max(6e3) })
-  }, ({ task }) => ({
-    messages: [{
-      role: "user",
-      content: {
-        type: "text",
-        text: [
-          "\u4EE5\u4E0B\u306E\u6848\u4EF6\u3092\u5BFE\u8C61\u30EA\u30DD\u30B8\u30C8\u30EA\u306B\u5B9F\u88C5\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
-          "1. \u30EA\u30DD\u30B8\u30C8\u30EA\u306E\u6307\u793A\u30FB\u65E2\u5B58\u5B9F\u88C5\u30FB\u30C6\u30B9\u30C8\u3092\u8AAD\u307F\u3001\u5165\u51FA\u529B\u3068\u53D7\u3051\u5165\u308C\u6761\u4EF6\u3092\u6C7A\u3081\u308B\u3002",
-          "2. \u5FC5\u8981\u306A\u6A5F\u80FD\u3054\u3068\u306Bsearch_snippets\u3067\u691C\u7D22\u3057\u3001readiness\u3001\u8A00\u8A9E\u3001\u5B9F\u884C\u74B0\u5883\u3001\u7528\u9014\u3092\u78BA\u8A8D\u3059\u308B\u3002",
-          "3. \u63A1\u7528\u5019\u88DC\u3092\u307E\u3068\u3081\u3066get_integration_bundle\uFF08format:compact\uFF09\u3067\u7167\u5408\u3059\u308B\u3002\u5229\u7528\u5148\u306E\u4F9D\u5B58\u4E00\u89A7\u3092target.packages\u3001\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB\u7B49\u3067\u78BA\u8A8D\u3067\u304D\u305F\u5B9F\u30D0\u30FC\u30B8\u30E7\u30F3\u3092target.packageVersions\u306B\u6E21\u3059\u3002\u7AF6\u5408\u30FB\u914D\u7F6E\u30FB\u5236\u7D04\u30FB\u672A\u78BA\u8A8D\u306E\u6761\u4EF6\u3092\u78BA\u8A8D\u3059\u308B\u3002",
-          "4. manifest\u306Efingerprint\u3092\u4F7F\u3044\u3001get_snippet_files\u3067\u5B9F\u88C5\u3068\u4F7F\u7528\u4F8B\u3092\u53D6\u5F97\u3059\u308B\uFF08\u5229\u7528\u5148\u306E\u30D5\u30A1\u30A4\u30EB\u540D\u898F\u7D04\u30FB\u30C6\u30B9\u30C8\u30E9\u30F3\u30CA\u30FC\u306Fconventions\u306B\u6E21\u3059\uFF09\u3002\u76F8\u5BFEimport\u3092\u4FDD\u3061\u3001\u65E2\u5B58\u69CB\u6210\u306B\u5408\u308F\u305B\u3066\u5B9F\u88C5\u3059\u308B\u3002\u540C\u68B1\u30C6\u30B9\u30C8\uFF08tests\uFF09\u304C\u3042\u308C\u3070\u53D6\u5F97\u3057\u3066\u5B9F\u884C\u3059\u308B\u3002",
-          "5. \u5B9F\u969B\u306E\u5165\u53E3\u304B\u3089\u6B63\u5E38\u7CFB\u3001\u5883\u754C\u5024\u3001\u5931\u6557\u6642\u3092\u691C\u8A3C\u3059\u308B\u3002\u4F7F\u7528\u3057\u305F\u90E8\u54C1\u3001\u8ABF\u6574\u70B9\u3001\u5B9F\u884C\u3057\u305F\u30C6\u30B9\u30C8\u3068\u672A\u78BA\u8A8D\u4E8B\u9805\u3092\u8A18\u9332\u3059\u308B\u3002",
-          "",
-          "\u6848\u4EF6\u306E\u4F9D\u983C\u5185\u5BB9",
-          task
-        ].join("\n")
-      }
-    }]
-  }));
+  }, ({ task }) => promptOf([
+    "\u4EE5\u4E0B\u306E\u6848\u4EF6\u3092\u5BFE\u8C61\u30EA\u30DD\u30B8\u30C8\u30EA\u306B\u5B9F\u88C5\u3057\u3066\u304F\u3060\u3055\u3044\u3002",
+    "1. \u30EA\u30DD\u30B8\u30C8\u30EA\u306E\u6307\u793A\u30FB\u65E2\u5B58\u5B9F\u88C5\u30FB\u30C6\u30B9\u30C8\u3092\u8AAD\u307F\u3001\u5165\u51FA\u529B\u3068\u53D7\u3051\u5165\u308C\u6761\u4EF6\u3092\u6C7A\u3081\u308B\u3002",
+    "2. \u5FC5\u8981\u306A\u6A5F\u80FD\u3054\u3068\u306Bsearch_snippets\u3067\u691C\u7D22\u3057\u3001readiness\u3001\u8A00\u8A9E\u3001\u5B9F\u884C\u74B0\u5883\u3001\u7528\u9014\u3092\u78BA\u8A8D\u3059\u308B\u3002",
+    "3. \u63A1\u7528\u5019\u88DC\u3092\u307E\u3068\u3081\u3066get_integration_bundle\uFF08format:compact\uFF09\u3067\u7167\u5408\u3059\u308B\u3002\u5229\u7528\u5148\u306E\u4F9D\u5B58\u4E00\u89A7\u3092target.packages\u3001\u30ED\u30C3\u30AF\u30D5\u30A1\u30A4\u30EB\u7B49\u3067\u78BA\u8A8D\u3067\u304D\u305F\u5B9F\u30D0\u30FC\u30B8\u30E7\u30F3\u3092target.packageVersions\u306B\u6E21\u3059\u3002\u7AF6\u5408\u30FB\u914D\u7F6E\u30FB\u5236\u7D04\u30FB\u672A\u78BA\u8A8D\u306E\u6761\u4EF6\u3092\u78BA\u8A8D\u3059\u308B\u3002",
+    "4. manifest\u306Efingerprint\u3092\u4F7F\u3044\u3001get_snippet_files\u3067\u5B9F\u88C5\u3068\u4F7F\u7528\u4F8B\u3092\u53D6\u5F97\u3059\u308B\uFF08\u5229\u7528\u5148\u306E\u30D5\u30A1\u30A4\u30EB\u540D\u898F\u7D04\u30FB\u30C6\u30B9\u30C8\u30E9\u30F3\u30CA\u30FC\u306Fconventions\u306B\u6E21\u3059\uFF09\u3002\u76F8\u5BFEimport\u3092\u4FDD\u3061\u3001\u65E2\u5B58\u69CB\u6210\u306B\u5408\u308F\u305B\u3066\u5B9F\u88C5\u3059\u308B\u3002\u540C\u68B1\u30C6\u30B9\u30C8\uFF08tests\uFF09\u304C\u3042\u308C\u3070\u53D6\u5F97\u3057\u3066\u5B9F\u884C\u3059\u308B\u3002",
+    "5. \u5B9F\u969B\u306E\u5165\u53E3\u304B\u3089\u6B63\u5E38\u7CFB\u3001\u5883\u754C\u5024\u3001\u5931\u6557\u6642\u3092\u691C\u8A3C\u3059\u308B\u3002\u4F7F\u7528\u3057\u305F\u90E8\u54C1\u3001\u8ABF\u6574\u70B9\u3001\u5B9F\u884C\u3057\u305F\u30C6\u30B9\u30C8\u3068\u672A\u78BA\u8A8D\u4E8B\u9805\u3092\u8A18\u9332\u3059\u308B\u3002",
+    "",
+    "\u6848\u4EF6\u306E\u4F9D\u983C\u5185\u5BB9",
+    task
+  ]));
   return server2;
 }
 

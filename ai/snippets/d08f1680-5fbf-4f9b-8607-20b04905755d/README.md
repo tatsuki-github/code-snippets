@@ -1,8 +1,8 @@
 # parallel_map（Go）
 
 ID: d08f1680-5fbf-4f9b-8607-20b04905755d
-Revision: 1
-Fingerprint: c46bca05ba3cf59ee983631b55b9e965f0e1f5acd5efd67df237f5056210f5c9
+Revision: 2
+Fingerprint: 6011c89091ed44ff42473106dc05b23c1c6af43fb2cbb55ae80d9dc756377f24
 
 ## 用途
 同時実行数を制限しつつ入力順を保つジェネリックな並列 Map。
@@ -14,7 +14,7 @@ Fingerprint: c46bca05ba3cf59ee983631b55b9e965f0e1f5acd5efd67df237f5056210f5c9
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-- "sync": 対応バージョン未確認 (builtin) 標準ライブラリ。
+- sync: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Go の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

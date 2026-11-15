@@ -1,8 +1,8 @@
 # rateLimitClientIp
 
 ID: cf48b3cc-6f9e-4c91-bfad-90cd4c539baa
-Revision: 1
-Fingerprint: f2fa66173b2c4a57fb6e31d49fa9c44cf3d9d519a681e2debe49f752c196387a
+Revision: 2
+Fingerprint: 8f2254afa35d70f873b8ce2540103f3c0b5092881623e04e4671603c23ac3072
 
 ## 用途
 レート制限キー用にクライアント IP 表記を正規化する。
@@ -13,9 +13,9 @@ Fingerprint: f2fa66173b2c4a57fb6e31d49fa9c44cf3d9d519a681e2debe49f752c196387a
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: node; SSR: compatible
 - net: 対応バージョン未確認 (builtin) Node.js builtin
-- 必要な標準APIが実行環境にあることを確認する。
+- Node.js で使用する（node: の組み込みモジュールを使う）。
 
 ## 配置する実装
 - rateLimitClientIp.ts

@@ -1,8 +1,8 @@
 # retry（Go）
 
 ID: 44fe14ab-a93d-4401-b6e1-9b2738f585e6
-Revision: 1
-Fingerprint: 30d030397bbfa16aa240d1c2f1ef7a3842ce2745d35b93244a278b73ea4bd7c6
+Revision: 2
+Fingerprint: f6dfa3c69f0bea9b7ef51642f443f65a89749d2bfe2cd6ae99b21f2aab27054d
 
 ## 用途
 context 対応の指数バックオフ再試行。
@@ -14,7 +14,9 @@ context 対応の指数バックオフ再試行。
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-- (: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- context: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- math: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- time: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Go の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 

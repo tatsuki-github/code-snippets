@@ -229,6 +229,8 @@ for (const c of capped) {
     role: 'implementation' as const,
   };
   const analyzed = analyzeFiles([implFile]);
+  // node: の組み込みモジュールを使う TS/JS はブラウザでは動かないので、universal ではなく node にする
+  const runtime = meta.runtime === 'universal' && analyzed.imports.some((x) => x.startsWith('node:')) ? 'node' : meta.runtime;
   const exampleCode = buildExample(safeName, ext, code, analyzed.exports);
   const exampleFile = {
     name: exampleName,
@@ -280,13 +282,13 @@ for (const c of capped) {
       useCases: [`${safeName} の処理を他プロジェクトで再利用するとき。`, purpose],
       notFor: ['アプリ固有の配線・画面全体の代替'],
       aliases: [safeName.replace(/\.[^.]+$/, ''), meta.language, '共通処理', '関数'],
-      runtime: meta.runtime,
-      ssr: meta.runtime === 'browser' ? 'client-only' : 'compatible',
+      runtime,
+      ssr: runtime === 'browser' ? 'client-only' : 'compatible',
       dependencies: [...depMap.values()],
       requirements: [
         meta.language === 'python'
           ? 'Python 3 系で実行できることを確認する。'
-          : meta.runtime === 'node'
+          : runtime === 'node'
             ? 'Node.js / シェル環境で使用する。'
             : '必要な標準APIが実行環境にあることを確認する。',
       ],

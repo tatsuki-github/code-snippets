@@ -1,8 +1,8 @@
 # auth（narekomu-ai-chatbot）
 
 ID: bcf7e318-2e51-45c5-a9ca-da09283c828e
-Revision: 1
-Fingerprint: d3f909bd10a20b95caf258f004533098e44190347363a934991047a2797069cd
+Revision: 2
+Fingerprint: a7c22d66940b797e74bf8cf059f219c5287b55f0a202e798bc59e8a5fc69d0e8
 
 ## 用途
 Relative path or absolute URL; validated on the server.
@@ -13,9 +13,9 @@ Relative path or absolute URL; validated on the server.
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: browser; SSR: compatible
 
-- 必要な標準APIが実行環境にあることを確認する。
+- ブラウザで使用する（window / document / navigator などの DOM API を使う）。
 
 ## 配置する実装
 - auth.ts

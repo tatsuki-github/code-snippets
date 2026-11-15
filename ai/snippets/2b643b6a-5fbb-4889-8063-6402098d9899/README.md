@@ -1,8 +1,8 @@
 # codeBlockDownload
 
 ID: 2b643b6a-5fbb-4889-8063-6402098d9899
-Revision: 1
-Fingerprint: 78abef21b690e84e1886b72db0efcebd99feb46f8acdb9618d5cf257dbaa2ec1
+Revision: 2
+Fingerprint: 9cf964f7ba2f14465fd145b491346c60bb82e3faad42c23ead86b13d9d85c8ef
 
 ## 用途
 Map fence language → DownloadDialog extension values (aliases / multi-name langs).
@@ -14,9 +14,9 @@ Map fence language → DownloadDialog extension values (aliases / multi-name lan
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: browser; SSR: compatible
 
-- 必要な標準APIが実行環境にあることを確認する。
+- ブラウザで使用する（window / document / navigator などの DOM API を使う）。
 
 ## 配置する実装
 - codeBlockDownload.ts

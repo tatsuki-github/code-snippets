@@ -1,8 +1,8 @@
 # JWT の署名と検証（HS256）
 
 ID: cd773bf9-9565-4f00-81c3-e79c83f61b0b
-Revision: 3
-Fingerprint: 33afe72ad2351cd8a8a08930748c5ca36addfb9943a2dd4d0292471d65f97312
+Revision: 5
+Fingerprint: 61053bc54df70731c5583e054ca8d47bf5d2069229460e886ad77cb8387d8e73
 
 ## 用途
 HS256 の JWT を署名・検証する。alg 固定・有効期限・iss/aud 検証付き。
@@ -58,7 +58,7 @@ Runtime: universal; SSR: compatible
   "source": {
     "path": "scripts/catalog/biz-library/jwt.ts",
     "commit": null,
-    "sha256": "151e0fea4b5e148cddc28043dd28b7c23b1ab2a16f29786569c094c7b5e7ee69",
+    "sha256": "be6674f349e33a243d59ab97f5c95718562a8982cdf88dd6db63d390ccbd9ce2",
     "modified": false
   },
   "provenance": [

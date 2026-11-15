@@ -97,7 +97,6 @@ describe('planRename: ルール', () => {
 });
 
 describe('planRename: 衝突と順序', () => {
-  const lower: RenameRule[] = [{ type: 'case', to: 'lower' }];
   it('同じ名前になるものは、既定ではエラー（誰と衝突したか分かる）', () => {
     expect(() => rename(['A.txt', 'B.txt'], [{ type: 'replace', find: '^[AB]$', with: 'c', regex: true }])).toThrow(/名前が重複します/);
     expect(() => rename(['A.txt', 'b.txt'], [{ type: 'replace', find: 'A', with: 'b' }])).toThrow(/b\.txt/);

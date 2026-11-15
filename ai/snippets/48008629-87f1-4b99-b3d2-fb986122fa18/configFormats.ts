@@ -171,7 +171,7 @@ class TomlParser {
     defineKey(cur, last, t);
     return t;
   }
-  private keyValue(table: Tbl): void {
+  private keyValue(table: Tbl, depth = 0): void {
     const path = this.keyPath();
     this.skipWs();
     if (this.peek() !== '=') this.err('= がありません');
@@ -193,7 +193,7 @@ class TomlParser {
     });
     const last = path[path.length - 1]!;
     if (hasOwn(cur, last)) this.err(`キーが重複しています: ${path.join('.')}`);
-    defineKey(cur, last, this.value(1));
+    defineKey(cur, last, this.value(depth + 1));
   }
   // ---- 値
   private value(depth: number): ConfigValue {
@@ -421,7 +421,7 @@ class TomlParser {
     }
     for (;;) {
       this.skipWs();
-      this.keyValue(t);
+      this.keyValue(t, depth);
       this.skipWs();
       if (this.peek() === ',') {
         this.i++;
@@ -748,7 +748,7 @@ class YamlParser {
       return structuredClone(v);
     }
     if (t[0] === '|' || t[0] === '>') return this.blockScalar(parentIndent, t, l.no);
-    if (t[0] === '[' || t[0] === '{') return this.flowFrom(l, parentIndent, depth);
+    if (t[0] === '[' || t[0] === '{') return this.flowFrom(l, depth);
     if (t[0] === '"' || t[0] === "'") return this.quoted(l, parentIndent);
     return this.plainMulti(l, parentIndent, inMap);
   }
@@ -914,7 +914,7 @@ class YamlParser {
     return body.replace(/\n+$/, '') + (atEnd ? '' : '\n');
   }
   // ---- フロー形式（[ ] { }）
-  private flowFrom(l: Ln, parentIndent: number, depth: number): ConfigValue {
+  private flowFrom(l: Ln, depth: number): ConfigValue {
     // 閉じ括弧までの行をつなげる
     let text = l.text;
     let consumed = 1;
@@ -958,10 +958,8 @@ class YamlParser {
     }
     this.pos += consumed;
     const f = new FlowReader(text, (s) => this.scalar(s), (s) => this.unquote(s), (m) => this.err(m, l.no), this.o.maxDepth, (n) => this.bump(n), this.anchors, (v) => this.size(v));
-    const v = f.parseTop();
-    void depth;
-    void parentIndent;
-    return v;
+    // ブロック形式の中のフロー形式も、外側の深さから数える（[[[...]]] を入れ子のマップの奥に置いて上限を超えさせない）
+    return f.parseTop(depth);
   }
 }
 
@@ -1007,9 +1005,9 @@ class FlowReader {
     private readonly anchors: Map<string, ConfigValue>,
     private readonly size: (v: ConfigValue) => number,
   ) {}
-  parseTop(): ConfigValue {
+  parseTop(depth: number): ConfigValue {
     this.ws();
-    const v = this.value(0);
+    const v = this.value(depth);
     this.ws();
     if (this.i < this.s.length) this.err(`フローのあとに余計な文字があります: ${JSON.stringify(this.s.slice(this.i, this.i + 20))}`);
     return v;

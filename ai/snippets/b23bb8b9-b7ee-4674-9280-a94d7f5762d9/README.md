@@ -1,8 +1,8 @@
 # 外部コマンドの安全な実行（シェルを使わない・環境変数の許可リスト・タイムアウトで木ごと終了）と ffmpeg・ImageMagick・pdftoppm・tesseract・ssh・rsync・デスクトップ通知の引数ビルダー
 
 ID: b23bb8b9-b7ee-4674-9280-a94d7f5762d9
-Revision: 1
-Fingerprint: 6fa07a4dcf8f8567fff4df48d3193bfdd1925336fbd0226cae7f40cc416e05a7
+Revision: 2
+Fingerprint: 69ee059f81f5a1b1db13805305a486b1a4494d8def627dc5e329503813a257e5
 
 ## 用途
 外部コマンドを、実行ファイルと引数の配列で、シェルを使わずに実行する（; | $() ` を含む値もそのまま 1 つの引数）。環境変数は許可したものだけ渡し、タイムアウトで孫プロセスまで終了し、出力は上限まで、AbortSignal で中断できる。ffmpeg（変換・サムネイル・音声）・ImageMagick・pdftoppm・tesseract・ssh・rsync・OS の通知の引数を、危険な形式（URL・@ファイル・ハイフン始まり）を拒否して作る。

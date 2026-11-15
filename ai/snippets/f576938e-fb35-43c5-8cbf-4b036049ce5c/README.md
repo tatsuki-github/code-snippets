@@ -1,8 +1,8 @@
 # auth（narekomu-ai-agent-studio）
 
 ID: f576938e-fb35-43c5-8cbf-4b036049ce5c
-Revision: 1
-Fingerprint: 704a296f285d504b304095f56b29f75e5ad8310b058464c42b61845dc723a74c
+Revision: 2
+Fingerprint: e06b4bc217759ce8d0c3e7ef3f95a474f5cb624656675a8c80d79c29f63bc0ec
 
 ## 用途
 Relative path or absolute URL; validated on the server.
@@ -13,9 +13,9 @@ Relative path or absolute URL; validated on the server.
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: browser; SSR: compatible
 
-- 必要な標準APIが実行環境にあることを確認する。
+- ブラウザで使用する（window / document / navigator などの DOM API を使う）。
 
 ## 配置する実装
 - auth.ts

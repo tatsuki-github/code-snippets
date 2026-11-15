@@ -876,12 +876,11 @@ describe('通知と送信待ち', () => {
   it('無効化されたユーザーには送らない', async () => {
     const { app, db } = setup2();
     const ed = await as(app, 'ed1', 'editor');
-    const m1 = await as(app, 'mg1', 'manager');
+    await as(app, 'mg1', 'manager'); // 通知先になる承認者を作ってから無効化する
     db.exec("UPDATE users SET active = 0 WHERE username = 'mg1'");
     const p = await mkPurchase(ed);
     await move(ed, p.id, 'submit', 1);
     expect((db.prepare("SELECT COUNT(*) AS n FROM notifications n JOIN users u ON u.id = n.user_id WHERE u.username = 'mg1'").get() as { n: number }).n).toBe(0);
-    void m1;
   });
   it('deliver がなければ送信待ちは作られない', async () => {
     const { app, db } = setup2();

@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { CatalogStore, projectRoot } from '../../backend/src/catalog/store';
 import { analyzeFiles } from '../../backend/src/catalog/analyze';
 import { normalizeSnippet } from '../../shared/snippet';
+import { keepVerification, sameAuthored } from './authored';
 
 type Spec = { name: string; title: string; purpose: string; ref: string; tags: string[]; aliases: string[]; portal?: boolean; note?: string; ext?: 'ts' | 'tsx'; category?: string; extra?: string[] };
 const SPECS: Spec[] = [
@@ -123,8 +124,8 @@ for (const s of SPECS) {
     source: { path: rel, commit: null, sha256: createHash('sha256').update(code).digest('hex'), modified: false },
     provenance: [{ file: `${s.name}.${ext}`, path: rel, commit: null, note: `本リポジトリで作成。設計参考: ${s.ref}` }],
   });
-  if (prev && JSON.stringify(prev.files) === JSON.stringify(snippet.files) && prev.description === snippet.description) continue;
-  await store.write(snippet);
+  if (sameAuthored(prev, snippet)) continue;
+  await store.write(keepVerification(prev, snippet));
   if (prev) updated++;
   else added++;
 }

@@ -573,7 +573,7 @@ describe('claudeStream: 中止と無通信タイムアウト', () => {
   it('呼び出し側が途中で止めたら（break / return）通信も閉じる', async () => {
     const st: { aborted?: boolean } = {};
     const ok = async () => resp(200, null, {}, sseBody([{ type: 'message_start', message: { usage: { input_tokens: 1, output_tokens: 0 } } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'a' } }, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'b' } }]));
-    const gen = streamClaude(req, { apiKey: 'k', fetchImpl: async (u, i) => { i.signal.addEventListener('abort', () => (st.aborted = true)); return ok(); } });
+    const gen = streamClaude(req, { apiKey: 'k', fetchImpl: async (_u, i) => { i.signal.addEventListener('abort', () => (st.aborted = true)); return ok(); } });
     expect((await gen.next()).value).toBe('a');
     await gen.return({ text: '', stopReason: null, usage: { input_tokens: 0, output_tokens: 0 } });
     expect(st.aborted).toBe(true);

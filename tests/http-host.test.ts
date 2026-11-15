@@ -35,3 +35,12 @@ it('analyze: Python の import os, sys は os を依存として数える', () =
   const r = analyzeFiles([{ name: 'a.py', language: 'python', code: 'import os, sys\n', role: 'implementation' }]);
   expect(r.imports).toContain('os');
 });
+
+it('analyze: Go・Java・Kotlin・Swift の import を言語ごとに読む（Python の規則で "fmt" や ( を依存にしない）', () => {
+  const imports = (name: string, code: string) => analyzeFiles([{ name, language: 'x', code, role: 'implementation' }]).imports;
+  expect(imports('a.go', 'package x\nimport "fmt"\nimport (\n  "net/http"\n  str "strings"\n  _ "embed"\n)\nfunc A() {}')).toEqual(['fmt', 'net/http', 'strings', 'embed']);
+  expect(imports('A.java', 'import java.util.List;\nimport static org.junit.Assert.assertEquals;\nimport java.io.*;')).toEqual(['java.util.List', 'org.junit.Assert.assertEquals', 'java.io']);
+  expect(imports('a.kt', 'import kotlinx.coroutines.flow.Flow\nimport a.B as C')).toEqual(['kotlinx.coroutines.flow.Flow', 'a.B']);
+  expect(imports('a.swift', 'import Foundation')).toEqual(['Foundation']);
+  expect(imports('run.sh', 'import foo')).toEqual([]);
+});

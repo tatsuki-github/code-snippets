@@ -4,6 +4,7 @@ import {
   readFile,
   writeFile,
   rename,
+  stat,
   unlink,
 } from "node:fs/promises";
 import { resolve, join, dirname } from "node:path";
@@ -38,23 +39,44 @@ export class CatalogError extends Error {
     public status = 400,
   ) {
     super(message);
+    this.name = "CatalogError";
   }
+}
+/** 読み込んだ部品の、ファイルの状態（変更の検出用）と検証済みの内容。 */
+interface CacheEntry {
+  key: string;
+  snippet: Snippet;
 }
 export class CatalogStore {
   private queue: Promise<unknown> = Promise.resolve();
+  /**
+   * 読み込み済みの部品。ファイルの更新日時（ナノ秒）・大きさ・inode が変わらない限り、JSON の解析と検証をやり直さない
+   * （検索のたびに約 1000 件・15MB を読み直すと、1 回あたり数百 ms かかるため）。
+   * 呼び出し側が結果を書き換えてもキャッシュが汚れないよう、返すのは複製。
+   */
+  private cache = new Map<string, CacheEntry>();
   constructor(readonly directory = dataDirectory()) {}
   private path(id: string) {
     if (!snippetId.test(id)) throw new CatalogError("IDの形式が不正です");
     return join(this.directory, id + ".json");
   }
   async get(id: string) {
+    const file = this.path(id);
     try {
-      return normalizeSnippet(
-        JSON.parse(await readFile(this.path(id), "utf8")),
+      const st = await stat(file, { bigint: true });
+      const key = `${st.mtimeNs}:${st.size}:${st.ino}`;
+      const cached = this.cache.get(id);
+      if (cached?.key === key) return structuredClone(cached.snippet);
+      const snippet = normalizeSnippet(
+        JSON.parse(await readFile(file, "utf8")),
       );
+      this.cache.set(id, { key, snippet });
+      return structuredClone(snippet);
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT")
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+        this.cache.delete(id);
         throw new CatalogError("スニペットがありません", 404);
+      }
       throw e;
     }
   }
@@ -93,6 +115,7 @@ export class CatalogStore {
     try {
       await writeFile(temp, JSON.stringify(s, null, 2) + "\n");
       await rename(temp, target);
+      this.cache.delete(s.id);
     } finally {
       await unlink(temp).catch(() => {});
     }
@@ -150,6 +173,7 @@ export class CatalogStore {
       if (old.revision !== revision)
         throw new CatalogError("別の画面で更新されています", 409);
       await unlink(this.path(id));
+      this.cache.delete(id);
     });
   }
 }

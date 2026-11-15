@@ -122,12 +122,14 @@ try {
     if (!pythonCmd) {
       throw Error('Python not available; install a real interpreter (Windows Store stub is not enough)');
     }
-    for (const p of pyFiles) {
-      const one = run(pythonCmd, [...pythonArgsPrefix, p]);
-      if (one.status !== 0) {
-        throw Error(`Python py_compile failed for ${p}: ${one.stderr || one.stdout || one.status}`);
+    // py_compile は複数のファイルを 1 回で検査でき、失敗したファイル名をエラーに含める（1 ファイルずつ起動すると遅い）
+    for (let i = 0; i < pyFiles.length; i += 100) {
+      const batch = pyFiles.slice(i, i + 100);
+      const r = run(pythonCmd, [...pythonArgsPrefix, ...batch]);
+      if (r.status !== 0) {
+        throw Error(`Python py_compile failed: ${r.stderr || r.stdout || r.status}`);
       }
-      pyChecked += 1;
+      pyChecked += batch.length;
     }
   }
   // Syntax checks for other languages run only when the toolchain is installed.
@@ -143,6 +145,11 @@ try {
   };
   const syntaxChecked = {};
   const syntaxSkipped = new Set();
+  const available = new Map();
+  const hasTool = (cmd) => {
+    if (!available.has(cmd)) available.set(cmd, !spawnSync(cmd, ['--version'], { encoding: 'utf8' }).error);
+    return available.get(cmd);
+  };
   for (const f of otherFiles) {
     const ext = f.name.split('.').pop();
     if (ext === 'json') {
@@ -156,8 +163,7 @@ try {
     const entry = SYNTAX[ext];
     if (!entry) continue;
     const [cmd, argsOf] = entry;
-    const probe = spawnSync(cmd, ['--version'], { encoding: 'utf8' });
-    if (probe.error) {
+    if (!hasTool(cmd)) {
       syntaxSkipped.add(ext);
       continue;
     }

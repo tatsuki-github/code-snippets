@@ -1,4 +1,4 @@
-import { build, type Plugin } from "esbuild";
+import { build, type Loader, type Plugin } from "esbuild";
 import postcss from "postcss";
 import tailwindcss from "tailwindcss";
 import { createRequire } from "node:module";
@@ -9,6 +9,13 @@ export type PreviewFile = {
   role?: string;
 };
 const require = createRequire(import.meta.url);
+const loaders: Record<string, Loader> = {
+  json: "json",
+  css: "css",
+  tsx: "tsx",
+  ts: "ts",
+  jsx: "jsx",
+};
 const packages = new Set([
   "react",
   "react-dom",
@@ -24,7 +31,7 @@ export function previewEntry(files: PreviewFile[]): string {
   const custom = files.find(
     (f) => f.name === "Preview.tsx" || f.name === "Preview.jsx",
   );
-  if (custom) return `export { default } from './${custom.name}';`;
+  if (custom) return `export {default} from './${custom.name}';`;
   const example = files.find(
     (f) => f.role === "example" && /\.[jt]sx$/.test(f.name),
   );
@@ -76,23 +83,14 @@ export async function buildPreview(files: PreviewFile[]): Promise<string> {
           return { errors: [{ text: `未対応の依存ライブラリ: ${args.path}` }] };
         return { path: require.resolve(args.path) };
       });
-      b.onResolve({ filter: /^__entry.tsx$/ }, () => ({
+      b.onResolve({ filter: /^__entry\.tsx$/ }, () => ({
         path: "__entry.tsx",
         namespace: "snippet",
       }));
       b.onLoad({ filter: /.*/, namespace: "snippet" }, (args) => ({
         contents: modules.get(args.path)!,
-        loader: args.path.endsWith(".json")
-          ? "json"
-          : args.path.endsWith(".css")
-            ? "css"
-            : args.path.endsWith(".tsx")
-              ? "tsx"
-              : args.path.endsWith(".ts")
-                ? "ts"
-                : args.path.endsWith(".jsx")
-                  ? "jsx"
-                  : "js",
+        loader:
+          loaders[args.path.slice(args.path.lastIndexOf(".") + 1)] ?? "js",
         resolveDir: process.cwd(),
       }));
     },

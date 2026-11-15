@@ -31,7 +31,7 @@ export function LibrarySidebar({
       <div className="side-label">ライブラリ</div>
       <button
         className={
-          !favorite && category === "すべて" && technology === "すべて"
+          !favorite && category === "すべて" && technology === "すべて" && !tag
             ? "active"
             : ""
         }

@@ -1,8 +1,8 @@
 # cropVisibleImage
 
 ID: a309202e-f509-4212-944c-14c11d850ff3
-Revision: 1
-Fingerprint: 65297bf26e916bdeddfbd35f1efa1f844053d7d3a915ab8d6b0cd44057e26b08
+Revision: 2
+Fingerprint: bd533ccceae7999879e75f75f19feacfc6607b5b85470d9e23bf95db064e0164
 
 ## 用途
 cropVisibleImage.ts の再利用可能な処理。
@@ -13,9 +13,9 @@ cropVisibleImage.ts の再利用可能な処理。
 - アプリ固有の配線・画面全体の代替
 
 ## 環境と依存
-Runtime: universal; SSR: compatible
+Runtime: browser; SSR: compatible
 
-- 必要な標準APIが実行環境にあることを確認する。
+- ブラウザで使用する（window / document / navigator などの DOM API を使う）。
 
 ## 配置する実装
 - cropVisibleImage.ts

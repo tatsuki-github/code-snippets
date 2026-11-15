@@ -1,8 +1,8 @@
 # token_bucket（Go）
 
 ID: 1efd344c-5d29-44ad-8491-ce4fbbb8533a
-Revision: 1
-Fingerprint: 72f5fdf2b22d05f1426ebd694fc51fddbcb9a68b71e6fbb562cf90f4369ce94c
+Revision: 2
+Fingerprint: 3b36935ca942dfb56569200b78ff8218f324616ad94a830a7d3e7754379d8cd6
 
 ## 用途
 goroutine セーフなトークンバケット方式のレートリミッター。
@@ -14,7 +14,8 @@ goroutine セーフなトークンバケット方式のレートリミッター�
 
 ## 環境と依存
 Runtime: universal; SSR: compatible
-- (: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- sync: 対応バージョン未確認 (builtin) 標準ライブラリ。
+- time: 対応バージョン未確認 (builtin) 標準ライブラリ。
 - Go の実行環境があること。
 - 外部ライブラリは不要（標準ライブラリのみ）。
 
