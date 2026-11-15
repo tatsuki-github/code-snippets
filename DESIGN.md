@@ -129,4 +129,8 @@ POST /api/previewは保存ファイルを実行せずesbuildでブラウザ用�
 - 照合の方針: ネットワークの部品は、モックではなく実際の HTTP サーバー（`mockServer`）・実際の TCP ソケットで検証した（WebSocket は Node.js の WebSocket クライアントと、生のフレームを作る低レベルのクライアントの両方）。時計・待ち・乱数を差し替えられる設計にして、待ち時間の値を厳密に検査しつつ、タイムアウトなど実時間が必要なものは実時間で確かめた。
 - 検証で見つけた不具合: Retry-After の `-5` や `1.5` を日付として読んで 0 秒待ちにしていた（Date.parse が緩いため）。Link ヘッダーの rel="nextpage" を next と誤判定。WebSocket サーバーが、相手が close フレームなしで接続を閉じたときに半開きのまま残り、接続の一覧から消えなかった（Node.js の HTTP サーバーのソケットは allowHalfOpen のため）。
 - 限界: 実在の外部サービスへの接続は未検証。レート制限・サーキットブレーカー・WebSocket の接続は 1 プロセス内。WebSocket の圧縮・サーバー間の broadcast・背圧は含まない。
-- 次: AI（トークン数・要約など）→ データ処理の残り（XML・JSON Schema・Markdown ↔ HTML）→ Web・API の残り（IMAP・SFTP・キュー）。
+- 第 4 弾（データ処理の残りと AI）: `jsonSchema`（draft 2020-12）・`textDiff`（Myers 法・unified diff）・`llmText`（トークン数の概算・分割要約）を追加。AI 30 件のうち的外れだった約 5 件（トークン数・要約・長文）が解消。
+- 照合の方針（続き）: JSON Schema は Python の jsonschema と、ランダムなスキーマと値 20000 組の判定を比べた。差分は、最小の編集距離を動的計画法（LCS）で、unified diff を GNU diff -u --minimal と GNU patch の両方向（自分が作った diff を patch で適用・GNU の diff を自分で適用）で照合した。トークン数だけは参照のトークナイザーがないため概算とし、そのことを部品の説明とスキルに明記した（性質の検証のみ）。
+- 検証中に直した点: JSON Schema は、未知の type や正でない multipleOf を、検証の前（コンパイル時）に検出するようにした。
+- 見送り: Markdown ↔ HTML は、照合できる参照実装が環境になく、仕様（CommonMark）が大きいため、今回は作らなかった（検証できないものを「動く」として出さない方針）。単位・通貨の換算も同様に、変換表の正しさを独立に確かめる手段がないので見送った。
+- 次: データ処理の残り（XML → JSON・Markdown ↔ HTML・HTML の表 → CSV）、Web・API の残り（IMAP・SFTP・キュー）。それぞれ参照実装または独立した照合手段を用意できるものから進める。

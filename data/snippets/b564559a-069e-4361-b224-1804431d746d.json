@@ -1,0 +1,175 @@
+{
+  "schemaVersion": 2,
+  "id": "b564559a-069e-4361-b224-1804431d746d",
+  "title": "LLM に渡す長いテキストの扱い（トークン数の概算・予算への切り詰め・分割・map-reduce の分割要約）",
+  "description": "トークナイザーなしのトークン数の概算（英数字・日本語・記号・空白で重みを変える）、予算に収まる切り詰め（行・文の区切りを優先・サロゲートペアを壊さない・前後どちらから残すか）、段落・行・文の区切りを優先した分割（重ねる量を指定でき、区切りのない巨大な 1 行も分ける）、長文を分割して並列に要約し（map）、要約を 1 回の呼び出しに収まるまでまとめ直す（reduce）summarizeLong を備える。LLM の呼び出しは関数で渡すのでプロバイダーを問わない。順序の保持・同時実行数・失敗の位置・中断・進み具合の通知・縮まない LLM の検出がある。\n前提・注意: トークン数は概算で、実際の値と ±30% 程度ずれる（正確な値は API のトークン数計算を使い、上限には余裕を持たせる）。分割は文字の種類による概算で、モデルごとのトークナイザーとは異なる。要約の品質は LLM とプロンプトしだいで、重要な数値・固有名詞の欠落は検証が必要。LLM の呼び出し（再試行・コスト上限）は別の部品（HTTP クライアント・費用管理）と組み合わせる。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 同梱テスト（llmText.test.ts・12 件）で、概算の単調性と加法性・巨大な入力・予算以下への切り詰め・分割の再構成（つなげると元に戻る）と重なり・偽の LLM による map-reduce（取りこぼしなし・順序・同時実行数・段ごとの予算・失敗の位置・中断・縮まない LLM）を検証済み。トークナイザーとの照合は行っていない（概算）。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "AI・LLM活用",
+    "llm",
+    "summarization",
+    "token-count",
+    "chunking",
+    "map-reduce",
+    "rag",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "llmText.ts",
+      "language": "typescript",
+      "code": "// LLM に渡す長いテキストの扱い: トークン数の概算・予算に収まる切り詰め・長文の分割要約（map-reduce）。LLM の呼び出しは関数で渡す（どのプロバイダーでも使える）。\n\n/**\n * トークン数の概算（トークナイザーなしの経験則）。英数字は約 4 文字 / トークン、日本語・中国語の文字は約 1.2 トークン / 字、記号・空白・絵文字はそれぞれ約 1。\n * 実際の値とは ±30% 程度ずれるので、上限ぎりぎりに使わず、余裕（safety）を持たせる。正確な値は API のトークン数計算を使うこと。\n */\nexport const estimateTokens = (text: string): number => {\n  let ascii = 0;\n  let cjk = 0;\n  let other = 0;\n  let inWord = false;\n  for (const ch of text) {\n    const cp = ch.codePointAt(0)!;\n    if ((cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a) || cp === 0x5f || (cp >= 0xc0 && cp <= 0x24f)) {\n      ascii++;\n      inWord = true;\n      continue;\n    }\n    if (inWord) {\n      inWord = false;\n    }\n    if ((cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0x3400 && cp <= 0x9fff) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xff66 && cp <= 0xff9f) || (cp >= 0xac00 && cp <= 0xd7a3) || cp >= 0x20000) cjk++;\n    else if (cp === 0x20 || cp === 0x0a || cp === 0x09 || cp === 0x0d) other += 0.25; // 空白は単語に付くことが多い\n    else other += 1;\n  }\n  return Math.ceil(ascii / 4 + cjk * 1.2 + other);\n};\n\n/** 概算のトークン数が maxTokens に収まるように、末尾を切る（コードポイントの途中では切らず、行や語の区切りを優先する）。切ったときは marker を付ける。 */\nexport const truncateToTokens = (text: string, maxTokens: number, { marker = '…（以下省略）', from = 'end' }: { marker?: string; from?: 'end' | 'start' } = {}): string => {\n  if (!(maxTokens > 0)) return '';\n  if (estimateTokens(text) <= maxTokens) return text;\n  const chars = Array.from(text);\n  const room = Math.max(0, maxTokens - estimateTokens(marker));\n  // 二分探索で、収まる最大の長さを求める\n  let lo = 0;\n  let hi = chars.length;\n  while (lo < hi) {\n    const mid = (lo + hi + 1) >> 1;\n    const piece = from === 'end' ? chars.slice(0, mid).join('') : chars.slice(chars.length - mid).join('');\n    if (estimateTokens(piece) <= room) lo = mid;\n    else hi = mid - 1;\n  }\n  let piece = from === 'end' ? chars.slice(0, lo).join('') : chars.slice(chars.length - lo).join('');\n  const cut = from === 'end' ? Math.max(piece.lastIndexOf('\\n'), piece.lastIndexOf('。'), piece.lastIndexOf('. ')) : piece.indexOf('\\n');\n  if (from === 'end' && cut > piece.length * 0.8) piece = piece.slice(0, cut + 1);\n  if (from === 'start' && cut >= 0 && cut < piece.length * 0.2) piece = piece.slice(cut + 1);\n  return from === 'end' ? piece + marker : marker + piece;\n};\n\n/** 段落・行・文の区切りを優先して、各ブロックが maxTokens（概算）以下になるように分ける。区切りが見つからないほど長い塊は、文字数で割る。overlapTokens だけ前のブロックの末尾を重ねる。 */\nexport const splitByTokens = (text: string, maxTokens: number, { overlapTokens = 0 }: { overlapTokens?: number } = {}): string[] => {\n  if (!(maxTokens >= 1)) throw new RangeError('maxTokens は 1 以上にしてください');\n  if (overlapTokens < 0 || overlapTokens >= maxTokens) throw new RangeError('overlapTokens は 0 以上 maxTokens 未満にしてください');\n  const units: string[] = [];\n  const pieces = (s: string, seps: RegExp[]): string[] => {\n    if (estimateTokens(s) <= maxTokens) return [s];\n    const [sep, ...rest] = seps;\n    if (!sep) {\n      const chars = Array.from(s);\n      const out: string[] = [];\n      let cur = '';\n      for (const c of chars) {\n        if (cur && estimateTokens(cur + c) > maxTokens) {\n          out.push(cur);\n          cur = '';\n        }\n        cur += c;\n      }\n      return cur ? [...out, cur] : out;\n    }\n    return s.split(sep).flatMap((p) => pieces(p, rest));\n  };\n  // 区切り（\\n\\n・\\n・文末）を残したまま分ける\n  for (const p of pieces(text, [/(?<=\\n\\n)/, /(?<=\\n)/, /(?<=[。！？!?]|\\. )/])) if (p !== '') units.push(p);\n  const blocks: string[] = [];\n  let cur = '';\n  for (const u of units) {\n    if (cur && estimateTokens(cur + u) > maxTokens) {\n      blocks.push(cur);\n      const tail = overlapTokens > 0 ? truncateToTokens(cur, overlapTokens, { marker: '', from: 'start' }) : '';\n      cur = tail;\n      if (cur && estimateTokens(cur + u) > maxTokens) cur = '';\n    }\n    cur += u;\n  }\n  if (cur.trim() !== '' || blocks.length === 0) blocks.push(cur);\n  return blocks;\n};\n\nexport type LlmFn = (prompt: string, options: { signal?: AbortSignal; stage: 'map' | 'reduce'; depth: number; index: number }) => Promise<string>;\nexport interface SummarizeOptions {\n  /** 1 回の呼び出しに渡す本文の上限（概算のトークン）。既定 3000。プロンプトの文言と出力のぶんは別に見込む。 */\n  chunkTokens?: number;\n  /** 同時に呼ぶ数（既定 3）。 */\n  concurrency?: number;\n  /** 各ブロックの要約を作るプロンプト。{text} に本文が入る。 */\n  mapPrompt?: string;\n  /** 要約をまとめるプロンプト。{text} に、それまでの要約をつなげたものが入る。 */\n  reducePrompt?: string;\n  /** まとめの段数の上限（既定 6）。要約が縮まなければ打ち切る。 */\n  maxDepth?: number;\n  signal?: AbortSignal;\n  /** 進み具合の通知。 */\n  onProgress?: (p: { stage: 'map' | 'reduce'; depth: number; done: number; total: number }) => void;\n}\nexport class SummarizeError extends Error {\n  constructor(message: string, options?: { cause?: unknown }) {\n    super(message, options);\n    this.name = 'SummarizeError';\n  }\n}\nconst DEFAULT_MAP = '次の文章を、重要な事実・数値・固有名詞・結論を落とさずに簡潔に要約してください。\\n\\n{text}';\nconst DEFAULT_REDUCE = '次は、長い文章を分けて作った部分ごとの要約です。重複をまとめ、全体を 1 つの要約にしてください。\\n\\n{text}';\nconst fill = (tpl: string, text: string) => (tpl.includes('{text}') ? tpl.replace('{text}', () => text) : `${tpl}\\n\\n${text}`); // $ を含む本文でも置換記号として扱わない\n/**\n * 長い文章を、(1) ブロックに分けて並列に要約し（map）、(2) 要約をつなげて 1 回の呼び出しに収まるまで繰り返しまとめる（reduce）。\n * 順序は保たれる。LLM の失敗は SummarizeError（どの段階のどのブロックか）。signal で中断できる。\n */\nexport const summarizeLong = async (text: string, llm: LlmFn, { chunkTokens = 3000, concurrency = 3, mapPrompt = DEFAULT_MAP, reducePrompt = DEFAULT_REDUCE, maxDepth = 6, signal, onProgress }: SummarizeOptions = {}): Promise<string> => {\n  if (text.trim() === '') return '';\n  const runAll = async (inputs: string[], stage: 'map' | 'reduce', depth: number, tpl: string): Promise<string[]> => {\n    const out = new Array<string>(inputs.length);\n    let next = 0;\n    let done = 0;\n    let failed: unknown = null;\n    const worker = async () => {\n      while (failed === null) {\n        signal?.throwIfAborted();\n        const i = next++;\n        if (i >= inputs.length) return;\n        try {\n          out[i] = await llm(fill(tpl, inputs[i]!), { signal, stage, depth, index: i });\n        } catch (e) {\n          failed = new SummarizeError(`${stage === 'map' ? '分割した要約' : 'まとめ'}（段 ${depth}・${i + 1}/${inputs.length} 番目）に失敗しました: ${(e as Error).message}`, { cause: e });\n          return;\n        }\n        onProgress?.({ stage, depth, done: ++done, total: inputs.length });\n      }\n    };\n    await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, inputs.length)) }, worker));\n    if (failed !== null) throw failed;\n    signal?.throwIfAborted();\n    return out;\n  };\n  let parts = splitByTokens(text, chunkTokens);\n  if (parts.length === 1 && estimateTokens(text) <= chunkTokens) return (await runAll(parts, 'map', 0, mapPrompt))[0]!.trim();\n  let summaries = await runAll(parts, 'map', 0, mapPrompt);\n  for (let depth = 1; ; depth++) {\n    const joined = summaries.map((s) => s.trim()).join('\\n\\n');\n    if (estimateTokens(joined) <= chunkTokens) return (await runAll([joined], 'reduce', depth, reducePrompt))[0]!.trim();\n    if (depth > maxDepth) throw new SummarizeError(`要約が ${maxDepth} 段でも収まりませんでした（${estimateTokens(joined)} > ${chunkTokens}）。LLM の出力が元より短くなっていない可能性があります`);\n    parts = splitByTokens(joined, chunkTokens);\n    if (parts.length >= summaries.length && depth > 1 && estimateTokens(joined) >= estimateTokens(summaries.join('')) * 0.98) throw new SummarizeError('要約を重ねても縮まりません（LLM の出力が短くなっていません）');\n    summaries = await runAll(parts, 'reduce', depth, reducePrompt);\n  }\n};\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { estimateTokens, splitByTokens, summarizeLong, truncateToTokens, type LlmFn } from './llmText';\n\nconst doc = '長い議事録…'.repeat(5000);\nconsole.log(estimateTokens(doc)); // 概算（±30%）。上限ぎりぎりに使わない\nconsole.log(truncateToTokens(doc, 500)); // 予算に収まるように切る（行・文の区切りを優先）\nconsole.log(splitByTokens(doc, 1000, { overlapTokens: 100 }).length); // 段落・文の区切りで分割（前のブロックの末尾を少し重ねる）\n\n// LLM は関数で渡す（Anthropic・OpenAI・社内のゲートウェイなど、何でもよい）\nconst llm: LlmFn = async (prompt, { signal }) => {\n  const res = await fetch('https://llm.example.com/v1/complete', { method: 'POST', body: JSON.stringify({ prompt }), signal });\n  return ((await res.json()) as { text: string }).text;\n};\nconst summary = await summarizeLong(doc, llm, { chunkTokens: 3000, concurrency: 3, onProgress: (p) => console.log(p.stage, p.done, '/', p.total) });\nconsole.log(summary);\n",
+      "role": "example"
+    },
+    {
+      "name": "llmText.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { SummarizeError, estimateTokens, splitByTokens, summarizeLong, truncateToTokens, type LlmFn } from './llmText';\n\ndescribe('estimateTokens（概算の性質）', () => {\n  it('空は 0。英単語は約 4 文字で 1 トークン。日本語は 1 文字 1 トークン強。空白は軽い。長くなれば単調に増える', () => {\n    expect(estimateTokens('')).toBe(0);\n    expect(estimateTokens('abcd')).toBe(1);\n    expect(estimateTokens('hello world')).toBeGreaterThanOrEqual(3);\n    expect(estimateTokens('hello world')).toBeLessThanOrEqual(5);\n    expect(estimateTokens('あいうえお')).toBe(6);\n    expect(estimateTokens('日本語のテキスト'.repeat(100))).toBeGreaterThan(estimateTokens('English text'.repeat(100)) / 2);\n    expect(estimateTokens('a b'.repeat(1000))).toBeGreaterThan(estimateTokens('a b'.repeat(100)));\n    let prev = 0;\n    for (let n = 1; n <= 200; n += 7) { const t = estimateTokens('日本語 mixed text 😀 ' .repeat(n)); expect(t).toBeGreaterThanOrEqual(prev); prev = t; }\n  });\n  it('2 つのテキストをつなげた概算は、それぞれの合計から大きくずれない（加法性）。サロゲートペア・制御文字・巨大な入力でも例外にならない', () => {\n    const a = '今日は晴れです。Hello, world! ';\n    const b = 'The quick brown fox jumps over the lazy dog. 吾輩は猫である。';\n    expect(Math.abs(estimateTokens(a + b) - (estimateTokens(a) + estimateTokens(b)))).toBeLessThanOrEqual(2);\n    expect(estimateTokens('😀𠮷\\u0000​﻿')).toBeGreaterThan(0);\n    const t = Date.now();\n    expect(estimateTokens('x'.repeat(5_000_000))).toBeGreaterThan(1_000_000);\n    expect(Date.now() - t).toBeLessThan(3000);\n  });\n});\n\ndescribe('truncateToTokens', () => {\n  it('収まるならそのまま。収まらなければ予算以下になり、目印が付く。行・文の区切りを優先する。開始側から残すこともできる', () => {\n    expect(truncateToTokens('short', 100)).toBe('short');\n    const text = Array.from({ length: 200 }, (_, i) => `これは ${i} 行目の文章です。`).join('\\n');\n    for (const budget of [10, 50, 300]) {\n      const out = truncateToTokens(text, budget);\n      expect(estimateTokens(out), `budget ${budget}`).toBeLessThanOrEqual(budget);\n      expect(out.endsWith('…（以下省略）')).toBe(true);\n    }\n    const out = truncateToTokens(text, 300);\n    expect(out.slice(0, -'…（以下省略）'.length).endsWith('\\n')).toBe(true); // 行の途中で切らない\n    const tail = truncateToTokens(text, 100, { from: 'start', marker: '（前略）' });\n    expect(tail.startsWith('（前略）')).toBe(true);\n    expect(text.endsWith(tail.slice('（前略）'.length))).toBe(true);\n    expect(estimateTokens(tail)).toBeLessThanOrEqual(100);\n    expect(truncateToTokens('abc', 0)).toBe('');\n    expect(truncateToTokens('𠮷'.repeat(100), 20)).not.toContain('�'); // サロゲートペアを壊さない\n  });\n});\n\ndescribe('splitByTokens', () => {\n  const doc = Array.from({ length: 60 }, (_, p) => Array.from({ length: 5 }, (_, s) => `段落${p}の第${s}文です。`).join('') ).join('\\n\\n');\n  it('すべてのブロックが上限以下で、つなげると元に戻る（重ならない設定）。段落の区切りを優先する', () => {\n    for (const max of [30, 100, 400]) {\n      const blocks = splitByTokens(doc, max);\n      expect(blocks.join(''), `max ${max}`).toBe(doc);\n      for (const b of blocks) expect(estimateTokens(b), `max ${max}`).toBeLessThanOrEqual(max);\n    }\n    const blocks = splitByTokens(doc, 400);\n    expect(blocks.slice(0, -1).every((b) => b.endsWith('\\n\\n') || b.endsWith('。'))).toBe(true);\n    expect(blocks.filter((b) => !b.endsWith('\\n\\n')).length).toBeLessThan(blocks.length); // 多くは段落の終わりで切れる\n  });\n  it('区切りがない巨大な 1 行・日本語・絵文字でも分けられる。overlap は前のブロックの末尾を重ねる。引数の検証', () => {\n    const line = 'あ'.repeat(5000);\n    const bs = splitByTokens(line, 100);\n    expect(bs.join('')).toBe(line);\n    expect(bs.every((b) => estimateTokens(b) <= 100)).toBe(true);\n    const emoji = '😀'.repeat(300);\n    expect(splitByTokens(emoji, 50).join('')).toBe(emoji);\n    const ov = splitByTokens(doc, 200, { overlapTokens: 30 });\n    expect(ov.length).toBeGreaterThan(splitByTokens(doc, 200).length - 1);\n    for (let i = 1; i < ov.length; i++) {\n      // 前のブロックの末尾が、次のブロックの先頭に重なっている（最長の重なりが 1 文字以上）\n      let overlap = 0;\n      for (let len = Math.min(ov[i - 1]!.length, ov[i]!.length); len > 0; len--) if (ov[i - 1]!.endsWith(ov[i]!.slice(0, len))) { overlap = len; break; }\n      expect(overlap, `ブロック ${i}`).toBeGreaterThan(0);\n      expect(estimateTokens(ov[i]!)).toBeLessThanOrEqual(200);\n    }\n    expect(splitByTokens(doc, 200, { overlapTokens: 30 }).join('').length).toBeGreaterThan(doc.length); // 重ねたぶん長い\n    expect(splitByTokens('', 10)).toEqual(['']);\n    expect(() => splitByTokens('x', 0)).toThrow(RangeError);\n    expect(() => splitByTokens('x', 10, { overlapTokens: 10 })).toThrow(RangeError);\n  });\n});\n\n/** 決まった動作の偽の LLM: 入力の本文を 1/4 に縮めて返す（先頭の行 + 先頭付近）。呼び出しを記録する。 */\nconst fakeLlm = (log: { prompt: string; stage: string; depth: number; index: number }[] = [], opts: { delay?: number; failAt?: (c: number) => boolean; shrink?: number } = {}): LlmFn => {\n  let calls = 0;\n  let active = 0;\n  return async (prompt, o) => {\n    const c = calls++;\n    log.push({ prompt, stage: o.stage, depth: o.depth, index: o.index });\n    active++;\n    (fakeLlm as unknown as { maxActive: number }).maxActive = Math.max((fakeLlm as unknown as { maxActive?: number }).maxActive ?? 0, active);\n    try {\n      if (opts.delay) await new Promise((r) => setTimeout(r, opts.delay));\n      if (opts.failAt?.(c)) throw new Error(`llm failed #${c}`);\n      const body = prompt.split('\\n\\n').slice(1).join('\\n\\n');\n      return body.slice(0, Math.max(5, Math.floor(body.length * (opts.shrink ?? 0.25))));\n    } finally { active--; }\n  };\n};\n\ndescribe('summarizeLong（偽の LLM で）', () => {\n  const doc = Array.from({ length: 300 }, (_, i) => `第${i}節: これは長い文書の一部です。` + '内容'.repeat(20)).join('\\n');\n  it('短い文書は 1 回だけ呼ぶ。空文書は呼ばない', async () => {\n    const log: { prompt: string }[] = [];\n    const out = await summarizeLong('短い文章です。', fakeLlm(log as never), { chunkTokens: 1000 });\n    expect(log).toHaveLength(1);\n    expect(out.length).toBeGreaterThan(0);\n    expect(log[0]!.prompt).toContain('短い文章です。');\n    const log2: unknown[] = [];\n    expect(await summarizeLong('  \\n ', fakeLlm(log2 as never))).toBe('');\n    expect(log2).toHaveLength(0);\n  });\n  it('長い文書: 分割して要約し（map）、まとめを繰り返し（reduce）、最後の 1 回で収まる。どの呼び出しも本文は予算以下。段が進むたびに縮む', async () => {\n    const log: { prompt: string; stage: string; depth: number; index: number }[] = [];\n    const chunk = 400;\n    const out = await summarizeLong(doc, fakeLlm(log), { chunkTokens: chunk });\n    const maps = log.filter((l) => l.stage === 'map');\n    expect(maps.length).toBeGreaterThan(3);\n    expect(log.at(-1)).toMatchObject({ stage: 'reduce', index: 0 });\n    for (const l of log) expect(estimateTokens(l.prompt.split('\\n\\n').slice(1).join('\\n\\n')), `${l.stage}/${l.depth}`).toBeLessThanOrEqual(chunk + 5);\n    const depths = [...new Set(log.map((l) => l.depth))];\n    expect(depths).toEqual(depths.slice().sort((a, b) => a - b));\n    expect(out.length).toBeLessThan(doc.length / 4);\n    // 元の文書のすべての部分が map に渡っている（取りこぼしがない）\n    const covered = maps.map((m) => m.prompt.split('\\n\\n').slice(1).join('\\n\\n')).join('');\n    expect(covered.replace(/\\s/g, '')).toBe(doc.replace(/\\s/g, ''));\n  });\n  it('順序が保たれる（map の出力が元の順に並んで次の段へ渡る）', async () => {\n    const llm: LlmFn = async (prompt, o) => (o.stage === 'map' ? `[${o.index}]` : `R:${prompt.split('\\n\\n').slice(1).join('|')}`);\n    const out = await summarizeLong(doc, llm, { chunkTokens: 600 });\n    const idx = [...out.matchAll(/\\[(\\d+)\\]/g)].map((m) => Number(m[1]));\n    expect(idx.length).toBeGreaterThan(2);\n    expect(idx).toEqual(idx.slice().sort((a, b) => a - b));\n  });\n  it('同時に呼ぶ数は concurrency 以下で、実際に並列になる', async () => {\n    (fakeLlm as unknown as { maxActive: number }).maxActive = 0;\n    await summarizeLong(doc, fakeLlm([], { delay: 20 }), { chunkTokens: 500, concurrency: 3 });\n    expect((fakeLlm as unknown as { maxActive: number }).maxActive).toBe(3);\n    (fakeLlm as unknown as { maxActive: number }).maxActive = 0;\n    await summarizeLong(doc, fakeLlm([], { delay: 5 }), { chunkTokens: 500, concurrency: 1 });\n    expect((fakeLlm as unknown as { maxActive: number }).maxActive).toBe(1);\n  });\n  it('LLM の失敗は、段階と位置を含む SummarizeError（原因つき）。失敗したら、残りの呼び出しを始めない。進み具合の通知', async () => {\n    const log: unknown[] = [];\n    const err = await summarizeLong(doc, fakeLlm(log as never, { failAt: (c) => c === 2 }), { chunkTokens: 500, concurrency: 1 }).catch((e) => e);\n    expect(err).toBeInstanceOf(SummarizeError);\n    expect(err.message).toMatch(/分割した要約.*3\\/\\d+/);\n    expect((err.cause as Error).message).toBe('llm failed #2');\n    expect(log).toHaveLength(3);\n    const progress: string[] = [];\n    await summarizeLong(doc, fakeLlm(), { chunkTokens: 500, onProgress: (p) => progress.push(`${p.stage}${p.depth}:${p.done}/${p.total}`) });\n    expect(progress[0]).toMatch(/^map0:1\\//);\n    expect(progress.at(-1)).toMatch(/^reduce\\d+:1\\/1$/);\n  });\n  it('中断（AbortSignal）。要約が縮まない LLM（元と同じ長さを返す）は、無限に繰り返さず SummarizeError', async () => {\n    const ctl = new AbortController();\n    const p = summarizeLong(doc, fakeLlm([], { delay: 30 }), { chunkTokens: 400, signal: ctl.signal, concurrency: 1 });\n    setTimeout(() => ctl.abort(new Error('stop')), 50);\n    await expect(p).rejects.toThrow('stop');\n    const echo: LlmFn = async (prompt) => prompt.split('\\n\\n').slice(1).join('\\n\\n'); // 縮めない\n    await expect(summarizeLong(doc, echo, { chunkTokens: 400 })).rejects.toBeInstanceOf(SummarizeError);\n  });\n  it('プロンプトの {text} への埋め込み: $& や $1 を含む本文もそのまま入る。{text} がないテンプレートは末尾に付ける', async () => {\n    const seen: string[] = [];\n    const llm: LlmFn = async (prompt) => { seen.push(prompt); return 'ok'; };\n    await summarizeLong(\"price: $& and $1 and $'\", llm, { mapPrompt: '要約: {text} 以上' });\n    expect(seen[0]).toBe(\"要約: price: $& and $1 and $' 以上\");\n    await summarizeLong('本文', llm, { mapPrompt: '要約して' });\n    expect(seen[1]).toBe('要約して\\n\\n本文');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-15T05:14:39.309Z",
+  "updatedAt": "2026-11-15T05:15:36.567Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "トークナイザーなしのトークン数の概算（英数字・日本語・記号・空白で重みを変える）、予算に収まる切り詰め（行・文の区切りを優先・サロゲートペアを壊さない・前後どちらから残すか）、段落・行・文の区切りを優先した分割（重ねる量を指定でき、区切りのない巨大な 1 行も分ける）、長文を分割して並列に要約し（map）、要約を 1 回の呼び出しに収まるまでまとめ直す（reduce）summarizeLong を備える。LLM の呼び出しは関数で渡すのでプロバイダーを問わない。順序の保持・同時実行数・失敗の位置・中断・進み具合の通知・縮まない LLM の検出がある。",
+    "useCases": [
+      "LLM に渡す長いテキストの扱い（トークン数の概算・予算への切り詰め・分割・map-reduce の分割要約）が必要な案件の実装で。",
+      "トークナイザーなしのトークン数の概算（英数字・日本語・記号・空白で重みを変える）、予算に収まる切り詰め（行・文の区切りを優先・サロゲートペアを壊さない・前後どちらから残すか）、段落・行・文の区切りを優先した分割（重ねる量を指定でき、区切りのない巨大な 1 行も分ける）、長文を分割して並列に要約し（map）、要約を 1 回の呼び出しに収まるまでまとめ直す（reduce）summarizeLong を備える。LLM の呼び出しは関数で渡すのでプロバイダーを問わない。順序の保持・同時実行数・失敗の位置・中断・進み具合の通知・縮まない LLM の検出がある。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "llmText",
+      "AI・LLM活用",
+      "トークン数を数える",
+      "トークン数を数えたい",
+      "LLMのトークン数を概算",
+      "プロンプトのトークン数",
+      "文章を要約する",
+      "文章を要約したい",
+      "長い文書を要約",
+      "LLMの入力を予算に収める",
+      "議事録を自動で要約",
+      "コンテキスト長を超える文書の処理",
+      "長文の分割と要約",
+      "プロンプトの長さ制限",
+      "llm",
+      "summarization",
+      "token-count",
+      "chunking",
+      "map-reduce",
+      "rag"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "llmText.ts",
+        "name": "estimateTokens",
+        "declaration": "export const estimateTokens"
+      },
+      {
+        "file": "llmText.ts",
+        "name": "truncateToTokens",
+        "declaration": "export const truncateToTokens"
+      },
+      {
+        "file": "llmText.ts",
+        "name": "splitByTokens",
+        "declaration": "export const splitByTokens"
+      },
+      {
+        "file": "llmText.ts",
+        "name": "LlmFn",
+        "declaration": "export type LlmFn = (prompt: string, options: { signal?: AbortSignal; stage: 'map' | 'reduce'; depth: number; index: number }) => Promise<string>;"
+      },
+      {
+        "file": "llmText.ts",
+        "name": "SummarizeOptions",
+        "declaration": "export interface SummarizeOptions {\n  /** 1 回の呼び出しに渡す本文の上限（概算のトークン）。既定 3000。プロンプトの文言と出力のぶんは別に見込む。 */\n  chunkTokens?: number;\n  /** 同時に呼ぶ数（既定 3）。 */\n  concurrency?: number;\n  /** 各ブロックの要約を作るプロンプト。{text} に本文が入る。 */\n  mapPrompt?: string;\n  /** 要約をまとめるプロンプト。{text} に、それまでの要約をつなげたものが入る。 */\n  reducePrompt?: string;\n  /** まとめの段数の上限（既定 6）。要約が縮まなければ打ち切る。 */\n  maxDepth?: number;\n  signal?: AbortSignal;\n  /** 進み具合の通知。 */\n  onProgress?: (p: { stage: 'map' | 'reduce'; depth: number; done: number; total: number }) => void;\n}"
+      },
+      {
+        "file": "llmText.ts",
+        "name": "SummarizeError",
+        "declaration": "export class SummarizeError"
+      },
+      {
+        "file": "llmText.ts",
+        "name": "summarizeLong",
+        "declaration": "export const summarizeLong"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル llmText.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "トークン数は概算で、実際の値と ±30% 程度ずれる（正確な値は API のトークン数計算を使い、上限には余裕を持たせる）。分割は文字の種類による概算で、モデルごとのトークナイザーとは異なる。要約の品質は LLM とプロンプトしだいで、重要な数値・固有名詞の欠落は検証が必要。LLM の呼び出し（再試行・コスト上限）は別の部品（HTTP クライアント・費用管理）と組み合わせる。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（llmText.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/llmText.ts",
+    "commit": null,
+    "sha256": "fa7e03648ceb0ee1776caa1940d430c7fa05424c07bbba2af5d5aef93f36c288",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "llmText.ts",
+      "path": "scripts/catalog/pc-library/llmText.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "a9cc03cf311463e63fa7374e3035f071c085f18e572519af1e76636f30501093",
+    "checkedAt": "2026-11-15T05:18:12.011Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-15T05:18:12.011Z"
+      }
+    ]
+  }
+}

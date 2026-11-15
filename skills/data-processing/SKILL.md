@@ -19,6 +19,8 @@ description: 「CSV・JSON・YAML・TOML のデータを結合・集計・変換
 | 統計・移動平均・外れ値・ヒストグラム | `statsKit` | numpy と同じ定義。null・NaN は無視。巨大なデータは `RunningStats` で 1 件ずつ |
 | 時系列を一定間隔にまとめる | `statsKit` の `resample` | `origin` で日本時間の日付ごとにそろえる |
 | 名寄せ・表記ゆれ・近い文字列 | `fuzzyMatch` | `normalizeForMatch`（全角半角・カナ・法人格）→ `bestMatches` / `groupSimilar` |
+| JSON Schema で値を検証する | `jsonSchema` | `compileSchema(schema)` → `validate(x)`。エラーは場所（JSON Pointer）・キーワード・日本語のメッセージ。`format` は `{ formats: true }` で有効 |
+| テキストの差分・パッチ | `textDiff` | `unifiedDiff`（git・patch と互換）・`applyUnifiedDiff`・`diffWords` + `renderInlineHtml`（変更箇所の強調） |
 | ログの解析 | `logAnalyzer`（pc-automation スキル） | |
 | 全角半角・かな変換 | 既存の「全角・半角・かな変換と検索用正規化」 | |
 
@@ -34,7 +36,8 @@ description: 「CSV・JSON・YAML・TOML のデータを結合・集計・変換
 
 ## できないこと・注意
 
-- Parquet・Excel の数式の評価・XML の変換・JSON Schema の検証・JSONPath / jq 式・Markdown ↔ HTML・単位や通貨の換算・テキストの diff 表示は、まだ専用の部品がない（XML・Excel の読み書きは既存の部品を検索する）。
+- Parquet・Excel の数式の評価・XML の変換・JSONPath / jq 式・Markdown ↔ HTML・HTML の表 → CSV・単位や通貨の換算は、まだ専用の部品がない（XML・Excel の読み書きは既存の部品を検索する）。
+- `jsonSchema` は unevaluatedProperties・$dynamicRef・外部の $ref に未対応。`textDiff` は行の移動の検出・バイナリの差分を含まない。
 - `configFormats` は YAML の全仕様ではない（複雑なキー・タグ・書き出しは非対応）。YAML 1.1 の `yes` / `no` / `on` / `off` は文字列として読む（真偽値は `true` / `false` のみ）。
 - 統計は記述統計まで。検定・信頼区間・機械学習は含まない。
 - 漢字とひらがなの対応（山田 ↔ やまだ）は `fuzzyMatch` では扱わない。
