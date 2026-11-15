@@ -1,0 +1,237 @@
+{
+  "schemaVersion": 2,
+  "id": "459c557e-c770-4be2-b9f1-a14c0170a238",
+  "title": "Garmin Connect API 連携（OAuth 2.0 + PKCE・トークン自動更新・24時間ごとの取得・バックフィル・Webhook・睡眠/歩数/アクティビティの要約）",
+  "description": "fetch だけで動く Garmin Connect Developer Program（Health / Activity API）のクライアント。PKCE（S256）の生成と認可 URL・callback の検証、code → トークンの交換、失効前の自動更新（同時でも 1 回・保存に成功してから採用・401 は 1 回だけ再試行）、429 の Retry-After に従う再試行、期間を 24 時間ずつに分けた取得（dailies・sleeps・activities など）、90 日ずつのバックフィル依頼、Webhook（push の展開・ping の callbackURL は Garmin の HTTPS ホスト以外を拒否）、日次・睡眠・アクティビティの要約（欠けた項目は出さない）を備える。\n前提・注意: Garmin Connect Developer Program への申請・承認が必要（個人の利用は原則不可）。エンドポイント・項目名・認可 URL は承認後の公式ドキュメントで必ず照合する（URL は設定で差し替え可能）。client_secret・トークンはサーバー側だけで保持し、refresh_token は更新のたびに onTokens で保存し直す。Webhook は署名がなく、HTTPS と推測できない URL・userId の照合で守り、すぐ 200 を返してから処理する。非公式の Garmin Connect（パスワードでのログイン）は規約上の問題があり、この部品の対象外。実際の Garmin への接続は未検証。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 同梱テスト（garminClient.test.ts）で、PKCE の変換と認可 URL・callback の検証、トークン交換、24 時間・90 日ごとの区間分割（端数を落とさない）、並行更新が 1 回であること・保存失敗時に古いトークンを維持すること・401 の再試行、429 の Retry-After、Webhook の展開、callbackURL の SSRF 防止（http・別ホスト・ホスト名の後置・メタデータ IP を拒否）、要約を疑似 fetch で検証済み。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "Web・API連携",
+    "garmin",
+    "oauth",
+    "pkce",
+    "fitness",
+    "health",
+    "webhook",
+    "wearable",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "garminClient.ts",
+      "language": "typescript",
+      "code": "/**\n * Garmin Connect Developer Program（Health / Activity API）のクライアント（fetch だけ・依存なし）。\n * OAuth 2.0 + PKCE、トークンの自動更新、24 時間ずつの区間取得、バックフィル、Webhook（push / ping）、要約を備える。\n * ※ Garmin の API は開発者プログラムへの申請・承認が必要で、公開されていない。エンドポイントや項目名は承認後の\n *   公式ドキュメントで必ず照合すること（URL は設定で差し替えられる）。client_secret・トークンはサーバー側だけで扱う。\n */\nexport const GARMIN_AUTHORIZE_URL = 'https://connect.garmin.com/oauth2Confirm';\nexport const GARMIN_TOKEN_URL = 'https://diauth.garmin.com/di-oauth2-service/oauth/token';\nexport const GARMIN_API_BASE = 'https://apis.garmin.com/wellness-api/rest';\n\nexport type GarminSummaryType = 'dailies' | 'sleeps' | 'activities' | 'activityDetails' | 'epochs' | 'stressDetails' | 'bodyComps' | 'userMetrics' | 'pulseOx' | 'respiration' | 'hrv' | 'healthSnapshot' | 'moveIQ' | 'manuallyUpdatedActivities';\n\nexport interface GarminTokens { accessToken: string; refreshToken: string; /** 失効時刻（UNIX 秒） */ expiresAt: number; refreshExpiresAt?: number; scope?: string }\n\nexport class GarminError extends Error {\n  constructor(message: string, readonly status: number, readonly body: unknown) { super(message); this.name = 'GarminError'; }\n  get isRateLimited() { return this.status === 429; }\n}\n\nconst b64url = (b: Uint8Array) => btoa(String.fromCharCode(...b)).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');\n/** PKCE の code_verifier（43 文字）と S256 の code_challenge。verifier は認可の間だけセッションに保存する。 */\nexport async function generatePkce(): Promise<{ verifier: string; challenge: string }> {\n  const verifier = b64url(crypto.getRandomValues(new Uint8Array(32)));\n  const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))));\n  return { verifier, challenge };\n}\n\nexport function buildAuthorizeUrl(o: { clientId: string; redirectUri: string; state: string; codeChallenge: string; authorizeUrl?: string }): string {\n  if (!o.state) throw new Error('state（CSRF 対策の乱数）は必須です');\n  const u = new URL(o.authorizeUrl ?? GARMIN_AUTHORIZE_URL);\n  u.searchParams.set('client_id', o.clientId);\n  u.searchParams.set('response_type', 'code');\n  u.searchParams.set('state', o.state);\n  u.searchParams.set('redirect_uri', o.redirectUri);\n  u.searchParams.set('code_challenge', o.codeChallenge);\n  u.searchParams.set('code_challenge_method', 'S256');\n  return u.toString();\n}\n\nexport function parseCallback(url: string | URL, expectedState: string): { code: string } {\n  const p = new URL(url, 'http://localhost').searchParams;\n  if (p.get('error')) throw new Error(`Garmin の認可が拒否されました: ${p.get('error')}`);\n  if (p.get('state') !== expectedState) throw new Error('state が一致しません（CSRF の可能性）');\n  const code = p.get('code');\n  if (!code) throw new Error('code がありません');\n  return { code };\n}\n\ntype Fetch = typeof fetch;\ninterface TokenResponse { access_token: string; refresh_token: string; expires_in: number; refresh_token_expires_in?: number; scope?: string }\n\nasync function tokenRequest(f: Fetch, url: string, body: Record<string, string>, nowSec: number): Promise<GarminTokens> {\n  const res = await f(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body) });\n  const j = (await res.json().catch(() => null)) as TokenResponse | null;\n  if (!res.ok || !j?.access_token) throw new GarminError(`トークンの取得に失敗しました (${res.status})`, res.status, j);\n  return { accessToken: j.access_token, refreshToken: j.refresh_token, expiresAt: nowSec + j.expires_in, refreshExpiresAt: j.refresh_token_expires_in ? nowSec + j.refresh_token_expires_in : undefined, scope: j.scope };\n}\n\nexport interface GarminAppConfig { clientId: string; clientSecret: string; tokenUrl?: string; fetch?: Fetch; now?: () => number }\nconst nowSec = (c: { now?: () => number }) => Math.floor((c.now?.() ?? Date.now()) / 1000);\n\nexport const exchangeCode = (c: GarminAppConfig & { code: string; codeVerifier: string; redirectUri: string }) =>\n  tokenRequest(c.fetch ?? fetch, c.tokenUrl ?? GARMIN_TOKEN_URL, { grant_type: 'authorization_code', client_id: c.clientId, client_secret: c.clientSecret, code: c.code, code_verifier: c.codeVerifier, redirect_uri: c.redirectUri }, nowSec(c));\nexport const refreshTokens = (c: GarminAppConfig & { refreshToken: string }) =>\n  tokenRequest(c.fetch ?? fetch, c.tokenUrl ?? GARMIN_TOKEN_URL, { grant_type: 'refresh_token', client_id: c.clientId, client_secret: c.clientSecret, refresh_token: c.refreshToken }, nowSec(c));\n\nexport const DAY = 86400;\n/** [start, end) を最大 maxSec 秒ずつの区間に分ける（Garmin の取得 API は 1 回 24 時間まで）。 */\nexport function splitRange(startSec: number, endSec: number, maxSec = DAY): [number, number][] {\n  if (!(endSec > startSec)) throw new RangeError('end は start より後にしてください');\n  const out: [number, number][] = [];\n  for (let s = startSec; s < endSec; s += maxSec) out.push([s, Math.min(s + maxSec, endSec)]);\n  return out;\n}\n\nexport interface GarminClientOptions extends GarminAppConfig {\n  tokens: GarminTokens;\n  /** 更新されたら保存する。失敗したら例外（新しいトークンは採用しない）。 */\n  onTokens?: (t: GarminTokens) => void | Promise<void>;\n  apiBase?: string;\n  refreshMarginSec?: number;\n  /** 429 のときの再試行回数（Retry-After 秒に従う。既定 2）。 */\n  maxRetries?: number;\n  sleep?: (ms: number) => Promise<void>;\n}\n\nexport class GarminClient {\n  private tokens: GarminTokens;\n  private refreshing: Promise<GarminTokens> | null = null;\n  private readonly f: Fetch;\n  constructor(private readonly o: GarminClientOptions) { this.tokens = { ...o.tokens }; this.f = o.fetch ?? fetch; }\n  get currentTokens(): GarminTokens { return { ...this.tokens }; }\n\n  async accessToken(): Promise<string> {\n    if (this.tokens.expiresAt - nowSec(this.o) > (this.o.refreshMarginSec ?? 60)) return this.tokens.accessToken;\n    return (await this.refresh()).accessToken;\n  }\n  async refresh(): Promise<GarminTokens> {\n    this.refreshing ??= (async () => {\n      try {\n        const t = await refreshTokens({ ...this.o, fetch: this.f, refreshToken: this.tokens.refreshToken });\n        await this.o.onTokens?.(t);\n        this.tokens = t;\n        return t;\n      } finally { this.refreshing = null; }\n    })();\n    return this.refreshing;\n  }\n\n  async request<T>(path: string, init: { method?: string; query?: Record<string, string | number | undefined> } = {}): Promise<T> {\n    const url = new URL((this.o.apiBase ?? GARMIN_API_BASE) + path);\n    for (const [k, v] of Object.entries(init.query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));\n    let refreshed = false;\n    for (let attempt = 0; ; attempt++) {\n      const res = await this.f(url, { method: init.method ?? 'GET', headers: { authorization: `Bearer ${await this.accessToken()}` } });\n      if (res.status === 401 && !refreshed) { refreshed = true; await this.refresh(); continue; }\n      if (res.status === 429 && attempt < (this.o.maxRetries ?? 2)) {\n        const ra = Number(res.headers.get('retry-after'));\n        await (this.o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))))(Math.min(Number.isFinite(ra) && ra >= 0 ? ra * 1000 : 2 ** attempt * 1000, 60_000));\n        continue;\n      }\n      const text = await res.text();\n      const body = text ? (() => { try { return JSON.parse(text); } catch { return text; } })() : null;\n      if (!res.ok) throw new GarminError(`Garmin API エラー ${res.status} ${init.method ?? 'GET'} ${path}`, res.status, body);\n      return body as T;\n    }\n  }\n\n  /** Garmin 側のユーザー ID（Webhook の userId と突き合わせる）。 */\n  async getUserId(): Promise<string> { return (await this.request<{ userId: string }>('/user/id')).userId; }\n  getPermissions() { return this.request<string[]>('/user/permissions'); }\n  /** ユーザーの連携を解除する（以降このトークンは使えない）。 */\n  deregister() { return this.request<null>('/user/registration', { method: 'DELETE' }); }\n\n  /** 期間内の要約を、24 時間ずつ順に取得して連結する（アップロード時刻で絞る）。 */\n  async fetchRange<T = Record<string, unknown>>(type: GarminSummaryType, startSec: number, endSec: number): Promise<T[]> {\n    const out: T[] = [];\n    for (const [s, e] of splitRange(startSec, endSec)) {\n      out.push(...(await this.request<T[]>(`/${type}`, { query: { uploadStartTimeInSeconds: s, uploadEndTimeInSeconds: e } })));\n    }\n    return out;\n  }\n  /** 過去データの再配信を依頼する（結果は Webhook で届く。1 回 90 日まで）。 */\n  async backfill(type: GarminSummaryType, startSec: number, endSec: number): Promise<number> {\n    let n = 0;\n    for (const [s, e] of splitRange(startSec, endSec, 90 * DAY)) {\n      await this.request(`/backfill/${type}`, { query: { summaryStartTimeInSeconds: s, summaryEndTimeInSeconds: e } });\n      n++;\n    }\n    return n;\n  }\n}\n\n// ---- Webhook ----\nexport interface GarminPushItem { type: GarminSummaryType | string; userId: string; userAccessToken?: string; callbackURL?: string; data: Record<string, unknown> }\n/**\n * Webhook の本文（{ dailies: [...], sleeps: [...] } の形）を 1 件ずつに展開する。\n * Garmin の送信元は署名で確認できないため、HTTPS・推測できない URL・userId の照合で守り、重い処理は応答後に行う（すぐ 200 を返す）。\n */\nexport function parseWebhook(body: unknown): GarminPushItem[] {\n  if (typeof body !== 'object' || body === null || Array.isArray(body)) throw new Error('Garmin の Webhook の形式ではありません');\n  const out: GarminPushItem[] = [];\n  for (const [type, items] of Object.entries(body)) {\n    if (!Array.isArray(items)) continue;\n    for (const it of items) {\n      if (typeof it !== 'object' || it === null || typeof (it as { userId?: unknown }).userId !== 'string') throw new Error(`${type} の項目に userId がありません`);\n      const { userId, userAccessToken, callbackURL, ...data } = it as Record<string, unknown> & { userId: string };\n      out.push({ type, userId, userAccessToken: userAccessToken as string | undefined, callbackURL: callbackURL as string | undefined, data });\n    }\n  }\n  return out;\n}\n/** ping 方式の callbackURL を取得する。Garmin の API ホスト以外・HTTPS 以外は拒否する（SSRF の防止）。 */\nexport async function pullCallback(item: GarminPushItem, o: { allowedHosts?: string[]; fetch?: Fetch } = {}): Promise<unknown> {\n  if (!item.callbackURL || !item.userAccessToken) throw new Error('callbackURL / userAccessToken がありません');\n  const u = new URL(item.callbackURL);\n  if (u.protocol !== 'https:' || !(o.allowedHosts ?? ['apis.garmin.com']).includes(u.hostname)) throw new Error(`許可されていない callbackURL です: ${u.hostname}`);\n  const res = await (o.fetch ?? fetch)(u, { headers: { authorization: `Bearer ${item.userAccessToken}` } });\n  if (!res.ok) throw new GarminError(`callbackURL の取得に失敗しました (${res.status})`, res.status, null);\n  return res.json();\n}\n\n// ---- 要約（項目は存在しないことがある） ----\ntype Rec = Record<string, unknown>;\nconst num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);\nconst hm = (sec?: number) => (sec === undefined ? undefined : `${Math.floor(sec / 3600)}h${String(Math.floor((sec % 3600) / 60)).padStart(2, '0')}m`);\nconst km = (m?: number) => (m === undefined ? undefined : Number((m / 1000).toFixed(2)));\nconst clean = <T extends Rec>(o: T) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;\n\nexport const summarizeDaily = (d: Rec) => clean({ date: d.calendarDate, steps: num(d.steps), distanceKm: km(num(d.distanceInMeters)), activeKcal: num(d.activeKilocalories), restingHr: num(d.restingHeartRateInBeatsPerMinute), avgHr: num(d.averageHeartRateInBeatsPerMinute), floors: num(d.floorsClimbed) });\nexport const summarizeSleep = (s: Rec) => clean({ date: s.calendarDate, total: hm(num(s.durationInSeconds)), deep: hm(num(s.deepSleepDurationInSeconds)), light: hm(num(s.lightSleepDurationInSeconds)), rem: hm(num(s.remSleepInSeconds)), awake: hm(num(s.awakeDurationInSeconds)) });\nexport const summarizeActivity = (a: Rec) => {\n  const start = num(a.startTimeInSeconds), off = num(a.startTimeOffsetInSeconds) ?? 0;\n  return clean({ id: a.summaryId, type: a.activityType, startLocal: start === undefined ? undefined : new Date((start + off) * 1000).toISOString().slice(0, 19), duration: hm(num(a.durationInSeconds)), distanceKm: km(num(a.distanceInMeters)), avgHr: num(a.averageHeartRateInBeatsPerMinute), kcal: num(a.activeKilocalories) });\n};\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { GarminClient, buildAuthorizeUrl, exchangeCode, generatePkce, parseCallback, parseWebhook, summarizeDaily, summarizeSleep, DAY } from './garminClient';\n\nconst cfg = { clientId: process.env.GARMIN_CLIENT_ID!, clientSecret: process.env.GARMIN_CLIENT_SECRET! }; // サーバー側だけで保持する\nconst redirectUri = 'https://example.com/garmin/callback'; // 開発者ポータルに登録した URL\n\n// 1) 認可へ: state と verifier はセッションに保存しておく\nconst state = crypto.randomUUID();\nconst { verifier, challenge } = await generatePkce();\nconsole.log(buildAuthorizeUrl({ clientId: cfg.clientId, redirectUri, state, codeChallenge: challenge }));\n\n// 2) コールバックでトークンへ交換し、保存する\nconst { code } = parseCallback('/garmin/callback?code=abc&state=' + state, state);\nconst tokens = await exchangeCode({ ...cfg, code, codeVerifier: verifier, redirectUri });\n\n// 3) 取得（失効前に自動更新。onTokens で保存し直す）。区間は 24 時間ずつ自動で分割される\nconst garmin = new GarminClient({ ...cfg, tokens, onTokens: async (t) => { /* DB を更新 */ void t; } });\nconst end = Math.floor(Date.now() / 1000);\nconsole.log((await garmin.fetchRange('dailies', end - 3 * DAY, end)).map(summarizeDaily));\nconsole.log((await garmin.fetchRange('sleeps', end - 3 * DAY, end)).map(summarizeSleep));\nawait garmin.backfill('dailies', end - 60 * DAY, end); // 過去分の再配信を依頼（結果は Webhook で届く）\n\n// 4) Webhook: すぐ 200 を返し、本文は parseWebhook で 1 件ずつに展開して処理する\nexport const onWebhook = (body: unknown) => parseWebhook(body).map((i) => ({ type: i.type, userId: i.userId }));\n",
+      "role": "example"
+    },
+    {
+      "name": "garminClient.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { GarminClient, GarminError, buildAuthorizeUrl, exchangeCode, generatePkce, parseCallback, parseWebhook, pullCallback, splitRange, summarizeActivity, summarizeDaily, summarizeSleep, type GarminTokens } from './garminClient';\n\nconst json = (b: unknown, status = 200, h: Record<string, string> = {}) => new Response(JSON.stringify(b), { status, headers: h });\nconst tk = (o: Partial<GarminTokens> = {}): GarminTokens => ({ accessToken: 'old', refreshToken: 'r1', expiresAt: 1000, ...o });\nconst app = { clientId: 'cid', clientSecret: 'sec' };\n\ndescribe('OAuth + PKCE', () => {\n  it('PKCE は RFC 7636 の例と同じ変換で、認可 URL に S256 が入る', async () => {\n    const { verifier, challenge } = await generatePkce();\n    expect(verifier).toMatch(/^[A-Za-z0-9_-]{43}$/);\n    const expected = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))))).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');\n    expect(challenge).toBe(expected);\n    const u = new URL(buildAuthorizeUrl({ clientId: 'cid', redirectUri: 'https://a/cb', state: 's', codeChallenge: challenge }));\n    expect(u.searchParams.get('code_challenge_method')).toBe('S256');\n    expect(() => buildAuthorizeUrl({ clientId: 'c', redirectUri: 'x', state: '', codeChallenge: 'c' })).toThrow();\n    expect(parseCallback('/cb?code=c&state=s', 's').code).toBe('c');\n    expect(() => parseCallback('/cb?code=c&state=bad', 's')).toThrow(/state/);\n    expect(() => parseCallback('/cb?error=access_denied&state=s', 's')).toThrow(/拒否/);\n  });\n  it('コード交換は verifier を送り、有効期限を絶対時刻にする', async () => {\n    let body = '';\n    const t = await exchangeCode({ ...app, code: 'c', codeVerifier: 'v', redirectUri: 'https://a/cb', now: () => 10_000, fetch: (async (_u: any, i: any) => { body = String(i.body); return json({ access_token: 'a', refresh_token: 'r', expires_in: 100, refresh_token_expires_in: 1000 }); }) as any });\n    expect(t).toMatchObject({ accessToken: 'a', expiresAt: 110, refreshExpiresAt: 1010 });\n    expect(body).toContain('code_verifier=v');\n    await expect(exchangeCode({ ...app, code: 'c', codeVerifier: 'v', redirectUri: 'x', fetch: (async () => json({}, 400)) as any })).rejects.toBeInstanceOf(GarminError);\n  });\n});\n\ndescribe('GarminClient', () => {\n  it('区間は 24 時間ずつに分かれ、端数も落とさない', () => {\n    expect(splitRange(0, 86400 * 2 + 10)).toEqual([[0, 86400], [86400, 172800], [172800, 172810]]);\n    expect(() => splitRange(5, 5)).toThrow();\n  });\n  it('fetchRange は区間ごとに呼んで連結する', async () => {\n    const calls: string[] = [];\n    const g = new GarminClient({ ...app, tokens: tk({ expiresAt: 1e9 }), now: () => 0, fetch: (async (u: any) => { const p = new URL(String(u)); calls.push(`${p.pathname}?${p.searchParams.get('uploadStartTimeInSeconds')}-${p.searchParams.get('uploadEndTimeInSeconds')}`); return json([{ n: calls.length }]); }) as any });\n    expect(await g.fetchRange('dailies', 0, 100000)).toEqual([{ n: 1 }, { n: 2 }]);\n    expect(calls[0]).toContain('/dailies?0-86400');\n  });\n  it('更新は同時でも 1 回、保存失敗なら採用しない、401 は 1 回だけ更新して再試行', async () => {\n    let refreshes = 0;\n    const f = (async (u: any) => (String(u).includes('oauth/token') ? (refreshes++, json({ access_token: 'new', refresh_token: 'r2', expires_in: 3600 })) : json([]))) as any;\n    const saved: GarminTokens[] = [];\n    const g = new GarminClient({ ...app, tokens: tk(), now: () => 990_000, fetch: f, onTokens: (t) => { saved.push(t); } });\n    await Promise.all([g.fetchRange('dailies', 0, 10), g.fetchRange('dailies', 0, 10)]);\n    expect(refreshes).toBe(1); expect(saved[0]!.refreshToken).toBe('r2');\n    const bad = new GarminClient({ ...app, tokens: tk(), now: () => 990_000, fetch: f, onTokens: () => { throw new Error('db down'); } });\n    await expect(bad.refresh()).rejects.toThrow('db down');\n    expect(bad.currentTokens.refreshToken).toBe('r1');\n    let n = 0;\n    const g401 = new GarminClient({ ...app, tokens: tk({ expiresAt: 1e9 }), now: () => 0, fetch: (async (u: any) => (String(u).includes('oauth/token') ? json({ access_token: 'x', refresh_token: 'r', expires_in: 3600 }) : ++n === 1 ? json({}, 401) : json({ userId: 'u1' }))) as any });\n    expect(await g401.getUserId()).toBe('u1');\n  });\n  it('429 は Retry-After に従って再試行し、上限を超えたら isRateLimited の例外', async () => {\n    const waits: number[] = []; let n = 0;\n    const mk = (limit: boolean) => new GarminClient({ ...app, tokens: tk({ expiresAt: 1e9 }), now: () => 0, sleep: async (ms) => { waits.push(ms); }, fetch: (async () => (limit || ++n < 2 ? json({}, 429, { 'retry-after': '3' }) : json({ userId: 'u' }))) as any });\n    expect(await mk(false).getUserId()).toBe('u'); expect(waits).toEqual([3000]);\n    const e = await mk(true).getUserId().catch((x) => x);\n    expect(e.isRateLimited).toBe(true);\n  });\n  it('backfill は 90 日ずつ', async () => {\n    let n = 0;\n    const g = new GarminClient({ ...app, tokens: tk({ expiresAt: 1e9 }), now: () => 0, fetch: (async () => { n++; return new Response(null, { status: 202 }); }) as any });\n    expect(await g.backfill('dailies', 0, 200 * 86400)).toBe(3); expect(n).toBe(3);\n  });\n});\n\ndescribe('Webhook・要約', () => {\n  it('push を 1 件ずつに展開し、不正な形は拒否する', () => {\n    const items = parseWebhook({ dailies: [{ userId: 'u1', userAccessToken: 't', calendarDate: '2026-11-10', steps: 9000 }], sleeps: [{ userId: 'u2', callbackURL: 'https://apis.garmin.com/x' }] });\n    expect(items).toHaveLength(2); expect(items[0]).toMatchObject({ type: 'dailies', userId: 'u1', data: { steps: 9000 } });\n    expect(() => parseWebhook([])).toThrow(); expect(() => parseWebhook({ dailies: [{ steps: 1 }] })).toThrow(/userId/);\n  });\n  it('callbackURL は Garmin の HTTPS ホスト以外を取得しない（SSRF 防止）', async () => {\n    let called = 0; const f = (async () => { called++; return json([1]); }) as any;\n    const item = (callbackURL: string) => ({ type: 'dailies', userId: 'u', userAccessToken: 't', callbackURL, data: {} });\n    expect(await pullCallback(item('https://apis.garmin.com/wellness-api/rest/dailies?x=1'), { fetch: f })).toEqual([1]);\n    for (const bad of ['http://apis.garmin.com/a', 'https://evil.example.com/a', 'https://apis.garmin.com.evil.com/a', 'https://169.254.169.254/latest']) await expect(pullCallback(item(bad), { fetch: f })).rejects.toThrow();\n    expect(called).toBe(1);\n  });\n  it('要約は欠けた項目を含めない', () => {\n    expect(summarizeDaily({ calendarDate: '2026-11-10', steps: 9000, distanceInMeters: 6543, restingHeartRateInBeatsPerMinute: 52 })).toEqual({ date: '2026-11-10', steps: 9000, distanceKm: 6.54, restingHr: 52 });\n    expect(summarizeSleep({ calendarDate: 'd', durationInSeconds: 27000, deepSleepDurationInSeconds: 5400 })).toEqual({ date: 'd', total: '7h30m', deep: '1h30m' });\n    expect(summarizeActivity({ summaryId: 'a1', activityType: 'RUNNING', startTimeInSeconds: 0, startTimeOffsetInSeconds: 32400, durationInSeconds: 3000, distanceInMeters: 10000 })).toMatchObject({ startLocal: '1970-01-01T09:00:00', duration: '0h50m', distanceKm: 10 });\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-15T13:54:48.861Z",
+  "updatedAt": "2026-11-15T13:54:48.861Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "fetch だけで動く Garmin Connect Developer Program（Health / Activity API）のクライアント。PKCE（S256）の生成と認可 URL・callback の検証、code → トークンの交換、失効前の自動更新（同時でも 1 回・保存に成功してから採用・401 は 1 回だけ再試行）、429 の Retry-After に従う再試行、期間を 24 時間ずつに分けた取得（dailies・sleeps・activities など）、90 日ずつのバックフィル依頼、Webhook（push の展開・ping の callbackURL は Garmin の HTTPS ホスト以外を拒否）、日次・睡眠・アクティビティの要約（欠けた項目は出さない）を備える。",
+    "useCases": [
+      "Garmin Connect API 連携（OAuth 2.0 + PKCE・トークン自動更新・24時間ごとの取得・バックフィル・Webhook・睡眠/歩数/アクティビティの要約）が必要な案件の実装で。",
+      "fetch だけで動く Garmin Connect Developer Program（Health / Activity API）のクライアント。PKCE（S256）の生成と認可 URL・callback の検証、code → トークンの交換、失効前の自動更新（同時でも 1 回・保存に成功してから採用・401 は 1 回だけ再試行）、429 の Retry-After に従う再試行、期間を 24 時間ずつに分けた取得（dailies・sleeps・activities など）、90 日ずつのバックフィル依頼、Webhook（push の展開・ping の callbackURL は Garmin の HTTPS ホスト以外を拒否）、日次・睡眠・アクティビティの要約（欠けた項目は出さない）を備える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "garminClient",
+      "Web・API連携",
+      "Garminと連携したアプリを作りたい",
+      "Garmin Connect API",
+      "Garmin Health API",
+      "Garminの睡眠・歩数・心拍を取得",
+      "GarminのOAuth認証",
+      "Garminのwebhook",
+      "ガーミンのアクティビティを取り込む",
+      "ウェアラブルのデータを取得",
+      "健康データのAPI連携",
+      "garmin",
+      "oauth",
+      "pkce",
+      "fitness",
+      "health",
+      "webhook",
+      "wearable"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "garminClient.ts",
+        "name": "GARMIN_AUTHORIZE_URL",
+        "declaration": "export const GARMIN_AUTHORIZE_URL"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "GARMIN_TOKEN_URL",
+        "declaration": "export const GARMIN_TOKEN_URL"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "GARMIN_API_BASE",
+        "declaration": "export const GARMIN_API_BASE"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "GarminSummaryType",
+        "declaration": "export type GarminSummaryType = 'dailies' | 'sleeps' | 'activities' | 'activityDetails' | 'epochs' | 'stressDetails' | 'bodyComps' | 'userMetrics' | 'pulseOx' | 'respiration' | 'hrv' | 'healthSnapshot' | 'moveIQ' | 'manuallyUpdatedActivities';"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "GarminTokens",
+        "declaration": "export interface GarminTokens { accessToken: string; refreshToken: string; /** 失効時刻（UNIX 秒） */ expiresAt: number; refreshExpiresAt?: number; scope?: string }"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "GarminError",
+        "declaration": "export class GarminError"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "generatePkce",
+        "declaration": "export async function generatePkce(): Promise<{ verifier: string; challenge: string }>;"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "buildAuthorizeUrl",
+        "declaration": "export function buildAuthorizeUrl(o: { clientId: string; redirectUri: string; state: string; codeChallenge: string; authorizeUrl?: string }): string;"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "parseCallback",
+        "declaration": "export function parseCallback(url: string | URL, expectedState: string): { code: string };"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "GarminAppConfig",
+        "declaration": "export interface GarminAppConfig { clientId: string; clientSecret: string; tokenUrl?: string; fetch?: Fetch; now?: () => number }"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "exchangeCode",
+        "declaration": "export const exchangeCode"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "refreshTokens",
+        "declaration": "export const refreshTokens"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "DAY",
+        "declaration": "export const DAY"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "splitRange",
+        "declaration": "export function splitRange(startSec: number, endSec: number, maxSec = DAY): [number, number][];"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "GarminClientOptions",
+        "declaration": "export interface GarminClientOptions extends GarminAppConfig {\n  tokens: GarminTokens;\n  /** 更新されたら保存する。失敗したら例外（新しいトークンは採用しない）。 */\n  onTokens?: (t: GarminTokens) => void | Promise<void>;\n  apiBase?: string;\n  refreshMarginSec?: number;\n  /** 429 のときの再試行回数（Retry-After 秒に従う。既定 2）。 */\n  maxRetries?: number;\n  sleep?: (ms: number) => Promise<void>;\n}"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "GarminClient",
+        "declaration": "export class GarminClient"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "GarminPushItem",
+        "declaration": "export interface GarminPushItem { type: GarminSummaryType | string; userId: string; userAccessToken?: string; callbackURL?: string; data: Record<string, unknown> }"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "parseWebhook",
+        "declaration": "export function parseWebhook(body: unknown): GarminPushItem[];"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "pullCallback",
+        "declaration": "export async function pullCallback(item: GarminPushItem, o: { allowedHosts?: string[]; fetch?: Fetch } = {}): Promise<unknown>;"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "summarizeDaily",
+        "declaration": "export const summarizeDaily"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "summarizeSleep",
+        "declaration": "export const summarizeSleep"
+      },
+      {
+        "file": "garminClient.ts",
+        "name": "summarizeActivity",
+        "declaration": "export const summarizeActivity"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル garminClient.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "Garmin Connect Developer Program への申請・承認が必要（個人の利用は原則不可）。エンドポイント・項目名・認可 URL は承認後の公式ドキュメントで必ず照合する（URL は設定で差し替え可能）。client_secret・トークンはサーバー側だけで保持し、refresh_token は更新のたびに onTokens で保存し直す。Webhook は署名がなく、HTTPS と推測できない URL・userId の照合で守り、すぐ 200 を返してから処理する。非公式の Garmin Connect（パスワードでのログイン）は規約上の問題があり、この部品の対象外。実際の Garmin への接続は未検証。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（garminClient.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/garminClient.ts",
+    "commit": null,
+    "sha256": "c38117eae74e3a77ac0756b7e8aaf485e50e4a82c26f98e561cc7a447eae7884",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "garminClient.ts",
+      "path": "scripts/catalog/pc-library/garminClient.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

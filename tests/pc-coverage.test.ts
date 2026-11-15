@@ -72,6 +72,10 @@ const cases: [string, RegExp][] = [
   ['Stravaのwebhookでアクティビティを受け取りたい', /Strava API 連携/],
   ['Stravaと連携するMCPサーバーを作りたい', /Strava 連携の MCP/],
   ['ClaudeからStravaのランニング記録を見たい', /Strava 連携の MCP|Strava API 連携/],
+  ['Garminと連携したアプリを作りたい', /Garmin Connect API 連携/],
+  ['GarminのAPIで睡眠や歩数を取得したい', /Garmin Connect API 連携/],
+  ['ガーミンのwebhookを受け取りたい', /Garmin Connect API 連携/],
+  ['ウェアラブルの健康データをAPIで取り込みたい', /Garmin Connect API 連携/],
   // 複合部品（業務システム・サイト）が、単機能の依頼を横取りしないこと
   ['QRコードを生成したい', /QR コードの生成/],
   ['LPを作る', /ランディングページ/],
