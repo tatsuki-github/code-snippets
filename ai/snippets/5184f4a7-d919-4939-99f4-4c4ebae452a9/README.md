@@ -1,8 +1,8 @@
 # アプリの設定・状態の管理（階層設定・保存と版の移行・単一インスタンス・ローテーションログ・クラッシュレポート・OS ごとの保存先）
 
 ID: 5184f4a7-d919-4939-99f4-4c4ebae452a9
-Revision: 2
-Fingerprint: 3b741ea2356ba9a121f8355c7edb21a5a4f08e45c16c53f6b57ead0505e05844
+Revision: 3
+Fingerprint: 85dfe057439f942ab8957915d8679b332eecb003c7454da0b7f6d9d678997e36
 
 ## 用途
 CLI・デスクトップ・常駐アプリの土台。設定を既定値 < 設定ファイル < 環境変数 < コマンドラインの順に重ねて型・範囲・選択肢を検証し出どころも返す（loadLayeredConfig）、版つきの設定の保存（原子的な書き込み・移行・壊れたファイルは退避して既定値・新しすぎる版は読まない）、落ちたプロセスのロックを引き継ぐ単一インスタンス、上限で世代を繰り下げ秘密のキーを伏せる JSON ログ、未処理の例外をファイルに残して終了するクラッシュレポート、OS ごとの設定・ログの置き場所（XDG / Application Support / AppData）を備える。
@@ -60,7 +60,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/pc-library/appState.ts",
     "commit": null,
-    "sha256": "3b18a0341ddc96e44da12f501b7f632c55172638c0260de3325dedb70f7054ba",
+    "sha256": "71559dd88912477ef285a14a0bcf07ecaee80d71215727156249ecbfd569dd38",
     "modified": false
   },
   "provenance": [

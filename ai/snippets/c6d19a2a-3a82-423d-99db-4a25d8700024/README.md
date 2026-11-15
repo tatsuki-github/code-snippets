@@ -1,8 +1,8 @@
 # CLI の部品（色付き出力・日本語の表示幅と表・進捗バー・対話の質問・標準入力・終了コードとエラー処理・シェル補完）
 
 ID: c6d19a2a-3a82-423d-99db-4a25d8700024
-Revision: 2
-Fingerprint: c2eb26c8a3ffe8c3637689540da1ba205f80bf49debd91d240707e57b890410d
+Revision: 3
+Fingerprint: 2e4a9ddc94fcc689386f318e4685a1eacf04ac942134047f687fa451ef2173aa
 
 ## 用途
 コマンドラインツールを作る土台。NO_COLOR / FORCE_COLOR / 非 TTY を尊重した色、全角・絵文字を 2 桁と数える表示幅と表（日本語でも桁がそろう）、TTY では行を書き換え CI のログでは間引いて出す進捗、既定値・検証・やり直し・EOF を扱う対話（ask / confirm / select）、巨大でも一定のメモリで読む標準入力、終了コードの定数と例外を 1 行にする runMain（| head の EPIPE も静かに終了）、bash / zsh / fish の補完スクリプトの生成（シェルへの注入を防ぐ）を備える。
@@ -58,7 +58,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/pc-library/cliTerminal.ts",
     "commit": null,
-    "sha256": "4069218c556a0da4861015409516dbb3d5c35e1cb71acfd3e61bcbaebf6c8bab",
+    "sha256": "13eb0d405f8fc195b1d6993c92ad00aa9a42ddf6e89b43d79a58d716928b4b18",
     "modified": false
   },
   "provenance": [

@@ -105,7 +105,7 @@ export const loadLayeredConfig = async ({ schema, files = [], env = process.env,
     }
     let json: unknown;
     try {
-      json = JSON.parse(text.replace(/^﻿/, ''));
+      json = JSON.parse(text.replace(/^\uFEFF/, ''));
     } catch (e) {
       throw new ConfigError(`設定ファイルの JSON が壊れています: ${file}（${(e as Error).message}）`);
     }
@@ -253,7 +253,7 @@ export const createSettingsStore = <T extends object>(o: SettingsStoreOptions<T>
     }
     let doc: { version?: unknown; data?: unknown };
     try {
-      doc = JSON.parse(text.replace(/^﻿/, ''));
+      doc = JSON.parse(text.replace(/^\uFEFF/, ''));
       if (doc === null || typeof doc !== 'object' || typeof doc.version !== 'number' || doc.data === null || typeof doc.data !== 'object') throw new Error('形式が違います');
     } catch (e) {
       return { value: clone(o.defaults), warnings: [await quarantine((e as Error).message)] };

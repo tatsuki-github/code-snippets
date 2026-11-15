@@ -1,0 +1,217 @@
+{
+  "schemaVersion": 2,
+  "id": "955962f2-aef3-44cd-99ad-bbf6babf8966",
+  "title": "表データの結合・集計・ピボット・重複除去・並べ替え・型の推定（SQL と同じ値の扱い）",
+  "description": "オブジェクトの配列（CSV・JSON・API の結果）に対して、結合（inner / left / right / full・複数キー・列名の衝突・多対多）、GROUP BY の集計（count・sum・avg・min・max・distinct・first・last）、縦横の変換（pivot / unpivot）、重複除去、安定な並べ替え、列の型の推定（整数・小数・真偽・日付・日時・文字列・空。先頭 0 の郵便番号・桁あふれの ID は文字列）を行う。値の扱いは SQL に合わせる（null のキーは一致しない・null は 1 つのグループ・sum は null を無視）。\n前提・注意: すべてメモリ上の処理で、数十万行までの用途向け（巨大なデータは csvStream で絞ってから）。ハッシュ結合なので結合キーは文字列化できる値。空の表との外部結合で列をそろえるには leftColumns / rightColumns を渡す。型の推定はサンプルの値による推定で、実際のスキーマの代わりにはならない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 同梱テスト（tableOps.test.ts・13 件）で、結合 4 種・集計・ピボット・並べ替えを、ランダムな表（重複キー・null・数と文字列の混在）で SQLite（node:sqlite）の結果と照合して一致を確認し、型の推定（先頭 0・桁あふれ・存在しない日付・指数表記）を検証済み。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ処理・変換",
+    "table",
+    "join",
+    "group-by",
+    "pivot",
+    "dedupe",
+    "schema-inference",
+    "etl",
+    "csv",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "tableOps.ts",
+      "language": "typescript",
+      "code": "// 表データ（オブジェクトの配列）の結合・集計・ピボット・重複除去・並べ替え・型の推定。値の扱いは SQL に合わせる。\nexport type Row = Record<string, unknown>;\n\nconst isNil = (v: unknown): v is null | undefined => v === null || v === undefined;\nconst tag = (v: unknown): string => {\n  if (typeof v === 'number') return Number.isNaN(v) ? 'nan' : Object.is(v, -0) ? 'n:0' : `n:${v}`;\n  if (typeof v === 'bigint') return `n:${v}`;\n  if (v instanceof Date) return `d:${v.getTime()}`;\n  if (typeof v === 'object' && v !== null) return `j:${stable(v)}`;\n  return `${typeof v === 'string' ? 's' : typeof v === 'boolean' ? 'b' : 'x'}:${String(v)}`;\n};\nconst stable = (v: unknown): string => {\n  if (Array.isArray(v)) return `[${v.map(stable).join(',')}]`;\n  if (v instanceof Date) return `d:${v.getTime()}`;\n  if (typeof v === 'object' && v !== null) return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stable((v as Row)[k])}`).join(',')}}`;\n  return tag(v);\n};\n/** 列の値の組を 1 つの文字列にする。数値の 1 と文字列の \"1\" は別。1 つでも null / undefined なら null（SQL の結合では一致しない）。 */\nconst keyOrNull = (row: Row, cols: string[]): string | null => {\n  const parts: string[] = [];\n  for (const c of cols) {\n    const v = row[c];\n    if (isNil(v)) return null;\n    parts.push(tag(v));\n  }\n  return JSON.stringify(parts);\n};\n/** null も 1 つの値として扱うキー（GROUP BY・重複除去用）。 */\nconst keyWithNull = (row: Row, cols: string[]): string => JSON.stringify(cols.map((c) => (isNil(row[c]) ? 'null' : tag(row[c]))));\n\n// ---------------------------------------------------------------- 結合\nexport type JoinHow = 'inner' | 'left' | 'right' | 'full';\nexport interface JoinOptions {\n  /** 結合の列。同じ名前なら 'id' か ['a','b']、名前が違うなら [{ left: 'user_id', right: 'id' }]。 */\n  on: string | string[] | { left: string; right: string }[];\n  how?: JoinHow;\n  /** 右側の列名が左側と重なったときに付ける接尾辞。 */\n  suffix?: string;\n  /** 表が空でも出力に含めたい列（行から分かる列に足される）。空の表との外部結合で、列がそろうようにする。 */\n  leftColumns?: string[];\n  rightColumns?: string[];\n}\n/** ハッシュ結合。null のキーは一致しない（SQL と同じ）。多対多は全組み合わせ。列名の衝突は suffix で解決する。 */\nexport const joinRows = (left: Row[], right: Row[], { on, how = 'inner', suffix = '_right', leftColumns = [], rightColumns = [] }: JoinOptions): Row[] => {\n  const pairs = (Array.isArray(on) ? on : [on]).map((p) => (typeof p === 'string' ? { left: p, right: p } : p));\n  if (pairs.length === 0) throw new Error('on に結合の列を指定してください');\n  const lcols = pairs.map((p) => p.left);\n  const rcols = pairs.map((p) => p.right);\n  const leftCols = [...new Set([...leftColumns, ...left.flatMap((r) => Object.keys(r))])];\n  const rightCols = [...new Set([...rightColumns, ...right.flatMap((r) => Object.keys(r))])];\n  const sameKey = new Set(pairs.filter((p) => p.left === p.right).map((p) => p.left));\n  const leftSet = new Set(leftCols);\n  const rename = new Map<string, string>();\n  for (const c of rightCols) {\n    if (sameKey.has(c)) continue; // 同名のキー列は 1 列にまとめる\n    let name = c;\n    while (leftSet.has(name) || [...rename.values()].includes(name)) name += suffix;\n    rename.set(c, name);\n  }\n  const build = new Map<string, number[]>();\n  right.forEach((r, i) => {\n    const k = keyOrNull(r, rcols);\n    if (k !== null) (build.get(k) ?? build.set(k, []).get(k)!).push(i);\n  });\n  const matchedRight = new Set<number>();\n  const out: Row[] = [];\n  const merge = (l: Row | null, r: Row | null): Row => {\n    const o: Row = {};\n    for (const c of leftCols) o[c] = l ? l[c] : null;\n    for (const [c, name] of rename) o[name] = r ? r[c] : null;\n    if (!l) for (const p of pairs) if (p.left === p.right) o[p.left] = r![p.right]; // 右だけの行は右のキーを入れる\n    return o;\n  };\n  for (const l of left) {\n    const k = keyOrNull(l, lcols);\n    const hits = k === null ? undefined : build.get(k);\n    if (hits) for (const i of hits) {\n      matchedRight.add(i);\n      out.push(merge(l, right[i]!));\n    } else if (how === 'left' || how === 'full') out.push(merge(l, null));\n  }\n  if (how === 'right' || how === 'full') right.forEach((r, i) => { if (!matchedRight.has(i)) out.push(merge(null, r)); });\n  return out;\n};\n\n// ---------------------------------------------------------------- 集計\nexport type AggSpec = { op: 'count'; col?: string } | { op: 'countDistinct' | 'sum' | 'avg' | 'min' | 'max' | 'first' | 'last' | 'collect'; col: string };\nconst num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : typeof v === 'bigint' ? Number(v) : null);\nconst cmp = (a: unknown, b: unknown): number => {\n  const na = num(a);\n  const nb = num(b);\n  if (na !== null && nb !== null) return na - nb;\n  const ra = rank(a);\n  const rb = rank(b);\n  if (ra !== rb) return ra - rb;\n  return a! < b! ? -1 : a! > b! ? 1 : 0;\n};\nconst rank = (v: unknown): number => (typeof v === 'number' || typeof v === 'bigint' ? 1 : typeof v === 'string' ? 2 : typeof v === 'boolean' ? 3 : 4);\nconst aggregate = (rows: Row[], spec: AggSpec): unknown => {\n  if (spec.op === 'count') return spec.col === undefined ? rows.length : rows.filter((r) => !isNil(r[spec.col!])).length;\n  const vals = rows.map((r) => r[spec.col]).filter((v) => !isNil(v));\n  switch (spec.op) {\n    case 'countDistinct': return new Set(vals.map(tag)).size;\n    case 'sum': { const n = vals.map(num).filter((x): x is number => x !== null); return n.length ? n.reduce((a, b) => a + b, 0) : null; }\n    case 'avg': { const n = vals.map(num).filter((x): x is number => x !== null); return n.length ? n.reduce((a, b) => a + b, 0) / n.length : null; }\n    case 'min': return vals.length ? vals.reduce((a, b) => (cmp(b, a) < 0 ? b : a)) : null;\n    case 'max': return vals.length ? vals.reduce((a, b) => (cmp(b, a) > 0 ? b : a)) : null;\n    case 'first': return vals.length ? vals[0] : null;\n    case 'last': return vals.length ? vals[vals.length - 1] : null;\n    case 'collect': return vals;\n  }\n};\n/** GROUP BY。null のキーは 1 つのグループにまとまる。sum / avg は数値以外と null を無視し、該当がなければ null。結果の順序は初出順。 */\nexport const groupBy = (rows: Row[], by: string[], aggs: Record<string, AggSpec>): Row[] => {\n  const groups = new Map<string, { keys: Row; rows: Row[] }>();\n  for (const r of rows) {\n    const k = keyWithNull(r, by);\n    let g = groups.get(k);\n    if (!g) groups.set(k, (g = { keys: Object.fromEntries(by.map((c) => [c, isNil(r[c]) ? null : r[c]])), rows: [] }));\n    g.rows.push(r);\n  }\n  if (by.length === 0 && groups.size === 0) groups.set('[]', { keys: {}, rows: [] }); // GROUP BY なしの集計は、空でも 1 行\n  return [...groups.values()].map((g) => ({ ...g.keys, ...Object.fromEntries(Object.entries(aggs).map(([name, spec]) => [name, aggregate(g.rows, spec)])) }));\n};\n\nexport interface PivotOptions {\n  index: string[];\n  /** この列の値が、新しい列の名前になる。 */\n  columns: string;\n  values: string;\n  agg?: 'sum' | 'count' | 'avg' | 'min' | 'max' | 'first';\n  /** セルが空のときの値（既定 null）。 */\n  fill?: unknown;\n  sortColumns?: boolean;\n}\n/** 縦持ち → 横持ち。 */\nexport const pivot = (rows: Row[], { index, columns, values, agg = 'sum', fill = null, sortColumns = false }: PivotOptions): Row[] => {\n  const colNames: string[] = [];\n  const seen = new Set<string>();\n  for (const r of rows) {\n    const n = isNil(r[columns]) ? 'null' : String(r[columns]);\n    if (!seen.has(n)) {\n      seen.add(n);\n      colNames.push(n);\n    }\n  }\n  if (sortColumns) colNames.sort();\n  if (index.some((c) => colNames.includes(c))) throw new Error('index の列名と、新しい列の名前が重なっています');\n  const cells = new Map<string, Row[]>();\n  const heads = new Map<string, Row>();\n  for (const r of rows) {\n    const rk = keyWithNull(r, index);\n    if (!heads.has(rk)) heads.set(rk, Object.fromEntries(index.map((c) => [c, isNil(r[c]) ? null : r[c]])));\n    const ck = `${rk}\\u0000${isNil(r[columns]) ? 'null' : String(r[columns])}`;\n    (cells.get(ck) ?? cells.set(ck, []).get(ck)!).push(r);\n  }\n  return [...heads.entries()].map(([rk, head]) => {\n    const o: Row = { ...head };\n    for (const n of colNames) {\n      const rs = cells.get(`${rk}\\u0000${n}`);\n      o[n] = rs ? aggregate(rs, agg === 'count' ? { op: 'count', col: values } : { op: agg, col: values }) : fill;\n    }\n    return o;\n  });\n};\n/** 横持ち → 縦持ち。 */\nexport const unpivot = (rows: Row[], { id, columns, nameKey = 'variable', valueKey = 'value' }: { id: string[]; columns: string[]; nameKey?: string; valueKey?: string }): Row[] =>\n  rows.flatMap((r) => columns.map((c) => ({ ...Object.fromEntries(id.map((i) => [i, r[i]])), [nameKey]: c, [valueKey]: r[c] })));\n\n// ---------------------------------------------------------------- 重複除去・並べ替え\n/** 重複の除去。by を省略すると全列で比べる。keep: 'first'（既定）は最初、'last' は最後の行を残す（順序は残した行の位置）。 */\nexport const dedupeRows = (rows: Row[], { by, keep = 'first' }: { by?: string[]; keep?: 'first' | 'last' } = {}): Row[] => {\n  const keyOf = (r: Row) => (by ? keyWithNull(r, by) : stable(r));\n  if (keep === 'first') {\n    const seen = new Set<string>();\n    return rows.filter((r) => {\n      const k = keyOf(r);\n      if (seen.has(k)) return false;\n      seen.add(k);\n      return true;\n    });\n  }\n  const last = new Map<string, number>();\n  rows.forEach((r, i) => last.set(keyOf(r), i));\n  return rows.filter((r, i) => last.get(keyOf(r)) === i);\n};\nexport type SortSpec = string | { key: string; dir?: 'asc' | 'desc'; nulls?: 'first' | 'last' };\n/** 安定な並べ替え。数値は数として、文字列は文字コード順。型が混ざっても数 < 文字列 < 真偽値。null は既定で最後（dir に関係なく）。 */\nexport const sortRows = (rows: Row[], specs: SortSpec[]): Row[] => {\n  const s = specs.map((x) => (typeof x === 'string' ? { key: x, dir: 'asc' as const, nulls: 'last' as const } : { key: x.key, dir: x.dir ?? 'asc', nulls: x.nulls ?? 'last' }));\n  return rows\n    .map((r, i) => ({ r, i }))\n    .sort((a, b) => {\n      for (const { key, dir, nulls } of s) {\n        const va = a.r[key];\n        const vb = b.r[key];\n        if (isNil(va) || isNil(vb)) {\n          if (isNil(va) && isNil(vb)) continue;\n          return (isNil(va) ? 1 : -1) * (nulls === 'last' ? 1 : -1);\n        }\n        const c = cmp(va, vb);\n        if (c !== 0) return dir === 'desc' ? -c : c;\n      }\n      return a.i - b.i;\n    })\n    .map((x) => x.r);\n};\n\n// ---------------------------------------------------------------- 型の推定（CSV など、すべて文字列の表向け）\nexport type ColumnType = 'integer' | 'number' | 'boolean' | 'date' | 'datetime' | 'string' | 'empty';\nexport interface ColumnProfile {\n  name: string;\n  type: ColumnType;\n  nullable: boolean;\n  /** 空・null の数。 */\n  empty: number;\n  /** 値の種類の数（文字列として）。 */\n  distinct: number;\n  /** 検出された型の内訳（string になった理由が分かる）。 */\n  kinds: Partial<Record<ColumnType, number>>;\n  min?: number;\n  max?: number;\n  examples: string[];\n}\nconst isValidDate = (y: number, m: number, d: number): boolean => {\n  const t = new Date(Date.UTC(y, m - 1, d));\n  return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === d;\n};\nconst kindOf = (s: string): Exclude<ColumnType, 'empty'> => {\n  const t = s.trim();\n  if (/^[+-]?(0|[1-9]\\d*)$/.test(t)) return Math.abs(Number(t)) <= Number.MAX_SAFE_INTEGER ? 'integer' : 'string'; // 桁あふれは文字列（ID など）\n  if (/^[+-]?((0|[1-9]\\d*)\\.\\d+|\\.\\d+|(0|[1-9]\\d*)\\.?)([eE][+-]?\\d+)?$/.test(t) && Number.isFinite(Number(t))) return 'number'; // 先頭 0 の郵便番号・電話番号は数にしない\n  if (/^(true|false)$/i.test(t)) return 'boolean';\n  let m = /^(\\d{4})[-/](\\d{2})[-/](\\d{2})$/.exec(t);\n  if (m && isValidDate(+m[1]!, +m[2]!, +m[3]!)) return 'date';\n  m = /^(\\d{4})-(\\d{2})-(\\d{2})[T ]([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d(\\.\\d+)?)?(Z|[+-]\\d{2}:?\\d{2})?$/.exec(t);\n  if (m && isValidDate(+m[1]!, +m[2]!, +m[3]!)) return 'datetime';\n  return 'string';\n};\n/** 列ごとの型・空の数・種類の数を調べる。整数と小数が混ざれば number、それ以外の混在は string。 */\nexport const inferSchema = (rows: Row[], { emptyValues = ['', 'null', 'NULL', 'NA', 'N/A', 'nan', 'NaN'], sampleLimit = 100_000 }: { emptyValues?: string[]; sampleLimit?: number } = {}): ColumnProfile[] => {\n  const names = [...new Set(rows.flatMap((r) => Object.keys(r)))];\n  const empties = new Set(emptyValues);\n  return names.map((name) => {\n    const kinds: Partial<Record<ColumnType, number>> = {};\n    const distinct = new Set<string>();\n    let empty = 0;\n    let min: number | undefined;\n    let max: number | undefined;\n    const examples: string[] = [];\n    rows.slice(0, sampleLimit).forEach((r) => {\n      const v = r[name];\n      const s = isNil(v) ? '' : String(v);\n      if (empties.has(s.trim())) {\n        empty++;\n        return;\n      }\n      const k = typeof v === 'number' ? (Number.isInteger(v) ? 'integer' : 'number') : typeof v === 'boolean' ? 'boolean' : kindOf(s);\n      kinds[k] = (kinds[k] ?? 0) + 1;\n      if (distinct.size < 10_000) distinct.add(s);\n      if (k === 'integer' || k === 'number') {\n        const n = Number(s);\n        min = min === undefined ? n : Math.min(min, n);\n        max = max === undefined ? n : Math.max(max, n);\n      }\n      if (examples.length < 3 && !examples.includes(s)) examples.push(s);\n    });\n    const present = Object.keys(kinds) as ColumnType[];\n    let type: ColumnType = 'empty';\n    if (present.length === 1) type = present[0]!;\n    else if (present.length === 2 && present.includes('integer') && present.includes('number')) type = 'number';\n    else if (present.length > 1) type = 'string';\n    return { name, type, nullable: empty > 0, empty, distinct: distinct.size, kinds, ...(min === undefined ? {} : { min, max }), examples };\n  });\n};\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { dedupeRows, groupBy, inferSchema, joinRows, pivot, sortRows } from './tableOps';\n\nconst orders = [\n  { id: 1, user: 'u1', item: 'りんご', amount: 120 },\n  { id: 2, user: 'u2', item: 'みかん', amount: 80 },\n  { id: 3, user: 'u1', item: 'みかん', amount: 80 },\n  { id: 4, user: 'u9', item: 'りんご', amount: 120 }, // 該当する顧客がいない\n];\nconst users = [{ user: 'u1', name: '田中' }, { user: 'u2', name: '鈴木' }, { user: 'u3', name: '佐藤' }];\n\nconsole.log(joinRows(orders, users, { on: 'user', how: 'left' })); // 結合（inner / left / right / full。null のキーは一致しない）\nconsole.log(groupBy(orders, ['user'], { 件数: { op: 'count' }, 合計: { op: 'sum', col: 'amount' } }));\nconsole.log(pivot(orders, { index: ['user'], columns: 'item', values: 'amount', agg: 'sum', fill: 0 })); // 縦持ち → 横持ち\nconsole.log(sortRows(orders, [{ key: 'amount', dir: 'desc' }, 'id']));\nconsole.log(dedupeRows(orders, { by: ['item', 'amount'] }));\nconsole.log(inferSchema([{ zip: '0123456', n: '10', d: '2026-01-31' }, { zip: '1000001', n: '2.5', d: '2026-02-30' }])); // 先頭 0 の郵便番号は文字列、2/30 は日付でない\n",
+      "role": "example"
+    },
+    {
+      "name": "tableOps.test.ts",
+      "language": "typescript",
+      "code": "import { DatabaseSync } from 'node:sqlite';\nimport { describe, expect, it } from 'vitest';\nimport { dedupeRows, groupBy, inferSchema, joinRows, pivot, sortRows, unpivot, type Row } from './tableOps';\n\nconst rng = (seed: number) => () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32);\nconst pick = <T,>(r: () => number, xs: T[]): T => xs[Math.floor(r() * xs.length)]!;\nconst canon = (rows: Row[]) => rows.map((r) => JSON.stringify(Object.keys(r).sort().map((k) => [k, r[k] ?? null]))).sort();\nconst sqlite = () => new DatabaseSync(':memory:');\nconst load = (db: DatabaseSync, name: string, cols: string[], rows: Row[]) => {\n  db.exec(`CREATE TABLE ${name} (${cols.join(', ')})`); // 型を宣言しない（SQLite は値の型で比べる）\n  const ins = db.prepare(`INSERT INTO ${name} VALUES (${cols.map(() => '?').join(',')})`);\n  for (const r of rows) ins.run(...cols.map((c) => (r[c] === undefined ? null : (r[c] as never))));\n};\n\ndescribe('joinRows（SQLite の結果と一致）', () => {\n  const keyVals = [1, 2, 3, '1', '2', 'a', null, 1.5, 0];\n  for (const how of ['inner', 'left', 'right', 'full'] as const) {\n    it(`${how}: ランダムな表 300 組（重複キー・null・数と文字列の混在）`, () => {\n      const r = rng(how.length * 7);\n      for (let n = 0; n < 300; n++) {\n        const left = Array.from({ length: Math.floor(r() * 8) }, (_, i) => ({ k: pick(r, keyVals), a: `l${i}` }));\n        const right = Array.from({ length: Math.floor(r() * 8) }, (_, i) => ({ k: pick(r, keyVals), b: `r${i}` }));\n        const db = sqlite();\n        load(db, 'l', ['k', 'a'], left);\n        load(db, 'r', ['k', 'b'], right);\n        const kind = how === 'inner' ? 'JOIN' : `${how.toUpperCase()} JOIN`;\n        const expected = db.prepare(`SELECT COALESCE(l.k, r.k) AS k, l.a AS a, r.b AS b FROM l ${kind} r ON l.k = r.k`).all() as Row[];\n        const got = joinRows(left, right, { on: 'k', how, leftColumns: ['k', 'a'], rightColumns: ['k', 'b'] }); // 空の表でも列がそろうように列を渡す\n        expect(canon(got), JSON.stringify({ left, right })).toEqual(canon(expected));\n        db.close();\n      }\n    });\n  }\n  it('複数キー・名前の違うキー・列名の衝突（suffix）・多対多', () => {\n    const db = sqlite();\n    const L = [{ a: 1, b: 'x', v: 'L1' }, { a: 1, b: 'x', v: 'L2' }, { a: 2, b: 'y', v: 'L3' }];\n    const R = [{ a: 1, b: 'x', v: 'R1' }, { a: 1, b: 'x', v: 'R2' }, { a: 2, b: 'z', v: 'R3' }];\n    load(db, 'l', ['a', 'b', 'v'], L);\n    load(db, 'r', ['a', 'b', 'v'], R);\n    const exp = db.prepare('SELECT l.a AS a, l.b AS b, l.v AS v, r.v AS v_right FROM l JOIN r ON l.a = r.a AND l.b = r.b').all() as Row[];\n    const got = joinRows(L, R, { on: ['a', 'b'] });\n    expect(got).toHaveLength(4); // 2 × 2\n    expect(canon(got)).toEqual(canon(exp));\n    const named = joinRows([{ uid: 1, n: 'a' }], [{ id: 1, n: 'b' }], { on: [{ left: 'uid', right: 'id' }], suffix: '_r' });\n    expect(named).toEqual([{ uid: 1, n: 'a', id: 1, n_r: 'b' }]);\n    expect(() => joinRows([], [], { on: [] })).toThrow();\n    expect(joinRows([], [{ k: 1 }], { on: 'k', how: 'full' })).toEqual([{ k: 1 }]);\n    expect(joinRows([{ k: 1 }], [], { on: 'k', how: 'left' })).toEqual([{ k: 1 }]);\n  });\n  it('列がそろっていない行（キーがない・undefined）は一致しない', () => {\n    expect(joinRows([{ a: 1 }, {}], [{ k: 1 }, {}], { on: [{ left: 'k', right: 'k' }] })).toEqual([]);\n  });\n});\n\ndescribe('groupBy（SQLite の GROUP BY と一致）', () => {\n  it('ランダムな表 300 組: count / count(col) / sum / avg / min / max / countDistinct・null のグループ', () => {\n    const r = rng(5);\n    for (let n = 0; n < 300; n++) {\n      const rows = Array.from({ length: Math.floor(r() * 12) }, () => ({ g: pick(r, ['a', 'b', 1, 2, null]), h: pick(r, ['x', 'y']), v: pick(r, [1, 2, 3, 2.5, -4, null, 0]) }));\n      const db = sqlite();\n      load(db, 't', ['g', 'h', 'v'], rows);\n      const exp = db.prepare('SELECT g, h, COUNT(*) c, COUNT(v) cv, SUM(v) s, AVG(v) a, MIN(v) mn, MAX(v) mx, COUNT(DISTINCT v) d FROM t GROUP BY g, h').all() as Row[];\n      const got = groupBy(rows, ['g', 'h'], { c: { op: 'count' }, cv: { op: 'count', col: 'v' }, s: { op: 'sum', col: 'v' }, a: { op: 'avg', col: 'v' }, mn: { op: 'min', col: 'v' }, mx: { op: 'max', col: 'v' }, d: { op: 'countDistinct', col: 'v' } });\n      const norm = (xs: Row[]) => xs.map((x) => JSON.stringify(Object.entries(x).sort().map(([k, v]) => [k, typeof v === 'number' ? Math.round(v * 1e9) / 1e9 : v ?? null]))).sort();\n      expect(norm(got), JSON.stringify(rows)).toEqual(norm(exp));\n      db.close();\n    }\n  });\n  it('GROUP BY なしは空でも 1 行。初出順。first / last / collect。数値以外は sum に入らない', () => {\n    expect(groupBy([], [], { c: { op: 'count' }, s: { op: 'sum', col: 'v' } })).toEqual([{ c: 0, s: null }]);\n    expect(groupBy([], ['g'], { c: { op: 'count' } })).toEqual([]);\n    const rows = [{ g: 'b', v: 1 }, { g: 'a', v: 'x' }, { g: 'b', v: 3 }, { g: 'a', v: 4 }];\n    const out = groupBy(rows, ['g'], { f: { op: 'first', col: 'v' }, l: { op: 'last', col: 'v' }, all: { op: 'collect', col: 'v' }, s: { op: 'sum', col: 'v' } });\n    expect(out).toEqual([{ g: 'b', f: 1, l: 3, all: [1, 3], s: 4 }, { g: 'a', f: 'x', l: 4, all: ['x', 4], s: 4 }]);\n  });\n});\n\ndescribe('pivot / unpivot', () => {\n  it('SQL の条件つき集計と一致。空のセルは fill。unpivot で戻せる', () => {\n    const r = rng(9);\n    for (let n = 0; n < 100; n++) {\n      const rows = Array.from({ length: Math.floor(r() * 15) }, () => ({ region: pick(r, ['東', '西', '南']), month: pick(r, ['1月', '2月', '3月']), sales: pick(r, [10, 20, 5, 7]) }));\n      const db = sqlite();\n      load(db, 't', ['region', 'month', 'sales'], rows);\n      const months = [...new Set(rows.map((x) => x.month))];\n      if (!months.length) continue;\n      const sql = `SELECT region, ${months.map((m) => `SUM(CASE WHEN month = '${m}' THEN sales END) AS \"${m}\"`).join(', ')} FROM t GROUP BY region`;\n      const exp = db.prepare(sql).all() as Row[];\n      const got = pivot(rows, { index: ['region'], columns: 'month', values: 'sales', agg: 'sum' });\n      expect(canon(got)).toEqual(canon(exp));\n      db.close();\n    }\n    const rows = [{ k: 'a', c: 'x', v: 1 }, { k: 'a', c: 'y', v: 2 }, { k: 'b', c: 'x', v: 3 }];\n    const p = pivot(rows, { index: ['k'], columns: 'c', values: 'v', fill: 0 });\n    expect(p).toEqual([{ k: 'a', x: 1, y: 2 }, { k: 'b', x: 3, y: 0 }]);\n    expect(unpivot(p, { id: ['k'], columns: ['x', 'y'] })).toEqual([{ k: 'a', variable: 'x', value: 1 }, { k: 'a', variable: 'y', value: 2 }, { k: 'b', variable: 'x', value: 3 }, { k: 'b', variable: 'y', value: 0 }]);\n    expect(pivot(rows, { index: ['k'], columns: 'c', values: 'v', agg: 'count' })[0]).toEqual({ k: 'a', x: 1, y: 1 });\n    expect(pivot(rows, { index: ['k'], columns: 'c', values: 'v', sortColumns: true }).map((x) => Object.keys(x))[0]).toEqual(['k', 'x', 'y']);\n    expect(() => pivot([{ k: 'x', c: 'k', v: 1 }], { index: ['k'], columns: 'c', values: 'v' })).toThrow(/重なって/);\n  });\n});\n\ndescribe('dedupeRows と sortRows', () => {\n  it('重複除去: 全列・指定列・keep last（キーの順序・型の違い・null）', () => {\n    const rows = [{ a: 1, b: 2 }, { b: 2, a: 1 }, { a: '1', b: 2 }, { a: 1, b: 3 }, { a: null, b: 1 }, { a: null, b: 2 }];\n    expect(dedupeRows(rows)).toHaveLength(5); // キーの順序は無関係・1 と '1' は別\n    expect(dedupeRows(rows, { by: ['a'] }).map((x) => x.a)).toEqual([1, '1', null]);\n    expect(dedupeRows(rows, { by: ['a'], keep: 'last' }).map((x) => x.b)).toEqual([2, 3, 2]); // 残した行の位置の順\n    expect(dedupeRows([{ x: { p: 1, q: [1] } }, { x: { q: [1], p: 1 } }])).toHaveLength(1);\n    expect(dedupeRows([])).toEqual([]);\n  });\n  it('並べ替え: SQLite の ORDER BY と同じ順（数値・null は最後・安定）', () => {\n    const r = rng(3);\n    for (let n = 0; n < 200; n++) {\n      const rows = Array.from({ length: Math.floor(r() * 12) }, (_, i) => ({ id: i, g: pick(r, ['b', 'a', 'c']), v: pick(r, [3, 1, 2, null, 2.5, -1]) }));\n      const db = sqlite();\n      load(db, 't', ['id', 'g', 'v'], rows);\n      const exp = (db.prepare('SELECT id FROM t ORDER BY g ASC, v IS NULL, v DESC, id').all() as { id: number }[]).map((x) => x.id);\n      expect(sortRows(rows, ['g', { key: 'v', dir: 'desc' }]).map((x) => x.id)).toEqual(exp);\n      db.close();\n    }\n    const mixed = [{ v: 'b' }, { v: 2 }, { v: true }, { v: 'a' }, { v: 1 }, { v: null }, {}];\n    expect(sortRows(mixed, ['v']).map((x) => x.v ?? null)).toEqual([1, 2, 'a', 'b', true, null, null]);\n    expect(sortRows([{ v: 1 }, { v: null }], [{ key: 'v', nulls: 'first' }]).map((x) => x.v)).toEqual([null, 1]);\n    const input = [{ v: 2 }, { v: 1 }];\n    sortRows(input, ['v']);\n    expect(input).toEqual([{ v: 2 }, { v: 1 }]); // 元の配列は変えない\n  });\n});\n\ndescribe('inferSchema', () => {\n  it('整数・小数・真偽・日付・日時・文字列・空。先頭 0 の郵便番号・電話番号と、桁あふれの ID は文字列', () => {\n    const rows = [\n      { i: '1', f: '1.5', b: 'true', d: '2026-01-31', t: '2026-01-31T10:20:30Z', zip: '0123456', id: '12345678901234567890', mix: '1', e: '' },\n      { i: '-20', f: '2', b: 'False', d: '2026/02/28', t: '2026-02-01 00:00', zip: '1000001', id: '1', mix: 'abc', e: 'NA' },\n      { i: '0', f: '.5', b: 'TRUE', d: '2024-02-29', t: '2026-12-31T23:59:59.123+09:00', zip: '9999999', id: '2', mix: '2', e: null },\n    ];\n    const p = Object.fromEntries(inferSchema(rows).map((c) => [c.name, c]));\n    expect(Object.fromEntries(Object.entries(p).map(([k, v]) => [k, v.type]))).toEqual({ i: 'integer', f: 'number', b: 'boolean', d: 'date', t: 'datetime', zip: 'string', id: 'string', mix: 'string', e: 'empty' });\n    expect(p.zip!.kinds).toEqual({ string: 1, integer: 2 }); // 0123456 は数として扱わない\n    expect(p.i).toMatchObject({ min: -20, max: 1, nullable: false, distinct: 3 });\n    expect(p.e).toMatchObject({ nullable: true, empty: 3 });\n    expect(p.mix!.kinds).toEqual({ integer: 2, string: 1 });\n  });\n  it('存在しない日付・時刻は日付にしない。数値型の値（JS の number）もそのまま扱う。指数表記・Infinity', () => {\n    const t = (v: unknown) => inferSchema([{ x: v }])[0]!.type;\n    expect([t('2026-02-30'), t('2026-13-01'), t('2023-02-29'), t('2026-01-01T25:00'), t('2026-01-01T10:61')]).toEqual(['string', 'string', 'string', 'string', 'string']);\n    expect([t('1e3'), t('1.5E-3'), t('1e999'), t('Infinity'), t('NaN'), t('0x10'), t('1,000'), t(' 5 ')]).toEqual(['number', 'number', 'string', 'string', 'empty', 'string', 'string', 'integer']);\n    expect([t(5), t(5.5), t(true), t(null), t(undefined)]).toEqual(['integer', 'number', 'boolean', 'empty', 'empty']);\n    expect(inferSchema([])).toEqual([]);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-15T04:19:12.065Z",
+  "updatedAt": "2026-11-15T04:19:12.065Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "オブジェクトの配列（CSV・JSON・API の結果）に対して、結合（inner / left / right / full・複数キー・列名の衝突・多対多）、GROUP BY の集計（count・sum・avg・min・max・distinct・first・last）、縦横の変換（pivot / unpivot）、重複除去、安定な並べ替え、列の型の推定（整数・小数・真偽・日付・日時・文字列・空。先頭 0 の郵便番号・桁あふれの ID は文字列）を行う。値の扱いは SQL に合わせる（null のキーは一致しない・null は 1 つのグループ・sum は null を無視）。",
+    "useCases": [
+      "表データの結合・集計・ピボット・重複除去・並べ替え・型の推定（SQL と同じ値の扱い）が必要な案件の実装で。",
+      "オブジェクトの配列（CSV・JSON・API の結果）に対して、結合（inner / left / right / full・複数キー・列名の衝突・多対多）、GROUP BY の集計（count・sum・avg・min・max・distinct・first・last）、縦横の変換（pivot / unpivot）、重複除去、安定な並べ替え、列の型の推定（整数・小数・真偽・日付・日時・文字列・空。先頭 0 の郵便番号・桁あふれの ID は文字列）を行う。値の扱いは SQL に合わせる（null のキーは一致しない・null は 1 つのグループ・sum は null を無視）。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "tableOps",
+      "データ処理・変換",
+      "2つのCSVを結合",
+      "テーブルを結合（JOIN）",
+      "データをグループ化して集計",
+      "表データをピボット集計",
+      "データの重複を除去",
+      "CSVのスキーマ推定",
+      "CSVの列の型を調べる",
+      "縦持ちを横持ちに",
+      "表の並べ替え",
+      "データを突き合わせる",
+      "table",
+      "join",
+      "group-by",
+      "pivot",
+      "dedupe",
+      "schema-inference",
+      "etl",
+      "csv"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "tableOps.ts",
+        "name": "Row",
+        "declaration": "export type Row = Record<string, unknown>;"
+      },
+      {
+        "file": "tableOps.ts",
+        "name": "JoinHow",
+        "declaration": "export type JoinHow = 'inner' | 'left' | 'right' | 'full';"
+      },
+      {
+        "file": "tableOps.ts",
+        "name": "JoinOptions",
+        "declaration": "export interface JoinOptions {\n  /** 結合の列。同じ名前なら 'id' か ['a','b']、名前が違うなら [{ left: 'user_id', right: 'id' }]。 */\n  on: string | string[] | { left: string; right: string }[];\n  how?: JoinHow;\n  /** 右側の列名が左側と重なったときに付ける接尾辞。 */\n  suffix?: string;\n  /** 表が空でも出力に含めたい列（行から分かる列に足される）。空の表との外部結合で、列がそろうようにする。 */\n  leftColumns?: string[];\n  rightColumns?: string[];\n}"
+      },
+      {
+        "file": "tableOps.ts",
+        "name": "joinRows",
+        "declaration": "export const joinRows"
+      },
+      {
+        "file": "tableOps.ts",
+        "name": "AggSpec",
+        "declaration": "export type AggSpec = { op: 'count'; col?: string } | { op: 'countDistinct' | 'sum' | 'avg' | 'min' | 'max' | 'first' | 'last' | 'collect'; col: string };"
+      },
+      {
+        "file": "tableOps.ts",
+        "name": "groupBy",
+        "declaration": "export const groupBy"
+      },
+      {
+        "file": "tableOps.ts",
+        "name": "PivotOptions",
+        "declaration": "export interface PivotOptions {\n  index: string[];\n  /** この列の値が、新しい列の名前になる。 */\n  columns: string;\n  values: string;\n  agg?: 'sum' | 'count' | 'avg' | 'min' | 'max' | 'first';\n  /** セルが空のときの値（既定 null）。 */\n  fill?: unknown;\n  sortColumns?: boolean;\n}"
+      },
+      {
+        "file": "tableOps.ts",
+        "name": "pivot",
+        "declaration": "export const pivot"
+      },
+      {
+        "file": "tableOps.ts",
+        "name": "unpivot",
+        "declaration": "export const unpivot"
+      },
+      {
+        "file": "tableOps.ts",
+        "name": "dedupeRows",
+        "declaration": "export const dedupeRows"
+      },
+      {
+        "file": "tableOps.ts",
+        "name": "SortSpec",
+        "declaration": "export type SortSpec = string | { key: string; dir?: 'asc' | 'desc'; nulls?: 'first' | 'last' };"
+      },
+      {
+        "file": "tableOps.ts",
+        "name": "sortRows",
+        "declaration": "export const sortRows"
+      },
+      {
+        "file": "tableOps.ts",
+        "name": "ColumnType",
+        "declaration": "export type ColumnType = 'integer' | 'number' | 'boolean' | 'date' | 'datetime' | 'string' | 'empty';"
+      },
+      {
+        "file": "tableOps.ts",
+        "name": "ColumnProfile",
+        "declaration": "export interface ColumnProfile {\n  name: string;\n  type: ColumnType;\n  nullable: boolean;\n  /** 空・null の数。 */\n  empty: number;\n  /** 値の種類の数（文字列として）。 */\n  distinct: number;\n  /** 検出された型の内訳（string になった理由が分かる）。 */\n  kinds: Partial<Record<ColumnType, number>>;\n  min?: number;\n  max?: number;\n  examples: string[];\n}"
+      },
+      {
+        "file": "tableOps.ts",
+        "name": "inferSchema",
+        "declaration": "export const inferSchema"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル tableOps.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "すべてメモリ上の処理で、数十万行までの用途向け（巨大なデータは csvStream で絞ってから）。ハッシュ結合なので結合キーは文字列化できる値。空の表との外部結合で列をそろえるには leftColumns / rightColumns を渡す。型の推定はサンプルの値による推定で、実際のスキーマの代わりにはならない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（tableOps.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/tableOps.ts",
+    "commit": null,
+    "sha256": "28d622014a23fc11f1b748f146767ddda649d5757ff78e783c0413219a3f190b",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "tableOps.ts",
+      "path": "scripts/catalog/pc-library/tableOps.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "2e3b71dc363f8860e05f18ad081c0d9099b11de50992bae450f897cff3039596",
+    "checkedAt": "2026-11-15T04:22:47.984Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-15T04:22:47.984Z"
+      }
+    ]
+  }
+}

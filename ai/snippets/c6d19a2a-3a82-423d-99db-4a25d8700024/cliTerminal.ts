@@ -244,14 +244,14 @@ export const readAllInput = async (input: Readable = process.stdin, { maxBytes =
     if (total > maxBytes) throw new Error(`入力が上限（${formatBytes(maxBytes)}）を超えました。`);
     text += decoder.decode(buf, { stream: true });
   }
-  return (text + decoder.decode()).replace(/^﻿/, '');
+  return (text + decoder.decode()).replace(/^\uFEFF/, '');
 };
 /** 標準入力を 1 行ずつ処理する（巨大な入力でもメモリは一定）。 */
 export async function* readInputLines(input: Readable = process.stdin): AsyncGenerator<string> {
   const rl = createInterface({ input, crlfDelay: Infinity });
   let first = true;
   for await (const line of rl) {
-    yield first ? line.replace(/^﻿/, '') : line;
+    yield first ? line.replace(/^\uFEFF/, '') : line;
     first = false;
   }
 }

@@ -1,0 +1,40 @@
+---
+name: data-processing
+description: 「CSV・JSON・YAML・TOML のデータを結合・集計・変換・比較したい／設定ファイルを安全に読みたい／表記ゆれを名寄せしたい／移動平均・外れ値・ヒストグラムなどの統計を出したい／JSON の差分やパッチを作りたい」という依頼で使う。code-snippets カタログのデータ処理の部品を取得して組み立てる手順と、できないことを示す。
+---
+
+# データを処理・変換する手順
+
+データ処理は **結果が静かに間違う** のが最大のリスク（キーの型の違いで結合が外れる・null を 0 として足す・日付や郵便番号の先頭の 0 が消える）。作る前に「どの値をどう扱うか」を決め、**元のデータは変えずに結果を別に作る**。
+
+## 部品の選び方
+
+| 依頼 | 部品 | 使い方の要点 |
+|---|---|---|
+| 巨大な CSV（数 GB）を読む・集計する | `csvStream` | メモリ一定で 1 行ずつ。`aggregateRows`・`jsonToCsv` |
+| 表の結合・集計・ピボット・重複除去・並べ替え | `tableOps` | `joinRows`（inner / left / right / full）・`groupBy`・`pivot`・`dedupeRows`・`sortRows`。値の扱いは SQL と同じ（null のキーは一致しない） |
+| 列の型を調べる（CSV のスキーマ推定） | `tableOps` の `inferSchema` | 先頭 0 の郵便番号・桁あふれの ID は文字列。存在しない日付は日付にしない |
+| YAML・TOML の設定ファイルを読む | `configFormats` | `parseYaml` / `parseYamlAll` / `parseToml`。タグ・YAML 爆弾・深い入れ子を拒否し、エラーは行番号つき |
+| JSON の差分・パッチ | `jsonDiff` | `diffJson(a, b)` → `applyPatch(a, ops)`（全か無か）。履歴・監査ログ・同期向け |
+| 統計・移動平均・外れ値・ヒストグラム | `statsKit` | numpy と同じ定義。null・NaN は無視。巨大なデータは `RunningStats` で 1 件ずつ |
+| 時系列を一定間隔にまとめる | `statsKit` の `resample` | `origin` で日本時間の日付ごとにそろえる |
+| 名寄せ・表記ゆれ・近い文字列 | `fuzzyMatch` | `normalizeForMatch`（全角半角・カナ・法人格）→ `bestMatches` / `groupSimilar` |
+| ログの解析 | `logAnalyzer`（pc-automation スキル） | |
+| 全角半角・かな変換 | 既存の「全角・半角・かな変換と検索用正規化」 | |
+
+使う前に `search_snippets` で依頼文を検索し、`get_integration_bundle` → `get_snippet_files` で取得する。
+
+## 作り方の原則
+
+1. **型をそろえてから比べる**: 数の `1` と文字列の `"1"` は別の値として扱われる。CSV から来た値は文字列なので、結合の前に `inferSchema` で型を確かめ、変換してそろえる。
+2. **null の意味を決める**: 結合では一致しない、集計では無視、並べ替えでは最後。「0 として足す」にしたいときは先に変換する。
+3. **元のデータを変えない**: 部品は新しい配列・オブジェクトを返す。上書きはあとから別に行う。
+4. **しきい値は実データで決める**: `fuzzyMatch` のしきい値は、実際の組を見て（正しい組・誤った組の両方で）決め、人が確認する前提にする。自動で統合しない。
+5. **件数の上限を意識する**: `tableOps` と `groupSimilar` はメモリ上・件数の 2 乗の処理。大きなデータは先に絞る・分ける。
+
+## できないこと・注意
+
+- Parquet・Excel の数式の評価・XML の変換・JSON Schema の検証・JSONPath / jq 式・Markdown ↔ HTML・単位や通貨の換算・テキストの diff 表示は、まだ専用の部品がない（XML・Excel の読み書きは既存の部品を検索する）。
+- `configFormats` は YAML の全仕様ではない（複雑なキー・タグ・書き出しは非対応）。YAML 1.1 の `yes` / `no` / `on` / `off` は文字列として読む（真偽値は `true` / `false` のみ）。
+- 統計は記述統計まで。検定・信頼区間・機械学習は含まない。
+- 漢字とひらがなの対応（山田 ↔ やまだ）は `fuzzyMatch` では扱わない。
