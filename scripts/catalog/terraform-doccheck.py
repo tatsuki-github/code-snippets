@@ -11,13 +11,14 @@ def get(url):
     if os.path.exists(fn): return json.load(open(fn))
     with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'doc-check/1.0'}), timeout=60) as r: d = json.load(r)
     json.dump(d, open(fn, 'w')); return d
-PIN = {'aws': '6', 'azurerm': '4', 'google': '7', 'random': '3'}
-MINV = {'aws': (6,0,0), 'azurerm': (4,65,0), 'google': (7,0,0), 'random': (3,6,0)}
+PIN = {'aws': '6', 'azurerm': '4', 'google': '7', 'random': '3', 'cloudflare': '5', 'vercel': '5'}
+NS = {'cloudflare': 'cloudflare', 'vercel': 'vercel'}
+MINV = {'aws': (6,0,0), 'azurerm': (4,65,0), 'google': (7,0,0), 'random': (3,6,0), 'cloudflare': (5,14,0), 'vercel': (5,4,0)}
 OLDEST = os.environ.get('OLDEST') == '1'
 ver = {}
 def version_id(p):
     if p in ver: return ver[p]
-    d = get(f'{R}/v2/providers/hashicorp/{p}?include=provider-versions')
+    d = get(f'{R}/v2/providers/{NS.get(p, "hashicorp")}/{p}?include=provider-versions')
     vs = [x for x in d['included'] if x['type'] == 'provider-versions' and x['attributes']['version'].split('.')[0] == PIN[p] and '-' not in x['attributes']['version'] and tuple(int(i) for i in x['attributes']['version'].split('.')) >= MINV[p]]
     vs.sort(key=lambda x: [int(i) for i in x['attributes']['version'].split('.')])
     pick = vs[0] if OLDEST else vs[-1]
@@ -36,7 +37,7 @@ def keys(body, out, path=''):
     if not isinstance(body, dict): return
     for k, v in body.items():
         k = k.strip('"')
-        if k.startswith('__'): continue
+        if k.startswith('__') or re.fullmatch(r'[A-Z0-9_]+', k): continue
         if k in META:
             if k == 'dynamic':
                 for blk in (v if isinstance(v, list) else [v]):
@@ -46,7 +47,7 @@ def keys(body, out, path=''):
         out.add(k)
         if isinstance(v, (dict, list)) and not (isinstance(v, str)):
             if isinstance(v, list) and v and all(isinstance(x, dict) for x in v): keys(v, out, k)
-            elif isinstance(v, dict) and not k in ('tags', 'environment', 'labels', 'dimensions', 'app_settings', 'attribute_mapping', 'limits', 'variables', 'options'): keys(v, out, k)
+            elif isinstance(v, dict) and not k in ('tags', 'environment', 'labels', 'dimensions', 'app_settings', 'attribute_mapping', 'limits', 'variables', 'options', 'value_json', 'settings_value'): keys(v, out, k)
 problems = 0
 for f in sorted(glob.glob(sys.argv[1] + '/*.tf')):
     d = hcl2.load(open(f, encoding='utf8'))

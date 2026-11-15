@@ -7,7 +7,7 @@ import { CatalogService } from '../backend/src/catalog/service';
 // クラウド（AWS / Azure / Google Cloud）の Terraform モジュールの静的検査。
 // 引数名の照合（公式プロバイダー文書）は scripts/catalog/terraform-doccheck.py（要ネットワーク）で行う。
 const dir = join(__dirname, '../scripts/catalog/scaffold-library');
-const files = readdirSync(dir).filter((f) => /^(aws|azure|gcp)-.*\.tf$/.test(f)).sort();
+const files = readdirSync(dir).filter((f) => /^(aws|azure|gcp|cloudflare|vercel)-.*\.tf$/.test(f)).sort();
 const read = (f: string) => readFileSync(join(dir, f), 'utf8');
 const code = (f: string) => read(f).replace(/#[^\n]*/g, ''); // コメントを除いた本文
 /** `resource "type" "name" { ... }` の本文（入れ子の括弧を数えて切り出す）。 */
@@ -25,8 +25,8 @@ const blocks = (f: string, type: string): Record<string, string> => {
 const all = (type: string) => files.flatMap((f) => Object.entries(blocks(f, type)).map(([name, body]) => ({ f, name, body })));
 
 describe('クラウドの Terraform モジュール', () => {
-  it('AWS・Azure・GCP をそれぞれ 8 種類ずつ揃え、全てに使い方（example.md）がある', () => {
-    for (const c of ['aws', 'azure', 'gcp']) expect(files.filter((f) => f.startsWith(`${c}-`)), c).toHaveLength(8);
+  it('AWS・Azure・GCP は 8 種類ずつ、Cloudflare は 6、Vercel は 3 種類揃え、全てに使い方（example.md）がある', () => {
+    for (const [c, n] of [['aws', 8], ['azure', 8], ['gcp', 8], ['cloudflare', 6], ['vercel', 3]] as const) expect(files.filter((f) => f.startsWith(`${c}-`)), c).toHaveLength(n);
     const md = readdirSync(dir);
     for (const f of files) expect(md, f).toContain(f.replace(/\.tf$/, '.example.md'));
   });
@@ -35,7 +35,7 @@ describe('クラウドの Terraform モジュール', () => {
     for (const f of files) {
       const src = code(f);
       expect(src, f).toMatch(/required_version\s*=\s*">= 1\.\d+"/);
-      for (const m of src.matchAll(/(\w+)\s*=\s*\{ source = "hashicorp\/(\w+)", version = "([^"]+)" \}/g)) expect(m[3], `${f} ${m[2]}`).toMatch(/^(~> \d+\.\d+|>= \d+\.\d+, < \d+\.\d+)$/);
+      for (const m of src.matchAll(/(\w+)\s*=\s*\{ source = "(?:hashicorp|cloudflare|vercel)\/(\w+)", version = "([^"]+)" \}/g)) expect(m[3], `${f} ${m[2]}`).toMatch(/^(~> \d+\.\d+|>= \d+\.\d+, < \d+\.\d+)$/);
       expect((src.match(/\{/g) ?? []).length, `${f} の括弧`).toBe((src.match(/\}/g) ?? []).length);
     }
   });
@@ -112,6 +112,36 @@ describe('クラウドの Terraform モジュール', () => {
     const gke = all('google_container_cluster')[0]!.body;
     expect(gke).toMatch(/enable_private_nodes\s*=\s*true/); expect(gke).toMatch(/master_authorized_networks_config/);
   });
+
+  it('Cloudflare: SSL は strict・TLS 1.2 以上・HTTPS 強制、トンネルの秘密は生成し、該当なしは 404', () => {
+    const z = code('cloudflare-zone.tf');
+    expect(z).toMatch(/ssl\s*=\s*"strict"/); expect(z).toMatch(/min_tls_version\s*=\s*"1\.2"/); expect(z).toMatch(/always_use_https\s*=\s*"on"/);
+    expect(z).not.toMatch(/"flexible"/);
+    const t = code('cloudflare-tunnel.tf');
+    expect(t).toMatch(/tunnel_secret\s*=\s*random_id\.secret\.b64_std/); expect(t).toMatch(/service = "http_status:404"/);
+    expect(t).toMatch(/output "tunnel_token" \{[\s\S]*?sensitive\s*=\s*true/);
+  });
+
+  it('Cloudflare Access は許可対象が空なら作らない・Cookie は HttpOnly', () => {
+    const a = code('cloudflare-access.tf');
+    expect(a).toMatch(/precondition \{[\s\S]*?length\(local\.include\) > 0/); expect(a).toMatch(/http_only_cookie_attribute\s*=\s*true/);
+    expect(a).toMatch(/decision\s*=\s*"allow"/); expect(a).not.toMatch(/everyone/);
+  });
+
+  it('秘密の環境変数は sensitive / secret_text で渡し、変数も sensitive', () => {
+    expect(code('vercel-project.tf')).toMatch(/for k, v in var\.secrets : \{ key = k, value = v, target = \["production", "preview"\], sensitive = true \}/);
+    expect(code('vercel-project.tf')).toMatch(/variable "secrets" \{[\s\S]*?sensitive\s*=\s*true/);
+    expect(code('cloudflare-pages.tf')).toMatch(/type = "secret_text"/);
+    expect(code('cloudflare-pages.tf')).toMatch(/variable "secrets" \{[\s\S]*?sensitive\s*=\s*true/);
+    expect(code('vercel-edge-config.tf')).toMatch(/key\s*=\s*"EDGE_CONFIG"[\s\S]*?sensitive\s*=\s*true/);
+  });
+
+  it('Vercel: プレビューを保護し、フォークの PR は承認制、ファイアウォールはレート制限と攻撃パスの遮断を持つ', () => {
+    const p = code('vercel-project.tf');
+    expect(p).toMatch(/vercel_authentication = \{/); expect(p).toMatch(/git_fork_protection\s*=\s*true/);
+    const f = code('vercel-firewall.tf');
+    expect(f).toMatch(/action = "rate_limit"/); expect(f).toMatch(/value = "\/\.env"/);
+  });
 });
 
 describe('クラウドの構築の依頼が狙いの部品に当たる', async () => {
@@ -135,6 +165,15 @@ describe('クラウドの構築の依頼が狙いの部品に当たる', async (
     ['GKEを構築したい', /GCP Kubernetes/],
     ['Pub/Subの構築', /GCP メッセージング/],
     ['GitHub ActionsからGCPにデプロイ', /GCP × GitHub Actions/],
+    ['CloudflareのDNSを設定したい', /Cloudflare ゾーン/],
+    ['CloudflareのWAFを設定したい', /Cloudflare WAF/],
+    ['R2バケットを作りたい', /Cloudflare Workers の周辺リソース/],
+    ['Cloudflare Pagesを構築したい', /Cloudflare Pages/],
+    ['管理画面にログインをかけたい', /Cloudflare Zero Trust Access/],
+    ['ポートを開けずにサーバーを公開', /Cloudflare Tunnel/],
+    ['Vercelのプロジェクトを作りたい', /Vercel プロジェクト/],
+    ['Vercelでレート制限', /Vercel ファイアウォール/],
+    ['Vercel Edge Config', /Vercel Edge Config/],
   ];
   for (const [query, expected] of cases) {
     it(query, async () => {
