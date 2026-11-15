@@ -133,4 +133,8 @@ POST /api/previewは保存ファイルを実行せずesbuildでブラウザ用�
 - 照合の方針（続き）: JSON Schema は Python の jsonschema と、ランダムなスキーマと値 20000 組の判定を比べた。差分は、最小の編集距離を動的計画法（LCS）で、unified diff を GNU diff -u --minimal と GNU patch の両方向（自分が作った diff を patch で適用・GNU の diff を自分で適用）で照合した。トークン数だけは参照のトークナイザーがないため概算とし、そのことを部品の説明とスキルに明記した（性質の検証のみ）。
 - 検証中に直した点: JSON Schema は、未知の type や正でない multipleOf を、検証の前（コンパイル時）に検出するようにした。
 - 見送り: Markdown ↔ HTML は、照合できる参照実装が環境になく、仕様（CommonMark）が大きいため、今回は作らなかった（検証できないものを「動く」として出さない方針）。単位・通貨の換算も同様に、変換表の正しさを独立に確かめる手段がないので見送った。
-- 次: データ処理の残り（XML → JSON・Markdown ↔ HTML・HTML の表 → CSV）、Web・API の残り（IMAP・SFTP・キュー）。それぞれ参照実装または独立した照合手段を用意できるものから進める。
+- 第 5 弾（XML・HTML）: `xmlConvert`（既存の安全な XML パーサー xmlLite の上に XML ⇄ JSON）・`htmlTables`（崩れた HTML の表・入れ子・colspan / rowspan）を追加。lxml と BeautifulSoup を参照実装にして、ランダムな文書 1500 件（XML）・2000 件（HTML）で構造と本文が一致することを確かめた。データ処理 50 件のうち的外れは約 8 件まで減った（残り: Markdown ↔ HTML・単位 / 通貨・Parquet・JSONPath / jq・Excel の数式）。
+- 設計: 登録の仕組みに、別のライブラリのファイル（`biz-library/xmlLite`）を同梱する指定を足した。xmlConvert は xmlLite（DOCTYPE・ENTITY の拒否と上限）を使うので、XXE・エンティティ展開爆弾への対策は 1 か所に集約される。
+- 検証中に直した点: 空の `<caption>` を null にしていた（参照実装では空文字）。数値の文字参照が桁の多い場合に途中で切れていた（ブラウザと同様に 1 つの U+FFFD にする）。
+- 設定: `.claude/settings.json` で、Bash・Edit・Write・NotebookEdit を確認なしで許可した（このリポジトリを 1 つだけ開いたセッションのみ。MCP のツールは対象外）。
+- 次: Web・API の残り（IMAP・SFTP・キュー）、データ処理の残り。いずれも、独立した照合手段を用意できるものから進める。

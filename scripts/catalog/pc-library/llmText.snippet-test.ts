@@ -17,7 +17,7 @@ describe('estimateTokens（概算の性質）', () => {
     const a = '今日は晴れです。Hello, world! ';
     const b = 'The quick brown fox jumps over the lazy dog. 吾輩は猫である。';
     expect(Math.abs(estimateTokens(a + b) - (estimateTokens(a) + estimateTokens(b)))).toBeLessThanOrEqual(2);
-    expect(estimateTokens('😀𠮷\u0000​﻿')).toBeGreaterThan(0);
+    expect(estimateTokens('😀𠮷\u0000​\uFEFF')).toBeGreaterThan(0);
     const t = Date.now();
     expect(estimateTokens('x'.repeat(5_000_000))).toBeGreaterThan(1_000_000);
     expect(Date.now() - t).toBeLessThan(3000);
@@ -40,7 +40,7 @@ describe('truncateToTokens', () => {
     expect(text.endsWith(tail.slice('（前略）'.length))).toBe(true);
     expect(estimateTokens(tail)).toBeLessThanOrEqual(100);
     expect(truncateToTokens('abc', 0)).toBe('');
-    expect(truncateToTokens('𠮷'.repeat(100), 20)).not.toContain('�'); // サロゲートペアを壊さない
+    expect(truncateToTokens('𠮷'.repeat(100), 20)).not.toContain('\uFFFD'); // サロゲートペアを壊さない
   });
 });
 
