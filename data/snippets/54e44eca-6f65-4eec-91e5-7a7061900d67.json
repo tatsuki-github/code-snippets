@@ -1,0 +1,253 @@
+{
+  "schemaVersion": 2,
+  "id": "54e44eca-6f65-4eec-91e5-7a7061900d67",
+  "title": "Strava API 連携（OAuth・トークンの自動更新・レート制限・ページング・Webhook・ペース/ポリライン変換）",
+  "description": "fetch だけで動く Strava API v3 クライアント。認可 URL の生成と callback の検証（state・許可スコープの不足の検出）、code → トークンの交換、失効前の自動更新（同時呼び出しでも 1 回・保存に成功してから新しい refresh_token を採用・401 は 1 回だけ更新して再試行）、X-RateLimit ヘッダーの追跡と上限間近の送信の抑止、アクティビティ一覧の全件取得（after / before・per_page 200）、詳細・ストリーム・統計・更新・認可の取り消し、Webhook（購読の登録・GET の検証・イベントの検査）、秒・ペース（分/km）・距離の整形と、地図のポリラインの復号を備える。\n前提・注意: client_secret と refresh_token はサーバー側だけで保持する（ブラウザやモバイルアプリへ出さない）。refresh_token は更新のたびに変わりうるため、onTokens で必ず保存し直す。Strava の既定のレート制限は 15 分あたり 200・1 日あたり 2000 回（アプリにより異なる）で、制限は 1 プロセス内の追跡のみ。Webhook は署名がなく、重い処理は 2 秒以内に 200 を返した後で行う。Strava の API 利用規約（他ユーザーのデータの表示制限・ブランド表記）は利用先で確認する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 同梱テスト（stravaClient.test.ts）で、認可 URL と callback の検証、トークンの交換・並行更新が 1 回であること・保存失敗時に古いトークンを維持すること・401 の再試行、ページングと打ち切り、レート制限の解釈と送信の抑止、Webhook の検証、ポリラインの復号（Google 公式の例）を、疑似 fetch で検証済み。実際の Strava への接続は未検証（利用先で自分のアプリの認証情報で確認する）。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "Web・API連携",
+    "strava",
+    "oauth",
+    "fitness",
+    "activity",
+    "webhook",
+    "rate-limit",
+    "polyline",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "stravaClient.ts",
+      "language": "typescript",
+      "code": "/**\n * Strava API v3 クライアント（fetch だけ・依存なし）。\n * OAuth（認可URL・コード交換・トークン更新の自動化）、レート制限の追跡、ページング、Webhook、単位の整形を備える。\n * client_secret と refresh_token はサーバー側だけで扱うこと（ブラウザへ出さない）。\n */\nexport const STRAVA_AUTHORIZE_URL = 'https://www.strava.com/oauth/authorize';\nexport const STRAVA_TOKEN_URL = 'https://www.strava.com/oauth/token';\nexport const STRAVA_API_BASE = 'https://www.strava.com/api/v3';\n\nexport type StravaScope = 'read' | 'read_all' | 'profile:read_all' | 'profile:write' | 'activity:read' | 'activity:read_all' | 'activity:write';\n\nexport interface StravaTokens {\n  accessToken: string;\n  refreshToken: string;\n  /** 失効時刻（UNIX 秒） */\n  expiresAt: number;\n  athleteId?: number;\n  /** ユーザーが実際に許可したスコープ（コールバックの scope クエリ）。 */\n  scope?: string[];\n}\n\nexport class StravaError extends Error {\n  constructor(message: string, readonly status: number, readonly body: unknown, readonly rateLimit?: StravaRateLimit) {\n    super(message);\n    this.name = 'StravaError';\n  }\n  /** 15 分または日次の上限超過。 */\n  get isRateLimited() { return this.status === 429; }\n}\n\nexport interface StravaRateLimit {\n  /** [15分, 日次] の上限 */\n  limit: [number, number];\n  /** [15分, 日次] の使用量 */\n  usage: [number, number];\n}\n\nconst pair = (v: string | null): [number, number] | null => {\n  if (!v) return null;\n  const [a, b] = v.split(',').map((x) => Number(x.trim()));\n  return Number.isFinite(a) && Number.isFinite(b) ? [a!, b!] : null;\n};\n/** 応答ヘッダー（X-RateLimit-Limit / X-RateLimit-Usage。Strava は「15分,日次」の形式）を読む。 */\nexport function parseRateLimit(h: Headers): StravaRateLimit | undefined {\n  const limit = pair(h.get('x-ratelimit-limit') ?? h.get('x-readratelimit-limit'));\n  const usage = pair(h.get('x-ratelimit-usage') ?? h.get('x-readratelimit-usage'));\n  return limit && usage ? { limit, usage } : undefined;\n}\n\nexport function buildAuthorizeUrl(o: { clientId: string | number; redirectUri: string; scopes: StravaScope[]; state: string; force?: boolean }): string {\n  if (!o.state) throw new Error('state（CSRF 対策の乱数）は必須です');\n  const u = new URL(STRAVA_AUTHORIZE_URL);\n  u.searchParams.set('client_id', String(o.clientId));\n  u.searchParams.set('redirect_uri', o.redirectUri);\n  u.searchParams.set('response_type', 'code');\n  u.searchParams.set('approval_prompt', o.force ? 'force' : 'auto');\n  u.searchParams.set('scope', o.scopes.join(','));\n  u.searchParams.set('state', o.state);\n  return u.toString();\n}\n\n/** コールバックの URL を検証して code と許可スコープを取り出す。state の不一致・拒否・必要スコープの不足は例外。 */\nexport function parseCallback(url: string | URL, expectedState: string, requiredScopes: StravaScope[] = []): { code: string; scope: string[] } {\n  const p = new URL(url, 'http://localhost').searchParams;\n  if (p.get('error')) throw new Error(`Strava の認可が拒否されました: ${p.get('error')}`);\n  if (p.get('state') !== expectedState) throw new Error('state が一致しません（CSRF の可能性）');\n  const code = p.get('code');\n  if (!code) throw new Error('code がありません');\n  const scope = (p.get('scope') ?? '').split(',').filter(Boolean);\n  const missing = requiredScopes.filter((s) => !scope.includes(s));\n  if (missing.length) throw new Error(`許可されたスコープが不足しています: ${missing.join(', ')}`);\n  return { code, scope };\n}\n\ntype Fetch = typeof fetch;\ninterface TokenResponse { access_token: string; refresh_token: string; expires_at: number; athlete?: { id: number } }\n\nasync function tokenRequest(fetchImpl: Fetch, body: Record<string, string>, scope?: string[]): Promise<StravaTokens> {\n  const res = await fetchImpl(STRAVA_TOKEN_URL, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body) });\n  const json = (await res.json().catch(() => null)) as TokenResponse | null;\n  if (!res.ok || !json?.access_token) throw new StravaError(`トークンの取得に失敗しました (${res.status})`, res.status, json);\n  return { accessToken: json.access_token, refreshToken: json.refresh_token, expiresAt: json.expires_at, athleteId: json.athlete?.id, scope };\n}\n\nexport const exchangeCode = (c: { clientId: string | number; clientSecret: string; code: string; scope?: string[]; fetch?: Fetch }) =>\n  tokenRequest(c.fetch ?? fetch, { client_id: String(c.clientId), client_secret: c.clientSecret, code: c.code, grant_type: 'authorization_code' }, c.scope);\n\n/** refresh_token は更新のたびに新しいものが返る場合がある。必ず返ってきた方を保存し直す。 */\nexport const refreshTokens = (c: { clientId: string | number; clientSecret: string; refreshToken: string; scope?: string[]; fetch?: Fetch }) =>\n  tokenRequest(c.fetch ?? fetch, { client_id: String(c.clientId), client_secret: c.clientSecret, refresh_token: c.refreshToken, grant_type: 'refresh_token' }, c.scope);\n\nexport interface StravaClientOptions {\n  clientId: string | number;\n  clientSecret: string;\n  tokens: StravaTokens;\n  /** トークンが更新されたら呼ばれる。DB などへ保存する（失敗したら例外を投げてよい）。 */\n  onTokens?: (t: StravaTokens) => void | Promise<void>;\n  fetch?: Fetch;\n  /** 失効のこの秒数前に更新する（既定 60）。 */\n  refreshMarginSec?: number;\n  now?: () => number;\n  /** 使用量がこの割合を超えたら RateLimitGuard 例外にする（既定 0.95）。 */\n  rateLimitGuard?: number;\n}\n\nexport interface StravaActivity {\n  id: number; name: string; type: string; sport_type?: string; start_date: string; start_date_local: string; timezone?: string;\n  distance: number; moving_time: number; elapsed_time: number; total_elevation_gain: number;\n  average_speed?: number; max_speed?: number; average_heartrate?: number; max_heartrate?: number;\n  map?: { id: string; summary_polyline?: string | null; polyline?: string | null };\n  [k: string]: unknown;\n}\nexport type StravaStreamKey = 'time' | 'distance' | 'latlng' | 'altitude' | 'velocity_smooth' | 'heartrate' | 'cadence' | 'watts' | 'temp' | 'moving' | 'grade_smooth';\n\nexport class StravaClient {\n  private tokens: StravaTokens;\n  private refreshing: Promise<StravaTokens> | null = null;\n  private readonly fetchImpl: Fetch;\n  /** 直近の応答から読み取ったレート制限。 */\n  lastRateLimit?: StravaRateLimit;\n\n  constructor(private readonly o: StravaClientOptions) {\n    this.tokens = { ...o.tokens };\n    this.fetchImpl = o.fetch ?? fetch;\n  }\n\n  get currentTokens(): StravaTokens { return { ...this.tokens }; }\n  private now() { return Math.floor((this.o.now?.() ?? Date.now()) / 1000); }\n\n  /** 有効なアクセストークンを返す。失効間近なら更新する（同時に呼ばれても更新は 1 回）。 */\n  async accessToken(): Promise<string> {\n    if (this.tokens.expiresAt - this.now() > (this.o.refreshMarginSec ?? 60)) return this.tokens.accessToken;\n    return (await this.refresh()).accessToken;\n  }\n\n  async refresh(): Promise<StravaTokens> {\n    this.refreshing ??= (async () => {\n      try {\n        const t = await refreshTokens({ clientId: this.o.clientId, clientSecret: this.o.clientSecret, refreshToken: this.tokens.refreshToken, scope: this.tokens.scope, fetch: this.fetchImpl });\n        t.athleteId ??= this.tokens.athleteId;\n        await this.o.onTokens?.(t); // 保存に失敗したら新しいトークンを採用しない（古い refresh_token を失わないため）\n        this.tokens = t;\n        return t;\n      } finally {\n        this.refreshing = null;\n      }\n    })();\n    return this.refreshing;\n  }\n\n  async request<T>(path: string, init: { method?: string; query?: Record<string, string | number | boolean | undefined>; body?: Record<string, string | number | boolean> } = {}): Promise<T> {\n    const guard = this.o.rateLimitGuard ?? 0.95;\n    const rl = this.lastRateLimit;\n    if (rl && (rl.usage[0] >= rl.limit[0] * guard || rl.usage[1] >= rl.limit[1] * guard)) {\n      throw new StravaError('レート制限に近づいたため送信しませんでした（15 分の枠は 15 分後、日次の枠は UTC 0 時にリセット）', 429, null, rl);\n    }\n    const url = new URL(STRAVA_API_BASE + path);\n    for (const [k, v] of Object.entries(init.query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));\n    const send = async () => this.fetchImpl(url, {\n      method: init.method ?? 'GET',\n      headers: { authorization: `Bearer ${await this.accessToken()}`, ...(init.body ? { 'content-type': 'application/x-www-form-urlencoded' } : {}) },\n      body: init.body ? new URLSearchParams(Object.entries(init.body).map(([k, v]) => [k, String(v)])) : undefined,\n    });\n    let res = await send();\n    if (res.status === 401) { // 失効の手前で取り消された等。1 回だけ更新して再試行する\n      await this.refresh();\n      res = await send();\n    }\n    this.lastRateLimit = parseRateLimit(res.headers) ?? this.lastRateLimit;\n    const text = await res.text();\n    const body = text ? (() => { try { return JSON.parse(text); } catch { return text; } })() : null;\n    if (!res.ok) throw new StravaError(`Strava API エラー ${res.status} ${init.method ?? 'GET'} ${path}`, res.status, body, this.lastRateLimit);\n    return body as T;\n  }\n\n  getAthlete() { return this.request<{ id: number; firstname: string; lastname: string; [k: string]: unknown }>('/athlete'); }\n  getActivity(id: number, includeAllEfforts = false) { return this.request<StravaActivity>(`/activities/${id}`, { query: { include_all_efforts: includeAllEfforts } }); }\n  getAthleteStats(athleteId: number) { return this.request<Record<string, unknown>>(`/athletes/${athleteId}/stats`); }\n  updateActivity(id: number, fields: { name?: string; description?: string; type?: string; sport_type?: string; gear_id?: string; commute?: boolean; trainer?: boolean }) {\n    return this.request<StravaActivity>(`/activities/${id}`, { method: 'PUT', body: fields as Record<string, string | number | boolean> });\n  }\n  /** 各ストリームを配列として返す（key_by_type）。 */\n  async getStreams(activityId: number, keys: StravaStreamKey[]): Promise<Partial<Record<StravaStreamKey, { data: unknown[]; series_type: string; original_size: number; resolution: string }>>> {\n    return this.request(`/activities/${activityId}/streams`, { query: { keys: keys.join(','), key_by_type: true } });\n  }\n  /** アクセス許可を取り消す（以降このトークンは使えない）。 */\n  async deauthorize() {\n    const res = await this.fetchImpl('https://www.strava.com/oauth/deauthorize', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ access_token: await this.accessToken() }) });\n    if (!res.ok) throw new StravaError(`取り消しに失敗しました (${res.status})`, res.status, null);\n  }\n\n  /** アクティビティの一覧（1 ページ分）。per_page は最大 200。after / before は UNIX 秒。 */\n  listActivities(q: { after?: number; before?: number; page?: number; perPage?: number } = {}) {\n    return this.request<StravaActivity[]>('/athlete/activities', { query: { after: q.after, before: q.before, page: q.page ?? 1, per_page: Math.min(q.perPage ?? 100, 200) } });\n  }\n  /** 全件を新しい順に順次返す。空のページ（または per_page 未満）で終わる。maxItems で打ち切れる。 */\n  async *iterateActivities(q: { after?: number; before?: number; perPage?: number; maxItems?: number } = {}): AsyncGenerator<StravaActivity> {\n    const perPage = Math.min(q.perPage ?? 100, 200);\n    let n = 0;\n    for (let page = 1; ; page++) {\n      const items = await this.listActivities({ ...q, page, perPage });\n      for (const a of items) {\n        if (q.maxItems !== undefined && n >= q.maxItems) return;\n        n++;\n        yield a;\n      }\n      if (items.length < perPage) return;\n    }\n  }\n}\n\n// ---- Webhook（イベント購読） ----\nexport interface StravaWebhookEvent {\n  object_type: 'activity' | 'athlete';\n  object_id: number;\n  aspect_type: 'create' | 'update' | 'delete';\n  owner_id: number;\n  subscription_id: number;\n  event_time: number;\n  updates?: Record<string, unknown>;\n}\n\n/** 購読登録時の GET 検証。正しければ返すべき JSON を、違えば null を返す（その場合は 403 を返す）。 */\nexport function webhookChallenge(query: URLSearchParams | Record<string, string | undefined>, verifyToken: string): { 'hub.challenge': string } | null {\n  const get = (k: string) => (query instanceof URLSearchParams ? query.get(k) : query[k]) ?? null;\n  const challenge = get('hub.challenge');\n  return get('hub.mode') === 'subscribe' && get('hub.verify_token') === verifyToken && challenge ? { 'hub.challenge': challenge } : null;\n}\n\n/** イベント本文の検証。Strava は署名を付けないため、subscription_id（登録時に得た値）で送信元を絞る。重い処理は 2 秒以内に 200 を返した後で行う。 */\nexport function parseWebhookEvent(body: unknown, expectedSubscriptionId: number): StravaWebhookEvent {\n  const e = body as Partial<StravaWebhookEvent> | null;\n  if (!e || typeof e !== 'object' || typeof e.object_id !== 'number' || typeof e.owner_id !== 'number' || (e.object_type !== 'activity' && e.object_type !== 'athlete') || !['create', 'update', 'delete'].includes(e.aspect_type as string)) {\n    throw new Error('Strava の Webhook イベントの形式ではありません');\n  }\n  if (e.subscription_id !== expectedSubscriptionId) throw new Error('subscription_id が一致しません');\n  return e as StravaWebhookEvent;\n}\n\n/** Webhook の購読を登録する（アプリごとに 1 つ）。callbackUrl は公開された HTTPS で、GET の検証に応答できること。 */\nexport async function createWebhookSubscription(c: { clientId: string | number; clientSecret: string; callbackUrl: string; verifyToken: string; fetch?: Fetch }): Promise<{ id: number }> {\n  const res = await (c.fetch ?? fetch)(`${STRAVA_API_BASE}/push_subscriptions`, {\n    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },\n    body: new URLSearchParams({ client_id: String(c.clientId), client_secret: c.clientSecret, callback_url: c.callbackUrl, verify_token: c.verifyToken }),\n  });\n  const json = await res.json().catch(() => null);\n  if (!res.ok) throw new StravaError(`購読の登録に失敗しました (${res.status})`, res.status, json);\n  return json as { id: number };\n}\n\n// ---- 整形 ----\n/** 秒 → \"1:02:03\" / \"5:07\" */\nexport function formatDuration(sec: number): string {\n  const s = Math.round(sec);\n  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;\n  const mm = h ? String(m).padStart(2, '0') : String(m);\n  return `${h ? h + ':' : ''}${mm}:${String(r).padStart(2, '0')}`;\n}\n/** m/s → 1 km あたりのペース \"5:30\"。止まっている（0）なら null。 */\nexport function paceMinPerKm(speedMs: number): string | null {\n  if (!(speedMs > 0)) return null;\n  const sec = Math.round(1000 / speedMs);\n  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;\n}\nexport const metersToKm = (m: number, digits = 2) => Number((m / 1000).toFixed(digits));\nexport const msToKmh = (v: number) => Number((v * 3.6).toFixed(1));\n\n/** Google エンコード形式のポリライン（map.summary_polyline）を [緯度, 経度] の列へ。 */\nexport function decodePolyline(encoded: string, precision = 5): [number, number][] {\n  const f = 10 ** precision;\n  const out: [number, number][] = [];\n  let i = 0, lat = 0, lng = 0;\n  const next = () => {\n    let shift = 0, result = 0, b: number;\n    do {\n      if (i >= encoded.length) throw new Error('ポリラインが途中で終わっています');\n      b = encoded.charCodeAt(i++) - 63;\n      result |= (b & 0x1f) << shift;\n      shift += 5;\n    } while (b >= 0x20);\n    return result & 1 ? ~(result >> 1) : result >> 1;\n  };\n  while (i < encoded.length) {\n    lat += next();\n    lng += next();\n    out.push([lat / f, lng / f]);\n  }\n  return out;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { StravaClient, buildAuthorizeUrl, parseCallback, exchangeCode, webhookChallenge, parseWebhookEvent, formatDuration, paceMinPerKm, metersToKm, decodePolyline } from './stravaClient';\n\nconst clientId = process.env.STRAVA_CLIENT_ID!;\nconst clientSecret = process.env.STRAVA_CLIENT_SECRET!; // サーバー側だけで保持する\n\n// 1) ユーザーを Strava の認可画面へ（state はセッションに保存しておく）\nconst state = crypto.randomUUID();\nconsole.log(buildAuthorizeUrl({ clientId, redirectUri: 'https://example.com/strava/callback', scopes: ['read', 'activity:read_all'], state }));\n\n// 2) コールバックで code を受け取り、トークンへ交換して保存する\nasync function onCallback(url: string) {\n  const { code, scope } = parseCallback(url, state, ['activity:read_all']); // 許可されなかったスコープがあれば例外\n  const tokens = await exchangeCode({ clientId, clientSecret, code, scope });\n  return tokens; // DB へ保存\n}\n\n// 3) API を呼ぶ。失効前に自動で更新し、新しいトークンは onTokens で保存する\nasync function sync(saved: Awaited<ReturnType<typeof onCallback>>) {\n  const strava = new StravaClient({ clientId, clientSecret, tokens: saved, onTokens: async (t) => { /* DB を更新 */ void t; } });\n  const since = Math.floor(Date.now() / 1000) - 30 * 86400;\n  for await (const a of strava.iterateActivities({ after: since })) {\n    console.log(a.name, metersToKm(a.distance), 'km', formatDuration(a.moving_time), paceMinPerKm(a.average_speed ?? 0), '/km');\n    if (a.map?.summary_polyline) console.log(decodePolyline(a.map.summary_polyline).length, '点');\n  }\n  console.log(strava.lastRateLimit); // { limit: [200, 2000], usage: [3, 40] }\n}\n\n// 4) Webhook: GET は購読の検証、POST は 2 秒以内に 200 を返してから処理する\nexport const handleGet = (q: URLSearchParams) => webhookChallenge(q, process.env.STRAVA_VERIFY_TOKEN!); // null なら 403\nexport const handlePost = (body: unknown) => parseWebhookEvent(body, Number(process.env.STRAVA_SUBSCRIPTION_ID));\nvoid sync;\n",
+      "role": "example"
+    },
+    {
+      "name": "stravaClient.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { StravaClient, StravaError, buildAuthorizeUrl, decodePolyline, exchangeCode, formatDuration, paceMinPerKm, parseCallback, parseRateLimit, parseWebhookEvent, webhookChallenge, type StravaTokens } from './stravaClient';\n\nconst json = (b: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(b), { status, headers });\nconst tokens = (over: Partial<StravaTokens> = {}): StravaTokens => ({ accessToken: 'old', refreshToken: 'r1', expiresAt: 1000, ...over });\nconst opts = { clientId: 1, clientSecret: 's' };\n\ndescribe('OAuth', () => {\n  it('認可 URL と callback の検証', () => {\n    const u = new URL(buildAuthorizeUrl({ clientId: 1, redirectUri: 'https://a/cb', scopes: ['read', 'activity:read_all'], state: 'x' }));\n    expect(u.searchParams.get('scope')).toBe('read,activity:read_all');\n    expect(() => buildAuthorizeUrl({ clientId: 1, redirectUri: 'x', scopes: [], state: '' })).toThrow();\n    expect(parseCallback('/cb?code=c&state=x&scope=read,activity:read_all', 'x', ['activity:read_all']).code).toBe('c');\n    expect(() => parseCallback('/cb?code=c&state=bad', 'x')).toThrow(/state/);\n    expect(() => parseCallback('/cb?error=access_denied&state=x', 'x')).toThrow(/拒否/);\n    expect(() => parseCallback('/cb?code=c&state=x&scope=read', 'x', ['activity:read_all'])).toThrow(/スコープ/);\n  });\n  it('コード交換', async () => {\n    let body = '';\n    const t = await exchangeCode({ ...opts, code: 'c', fetch: (async (_u: any, init: any) => { body = String(init.body); return json({ access_token: 'a', refresh_token: 'r', expires_at: 5, athlete: { id: 9 } }); }) as any });\n    expect(t).toMatchObject({ accessToken: 'a', refreshToken: 'r', athleteId: 9 });\n    expect(body).toContain('grant_type=authorization_code');\n    await expect(exchangeCode({ ...opts, code: 'c', fetch: (async () => json({ message: 'bad' }, 400)) as any })).rejects.toBeInstanceOf(StravaError);\n  });\n});\n\ndescribe('StravaClient', () => {\n  it('失効間近なら更新し、同時呼び出しでも更新は 1 回・保存してから採用する', async () => {\n    let refreshes = 0; const saved: StravaTokens[] = []; const auth: string[] = [];\n    const f = (async (u: any, init: any) => {\n      if (String(u).includes('/oauth/token')) { refreshes++; return json({ access_token: 'new', refresh_token: 'r2', expires_at: 99999 }); }\n      auth.push(init.headers.authorization); return json([]);\n    }) as any;\n    const c = new StravaClient({ ...opts, tokens: tokens(), fetch: f, now: () => 990_000, onTokens: (t) => { saved.push(t); } });\n    await Promise.all([c.listActivities(), c.listActivities()]);\n    expect(refreshes).toBe(1);\n    expect(saved[0]).toMatchObject({ refreshToken: 'r2' });\n    expect(auth).toEqual(['Bearer new', 'Bearer new']);\n  });\n  it('保存に失敗したら新しいトークンを採用しない', async () => {\n    const f = (async () => json({ access_token: 'new', refresh_token: 'r2', expires_at: 99999 })) as any;\n    const c = new StravaClient({ ...opts, tokens: tokens(), fetch: f, now: () => 990_000, onTokens: () => { throw new Error('db down'); } });\n    await expect(c.refresh()).rejects.toThrow('db down');\n    expect(c.currentTokens.refreshToken).toBe('r1');\n  });\n  it('401 は 1 回だけ更新して再試行する', async () => {\n    let calls = 0;\n    const f = (async (u: any) => {\n      if (String(u).includes('/oauth/token')) return json({ access_token: 'fresh', refresh_token: 'r2', expires_at: 99999 });\n      return ++calls === 1 ? json({ message: 'Authorization Error' }, 401) : json({ id: 1 });\n    }) as any;\n    const c = new StravaClient({ ...opts, tokens: tokens({ expiresAt: 99999 }), fetch: f, now: () => 0 });\n    expect(await c.getAthlete()).toMatchObject({ id: 1 });\n    expect(calls).toBe(2);\n  });\n  it('ページングは per_page 未満で終わり、maxItems で打ち切る', async () => {\n    const pages: number[] = [];\n    const f = (async (u: any) => {\n      const p = Number(new URL(String(u)).searchParams.get('page')); pages.push(p);\n      return json(Array.from({ length: p < 3 ? 2 : 1 }, (_, i) => ({ id: p * 10 + i })));\n    }) as any;\n    const mk = () => new StravaClient({ ...opts, tokens: tokens({ expiresAt: 99999 }), fetch: f, now: () => 0 });\n    const all: number[] = []; for await (const a of mk().iterateActivities({ perPage: 2 })) all.push(a.id);\n    expect(all).toEqual([10, 11, 20, 21, 30]);\n    const some: number[] = []; for await (const a of mk().iterateActivities({ perPage: 2, maxItems: 3 })) some.push(a.id);\n    expect(some).toEqual([10, 11, 20]);\n  });\n  it('レート制限を読み取り、上限間近は送信せず、429 を判別できる', async () => {\n    expect(parseRateLimit(new Headers({ 'x-ratelimit-limit': '200,2000', 'x-ratelimit-usage': '10,50' }))).toEqual({ limit: [200, 2000], usage: [10, 50] });\n    let sent = 0;\n    const f = (async () => { sent++; return json({ message: 'Rate Limit Exceeded' }, 429, { 'x-ratelimit-limit': '200,2000', 'x-ratelimit-usage': '199,300' }); }) as any;\n    const c = new StravaClient({ ...opts, tokens: tokens({ expiresAt: 99999 }), fetch: f, now: () => 0 });\n    const e = await c.getAthlete().catch((x) => x);\n    expect(e).toBeInstanceOf(StravaError); expect(e.isRateLimited).toBe(true);\n    await expect(c.getAthlete()).rejects.toThrow(/レート制限/);\n    expect(sent).toBe(1);\n  });\n});\n\ndescribe('Webhook・整形', () => {\n  it('検証と本文のチェック', () => {\n    expect(webhookChallenge(new URLSearchParams('hub.mode=subscribe&hub.verify_token=t&hub.challenge=abc'), 't')).toEqual({ 'hub.challenge': 'abc' });\n    expect(webhookChallenge({ 'hub.mode': 'subscribe', 'hub.verify_token': 'x', 'hub.challenge': 'abc' }, 't')).toBeNull();\n    const ev = { object_type: 'activity', object_id: 1, aspect_type: 'create', owner_id: 2, subscription_id: 7, event_time: 1 };\n    expect(parseWebhookEvent(ev, 7).object_id).toBe(1);\n    expect(() => parseWebhookEvent(ev, 8)).toThrow(/subscription_id/);\n    expect(() => parseWebhookEvent({ foo: 1 }, 7)).toThrow();\n  });\n  it('時間・ペース・ポリライン', () => {\n    expect(formatDuration(3723)).toBe('1:02:03'); expect(formatDuration(307)).toBe('5:07');\n    expect(paceMinPerKm(1000 / 330)).toBe('5:30'); expect(paceMinPerKm(0)).toBeNull();\n    expect(decodePolyline('_p~iF~ps|U_ulLnnqC_mqNvxq`@')).toEqual([[38.5, -120.2], [40.7, -120.95], [43.252, -126.453]]); // Google 公式の例\n    expect(() => decodePolyline('_p~iF~ps|')).toThrow();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-15T10:16:22.143Z",
+  "updatedAt": "2026-11-15T10:16:22.143Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "fetch だけで動く Strava API v3 クライアント。認可 URL の生成と callback の検証（state・許可スコープの不足の検出）、code → トークンの交換、失効前の自動更新（同時呼び出しでも 1 回・保存に成功してから新しい refresh_token を採用・401 は 1 回だけ更新して再試行）、X-RateLimit ヘッダーの追跡と上限間近の送信の抑止、アクティビティ一覧の全件取得（after / before・per_page 200）、詳細・ストリーム・統計・更新・認可の取り消し、Webhook（購読の登録・GET の検証・イベントの検査）、秒・ペース（分/km）・距離の整形と、地図のポリラインの復号を備える。",
+    "useCases": [
+      "Strava API 連携（OAuth・トークンの自動更新・レート制限・ページング・Webhook・ペース/ポリライン変換）が必要な案件の実装で。",
+      "fetch だけで動く Strava API v3 クライアント。認可 URL の生成と callback の検証（state・許可スコープの不足の検出）、code → トークンの交換、失効前の自動更新（同時呼び出しでも 1 回・保存に成功してから新しい refresh_token を採用・401 は 1 回だけ更新して再試行）、X-RateLimit ヘッダーの追跡と上限間近の送信の抑止、アクティビティ一覧の全件取得（after / before・per_page 200）、詳細・ストリーム・統計・更新・認可の取り消し、Webhook（購読の登録・GET の検証・イベントの検査）、秒・ペース（分/km）・距離の整形と、地図のポリラインの復号を備える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "stravaClient",
+      "Web・API連携",
+      "Stravaと連携したアプリを作りたい",
+      "Strava API",
+      "Stravaのアクティビティを取得",
+      "StravaのOAuth認証",
+      "Stravaのトークン更新",
+      "Stravaのwebhook",
+      "ランニングやサイクリングの記録を取り込む",
+      "ペースを計算して表示",
+      "ルートの地図を描画する",
+      "フィットネスアプリ",
+      "strava",
+      "oauth",
+      "fitness",
+      "activity",
+      "webhook",
+      "rate-limit",
+      "polyline"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "stravaClient.ts",
+        "name": "STRAVA_AUTHORIZE_URL",
+        "declaration": "export const STRAVA_AUTHORIZE_URL"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "STRAVA_TOKEN_URL",
+        "declaration": "export const STRAVA_TOKEN_URL"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "STRAVA_API_BASE",
+        "declaration": "export const STRAVA_API_BASE"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaScope",
+        "declaration": "export type StravaScope = 'read' | 'read_all' | 'profile:read_all' | 'profile:write' | 'activity:read' | 'activity:read_all' | 'activity:write';"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaTokens",
+        "declaration": "export interface StravaTokens {\n  accessToken: string;\n  refreshToken: string;\n  /** 失効時刻（UNIX 秒） */\n  expiresAt: number;\n  athleteId?: number;\n  /** ユーザーが実際に許可したスコープ（コールバックの scope クエリ）。 */\n  scope?: string[];\n}"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaError",
+        "declaration": "export class StravaError"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaRateLimit",
+        "declaration": "export interface StravaRateLimit {\n  /** [15分, 日次] の上限 */\n  limit: [number, number];\n  /** [15分, 日次] の使用量 */\n  usage: [number, number];\n}"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "parseRateLimit",
+        "declaration": "export function parseRateLimit(h: Headers): StravaRateLimit | undefined;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "buildAuthorizeUrl",
+        "declaration": "export function buildAuthorizeUrl(o: { clientId: string | number; redirectUri: string; scopes: StravaScope[]; state: string; force?: boolean }): string;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "parseCallback",
+        "declaration": "export function parseCallback(url: string | URL, expectedState: string, requiredScopes: StravaScope[] = []): { code: string; scope: string[] };"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "exchangeCode",
+        "declaration": "export const exchangeCode"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "refreshTokens",
+        "declaration": "export const refreshTokens"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaClientOptions",
+        "declaration": "export interface StravaClientOptions {\n  clientId: string | number;\n  clientSecret: string;\n  tokens: StravaTokens;\n  /** トークンが更新されたら呼ばれる。DB などへ保存する（失敗したら例外を投げてよい）。 */\n  onTokens?: (t: StravaTokens) => void | Promise<void>;\n  fetch?: Fetch;\n  /** 失効のこの秒数前に更新する（既定 60）。 */\n  refreshMarginSec?: number;\n  now?: () => number;\n  /** 使用量がこの割合を超えたら RateLimitGuard 例外にする（既定 0.95）。 */\n  rateLimitGuard?: number;\n}"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaActivity",
+        "declaration": "export interface StravaActivity {\n  id: number; name: string; type: string; sport_type?: string; start_date: string; start_date_local: string; timezone?: string;\n  distance: number; moving_time: number; elapsed_time: number; total_elevation_gain: number;\n  average_speed?: number; max_speed?: number; average_heartrate?: number; max_heartrate?: number;\n  map?: { id: string; summary_polyline?: string | null; polyline?: string | null };\n  [k: string]: unknown;\n}"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaStreamKey",
+        "declaration": "export type StravaStreamKey = 'time' | 'distance' | 'latlng' | 'altitude' | 'velocity_smooth' | 'heartrate' | 'cadence' | 'watts' | 'temp' | 'moving' | 'grade_smooth';"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaClient",
+        "declaration": "export class StravaClient"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaWebhookEvent",
+        "declaration": "export interface StravaWebhookEvent {\n  object_type: 'activity' | 'athlete';\n  object_id: number;\n  aspect_type: 'create' | 'update' | 'delete';\n  owner_id: number;\n  subscription_id: number;\n  event_time: number;\n  updates?: Record<string, unknown>;\n}"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "webhookChallenge",
+        "declaration": "export function webhookChallenge(query: URLSearchParams | Record<string, string | undefined>, verifyToken: string): { 'hub.challenge': string } | null;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "parseWebhookEvent",
+        "declaration": "export function parseWebhookEvent(body: unknown, expectedSubscriptionId: number): StravaWebhookEvent;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "createWebhookSubscription",
+        "declaration": "export async function createWebhookSubscription(c: { clientId: string | number; clientSecret: string; callbackUrl: string; verifyToken: string; fetch?: Fetch }): Promise<{ id: number }>;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "formatDuration",
+        "declaration": "export function formatDuration(sec: number): string;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "paceMinPerKm",
+        "declaration": "export function paceMinPerKm(speedMs: number): string | null;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "metersToKm",
+        "declaration": "export const metersToKm"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "msToKmh",
+        "declaration": "export const msToKmh"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "decodePolyline",
+        "declaration": "export function decodePolyline(encoded: string, precision = 5): [number, number][];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル stravaClient.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "client_secret と refresh_token はサーバー側だけで保持する（ブラウザやモバイルアプリへ出さない）。refresh_token は更新のたびに変わりうるため、onTokens で必ず保存し直す。Strava の既定のレート制限は 15 分あたり 200・1 日あたり 2000 回（アプリにより異なる）で、制限は 1 プロセス内の追跡のみ。Webhook は署名がなく、重い処理は 2 秒以内に 200 を返した後で行う。Strava の API 利用規約（他ユーザーのデータの表示制限・ブランド表記）は利用先で確認する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（stravaClient.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/stravaClient.ts",
+    "commit": null,
+    "sha256": "56d401a4378e678ee83d8cfa76cff702348ffdbffb99a2130705249dde9c57ad",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "stravaClient.ts",
+      "path": "scripts/catalog/pc-library/stravaClient.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
