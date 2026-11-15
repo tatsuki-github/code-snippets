@@ -136,5 +136,8 @@ POST /api/previewは保存ファイルを実行せずesbuildでブラウザ用�
 - 第 5 弾（XML・HTML）: `xmlConvert`（既存の安全な XML パーサー xmlLite の上に XML ⇄ JSON）・`htmlTables`（崩れた HTML の表・入れ子・colspan / rowspan）を追加。lxml と BeautifulSoup を参照実装にして、ランダムな文書 1500 件（XML）・2000 件（HTML）で構造と本文が一致することを確かめた。データ処理 50 件のうち的外れは約 8 件まで減った（残り: Markdown ↔ HTML・単位 / 通貨・Parquet・JSONPath / jq・Excel の数式）。
 - 設計: 登録の仕組みに、別のライブラリのファイル（`biz-library/xmlLite`）を同梱する指定を足した。xmlConvert は xmlLite（DOCTYPE・ENTITY の拒否と上限）を使うので、XXE・エンティティ展開爆弾への対策は 1 か所に集約される。
 - 検証中に直した点: 空の `<caption>` を null にしていた（参照実装では空文字）。数値の文字参照が桁の多い場合に途中で切れていた（ブラウザと同様に 1 つの U+FFFD にする）。
+- 第 6 弾（残りの穴）: `jsonPath`・`markdown`・`parquet`・`unitConvert` を追加。参照実装を pip で用意して（jsonpath-rfc9535・markdown-it-py・PyArrow・pint）、テストの照合に使った（テストは `PYORACLE_PATH` にその場所を指定すると有効になり、ない環境では飛ばす）。データ処理 50 件の的外れは、ほぼ 0 件になった（残り: HTML → Markdown・Excel の数式・jq の式）。
+- 検証で見つけた不具合: 単位の表の dL（1e-2 → 0.1）と寸（1/330 → 1/33）の係数、"1,000 m" を 1 と ",000 m" に分けてしまう解析（pint との照合で発見）。Markdown の自動リンクが `javascript:` をリンクにしていた（自作の XSS テストで発見）、強調の対応づけが 2 万組で 16 秒（連結リストに変更して 70 ms）、ハードブレーク 5 万で 73 秒（長い文字列のコピーが原因・0.1 秒）、参照定義 5000 で 6 秒（毎行の再走査が原因・8 ms）。Parquet は符号なし 32 ビット整数の変換（converted_type の番号の取り違え）、0 行の列のデータの位置が 0 になる場合の検査、圧縮ライブラリの想定外の例外（壊れたファイル 3000 通りの試験で発見）。
+- 参照実装の側の問題（記録）: jsonpath-rfc9535 は、メンバー名の簡略形の 2 文字目以降の U+1100 以上の文字を拒否する（正規表現の \u10FFFF の書き間違い）、! を RFC より緩く受け付ける、式の入れ子が深いと拒否する。これらは差分テストから除外し、除外の条件をテストに明記した。markdown-it は、複数行のコードスパンの行頭の空白を残す（CommonMark の仕様は取り除く）。
 - 設定: `.claude/settings.json` で、Bash・Edit・Write・NotebookEdit を確認なしで許可した（このリポジトリを 1 つだけ開いたセッションのみ。MCP のツールは対象外）。
 - 次: Web・API の残り（IMAP・SFTP・キュー）、データ処理の残り。いずれも、独立した照合手段を用意できるものから進める。

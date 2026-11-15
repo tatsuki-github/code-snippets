@@ -442,7 +442,7 @@ describe("成果物の依頼文から部品が見つかる", () => {
     ["PDFの請求書を出力したい", "invoiceHtml.ts"],
     ["見積書を作る", "invoiceHtml.ts"],
     ["営業資料のスライドを作りたい", "mdSlides.ts"],
-    ["markdown を HTML に変換", "mdSlides.ts"],
+    ["markdown を HTML に変換", "markdown.ts"], // 専用の Markdown → HTML（以前は mdSlides が先頭）
     ["ランディングページを作る", "landingPage.ts"],
     ["LP制作", "landingPage.ts"],
     ["CLIツールを作りたい", "cliArgs.ts"],

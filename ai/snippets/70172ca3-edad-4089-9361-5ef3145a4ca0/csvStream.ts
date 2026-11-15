@@ -45,7 +45,7 @@ async function* textChunks(source: Source, encoding: string): AsyncGenerator<str
   for await (const chunk of source as AsyncIterable<string | Uint8Array>) {
     let text = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true }); // 多バイト文字がチャンクの切れ目で壊れない
     if (first && text) {
-      text = text.replace(/^﻿/, '');
+      text = text.replace(/^\uFEFF/, '');
       first = false;
     }
     if (text) yield text;
@@ -224,7 +224,7 @@ export async function* serializeCsv(rows: AsyncIterable<readonly unknown[] | Rec
   let columns = options.columns ? [...options.columns] : null;
   let first = true;
   for await (const r of rows as AsyncIterable<readonly unknown[] | Record<string, unknown>>) {
-    let out = first && options.bom ? '﻿' : '';
+    let out = first && options.bom ? '\uFEFF' : '';
     if (!Array.isArray(r)) {
       const obj = r as Record<string, unknown>;
       if (!columns) columns = Object.keys(obj);
@@ -236,7 +236,7 @@ export async function* serializeCsv(rows: AsyncIterable<readonly unknown[] | Rec
     first = false;
     yield out;
   }
-  if (first && options.bom) yield '﻿';
+  if (first && options.bom) yield '\uFEFF';
 }
 
 // ---- 集計

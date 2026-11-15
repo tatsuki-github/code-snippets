@@ -42,7 +42,7 @@ CLI・デスクトップアプリの部品として `cliTerminal`（色・日本
 
 Web・API 連携の部品として `httpClient`（再試行・指数バックオフ・Retry-After・タイムアウト・レート制限・サーキットブレーカー・ページング・GraphQL・冪等キー）・`mockServer`（テスト用のモック HTTP サーバー）・`wsServer`（RFC 6455 の WebSocket サーバー）があります。いずれも実際の HTTP・TCP 通信で検証しています。使い方と限界は [skills/api-integration/SKILL.md](skills/api-integration/SKILL.md) にあります。
 
-`jsonSchema`（JSON Schema の検証。Python の jsonschema と照合）・`textDiff`（Myers 法の差分と unified diff。GNU diff・patch と照合）・`xmlConvert`（XML ⇄ JSON。lxml と照合）・`htmlTables`（HTML の表の抽出。BeautifulSoup と照合）もデータ処理の部品として加わりました。LLM 関連では `llmText`（トークン数の概算・予算への切り詰め・長文の分割要約）を追加し、既存の LLM の部品との選び方は [skills/ai-workflow/SKILL.md](skills/ai-workflow/SKILL.md) にあります。
+`jsonSchema`（JSON Schema の検証。Python の jsonschema と照合）・`textDiff`（Myers 法の差分と unified diff。GNU diff・patch と照合）・`xmlConvert`（XML ⇄ JSON。lxml と照合）・`htmlTables`（HTML の表の抽出。BeautifulSoup と照合）・`jsonPath`（RFC 9535 の JSONPath。準拠実装と照合）・`markdown`（CommonMark + 表。markdown-it と照合）・`parquet`（Parquet の読み取り。PyArrow と照合）・`unitConvert`（単位・通貨の換算。pint・decimal と照合）もデータ処理の部品として加わりました。LLM 関連では `llmText`（トークン数の概算・予算への切り詰め・長文の分割要約）を追加し、既存の LLM の部品との選び方は [skills/ai-workflow/SKILL.md](skills/ai-workflow/SKILL.md) にあります。
 
 ## アプリ・システムを作る
 

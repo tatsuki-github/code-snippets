@@ -1,8 +1,8 @@
 # 巨大 CSV のストリーム処理（数 GB でもメモリ一定・引用符と改行・文字コード・集計・書き出し・数式注入の防止）と JSON ↔ CSV 変換
 
 ID: 70172ca3-edad-4089-9361-5ef3145a4ca0
-Revision: 1
-Fingerprint: 9483cc772a62234909a4b6041d6630457360943d8aeb5893d0d2afe034c555b4
+Revision: 2
+Fingerprint: 990baf31eb526cde862fe6ff03cfb75803c24da9aeea126014685fe92387742c
 
 ## 用途
 CSV をチャンクごとに読み、1 行ずつ（ヘッダーつきならオブジェクトで）処理する。RFC 4180 の引用符・フィールド内の改行・"" ・CRLF・BOM・チャンクの切れ目をまたぐ構造に対応し、区切り文字・文字コード（Shift_JIS など）・列数の不一致（エラー / 補う / そのまま）・フィールド長と列数の上限を指定できる。グループ別の件数・合計・平均・最小・最大の集計、CSV の書き出し（BOM・改行・列の順序・Excel の数式注入の防止）、ネストした JSON との相互変換も備える。
@@ -57,7 +57,7 @@ Runtime: node; SSR: compatible
   "source": {
     "path": "scripts/catalog/pc-library/csvStream.ts",
     "commit": null,
-    "sha256": "cdbc6c09c747e18ba6ba564737623933ff415a7fba2155a85219160237df491b",
+    "sha256": "830206f41c9e84d898bf2d04c38922e781aafbd45061ae9ffd94d3fac0177f1d",
     "modified": false
   },
   "provenance": [

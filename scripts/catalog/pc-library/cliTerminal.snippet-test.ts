@@ -147,14 +147,14 @@ describe('対話', () => {
 
 describe('標準入力', () => {
   it('全部読む（BOM 除去・マルチバイトがチャンクをまたいでも壊れない・上限）', async () => {
-    const bytes = Buffer.from('﻿日本語のテキスト');
+    const bytes = Buffer.from('\uFEFF日本語のテキスト');
     const chunks = Array.from(bytes, (b) => Buffer.from([b])); // 1 バイトずつ
     expect(await readAllInput(Readable.from(chunks))).toBe('日本語のテキスト');
     await expect(readAllInput(Readable.from([Buffer.alloc(100)]), { maxBytes: 50 })).rejects.toThrow(/上限/);
   });
   it('1 行ずつ（CRLF・BOM・最後の改行なし）', async () => {
     const lines: string[] = [];
-    for await (const l of readInputLines(Readable.from(['﻿a\r\nb\n', 'c']))) lines.push(l);
+    for await (const l of readInputLines(Readable.from(['\uFEFFa\r\nb\n', 'c']))) lines.push(l);
     expect(lines).toEqual(['a', 'b', 'c']);
   });
 });

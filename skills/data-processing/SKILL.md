@@ -21,6 +21,10 @@ description: 「CSV・JSON・YAML・TOML のデータを結合・集計・変換
 | 名寄せ・表記ゆれ・近い文字列 | `fuzzyMatch` | `normalizeForMatch`（全角半角・カナ・法人格）→ `bestMatches` / `groupSimilar` |
 | XML ⇄ JSON の変換 | `xmlConvert`（`xmlLite` を同梱） | `xmlToJson(xml)`（属性は `@名前`・本文は `#text`・同名の子は配列）・`jsonToXml`。DOCTYPE・ENTITY は拒否。XML を読むだけなら既存の「安全な XML の読み取りと書き出し」 |
 | HTML の表（`<table>`）をデータにする | `htmlTables` | `extractTables(html)` → `expandTable`（colspan / rowspan を展開）→ `tableToObjects`。閉じタグが省略された崩れた HTML・入れ子の表に対応。取得は `httpClient` / スクレイピング基盤で |
+| JSON から条件で値を取り出す（JSONPath） | `jsonPath` | `jsonPath('$.store.book[?@.price < 10].title', doc)`（RFC 9535）。値と正規化パス（`jsonPathNodes`）。選ぶだけで、変換・集計はできない |
+| Markdown → HTML | `markdown` | `markdownToHtml(md)`（CommonMark + 表・取り消し線）。生の HTML は文字になり、`javascript:` の URL は無効。信頼できる入力だけ `{ html: true }` |
+| Parquet を読む | `parquet` | `parquetFileRows(path, { columns })`（必要な列のバイトだけ）・`parquetMetadata`。snappy / gzip / brotli / zstd / lz4・辞書・DELTA に対応。入れ子の列は未対応 |
+| 単位・通貨の換算 | `unitConvert` | `convertUnit(5, 'km', 'mi')`・`convertCurrency('100', 'USD', 'JPY', rates)`（10 進で正確・小数桁で 1 回だけ丸める。レートは文字列で渡す） |
 | JSON Schema で値を検証する | `jsonSchema` | `compileSchema(schema)` → `validate(x)`。エラーは場所（JSON Pointer）・キーワード・日本語のメッセージ。`format` は `{ formats: true }` で有効 |
 | テキストの差分・パッチ | `textDiff` | `unifiedDiff`（git・patch と互換）・`applyUnifiedDiff`・`diffWords` + `renderInlineHtml`（変更箇所の強調） |
 | ログの解析 | `logAnalyzer`（pc-automation スキル） | |
@@ -38,7 +42,8 @@ description: 「CSV・JSON・YAML・TOML のデータを結合・集計・変換
 
 ## できないこと・注意
 
-- Parquet・Excel の数式の評価・JSONPath / jq 式・Markdown ↔ HTML・単位や通貨の換算は、まだ専用の部品がない（Excel の読み書きは既存の部品を検索する）。
+- Excel の数式の評価・jq の式（変換・集計）・HTML → Markdown・Parquet の書き出し・入れ子の Parquet は、まだ専用の部品がない（Excel の読み書きは既存の部品を検索する）。
+- `markdown` は脚注・タスクリスト・数式・linkify に未対応。`parquet` は読み取り専用で、暗号化・LZO・Hadoop 形式の LZ4 に未対応。`unitConvert` の為替レートは呼び出し側が最新のものを渡す（取得は別）。
 - `htmlTables` は JavaScript で描画される表を取れない（実行しない）。HTML5 のツリー構築を完全には再現しない。
 - `jsonSchema` は unevaluatedProperties・$dynamicRef・外部の $ref に未対応。`textDiff` は行の移動の検出・バイナリの差分を含まない。
 - `configFormats` は YAML の全仕様ではない（複雑なキー・タグ・書き出しは非対応）。YAML 1.1 の `yes` / `no` / `on` / `off` は文字列として読む（真偽値は `true` / `false` のみ）。

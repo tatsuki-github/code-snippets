@@ -43,7 +43,7 @@ describe('読み取り: 基本', () => {
     expect(await rows('a\n\nb\n', { skipEmptyLines: false })).toEqual([['a'], [''], ['b']]);
   });
   it('BOM は除く。区切り文字・引用符を変えられる（TSV・シングルクォート）', async () => {
-    expect(await rows('﻿a,b\n')).toEqual([['a', 'b']]);
+    expect(await rows('\uFEFFa,b\n')).toEqual([['a', 'b']]);
     expect(await rows('a\tb\t"c\td"\n', { delimiter: '\t' })).toEqual([['a', 'b', 'c\td']]);
     expect(await rows("a;'b;c';d\n", { delimiter: ';', quote: "'" })).toEqual([['a', 'b;c', 'd']]);
     await expect(read('a', { delimiter: ',,' })).rejects.toThrow(/不正/);
@@ -108,7 +108,7 @@ describe('読み取り: チャンクの切れ目・文字コード', () => {
     for (const size of [1, 2, 3, 4, 5, 7, 11, 64, tricky.length]) expect((await read(chunks(tricky, size))).map((r) => r.row), `size ${size}`).toEqual(expected);
   });
   it('バイト列のチャンク: 多バイト文字（日本語・絵文字）が切れ目で壊れない。BOM つき', async () => {
-    const bytes = new TextEncoder().encode(`﻿${tricky}`);
+    const bytes = new TextEncoder().encode(`\uFEFF${tricky}`);
     for (const size of [1, 2, 3, 5, 13]) {
       const parts = Array.from({ length: Math.ceil(bytes.length / size) }, (_, i) => bytes.subarray(i * size, (i + 1) * size));
       expect((await read(parts)).map((r) => r.row), `size ${size}`).toEqual(expected);
@@ -186,10 +186,10 @@ describe('書き出し・JSON ⇄ CSV', () => {
   });
   it('serializeCsv: 行末（既定 CRLF）・BOM・オブジェクトの行（見出し）・列の指定・空の入力', async () => {
     expect(await all(serializeCsv([['a', 'b'], [1, 2]]))).toBe('a,b\r\n1,2\r\n');
-    expect(await all(serializeCsv([['a']], { eol: '\n', bom: true }))).toBe('﻿a\n');
+    expect(await all(serializeCsv([['a']], { eol: '\n', bom: true }))).toBe('\uFEFFa\n');
     expect(await all(serializeCsv([{ x: 1, y: 'a,b' }, { x: 2, y: null, z: 'ignored' }]))).toBe('x,y\r\n1,"a,b"\r\n2,\r\n');
     expect(await all(serializeCsv([{ x: 1, y: 2 }], { columns: ['y', 'x', 'missing'] }))).toBe('y,x,missing\r\n2,1,\r\n');
-    expect(await all(serializeCsv([], { bom: true }))).toBe('﻿');
+    expect(await all(serializeCsv([], { bom: true }))).toBe('\uFEFF');
     expect(await all(serializeCsv([]))).toBe('');
     async function* gen() {
       yield ['a'];
