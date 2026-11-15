@@ -1,0 +1,1 @@
+../biz-library/mcpServerTemplate.ts

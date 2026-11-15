@@ -1,0 +1,374 @@
+{
+  "schemaVersion": 2,
+  "id": "d72c91bf-400a-4458-981d-228709a11fcd",
+  "title": "Strava 連携の MCP サーバー（Claude からアクティビティ・週ごとの集計・時系列データを読む。初回の認可とトークンの保存つき）",
+  "description": "stravaClient と最小の MCP サーバー（stdio）をつなぐ部品。ツール: プロフィール・直近のアクティビティ（距離・ペース・獲得標高・心拍の要約）・詳細・時系列データ（間引き）・週ごとの集計・通算の統計。既定は読み取り専用で、名前や説明の更新は allowWrite を指定したときだけ登録する。件数・期間・点数に上限があり、アクセストークンや client_secret は結果に含めない。初回は 127.0.0.1 の一時サーバーでブラウザの認可を受け、トークンを 0600 のファイルへ保存し、失効前に自動更新して保存し直す。\n前提・注意: client_secret・トークンはローカルの PC 内だけで扱い、リポジトリへ入れない（トークンのファイルは 0600）。Strava アプリの Authorization Callback Domain を 127.0.0.1（または localhost）にする。更新系ツール（allowWrite）は activity:write スコープが必要で、モデルが勝手に書き換えるため、必要なときだけ有効にする。Strava の API 利用規約は、他人のデータを返さない（自分のデータのみ）運用で確認する。実際の Strava・MCP クライアントとの接続は未検証。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 同梱テスト（stravaMcp.test.ts）で、MCP の tools/list・tools/call を通した一覧の取得、不正な引数と API エラーが isError になること、結果にトークンと secret が含まれないこと、ストリームの間引き、週ごとの集計（月曜始まり）、トークンの保存が 0600 であること、ローカルの認可サーバー（state の不一致は 400 で無視して待ち続ける・正しい state での保存）を、疑似 fetch と実際のローカル HTTP で検証済み。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "AI・LLM活用",
+    "strava",
+    "mcp",
+    "mcp-server",
+    "oauth",
+    "fitness",
+    "claude",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "stravaMcp.ts",
+      "language": "typescript",
+      "code": "import { StravaClient, buildAuthorizeUrl, exchangeCode, formatDuration, metersToKm, paceMinPerKm, parseCallback, type StravaActivity, type StravaScope, type StravaStreamKey, type StravaTokens } from './stravaClient';\nimport type { McpTool } from './mcpServerTemplate';\n\n/**\n * Strava の MCP サーバー用ツール一式（stravaClient + mcpServerTemplate）。\n * - 既定は読み取り専用。更新系（strava_update_activity）は allowWrite: true のときだけ登録する。\n * - 返すのは要約した値だけ。アクセストークン・refresh_token・client_secret は決して返さない。\n * - 件数・期間・ストリームの点数に上限を設け、モデルの文脈を使い切らないようにする。\n */\nconst SPORT_KM = new Set(['Run', 'Ride', 'Walk', 'Hike', 'Swim', 'VirtualRide', 'TrailRun', 'Rowing', 'Ski', 'NordicSki']);\n\nexport function summarizeActivity(a: StravaActivity) {\n  const speed = a.average_speed ?? (a.moving_time > 0 ? a.distance / a.moving_time : 0);\n  return {\n    id: a.id, name: a.name, sport: a.sport_type ?? a.type, startLocal: a.start_date_local,\n    distanceKm: metersToKm(a.distance), movingTime: formatDuration(a.moving_time), elevationGainM: Math.round(a.total_elevation_gain),\n    ...(a.type === 'Run' || a.type === 'TrailRun' || a.type === 'Walk' ? { paceMinPerKm: paceMinPerKm(speed) } : { avgSpeedKmh: Number((speed * 3.6).toFixed(1)) }),\n    ...(a.average_heartrate ? { avgHeartrate: Math.round(a.average_heartrate) } : {}),\n  };\n}\n\n/** 週（月曜始まり・ローカル日付）ごとの距離・時間・件数の集計。 */\nexport function weeklyTotals(acts: StravaActivity[]) {\n  const weeks = new Map<string, { weekStart: string; count: number; distanceKm: number; movingSec: number; elevationM: number }>();\n  for (const a of acts) {\n    const d = new Date(a.start_date_local.slice(0, 10) + 'T00:00:00Z');\n    d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));\n    const key = d.toISOString().slice(0, 10);\n    const w = weeks.get(key) ?? { weekStart: key, count: 0, distanceKm: 0, movingSec: 0, elevationM: 0 };\n    w.count++; w.distanceKm += a.distance / 1000; w.movingSec += a.moving_time; w.elevationM += a.total_elevation_gain;\n    weeks.set(key, w);\n  }\n  return [...weeks.values()].sort((x, y) => (x.weekStart < y.weekStart ? 1 : -1)).map((w) => ({ weekStart: w.weekStart, count: w.count, distanceKm: Number(w.distanceKm.toFixed(1)), movingTime: formatDuration(w.movingSec), elevationM: Math.round(w.elevationM) }));\n}\n\n/** 配列を最大 n 点に間引く（先頭と末尾を残す）。 */\nexport function downsample<T>(xs: T[], n: number): T[] {\n  if (xs.length <= n || n < 2) return xs.slice(0, Math.max(n, 0));\n  return Array.from({ length: n }, (_, i) => xs[Math.round((i * (xs.length - 1)) / (n - 1))]!);\n}\n\nconst int = (min: number, max: number) => ({ type: 'integer' as const, minimum: min, maximum: max });\n\nexport function createStravaTools(strava: StravaClient, o: { allowWrite?: boolean; maxActivities?: number } = {}): McpTool[] {\n  const cap = o.maxActivities ?? 200;\n  const recent = async (days: number, limit: number) => {\n    const out: StravaActivity[] = [];\n    for await (const a of strava.iterateActivities({ after: Math.floor(Date.now() / 1000) - days * 86400, maxItems: limit })) out.push(a);\n    return out;\n  };\n  const tools: McpTool[] = [\n    { name: 'strava_get_athlete', description: 'ログイン中の Strava ユーザーのプロフィールを返す（読み取り専用）', inputSchema: { type: 'object', properties: {} },\n      run: async () => { const a = await strava.getAthlete(); return { id: a.id, name: `${a.firstname} ${a.lastname}`.trim(), city: a.city, country: a.country }; } },\n    { name: 'strava_list_activities', description: '直近 days 日（既定 30）・最大 limit 件（既定 30）のアクティビティを新しい順に要約して返す。距離・時間・ペース/速度・獲得標高・平均心拍。', inputSchema: { type: 'object', properties: { days: int(1, 365), limit: int(1, cap) } },\n      run: async (a) => (await recent(Number(a.days ?? 30), Number(a.limit ?? 30))).map(summarizeActivity) },\n    { name: 'strava_get_activity', description: 'アクティビティ 1 件の詳細（要約・説明・ラップ数・使用ギア）を返す', inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'integer', minimum: 1 } } },\n      run: async (a) => { const x = await strava.getActivity(Number(a.id)); return { ...summarizeActivity(x), description: x.description ?? null, gear: (x.gear as { name?: string } | undefined)?.name ?? null, lapCount: Array.isArray(x.laps) ? x.laps.length : undefined, calories: x.calories }; } },\n    { name: 'strava_get_streams', description: 'アクティビティの時系列データ（心拍・ペース・標高など）を、最大 points 点（既定 100）に間引いて返す', inputSchema: { type: 'object', required: ['id', 'keys'], properties: { id: { type: 'integer', minimum: 1 }, keys: { type: 'array', minItems: 1, items: { type: 'string', enum: ['time', 'distance', 'altitude', 'velocity_smooth', 'heartrate', 'cadence', 'watts', 'grade_smooth'] } }, points: int(10, 500) } },\n      run: async (a) => {\n        const s = await strava.getStreams(Number(a.id), a.keys as StravaStreamKey[]);\n        return Object.fromEntries(Object.entries(s).map(([k, v]) => [k, { originalSize: v!.original_size, data: downsample(v!.data, Number(a.points ?? 100)) }]));\n      } },\n    { name: 'strava_weekly_summary', description: '直近 weeks 週間（既定 8）の週ごとの合計（回数・距離・時間・獲得標高）を返す。sport（Run / Ride など）で絞れる。', inputSchema: { type: 'object', properties: { weeks: int(1, 26), sport: { type: 'string' } } },\n      run: async (a) => { const acts = (await recent(Number(a.weeks ?? 8) * 7, 1000)).filter((x) => !a.sport || (x.sport_type ?? x.type) === a.sport || x.type === a.sport); return weeklyTotals(acts); } },\n    { name: 'strava_get_stats', description: 'ログイン中のユーザーの通算・年間・直近 4 週間の統計を返す', inputSchema: { type: 'object', properties: {} },\n      run: async () => { const me = await strava.getAthlete(); const st = await strava.getAthleteStats(me.id); return Object.fromEntries(Object.entries(st).filter(([k]) => /^(recent|ytd|all)_/.test(k))); } },\n  ];\n  if (o.allowWrite) {\n    tools.push({ name: 'strava_update_activity', description: 'アクティビティの名前・説明を更新する（書き込み。activity:write スコープが必要）', inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'integer', minimum: 1 }, name: { type: 'string', maxLength: 200 }, description: { type: 'string', maxLength: 2000 } } },\n      run: async (a) => { const x = await strava.updateActivity(Number(a.id), { ...(a.name !== undefined ? { name: String(a.name) } : {}), ...(a.description !== undefined ? { description: String(a.description) } : {}) }); return summarizeActivity(x); } });\n  }\n  void SPORT_KM;\n  return tools;\n}\n\n// ---- トークンの保存と初回の認可（ローカル PC 用） ----\nexport interface TokenStore { load(): Promise<StravaTokens | null>; save(t: StravaTokens): Promise<void> }\n\n/** JSON ファイルへの保存（所有者のみ読み書き可 0600。一時ファイルへ書いてから置き換える）。 */\nexport function fileTokenStore(path: string): TokenStore {\n  return {\n    async load() {\n      const { readFile } = await import('node:fs/promises');\n      try { return JSON.parse(await readFile(path, 'utf8')) as StravaTokens; } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null; throw e; }\n    },\n    async save(t) {\n      const { writeFile, rename, mkdir } = await import('node:fs/promises');\n      const { dirname } = await import('node:path');\n      await mkdir(dirname(path), { recursive: true });\n      const tmp = `${path}.${process.pid}.tmp`;\n      await writeFile(tmp, JSON.stringify(t), { mode: 0o600 });\n      await rename(tmp, path);\n    },\n  };\n}\n\n/** 127.0.0.1 の一時サーバーで認可のコールバックを受け、トークンを保存する。URL は onUrl に渡す（stderr へ出す・ブラウザで開く）。 */\nexport async function authorizeLocally(c: { clientId: string | number; clientSecret: string; scopes: StravaScope[]; store: TokenStore; port?: number; onUrl: (url: string) => void; timeoutMs?: number; fetch?: typeof fetch }): Promise<StravaTokens> {\n  const { createServer } = await import('node:http');\n  const { randomBytes } = await import('node:crypto');\n  const state = randomBytes(16).toString('hex');\n  return new Promise<StravaTokens>((resolve, reject) => {\n    const server = createServer(async (req, res) => {\n      if (!req.url?.startsWith('/callback')) { res.writeHead(404).end(); return; }\n      const cb = new URL(req.url, 'http://127.0.0.1');\n      if (cb.searchParams.get('state') !== state) { res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' }).end('state が一致しません'); return; } // 無関係なアクセスで認可を中断させない（待ち続ける）\n      try {\n        const { code, scope } = parseCallback(cb, state, c.scopes.filter((s) => s !== 'read'));\n        const tokens = await exchangeCode({ clientId: c.clientId, clientSecret: c.clientSecret, code, scope, fetch: c.fetch });\n        await c.store.save(tokens);\n        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end('Strava との連携が完了しました。このタブは閉じて構いません。');\n        done(() => resolve(tokens));\n      } catch (e) {\n        res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' }).end('認可に失敗しました。ターミナルを確認してください。');\n        done(() => reject(e));\n      }\n    });\n    const timer = setTimeout(() => done(() => reject(new Error('認可がタイムアウトしました'))), c.timeoutMs ?? 300_000);\n    const done = (f: () => void) => { clearTimeout(timer); server.close(); f(); };\n    server.on('error', (e) => done(() => reject(e)));\n    server.listen(c.port ?? 0, '127.0.0.1', () => {\n      const port = (server.address() as { port: number }).port;\n      c.onUrl(buildAuthorizeUrl({ clientId: c.clientId, redirectUri: `http://127.0.0.1:${port}/callback`, scopes: c.scopes, state }));\n    });\n  });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "stravaClient.ts",
+      "language": "typescript",
+      "code": "/**\n * Strava API v3 クライアント（fetch だけ・依存なし）。\n * OAuth（認可URL・コード交換・トークン更新の自動化）、レート制限の追跡、ページング、Webhook、単位の整形を備える。\n * client_secret と refresh_token はサーバー側だけで扱うこと（ブラウザへ出さない）。\n */\nexport const STRAVA_AUTHORIZE_URL = 'https://www.strava.com/oauth/authorize';\nexport const STRAVA_TOKEN_URL = 'https://www.strava.com/oauth/token';\nexport const STRAVA_API_BASE = 'https://www.strava.com/api/v3';\n\nexport type StravaScope = 'read' | 'read_all' | 'profile:read_all' | 'profile:write' | 'activity:read' | 'activity:read_all' | 'activity:write';\n\nexport interface StravaTokens {\n  accessToken: string;\n  refreshToken: string;\n  /** 失効時刻（UNIX 秒） */\n  expiresAt: number;\n  athleteId?: number;\n  /** ユーザーが実際に許可したスコープ（コールバックの scope クエリ）。 */\n  scope?: string[];\n}\n\nexport class StravaError extends Error {\n  constructor(message: string, readonly status: number, readonly body: unknown, readonly rateLimit?: StravaRateLimit) {\n    super(message);\n    this.name = 'StravaError';\n  }\n  /** 15 分または日次の上限超過。 */\n  get isRateLimited() { return this.status === 429; }\n}\n\nexport interface StravaRateLimit {\n  /** [15分, 日次] の上限 */\n  limit: [number, number];\n  /** [15分, 日次] の使用量 */\n  usage: [number, number];\n}\n\nconst pair = (v: string | null): [number, number] | null => {\n  if (!v) return null;\n  const [a, b] = v.split(',').map((x) => Number(x.trim()));\n  return Number.isFinite(a) && Number.isFinite(b) ? [a!, b!] : null;\n};\n/** 応答ヘッダー（X-RateLimit-Limit / X-RateLimit-Usage。Strava は「15分,日次」の形式）を読む。 */\nexport function parseRateLimit(h: Headers): StravaRateLimit | undefined {\n  const limit = pair(h.get('x-ratelimit-limit') ?? h.get('x-readratelimit-limit'));\n  const usage = pair(h.get('x-ratelimit-usage') ?? h.get('x-readratelimit-usage'));\n  return limit && usage ? { limit, usage } : undefined;\n}\n\nexport function buildAuthorizeUrl(o: { clientId: string | number; redirectUri: string; scopes: StravaScope[]; state: string; force?: boolean }): string {\n  if (!o.state) throw new Error('state（CSRF 対策の乱数）は必須です');\n  const u = new URL(STRAVA_AUTHORIZE_URL);\n  u.searchParams.set('client_id', String(o.clientId));\n  u.searchParams.set('redirect_uri', o.redirectUri);\n  u.searchParams.set('response_type', 'code');\n  u.searchParams.set('approval_prompt', o.force ? 'force' : 'auto');\n  u.searchParams.set('scope', o.scopes.join(','));\n  u.searchParams.set('state', o.state);\n  return u.toString();\n}\n\n/** コールバックの URL を検証して code と許可スコープを取り出す。state の不一致・拒否・必要スコープの不足は例外。 */\nexport function parseCallback(url: string | URL, expectedState: string, requiredScopes: StravaScope[] = []): { code: string; scope: string[] } {\n  const p = new URL(url, 'http://localhost').searchParams;\n  if (p.get('error')) throw new Error(`Strava の認可が拒否されました: ${p.get('error')}`);\n  if (p.get('state') !== expectedState) throw new Error('state が一致しません（CSRF の可能性）');\n  const code = p.get('code');\n  if (!code) throw new Error('code がありません');\n  const scope = (p.get('scope') ?? '').split(',').filter(Boolean);\n  const missing = requiredScopes.filter((s) => !scope.includes(s));\n  if (missing.length) throw new Error(`許可されたスコープが不足しています: ${missing.join(', ')}`);\n  return { code, scope };\n}\n\ntype Fetch = typeof fetch;\ninterface TokenResponse { access_token: string; refresh_token: string; expires_at: number; athlete?: { id: number } }\n\nasync function tokenRequest(fetchImpl: Fetch, body: Record<string, string>, scope?: string[]): Promise<StravaTokens> {\n  const res = await fetchImpl(STRAVA_TOKEN_URL, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body) });\n  const json = (await res.json().catch(() => null)) as TokenResponse | null;\n  if (!res.ok || !json?.access_token) throw new StravaError(`トークンの取得に失敗しました (${res.status})`, res.status, json);\n  return { accessToken: json.access_token, refreshToken: json.refresh_token, expiresAt: json.expires_at, athleteId: json.athlete?.id, scope };\n}\n\nexport const exchangeCode = (c: { clientId: string | number; clientSecret: string; code: string; scope?: string[]; fetch?: Fetch }) =>\n  tokenRequest(c.fetch ?? fetch, { client_id: String(c.clientId), client_secret: c.clientSecret, code: c.code, grant_type: 'authorization_code' }, c.scope);\n\n/** refresh_token は更新のたびに新しいものが返る場合がある。必ず返ってきた方を保存し直す。 */\nexport const refreshTokens = (c: { clientId: string | number; clientSecret: string; refreshToken: string; scope?: string[]; fetch?: Fetch }) =>\n  tokenRequest(c.fetch ?? fetch, { client_id: String(c.clientId), client_secret: c.clientSecret, refresh_token: c.refreshToken, grant_type: 'refresh_token' }, c.scope);\n\nexport interface StravaClientOptions {\n  clientId: string | number;\n  clientSecret: string;\n  tokens: StravaTokens;\n  /** トークンが更新されたら呼ばれる。DB などへ保存する（失敗したら例外を投げてよい）。 */\n  onTokens?: (t: StravaTokens) => void | Promise<void>;\n  fetch?: Fetch;\n  /** 失効のこの秒数前に更新する（既定 60）。 */\n  refreshMarginSec?: number;\n  now?: () => number;\n  /** 使用量がこの割合を超えたら RateLimitGuard 例外にする（既定 0.95）。 */\n  rateLimitGuard?: number;\n}\n\nexport interface StravaActivity {\n  id: number; name: string; type: string; sport_type?: string; start_date: string; start_date_local: string; timezone?: string;\n  distance: number; moving_time: number; elapsed_time: number; total_elevation_gain: number;\n  average_speed?: number; max_speed?: number; average_heartrate?: number; max_heartrate?: number;\n  map?: { id: string; summary_polyline?: string | null; polyline?: string | null };\n  [k: string]: unknown;\n}\nexport type StravaStreamKey = 'time' | 'distance' | 'latlng' | 'altitude' | 'velocity_smooth' | 'heartrate' | 'cadence' | 'watts' | 'temp' | 'moving' | 'grade_smooth';\n\nexport class StravaClient {\n  private tokens: StravaTokens;\n  private refreshing: Promise<StravaTokens> | null = null;\n  private readonly fetchImpl: Fetch;\n  /** 直近の応答から読み取ったレート制限。 */\n  lastRateLimit?: StravaRateLimit;\n\n  constructor(private readonly o: StravaClientOptions) {\n    this.tokens = { ...o.tokens };\n    this.fetchImpl = o.fetch ?? fetch;\n  }\n\n  get currentTokens(): StravaTokens { return { ...this.tokens }; }\n  private now() { return Math.floor((this.o.now?.() ?? Date.now()) / 1000); }\n\n  /** 有効なアクセストークンを返す。失効間近なら更新する（同時に呼ばれても更新は 1 回）。 */\n  async accessToken(): Promise<string> {\n    if (this.tokens.expiresAt - this.now() > (this.o.refreshMarginSec ?? 60)) return this.tokens.accessToken;\n    return (await this.refresh()).accessToken;\n  }\n\n  async refresh(): Promise<StravaTokens> {\n    this.refreshing ??= (async () => {\n      try {\n        const t = await refreshTokens({ clientId: this.o.clientId, clientSecret: this.o.clientSecret, refreshToken: this.tokens.refreshToken, scope: this.tokens.scope, fetch: this.fetchImpl });\n        t.athleteId ??= this.tokens.athleteId;\n        await this.o.onTokens?.(t); // 保存に失敗したら新しいトークンを採用しない（古い refresh_token を失わないため）\n        this.tokens = t;\n        return t;\n      } finally {\n        this.refreshing = null;\n      }\n    })();\n    return this.refreshing;\n  }\n\n  async request<T>(path: string, init: { method?: string; query?: Record<string, string | number | boolean | undefined>; body?: Record<string, string | number | boolean> } = {}): Promise<T> {\n    const guard = this.o.rateLimitGuard ?? 0.95;\n    const rl = this.lastRateLimit;\n    if (rl && (rl.usage[0] >= rl.limit[0] * guard || rl.usage[1] >= rl.limit[1] * guard)) {\n      throw new StravaError('レート制限に近づいたため送信しませんでした（15 分の枠は 15 分後、日次の枠は UTC 0 時にリセット）', 429, null, rl);\n    }\n    const url = new URL(STRAVA_API_BASE + path);\n    for (const [k, v] of Object.entries(init.query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));\n    const send = async () => this.fetchImpl(url, {\n      method: init.method ?? 'GET',\n      headers: { authorization: `Bearer ${await this.accessToken()}`, ...(init.body ? { 'content-type': 'application/x-www-form-urlencoded' } : {}) },\n      body: init.body ? new URLSearchParams(Object.entries(init.body).map(([k, v]) => [k, String(v)])) : undefined,\n    });\n    let res = await send();\n    if (res.status === 401) { // 失効の手前で取り消された等。1 回だけ更新して再試行する\n      await this.refresh();\n      res = await send();\n    }\n    this.lastRateLimit = parseRateLimit(res.headers) ?? this.lastRateLimit;\n    const text = await res.text();\n    const body = text ? (() => { try { return JSON.parse(text); } catch { return text; } })() : null;\n    if (!res.ok) throw new StravaError(`Strava API エラー ${res.status} ${init.method ?? 'GET'} ${path}`, res.status, body, this.lastRateLimit);\n    return body as T;\n  }\n\n  getAthlete() { return this.request<{ id: number; firstname: string; lastname: string; [k: string]: unknown }>('/athlete'); }\n  getActivity(id: number, includeAllEfforts = false) { return this.request<StravaActivity>(`/activities/${id}`, { query: { include_all_efforts: includeAllEfforts } }); }\n  getAthleteStats(athleteId: number) { return this.request<Record<string, unknown>>(`/athletes/${athleteId}/stats`); }\n  updateActivity(id: number, fields: { name?: string; description?: string; type?: string; sport_type?: string; gear_id?: string; commute?: boolean; trainer?: boolean }) {\n    return this.request<StravaActivity>(`/activities/${id}`, { method: 'PUT', body: fields as Record<string, string | number | boolean> });\n  }\n  /** 各ストリームを配列として返す（key_by_type）。 */\n  async getStreams(activityId: number, keys: StravaStreamKey[]): Promise<Partial<Record<StravaStreamKey, { data: unknown[]; series_type: string; original_size: number; resolution: string }>>> {\n    return this.request(`/activities/${activityId}/streams`, { query: { keys: keys.join(','), key_by_type: true } });\n  }\n  /** アクセス許可を取り消す（以降このトークンは使えない）。 */\n  async deauthorize() {\n    const res = await this.fetchImpl('https://www.strava.com/oauth/deauthorize', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ access_token: await this.accessToken() }) });\n    if (!res.ok) throw new StravaError(`取り消しに失敗しました (${res.status})`, res.status, null);\n  }\n\n  /** アクティビティの一覧（1 ページ分）。per_page は最大 200。after / before は UNIX 秒。 */\n  listActivities(q: { after?: number; before?: number; page?: number; perPage?: number } = {}) {\n    return this.request<StravaActivity[]>('/athlete/activities', { query: { after: q.after, before: q.before, page: q.page ?? 1, per_page: Math.min(q.perPage ?? 100, 200) } });\n  }\n  /** 全件を新しい順に順次返す。空のページ（または per_page 未満）で終わる。maxItems で打ち切れる。 */\n  async *iterateActivities(q: { after?: number; before?: number; perPage?: number; maxItems?: number } = {}): AsyncGenerator<StravaActivity> {\n    const perPage = Math.min(q.perPage ?? 100, 200);\n    let n = 0;\n    for (let page = 1; ; page++) {\n      const items = await this.listActivities({ ...q, page, perPage });\n      for (const a of items) {\n        if (q.maxItems !== undefined && n >= q.maxItems) return;\n        n++;\n        yield a;\n      }\n      if (items.length < perPage) return;\n    }\n  }\n}\n\n// ---- Webhook（イベント購読） ----\nexport interface StravaWebhookEvent {\n  object_type: 'activity' | 'athlete';\n  object_id: number;\n  aspect_type: 'create' | 'update' | 'delete';\n  owner_id: number;\n  subscription_id: number;\n  event_time: number;\n  updates?: Record<string, unknown>;\n}\n\n/** 購読登録時の GET 検証。正しければ返すべき JSON を、違えば null を返す（その場合は 403 を返す）。 */\nexport function webhookChallenge(query: URLSearchParams | Record<string, string | undefined>, verifyToken: string): { 'hub.challenge': string } | null {\n  const get = (k: string) => (query instanceof URLSearchParams ? query.get(k) : query[k]) ?? null;\n  const challenge = get('hub.challenge');\n  return get('hub.mode') === 'subscribe' && get('hub.verify_token') === verifyToken && challenge ? { 'hub.challenge': challenge } : null;\n}\n\n/** イベント本文の検証。Strava は署名を付けないため、subscription_id（登録時に得た値）で送信元を絞る。重い処理は 2 秒以内に 200 を返した後で行う。 */\nexport function parseWebhookEvent(body: unknown, expectedSubscriptionId: number): StravaWebhookEvent {\n  const e = body as Partial<StravaWebhookEvent> | null;\n  if (!e || typeof e !== 'object' || typeof e.object_id !== 'number' || typeof e.owner_id !== 'number' || (e.object_type !== 'activity' && e.object_type !== 'athlete') || !['create', 'update', 'delete'].includes(e.aspect_type as string)) {\n    throw new Error('Strava の Webhook イベントの形式ではありません');\n  }\n  if (e.subscription_id !== expectedSubscriptionId) throw new Error('subscription_id が一致しません');\n  return e as StravaWebhookEvent;\n}\n\n/** Webhook の購読を登録する（アプリごとに 1 つ）。callbackUrl は公開された HTTPS で、GET の検証に応答できること。 */\nexport async function createWebhookSubscription(c: { clientId: string | number; clientSecret: string; callbackUrl: string; verifyToken: string; fetch?: Fetch }): Promise<{ id: number }> {\n  const res = await (c.fetch ?? fetch)(`${STRAVA_API_BASE}/push_subscriptions`, {\n    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },\n    body: new URLSearchParams({ client_id: String(c.clientId), client_secret: c.clientSecret, callback_url: c.callbackUrl, verify_token: c.verifyToken }),\n  });\n  const json = await res.json().catch(() => null);\n  if (!res.ok) throw new StravaError(`購読の登録に失敗しました (${res.status})`, res.status, json);\n  return json as { id: number };\n}\n\n// ---- 整形 ----\n/** 秒 → \"1:02:03\" / \"5:07\" */\nexport function formatDuration(sec: number): string {\n  const s = Math.round(sec);\n  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;\n  const mm = h ? String(m).padStart(2, '0') : String(m);\n  return `${h ? h + ':' : ''}${mm}:${String(r).padStart(2, '0')}`;\n}\n/** m/s → 1 km あたりのペース \"5:30\"。止まっている（0）なら null。 */\nexport function paceMinPerKm(speedMs: number): string | null {\n  if (!(speedMs > 0)) return null;\n  const sec = Math.round(1000 / speedMs);\n  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;\n}\nexport const metersToKm = (m: number, digits = 2) => Number((m / 1000).toFixed(digits));\nexport const msToKmh = (v: number) => Number((v * 3.6).toFixed(1));\n\n/** Google エンコード形式のポリライン（map.summary_polyline）を [緯度, 経度] の列へ。 */\nexport function decodePolyline(encoded: string, precision = 5): [number, number][] {\n  const f = 10 ** precision;\n  const out: [number, number][] = [];\n  let i = 0, lat = 0, lng = 0;\n  const next = () => {\n    let shift = 0, result = 0, b: number;\n    do {\n      if (i >= encoded.length) throw new Error('ポリラインが途中で終わっています');\n      b = encoded.charCodeAt(i++) - 63;\n      result |= (b & 0x1f) << shift;\n      shift += 5;\n    } while (b >= 0x20);\n    return result & 1 ? ~(result >> 1) : result >> 1;\n  };\n  while (i < encoded.length) {\n    lat += next();\n    lng += next();\n    out.push([lat / f, lng / f]);\n  }\n  return out;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "mcpServerTemplate.ts",
+      "language": "typescript",
+      "code": "import { validateSchema, type Schema } from './structuredOutput';\n\n/** 自作 MCP サーバー（stdio）の最小テンプレート。JSON-RPC 2.0 の initialize / ping / tools/list / tools/call を実装し、引数をスキーマで検証、ツールの例外は isError の結果として返す。外部 SDK 不要（本格運用や resources/prompts が必要なら公式 SDK を使う）。 */\nexport type McpTool = {\n  name: string; description: string;\n  inputSchema: Schema & { type: 'object' };\n  /** 戻り値は文字列、またはそのまま JSON にして返すオブジェクト。 */\n  run: (args: Record<string, unknown>) => Promise<unknown> | unknown;\n};\nexport type JsonRpcRequest = { jsonrpc: '2.0'; id?: string | number | null; method: string; params?: Record<string, unknown> };\nexport type JsonRpcResponse = { jsonrpc: '2.0'; id: string | number | null; result?: unknown; error?: { code: number; message: string } };\n\nconst SUPPORTED = ['2025-06-18', '2025-03-26', '2024-11-05'];\nconst rpcError = (id: JsonRpcResponse['id'], code: number, message: string): JsonRpcResponse => ({ jsonrpc: '2.0', id, error: { code, message } });\n\nexport function createMcpServer(info: { name: string; version: string }, tools: McpTool[], o: { maxResultChars?: number } = {}) {\n  const byName = new Map(tools.map((t) => [t.name, t]));\n  if (byName.size !== tools.length) throw new RangeError('duplicate tool names');\n  const maxChars = o.maxResultChars ?? 100_000;\n\n  /** 1 件のメッセージを処理する。通知（id なし）には null を返す（応答してはいけない）。 */\n  async function handle(msg: unknown): Promise<JsonRpcResponse | null> {\n    if (typeof msg !== 'object' || msg === null || Array.isArray(msg) || (msg as JsonRpcRequest).jsonrpc !== '2.0' || typeof (msg as JsonRpcRequest).method !== 'string') return rpcError(null, -32600, 'Invalid Request');\n    const req = msg as JsonRpcRequest;\n    const isNotification = !('id' in req) || req.id === undefined;\n    const id = req.id ?? null;\n    const ok = (result: unknown): JsonRpcResponse | null => (isNotification ? null : { jsonrpc: '2.0', id, result });\n    switch (req.method) {\n      case 'initialize': {\n        const asked = String(req.params?.protocolVersion ?? '');\n        return ok({ protocolVersion: SUPPORTED.includes(asked) ? asked : SUPPORTED[0], capabilities: { tools: {} }, serverInfo: info });\n      }\n      case 'ping': return ok({});\n      case 'tools/list': return ok({ tools: tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) });\n      case 'tools/call': {\n        const name = req.params?.name;\n        const tool = typeof name === 'string' && byName.has(name) ? byName.get(name)! : undefined;\n        if (!tool) return isNotification ? null : rpcError(id, -32602, `Unknown tool: ${String(name)}`);\n        const args = req.params?.arguments ?? {};\n        if (typeof args !== 'object' || args === null || Array.isArray(args)) return isNotification ? null : rpcError(id, -32602, 'arguments must be an object');\n        const problems = validateSchema(args, tool.inputSchema);\n        if (problems.length) return ok({ isError: true, content: [{ type: 'text', text: `引数が不正です:\\n- ${problems.slice(0, 10).join('\\n- ')}` }] });\n        try {\n          const out = await tool.run(args as Record<string, unknown>);\n          const text = typeof out === 'string' ? out : JSON.stringify(out) ?? 'null';\n          return ok({ content: [{ type: 'text', text: text.length > maxChars ? `${text.slice(0, maxChars)}\\n…(truncated)` : text }] });\n        } catch (e) {\n          return ok({ isError: true, content: [{ type: 'text', text: `Tool error: ${(e as Error).message}` }] }); // 例外はモデルに返して自己修正させる（内部情報を含む文言は整形する）\n        }\n      }\n      default:\n        if (req.method.startsWith('notifications/')) return null; // initialized 等\n        return isNotification ? null : rpcError(id, -32601, `Method not found: ${req.method}`);\n    }\n  }\n  /** 1 行（1 メッセージ）の文字列を処理して、返す行（無ければ null）を作る。バッチ（配列）にも対応。 */\n  async function handleLine(line: string): Promise<string | null> {\n    let parsed: unknown;\n    try { parsed = JSON.parse(line); } catch { return JSON.stringify(rpcError(null, -32700, 'Parse error')); }\n    if (Array.isArray(parsed)) {\n      if (parsed.length === 0) return JSON.stringify(rpcError(null, -32600, 'Invalid Request'));\n      const rs = (await Promise.all(parsed.map(handle))).filter((r): r is JsonRpcResponse => r !== null);\n      return rs.length ? JSON.stringify(rs) : null;\n    }\n    const r = await handle(parsed);\n    return r ? JSON.stringify(r) : null;\n  }\n  return { handle, handleLine };\n}\n\n/**\n * 標準入出力で待ち受ける（Claude Desktop／Claude Code の stdio 接続用）。Node.js 専用。\n * 重要: stdout はプロトコル専用。ログは console.error（stderr）へ。console.log を使うと接続が壊れる。\n */\nexport async function serveStdio(server: ReturnType<typeof createMcpServer>, io: { input: AsyncIterable<string | Uint8Array>; write: (s: string) => void } = { input: process.stdin, write: (s) => void process.stdout.write(s) }): Promise<void> {\n  const decoder = new TextDecoder();\n  let buf = '';\n  const pending = new Set<Promise<void>>();\n  const run = async (line: string) => {\n    const out = await server.handleLine(line);\n    if (out) io.write(`${out}\\n`);\n  };\n  for await (const chunk of io.input) {\n    buf += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });\n    let nl: number;\n    while ((nl = buf.indexOf('\\n')) >= 0) {\n      const line = buf.slice(0, nl).trim();\n      buf = buf.slice(nl + 1);\n      if (line) { const p = run(line).finally(() => pending.delete(p)); pending.add(p); }\n    }\n  }\n  if (buf.trim()) await run(buf.trim());\n  await Promise.all(pending);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "structuredOutput.ts",
+      "language": "typescript",
+      "code": "/** LLM の出力から JSON を取り出して検証し、不正なら検証エラーを伝えて再生成させる。小さな JSON Schema 互換バリデーター付き（外部ライブラリ不要）。 */\nexport type Schema = {\n  type?: 'string' | 'number' | 'integer' | 'boolean' | 'object' | 'array' | 'null';\n  enum?: readonly unknown[];\n  properties?: Record<string, Schema>;\n  required?: readonly string[];\n  additionalProperties?: boolean;\n  items?: Schema;\n  minItems?: number;\n  maxItems?: number;\n  minLength?: number;\n  maxLength?: number;\n  minimum?: number;\n  maximum?: number;\n  pattern?: string;\n  nullable?: boolean;\n};\n\n/** 検証エラーの一覧（空なら OK）。パスは $.a.b[0] 形式。 */\nexport function validateSchema(value: unknown, schema: Schema, path = '$'): string[] {\n  if (value === null && schema.nullable) return [];\n  const errs: string[] = [];\n  const t = schema.type;\n  const actual = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;\n  if (t && !(t === actual || (t === 'integer' && Number.isInteger(value)))) return [`${path}: expected ${t} but got ${actual}`];\n  if (schema.enum && !schema.enum.some((e) => Object.is(e, value))) errs.push(`${path}: must be one of ${JSON.stringify(schema.enum)}`);\n  if (typeof value === 'string') {\n    if (schema.minLength !== undefined && value.length < schema.minLength) errs.push(`${path}: shorter than ${schema.minLength}`);\n    if (schema.maxLength !== undefined && value.length > schema.maxLength) errs.push(`${path}: longer than ${schema.maxLength}`);\n    if (schema.pattern && !new RegExp(schema.pattern).test(value)) errs.push(`${path}: does not match ${schema.pattern}`);\n  }\n  if (typeof value === 'number') {\n    if (!Number.isFinite(value)) errs.push(`${path}: must be finite`);\n    if (schema.minimum !== undefined && value < schema.minimum) errs.push(`${path}: less than ${schema.minimum}`);\n    if (schema.maximum !== undefined && value > schema.maximum) errs.push(`${path}: greater than ${schema.maximum}`);\n  }\n  if (Array.isArray(value)) {\n    if (schema.minItems !== undefined && value.length < schema.minItems) errs.push(`${path}: fewer than ${schema.minItems} items`);\n    if (schema.maxItems !== undefined && value.length > schema.maxItems) errs.push(`${path}: more than ${schema.maxItems} items`);\n    if (schema.items) value.forEach((v, i) => errs.push(...validateSchema(v, schema.items!, `${path}[${i}]`)));\n  }\n  if (actual === 'object') {\n    const obj = value as Record<string, unknown>;\n    for (const r of schema.required ?? []) if (!Object.hasOwn(obj, r)) errs.push(`${path}.${r}: required`);\n    for (const [k, sub] of Object.entries(schema.properties ?? {})) if (Object.hasOwn(obj, k)) errs.push(...validateSchema(obj[k], sub, `${path}.${k}`));\n    if (schema.additionalProperties === false) for (const k of Object.keys(obj)) if (!Object.hasOwn(schema.properties ?? {}, k)) errs.push(`${path}.${k}: unexpected property`);\n  }\n  return errs;\n}\n\n/** コードフェンス・前置き文・後書きを許容して、最初の完結した JSON オブジェクト/配列を取り出す。見つからなければ null。 */\nexport function extractJson(text: string): unknown | null {\n  const fenced = /```(?:json)?\\s*([\\s\\S]*?)```/i.exec(text);\n  const candidates = fenced ? [fenced[1]!, text] : [text];\n  for (const src of candidates) {\n    const next = (from: number) => {\n      const m = /[{[]/.exec(src.slice(from));\n      return m ? from + m.index : -1;\n    };\n    // 閉じられない '{' が大量にある入力で二乗時間にならないよう、試す開始位置を制限する\n    for (let start = next(0), tries = 0; start >= 0 && tries < 100; start = next(start + 1), tries++) {\n      const end = matchEnd(src, start);\n      if (end < 0) continue;\n      try {\n        return JSON.parse(src.slice(start, end + 1));\n      } catch {\n        /* 次の開始位置を試す */\n      }\n    }\n  }\n  return null;\n}\n/** 文字列リテラル内の括弧を無視して、対応する閉じ括弧の位置を返す。 */\nfunction matchEnd(s: string, start: number): number {\n  let depth = 0, inStr = false, esc = false;\n  for (let i = start; i < s.length; i++) {\n    const c = s[i]!;\n    if (inStr) {\n      if (esc) esc = false;\n      else if (c === '\\\\') esc = true;\n      else if (c === '\"') inStr = false;\n    } else if (c === '\"') inStr = true;\n    else if (c === '{' || c === '[') depth++;\n    else if (c === '}' || c === ']') {\n      depth--;\n      if (depth === 0) return i;\n    }\n  }\n  return -1;\n}\n\nexport class StructuredOutputError extends Error {\n  constructor(message: string, public readonly lastText: string, public readonly errors: string[]) {\n    super(message);\n    this.name = 'StructuredOutputError';\n  }\n}\nexport type Ask = (prompt: string) => Promise<string>;\n\n/** ask(prompt) -> モデルのテキスト。検証（スキーマ + 任意の validate）に失敗したらエラー内容を添えて retries 回まで再依頼する。 */\nexport async function generateStructured<T>(ask: Ask, prompt: string, schema: Schema, o: { retries?: number; validate?: (value: T) => string[] } = {}): Promise<T> {\n  let last = '';\n  let errors: string[] = [];\n  let current = `${prompt}\\n\\n次の JSON スキーマに従う JSON のみを出力してください。説明文は不要です。\\n${JSON.stringify(schema)}`;\n  for (let i = 0; i <= (o.retries ?? 2); i++) {\n    last = await ask(current);\n    const json = extractJson(last);\n    errors = json === null ? ['出力から JSON を取り出せませんでした'] : validateSchema(json, schema);\n    // スキーマで表せない検証（引用が原文に実在するか、ID が依頼した一覧と一致するか、合計が合うか 等）。エラーは再生成の指示に含まれる\n    if (json !== null && errors.length === 0 && o.validate) errors = o.validate(json as T);\n    if (json !== null && errors.length === 0) return json as T;\n    current = `${prompt}\\n\\n前回の出力は無効でした。\\n問題点:\\n- ${errors.slice(0, 10).join('\\n- ')}\\n\\nスキーマ: ${JSON.stringify(schema)}\\nJSON のみを出力し直してください。`;\n  }\n  throw new StructuredOutputError('structured output validation failed', last, errors);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { StravaClient } from './stravaClient';\nimport { authorizeLocally, createStravaTools, fileTokenStore } from './stravaMcp';\nimport { createMcpServer, serveStdio } from './mcpServerTemplate';\n\n// 使い方:\n//   1) https://www.strava.com/settings/api でアプリを作り、「Authorization Callback Domain」を 127.0.0.1 にする\n//   2) 初回だけ:  STRAVA_CLIENT_ID=… STRAVA_CLIENT_SECRET=… npx tsx server.ts --auth   （表示された URL をブラウザで開く）\n//   3) Claude Desktop の設定: { \"mcpServers\": { \"strava\": { \"command\": \"npx\", \"args\": [\"tsx\", \"server.ts\"], \"env\": { \"STRAVA_CLIENT_ID\": \"…\", \"STRAVA_CLIENT_SECRET\": \"…\" } } } }\nconst clientId = process.env.STRAVA_CLIENT_ID!;\nconst clientSecret = process.env.STRAVA_CLIENT_SECRET!;\nconst store = fileTokenStore(`${process.env.HOME}/.config/strava-mcp/tokens.json`);\n\nif (process.argv.includes('--auth')) {\n  await authorizeLocally({ clientId, clientSecret, scopes: ['read', 'activity:read_all'], store, onUrl: (u) => console.error('ブラウザで開いてください:', u) });\n  console.error('保存しました。');\n} else {\n  const tokens = await store.load();\n  if (!tokens) throw new Error('先に --auth で認可してください');\n  const strava = new StravaClient({ clientId, clientSecret, tokens, onTokens: (t) => store.save(t) });\n  const server = createMcpServer({ name: 'strava', version: '1.0.0' }, createStravaTools(strava /* , { allowWrite: true } */));\n  console.error('strava MCP server started'); // ログは stderr（stdout は JSON-RPC 専用）\n  await serveStdio(server);\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "stravaMcp.test.ts",
+      "language": "typescript",
+      "code": "import { mkdtempSync, readFileSync, statSync } from 'node:fs';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nimport { describe, expect, it } from 'vitest';\nimport { StravaClient } from './stravaClient';\nimport { authorizeLocally, createStravaTools, downsample, fileTokenStore, summarizeActivity, weeklyTotals } from './stravaMcp';\nimport { createMcpServer } from './mcpServerTemplate';\n\nconst act = (o: Record<string, unknown> = {}) => ({ id: 1, name: 'Morning Run', type: 'Run', sport_type: 'Run', start_date: '2026-11-09T21:00:00Z', start_date_local: '2026-11-10T06:00:00Z', distance: 10000, moving_time: 3000, elapsed_time: 3100, total_elevation_gain: 52.4, average_speed: 3.3333, average_heartrate: 151.2, ...o });\nconst json = (b: unknown) => new Response(JSON.stringify(b), { status: 200 });\nconst SECRET = 'SECRET_ACCESS_TOKEN';\nconst mk = (handler: (u: URL) => unknown, allowWrite = false) => {\n  const strava = new StravaClient({ clientId: 1, clientSecret: 'CSEC', tokens: { accessToken: SECRET, refreshToken: 'SECRET_REFRESH', expiresAt: 1e12 }, now: () => 0, fetch: (async (u: any) => json(handler(new URL(String(u))))) as any });\n  return createMcpServer({ name: 't', version: '1' }, createStravaTools(strava, { allowWrite }));\n};\nconst call = async (server: ReturnType<typeof mk>, name: string, args: object) => {\n  const r: any = await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } });\n  return { isError: !!r.result.isError, text: r.result.content[0].text as string };\n};\n\ndescribe('stravaMcp', () => {\n  it('要約・週ごとの集計・間引き', () => {\n    expect(summarizeActivity(act() as any)).toMatchObject({ distanceKm: 10, movingTime: '50:00', paceMinPerKm: '5:00', avgHeartrate: 151, elevationGainM: 52 });\n    expect(summarizeActivity(act({ type: 'Ride', sport_type: 'Ride', average_speed: 8 }) as any)).toMatchObject({ avgSpeedKmh: 28.8 });\n    // 2026-11-10 は火曜 → 週の始まりは 11-09（月）。日曜 11-15 も同じ週、翌月曜 11-16 は次の週。\n    const w = weeklyTotals([act(), act({ start_date_local: '2026-11-15T23:00:00Z' }), act({ start_date_local: '2026-11-16T00:10:00Z' })] as any);\n    expect(w.map((x) => [x.weekStart, x.count])).toEqual([['2026-11-16', 1], ['2026-11-09', 2]]);\n    expect(downsample([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 4)).toEqual([1, 4, 7, 10]);\n    expect(downsample([1, 2], 10)).toEqual([1, 2]);\n  });\n  it('ツール一覧は読み取り専用が既定、allowWrite で更新系が増える', async () => {\n    const names = async (s: ReturnType<typeof mk>) => ((await s.handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' })) as any).result.tools.map((t: any) => t.name);\n    expect(await names(mk(() => []))).not.toContain('strava_update_activity');\n    expect(await names(mk(() => [], true))).toContain('strava_update_activity');\n  });\n  it('MCP 経由で一覧が取れ、トークン類は結果に含まれない', async () => {\n    const s = mk((u) => (u.pathname.endsWith('/athlete/activities') ? [act(), act({ id: 2 })] : {}));\n    const r = await call(s, 'strava_list_activities', { days: 7, limit: 5 });\n    expect(r.isError).toBe(false);\n    expect(JSON.parse(r.text)).toHaveLength(2);\n    expect(r.text).not.toMatch(/SECRET|CSEC/);\n  });\n  it('不正な引数と API エラーは isError で返り、トークンは含まれない', async () => {\n    const s = mk(() => []);\n    expect((await call(s, 'strava_list_activities', { days: 9999 })).isError).toBe(true);\n    expect((await call(s, 'strava_get_streams', { id: 1, keys: ['password'] })).isError).toBe(true);\n    const failing = createMcpServer({ name: 't', version: '1' }, createStravaTools(new StravaClient({ clientId: 1, clientSecret: 'CSEC', tokens: { accessToken: SECRET, refreshToken: 'r', expiresAt: 1e12 }, now: () => 0, fetch: (async () => new Response('{\"message\":\"Authorization Error\"}', { status: 403 })) as any })));\n    const r = await call(failing, 'strava_get_athlete', {});\n    expect(r.isError).toBe(true); expect(r.text).not.toContain(SECRET);\n  });\n  it('ストリームは間引かれる', async () => {\n    const s = mk(() => ({ heartrate: { data: Array.from({ length: 5000 }, (_, i) => i), original_size: 5000, series_type: 'time', resolution: 'high' } }));\n    const r = JSON.parse((await call(s, 'strava_get_streams', { id: 1, keys: ['heartrate'], points: 50 })).text);\n    expect(r.heartrate.data).toHaveLength(50); expect(r.heartrate.originalSize).toBe(5000);\n  });\n  it('トークンの保存は 0600、ローカル認可で保存まで通る（state の不一致は無視して待つ）', async () => {\n    const dir = mkdtempSync(join(tmpdir(), 'strava-'));\n    const store = fileTokenStore(join(dir, 'sub', 't.json'));\n    expect(await store.load()).toBeNull();\n    let url = '';\n    const fetchMock = (async () => json({ access_token: 'a', refresh_token: 'r', expires_at: 9, athlete: { id: 3 } })) as any;\n    const p = authorizeLocally({ clientId: 1, clientSecret: 's', scopes: ['read', 'activity:read_all'], store, onUrl: (u) => (url = u), fetch: fetchMock });\n    while (!url) await new Promise((r) => setTimeout(r, 5));\n    const u = new URL(url); const redirect = u.searchParams.get('redirect_uri')!; const state = u.searchParams.get('state')!;\n    expect((await fetch(`${redirect}?code=c&state=wrong&scope=read,activity:read_all`)).status).toBe(400); // 中断せず待ち続ける\n    expect((await fetch(`${redirect}?code=c&state=${state}&scope=read,activity:read_all`)).status).toBe(200);\n    expect(await p).toMatchObject({ accessToken: 'a' });\n    expect(await store.load()).toMatchObject({ athleteId: 3 });\n    expect(JSON.parse(readFileSync(join(dir, 'sub', 't.json'), 'utf8')).refreshToken).toBe('r');\n    if (process.platform !== 'win32') expect(statSync(join(dir, 'sub', 't.json')).mode & 0o777).toBe(0o600);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-15T10:21:51.188Z",
+  "updatedAt": "2026-11-15T10:27:44.102Z",
+  "revision": 4,
+  "reuse": {
+    "status": "ready",
+    "purpose": "stravaClient と最小の MCP サーバー（stdio）をつなぐ部品。ツール: プロフィール・直近のアクティビティ（距離・ペース・獲得標高・心拍の要約）・詳細・時系列データ（間引き）・週ごとの集計・通算の統計。既定は読み取り専用で、名前や説明の更新は allowWrite を指定したときだけ登録する。件数・期間・点数に上限があり、アクセストークンや client_secret は結果に含めない。初回は 127.0.0.1 の一時サーバーでブラウザの認可を受け、トークンを 0600 のファイルへ保存し、失効前に自動更新して保存し直す。",
+    "useCases": [
+      "Strava 連携の MCP サーバー（Claude からアクティビティ・週ごとの集計・時系列データを読む。初回の認可とトークンの保存つき）が必要な案件の実装で。",
+      "stravaClient と最小の MCP サーバー（stdio）をつなぐ部品。ツール: プロフィール・直近のアクティビティ（距離・ペース・獲得標高・心拍の要約）・詳細・時系列データ（間引き）・週ごとの集計・通算の統計。既定は読み取り専用で、名前や説明の更新は allowWrite を指定したときだけ登録する。件数・期間・点数に上限があり、アクセストークンや client_secret は結果に含めない。初回は 127.0.0.1 の一時サーバーでブラウザの認可を受け、トークンを 0600 のファイルへ保存し、失効前に自動更新して保存し直す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "stravaMcp",
+      "AI・LLM活用",
+      "StravaのMCPサーバーを作りたい",
+      "Stravaと連携するMCP",
+      "ClaudeからStravaのデータを見たい",
+      "ランニングの記録をClaudeに分析させたい",
+      "Strava MCP",
+      "MCPサーバーでStravaのアクティビティを取得",
+      "ClaudeにトレーニングログをMCPで渡す",
+      "strava",
+      "mcp",
+      "mcp-server",
+      "oauth",
+      "fitness",
+      "claude"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "stravaMcp.ts",
+        "name": "summarizeActivity",
+        "declaration": "export function summarizeActivity(a: StravaActivity);"
+      },
+      {
+        "file": "stravaMcp.ts",
+        "name": "weeklyTotals",
+        "declaration": "export function weeklyTotals(acts: StravaActivity[]);"
+      },
+      {
+        "file": "stravaMcp.ts",
+        "name": "downsample",
+        "declaration": "export function downsample<T>(xs: T[], n: number): T[];"
+      },
+      {
+        "file": "stravaMcp.ts",
+        "name": "createStravaTools",
+        "declaration": "export function createStravaTools(strava: StravaClient, o: { allowWrite?: boolean; maxActivities?: number } = {}): McpTool[];"
+      },
+      {
+        "file": "stravaMcp.ts",
+        "name": "TokenStore",
+        "declaration": "export interface TokenStore { load(): Promise<StravaTokens | null>; save(t: StravaTokens): Promise<void> }"
+      },
+      {
+        "file": "stravaMcp.ts",
+        "name": "fileTokenStore",
+        "declaration": "export function fileTokenStore(path: string): TokenStore;"
+      },
+      {
+        "file": "stravaMcp.ts",
+        "name": "authorizeLocally",
+        "declaration": "export async function authorizeLocally(c: { clientId: string | number; clientSecret: string; scopes: StravaScope[]; store: TokenStore; port?: number; onUrl: (url: string) => void; timeoutMs?: number; fetch?: typeof fetch }): Promise<StravaTokens>;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "STRAVA_AUTHORIZE_URL",
+        "declaration": "export const STRAVA_AUTHORIZE_URL"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "STRAVA_TOKEN_URL",
+        "declaration": "export const STRAVA_TOKEN_URL"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "STRAVA_API_BASE",
+        "declaration": "export const STRAVA_API_BASE"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaScope",
+        "declaration": "export type StravaScope = 'read' | 'read_all' | 'profile:read_all' | 'profile:write' | 'activity:read' | 'activity:read_all' | 'activity:write';"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaTokens",
+        "declaration": "export interface StravaTokens {\n  accessToken: string;\n  refreshToken: string;\n  /** 失効時刻（UNIX 秒） */\n  expiresAt: number;\n  athleteId?: number;\n  /** ユーザーが実際に許可したスコープ（コールバックの scope クエリ）。 */\n  scope?: string[];\n}"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaError",
+        "declaration": "export class StravaError"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaRateLimit",
+        "declaration": "export interface StravaRateLimit {\n  /** [15分, 日次] の上限 */\n  limit: [number, number];\n  /** [15分, 日次] の使用量 */\n  usage: [number, number];\n}"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "parseRateLimit",
+        "declaration": "export function parseRateLimit(h: Headers): StravaRateLimit | undefined;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "buildAuthorizeUrl",
+        "declaration": "export function buildAuthorizeUrl(o: { clientId: string | number; redirectUri: string; scopes: StravaScope[]; state: string; force?: boolean }): string;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "parseCallback",
+        "declaration": "export function parseCallback(url: string | URL, expectedState: string, requiredScopes: StravaScope[] = []): { code: string; scope: string[] };"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "exchangeCode",
+        "declaration": "export const exchangeCode"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "refreshTokens",
+        "declaration": "export const refreshTokens"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaClientOptions",
+        "declaration": "export interface StravaClientOptions {\n  clientId: string | number;\n  clientSecret: string;\n  tokens: StravaTokens;\n  /** トークンが更新されたら呼ばれる。DB などへ保存する（失敗したら例外を投げてよい）。 */\n  onTokens?: (t: StravaTokens) => void | Promise<void>;\n  fetch?: Fetch;\n  /** 失効のこの秒数前に更新する（既定 60）。 */\n  refreshMarginSec?: number;\n  now?: () => number;\n  /** 使用量がこの割合を超えたら RateLimitGuard 例外にする（既定 0.95）。 */\n  rateLimitGuard?: number;\n}"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaActivity",
+        "declaration": "export interface StravaActivity {\n  id: number; name: string; type: string; sport_type?: string; start_date: string; start_date_local: string; timezone?: string;\n  distance: number; moving_time: number; elapsed_time: number; total_elevation_gain: number;\n  average_speed?: number; max_speed?: number; average_heartrate?: number; max_heartrate?: number;\n  map?: { id: string; summary_polyline?: string | null; polyline?: string | null };\n  [k: string]: unknown;\n}"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaStreamKey",
+        "declaration": "export type StravaStreamKey = 'time' | 'distance' | 'latlng' | 'altitude' | 'velocity_smooth' | 'heartrate' | 'cadence' | 'watts' | 'temp' | 'moving' | 'grade_smooth';"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaClient",
+        "declaration": "export class StravaClient"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "StravaWebhookEvent",
+        "declaration": "export interface StravaWebhookEvent {\n  object_type: 'activity' | 'athlete';\n  object_id: number;\n  aspect_type: 'create' | 'update' | 'delete';\n  owner_id: number;\n  subscription_id: number;\n  event_time: number;\n  updates?: Record<string, unknown>;\n}"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "webhookChallenge",
+        "declaration": "export function webhookChallenge(query: URLSearchParams | Record<string, string | undefined>, verifyToken: string): { 'hub.challenge': string } | null;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "parseWebhookEvent",
+        "declaration": "export function parseWebhookEvent(body: unknown, expectedSubscriptionId: number): StravaWebhookEvent;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "createWebhookSubscription",
+        "declaration": "export async function createWebhookSubscription(c: { clientId: string | number; clientSecret: string; callbackUrl: string; verifyToken: string; fetch?: Fetch }): Promise<{ id: number }>;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "formatDuration",
+        "declaration": "export function formatDuration(sec: number): string;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "paceMinPerKm",
+        "declaration": "export function paceMinPerKm(speedMs: number): string | null;"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "metersToKm",
+        "declaration": "export const metersToKm"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "msToKmh",
+        "declaration": "export const msToKmh"
+      },
+      {
+        "file": "stravaClient.ts",
+        "name": "decodePolyline",
+        "declaration": "export function decodePolyline(encoded: string, precision = 5): [number, number][];"
+      },
+      {
+        "file": "mcpServerTemplate.ts",
+        "name": "McpTool",
+        "declaration": "export type McpTool = {\n  name: string; description: string;\n  inputSchema: Schema & { type: 'object' };\n  /** 戻り値は文字列、またはそのまま JSON にして返すオブジェクト。 */\n  run: (args: Record<string, unknown>) => Promise<unknown> | unknown;\n};"
+      },
+      {
+        "file": "mcpServerTemplate.ts",
+        "name": "JsonRpcRequest",
+        "declaration": "export type JsonRpcRequest = { jsonrpc: '2.0'; id?: string | number | null; method: string; params?: Record<string, unknown> };"
+      },
+      {
+        "file": "mcpServerTemplate.ts",
+        "name": "JsonRpcResponse",
+        "declaration": "export type JsonRpcResponse = { jsonrpc: '2.0'; id: string | number | null; result?: unknown; error?: { code: number; message: string } };"
+      },
+      {
+        "file": "mcpServerTemplate.ts",
+        "name": "createMcpServer",
+        "declaration": "export function createMcpServer(info: { name: string; version: string }, tools: McpTool[], o: { maxResultChars?: number } = {});"
+      },
+      {
+        "file": "mcpServerTemplate.ts",
+        "name": "serveStdio",
+        "declaration": "export async function serveStdio(server: ReturnType<typeof createMcpServer>, io: { input: AsyncIterable<string | Uint8Array>; write: (s: string) => void } = { input: process.stdin, write: (s) => void process.stdout.write(s) }): Promise<void>;"
+      },
+      {
+        "file": "structuredOutput.ts",
+        "name": "Schema",
+        "declaration": "export type Schema = {\n  type?: 'string' | 'number' | 'integer' | 'boolean' | 'object' | 'array' | 'null';\n  enum?: readonly unknown[];\n  properties?: Record<string, Schema>;\n  required?: readonly string[];\n  additionalProperties?: boolean;\n  items?: Schema;\n  minItems?: number;\n  maxItems?: number;\n  minLength?: number;\n  maxLength?: number;\n  minimum?: number;\n  maximum?: number;\n  pattern?: string;\n  nullable?: boolean;\n};"
+      },
+      {
+        "file": "structuredOutput.ts",
+        "name": "validateSchema",
+        "declaration": "export function validateSchema(value: unknown, schema: Schema, path = '$'): string[];"
+      },
+      {
+        "file": "structuredOutput.ts",
+        "name": "extractJson",
+        "declaration": "export function extractJson(text: string): unknown | null;"
+      },
+      {
+        "file": "structuredOutput.ts",
+        "name": "StructuredOutputError",
+        "declaration": "export class StructuredOutputError"
+      },
+      {
+        "file": "structuredOutput.ts",
+        "name": "Ask",
+        "declaration": "export type Ask = (prompt: string) => Promise<string>;"
+      },
+      {
+        "file": "structuredOutput.ts",
+        "name": "generateStructured",
+        "declaration": "export async function generateStructured<T>(ask: Ask, prompt: string, schema: Schema, o: { retries?: number; validate?: (value: T) => string[] } = {}): Promise<T>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル stravaMcp.ts、stravaClient.ts、mcpServerTemplate.ts、structuredOutput.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "client_secret・トークンはローカルの PC 内だけで扱い、リポジトリへ入れない（トークンのファイルは 0600）。Strava アプリの Authorization Callback Domain を 127.0.0.1（または localhost）にする。更新系ツール（allowWrite）は activity:write スコープが必要で、モデルが勝手に書き換えるため、必要なときだけ有効にする。Strava の API 利用規約は、他人のデータを返さない（自分のデータのみ）運用で確認する。実際の Strava・MCP クライアントとの接続は未検証。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（stravaMcp.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/stravaMcp.ts",
+    "commit": null,
+    "sha256": "c9aae1774736cb2b3286e9b4b251b3d9857afca646d936dae62819c1703fa4f8",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "stravaMcp.ts",
+      "path": "scripts/catalog/pc-library/stravaMcp.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "stravaClient.ts",
+      "path": "scripts/catalog/pc-library/stravaClient.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "mcpServerTemplate.ts",
+      "path": "scripts/catalog/biz-library/mcpServerTemplate.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "structuredOutput.ts",
+      "path": "scripts/catalog/biz-library/structuredOutput.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

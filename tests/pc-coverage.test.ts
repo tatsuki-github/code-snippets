@@ -67,6 +67,11 @@ const cases: [string, RegExp][] = [
   ['MarkdownをHTMLに変換したい', /Markdown → HTML/],
   ['単位変換したい', /単位と通貨の換算/],
   ['通貨を換算したい', /単位と通貨の換算/],
+  ['Stravaと連携したアプリを作りたい', /Strava API 連携|Strava 連携の MCP/],
+  ['StravaのOAuth認証とトークン更新', /Strava API 連携/],
+  ['Stravaのwebhookでアクティビティを受け取りたい', /Strava API 連携/],
+  ['Stravaと連携するMCPサーバーを作りたい', /Strava 連携の MCP/],
+  ['ClaudeからStravaのランニング記録を見たい', /Strava 連携の MCP|Strava API 連携/],
   // 複合部品（業務システム・サイト）が、単機能の依頼を横取りしないこと
   ['QRコードを生成したい', /QR コードの生成/],
   ['LPを作る', /ランディングページ/],
