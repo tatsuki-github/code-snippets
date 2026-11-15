@@ -40,6 +40,8 @@ CLI・デスクトップアプリの部品として `cliTerminal`（色・日本
 
 データ処理の部品として `tableOps`（結合・集計・ピボット・重複除去・型の推定。SQLite と照合）・`statsKit`（統計・移動平均・外れ値・ヒストグラム・リサンプル。numpy と照合）・`jsonDiff`（RFC 6902 の差分とパッチ）・`fuzzyMatch`（あいまい一致・日本語の名寄せ）・`configFormats`（TOML・YAML の安全な読み取り。tomllib・PyYAML と照合）があります。使い方と限界は [skills/data-processing/SKILL.md](skills/data-processing/SKILL.md) にあります。
 
+Web・API 連携の部品として `httpClient`（再試行・指数バックオフ・Retry-After・タイムアウト・レート制限・サーキットブレーカー・ページング・GraphQL・冪等キー）・`mockServer`（テスト用のモック HTTP サーバー）・`wsServer`（RFC 6455 の WebSocket サーバー）があります。いずれも実際の HTTP・TCP 通信で検証しています。使い方と限界は [skills/api-integration/SKILL.md](skills/api-integration/SKILL.md) にあります。
+
 ## アプリ・システムを作る
 
 仕様を書くだけで動く業務システムの部品として `appRuntime`（業務システムの生成実行）があります。データの種類・項目・役割・承認フロー・通知・添付を書くと、ログイン・役割別の権限・SQLite・JSON API・管理画面・楽観ロック・監査ログ・CSV 出力に加えて、ファイルの添付、通知（画面の未読 + メール / Slack 向けの送信待ち）、承認フロー（申請・複数人の承認・却下・履歴・確定後の変更禁止）、ユーザー管理（管理者の画面で追加・招待メール・役割変更・無効化・一時パスワード）、パスワード再設定（本人の変更・メールのリンク）、多要素認証（TOTP・QR コードで登録・リカバリーコード・役割ごとの必須化）が動きます。在庫・顧客・案件・予約・購買申請・稟議・台帳のようなシステムを、仕様の書き換えだけで作り分けます。ほかの種類（API・CLI・バッチ・Bot・データ処理・デスクトップ・自動化）の作り方、独自の業務ルールの足し方、できないことは [skills/app-builder/SKILL.md](skills/app-builder/SKILL.md) にあります。

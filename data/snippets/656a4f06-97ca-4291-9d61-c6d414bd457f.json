@@ -1,0 +1,168 @@
+{
+  "schemaVersion": 2,
+  "id": "656a4f06-97ca-4291-9d61-c6d414bd457f",
+  "title": "モック HTTP サーバー（応答の順番・遅延・接続切断・少しずつ流す・リクエストの記録）",
+  "description": "テスト・開発用の HTTP サーバー（node:http・127.0.0.1 の空きポート）。経路ごとに、固定の応答・順番に返す応答（最後を繰り返す）・関数による動的な応答を登録でき、遅延・接続の切断（通信エラーの再現）・本文を 1 バイトずつ流す（タイムアウトの再現）・ヘッダー・Set-Cookie の複数指定を使える。届いたリクエスト（メソッド・パス・クエリ・ヘッダー・本文）を記録する。\n前提・注意: 本番の公開には使わない（認証・TLS・大量接続は想定外）。本文の上限は 5MB（超えると 413）。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 同梱テスト（mockServer.test.ts・4 件）で、応答の順番・記録・正規表現・関数・遅延・接続切断・少しずつ流す・413・close（つながったままの接続を含む）を検証済み。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "Web・API連携",
+    "mock",
+    "http-server",
+    "testing",
+    "fake-api",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "mockServer.ts",
+      "language": "typescript",
+      "code": "// テスト・開発用のモック HTTP サーバー（node:http）。応答の順番・遅延・接続切断・ヘッダーを指定でき、届いたリクエストを記録する。127.0.0.1 の空きポートで待ち受ける。\nimport { createServer, type IncomingMessage, type Server } from 'node:http';\nimport type { AddressInfo } from 'node:net';\n\nexport interface MockResponse {\n  status?: number;\n  headers?: Record<string, string | string[]>;\n  /** 文字列はそのまま、オブジェクトは JSON にして返す。 */\n  body?: string | Uint8Array;\n  json?: unknown;\n  /** 応答を返すまでの遅延（ms）。 */\n  delayMs?: number;\n  /** true なら、応答せずに接続を切る（通信エラーの再現）。 */\n  drop?: boolean;\n  /** 本文を、この間隔（ms）で 1 バイトずつ流す（遅い応答・タイムアウトの再現）。 */\n  trickleMs?: number;\n}\nexport interface RecordedRequest {\n  method: string;\n  path: string;\n  query: Record<string, string | string[]>;\n  headers: Record<string, string | string[] | undefined>;\n  body: string;\n  /** 受け取った順（0 から）。 */\n  index: number;\n}\nexport type MockHandler = MockResponse | MockResponse[] | ((req: RecordedRequest, n: number) => MockResponse | Promise<MockResponse>);\nexport interface MockServer {\n  /** 例: http://127.0.0.1:41234 */\n  url: string;\n  requests: RecordedRequest[];\n  /** 経路を登録する。配列は順番に 1 つずつ返し、最後のものを繰り返す。path は完全一致の文字列か正規表現。method を省略すると全メソッド。 */\n  on(method: string | '*', path: string | RegExp, handler: MockHandler): MockServer;\n  /** 登録した経路と記録を消す。 */\n  reset(): void;\n  close(): Promise<void>;\n}\nconst MAX_BODY = 5 * 1024 * 1024;\n\nexport const startMockServer = async (): Promise<MockServer> => {\n  const routes: { method: string; path: string | RegExp; handler: MockHandler; hits: number }[] = [];\n  const requests: RecordedRequest[] = [];\n  const sockets = new Set<import('node:net').Socket>();\n  const server: Server = createServer(async (req: IncomingMessage, res) => {\n    const chunks: Buffer[] = [];\n    let size = 0;\n    for await (const c of req) {\n      size += (c as Buffer).length;\n      if (size > MAX_BODY) {\n        res.statusCode = 413;\n        res.end();\n        return;\n      }\n      chunks.push(c as Buffer);\n    }\n    const url = new URL(req.url ?? '/', 'http://localhost');\n    const query: Record<string, string | string[]> = {};\n    for (const [k, v] of url.searchParams) {\n      const prev = query[k];\n      query[k] = prev === undefined ? v : Array.isArray(prev) ? [...prev, v] : [prev, v];\n    }\n    const rec: RecordedRequest = { method: req.method ?? 'GET', path: url.pathname, query, headers: { ...req.headers }, body: Buffer.concat(chunks).toString('utf8'), index: requests.length };\n    requests.push(rec);\n    const route = routes.find((r) => (r.method === '*' || r.method === rec.method) && (typeof r.path === 'string' ? r.path === rec.path : r.path.test(rec.path)));\n    let spec: MockResponse = { status: 404, json: { error: 'no route' } };\n    if (route) {\n      const n = route.hits++;\n      const h = route.handler;\n      spec = typeof h === 'function' ? await h(rec, n) : Array.isArray(h) ? h[Math.min(n, h.length - 1)]! : h;\n    }\n    if (spec.delayMs) await new Promise((r) => setTimeout(r, spec.delayMs));\n    if (spec.drop) {\n      req.socket.destroy();\n      return;\n    }\n    const body = spec.json !== undefined ? JSON.stringify(spec.json) : spec.body ?? '';\n    res.statusCode = spec.status ?? 200;\n    if (spec.json !== undefined) res.setHeader('content-type', 'application/json');\n    for (const [k, v] of Object.entries(spec.headers ?? {})) res.setHeader(k, v);\n    if (spec.trickleMs) {\n      res.flushHeaders();\n      const buf = Buffer.from(body);\n      for (let i = 0; i < buf.length && !res.destroyed; i++) {\n        res.write(buf.subarray(i, i + 1));\n        await new Promise((r) => setTimeout(r, spec.trickleMs));\n      }\n      res.end();\n    } else res.end(body);\n  });\n  server.on('connection', (s) => {\n    sockets.add(s);\n    s.on('close', () => sockets.delete(s));\n  });\n  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));\n  const port = (server.address() as AddressInfo).port;\n  const mock: MockServer = {\n    url: `http://127.0.0.1:${port}`,\n    requests,\n    on(method, path, handler) {\n      routes.push({ method: method.toUpperCase(), path, handler, hits: 0 });\n      return mock;\n    },\n    reset() {\n      routes.length = 0;\n      requests.length = 0;\n    },\n    close: () =>\n      new Promise((resolve) => {\n        for (const s of sockets) s.destroy();\n        server.close(() => resolve());\n      }),\n  };\n  return mock;\n};\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { startMockServer } from './mockServer';\n\nconst mock = await startMockServer(); // 127.0.0.1 の空きポート\nmock.on('GET', '/users', [{ status: 503, headers: { 'retry-after': '1' } }, { json: [{ id: 1 }] }]); // 1 回目は 503、2 回目以降は 200\nmock.on('POST', '/slow', { delayMs: 2000, json: { ok: true } }); // タイムアウトの再現\nmock.on('GET', '/flaky', { drop: true }); // 接続を切る（通信エラーの再現）\nmock.on('*', /^\\/echo\\//, (req) => ({ json: { method: req.method, body: req.body } })); // 関数で動的に返す\n\nconst res = await fetch(`${mock.url}/users`);\nconsole.log(res.status, mock.requests.length); // 503 1\nawait mock.close();\n",
+      "role": "example"
+    },
+    {
+      "name": "mockServer.test.ts",
+      "language": "typescript",
+      "code": "import { afterEach, beforeEach, describe, expect, it } from 'vitest';\nimport { startMockServer, type MockServer } from './mockServer';\n\nlet mock: MockServer;\nbeforeEach(async () => { mock = await startMockServer(); });\nafterEach(async () => { await mock.close(); });\n\ndescribe('mockServer', () => {\n  it('順番に返し、最後を繰り返す。届いたリクエストを記録する（メソッド・パス・クエリ・ヘッダー・本文）', async () => {\n    mock.on('GET', '/seq', [{ status: 503 }, { json: { n: 2 } }]);\n    expect((await fetch(`${mock.url}/seq`)).status).toBe(503);\n    const r2 = await fetch(`${mock.url}/seq?a=1&a=2&b=x`, { headers: { 'x-test': 'v' } });\n    expect([r2.status, await r2.json()]).toEqual([200, { n: 2 }]);\n    expect((await fetch(`${mock.url}/seq`)).status).toBe(200); // 最後を繰り返す\n    expect(mock.requests[1]).toMatchObject({ method: 'GET', path: '/seq', query: { a: ['1', '2'], b: 'x' }, index: 1 });\n    expect(mock.requests[1]!.headers['x-test']).toBe('v');\n    await fetch(`${mock.url}/post`, { method: 'POST', body: 'hello' });\n    expect(mock.requests.at(-1)).toMatchObject({ method: 'POST', body: 'hello' });\n  });\n  it('関数・正規表現・メソッドの指定・ヘッダー・遅延・存在しない経路は 404', async () => {\n    mock.on('*', /^\\/echo\\/\\d+$/, (req, n) => ({ json: { m: req.method, n }, headers: { 'x-n': String(n), 'set-cookie': ['a=1', 'b=2'] } }));\n    mock.on('PUT', '/only-put', { body: 'ok' });\n    const a = await fetch(`${mock.url}/echo/5`, { method: 'DELETE' });\n    expect([await a.json(), a.headers.get('x-n')]).toEqual([{ m: 'DELETE', n: 0 }, '0']);\n    expect(a.headers.getSetCookie()).toEqual(['a=1', 'b=2']);\n    expect((await fetch(`${mock.url}/echo/x`)).status).toBe(404);\n    expect((await fetch(`${mock.url}/only-put`)).status).toBe(404);\n    expect(await (await fetch(`${mock.url}/only-put`, { method: 'PUT' })).text()).toBe('ok');\n    mock.on('GET', '/delay', { delayMs: 150, body: 'late' });\n    const t = Date.now();\n    await fetch(`${mock.url}/delay`);\n    expect(Date.now() - t).toBeGreaterThanOrEqual(140);\n  });\n  it('接続を切る（drop）・本文を少しずつ流す・巨大な本文は 413・reset', async () => {\n    mock.on('GET', '/drop', { drop: true });\n    await expect(fetch(`${mock.url}/drop`)).rejects.toThrow();\n    mock.on('GET', '/trickle', { body: 'abcdef', trickleMs: 30 });\n    const t = Date.now();\n    expect(await (await fetch(`${mock.url}/trickle`)).text()).toBe('abcdef');\n    expect(Date.now() - t).toBeGreaterThanOrEqual(150);\n    mock.on('POST', '/big', { body: 'x' });\n    expect((await fetch(`${mock.url}/big`, { method: 'POST', body: 'x'.repeat(6 * 1024 * 1024) })).status).toBe(413);\n    mock.reset();\n    expect(mock.requests).toEqual([]);\n    expect((await fetch(`${mock.url}/trickle`)).status).toBe(404);\n  });\n  it('127.0.0.1 だけで待ち受け、close のあとは接続できない（つながったままの接続があっても閉じる）', async () => {\n    expect(mock.url).toMatch(/^http:\\/\\/127\\.0\\.0\\.1:\\d+$/);\n    mock.on('GET', '/hang', { delayMs: 60_000, body: 'x' });\n    const pending = fetch(`${mock.url}/hang`).catch((e) => e);\n    await new Promise((r) => setTimeout(r, 50));\n    const t = Date.now();\n    await mock.close();\n    expect(Date.now() - t).toBeLessThan(2000);\n    expect(await pending).toBeInstanceOf(Error);\n    await expect(fetch(`${mock.url}/x`)).rejects.toThrow();\n    mock = await startMockServer(); // afterEach で閉じる\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-15T04:58:24.594Z",
+  "updatedAt": "2026-11-15T04:58:24.594Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "テスト・開発用の HTTP サーバー（node:http・127.0.0.1 の空きポート）。経路ごとに、固定の応答・順番に返す応答（最後を繰り返す）・関数による動的な応答を登録でき、遅延・接続の切断（通信エラーの再現）・本文を 1 バイトずつ流す（タイムアウトの再現）・ヘッダー・Set-Cookie の複数指定を使える。届いたリクエスト（メソッド・パス・クエリ・ヘッダー・本文）を記録する。",
+    "useCases": [
+      "モック HTTP サーバー（応答の順番・遅延・接続切断・少しずつ流す・リクエストの記録）が必要な案件の実装で。",
+      "テスト・開発用の HTTP サーバー（node:http・127.0.0.1 の空きポート）。経路ごとに、固定の応答・順番に返す応答（最後を繰り返す）・関数による動的な応答を登録でき、遅延・接続の切断（通信エラーの再現）・本文を 1 バイトずつ流す（タイムアウトの再現）・ヘッダー・Set-Cookie の複数指定を使える。届いたリクエスト（メソッド・パス・クエリ・ヘッダー・本文）を記録する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "mockServer",
+      "Web・API連携",
+      "APIのモックサーバを作りたい",
+      "テスト用のHTTPサーバー",
+      "外部APIのモック",
+      "通信エラーの再現",
+      "再試行のテスト",
+      "スタブサーバー",
+      "mock",
+      "http-server",
+      "testing",
+      "fake-api"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "http",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "net",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "mockServer.ts",
+        "name": "MockResponse",
+        "declaration": "export interface MockResponse {\n  status?: number;\n  headers?: Record<string, string | string[]>;\n  /** 文字列はそのまま、オブジェクトは JSON にして返す。 */\n  body?: string | Uint8Array;\n  json?: unknown;\n  /** 応答を返すまでの遅延（ms）。 */\n  delayMs?: number;\n  /** true なら、応答せずに接続を切る（通信エラーの再現）。 */\n  drop?: boolean;\n  /** 本文を、この間隔（ms）で 1 バイトずつ流す（遅い応答・タイムアウトの再現）。 */\n  trickleMs?: number;\n}"
+      },
+      {
+        "file": "mockServer.ts",
+        "name": "RecordedRequest",
+        "declaration": "export interface RecordedRequest {\n  method: string;\n  path: string;\n  query: Record<string, string | string[]>;\n  headers: Record<string, string | string[] | undefined>;\n  body: string;\n  /** 受け取った順（0 から）。 */\n  index: number;\n}"
+      },
+      {
+        "file": "mockServer.ts",
+        "name": "MockHandler",
+        "declaration": "export type MockHandler = MockResponse | MockResponse[] | ((req: RecordedRequest, n: number) => MockResponse | Promise<MockResponse>);"
+      },
+      {
+        "file": "mockServer.ts",
+        "name": "MockServer",
+        "declaration": "export interface MockServer {\n  /** 例: http://127.0.0.1:41234 */\n  url: string;\n  requests: RecordedRequest[];\n  /** 経路を登録する。配列は順番に 1 つずつ返し、最後のものを繰り返す。path は完全一致の文字列か正規表現。method を省略すると全メソッド。 */\n  on(method: string | '*', path: string | RegExp, handler: MockHandler): MockServer;\n  /** 登録した経路と記録を消す。 */\n  reset(): void;\n  close(): Promise<void>;\n}"
+      },
+      {
+        "file": "mockServer.ts",
+        "name": "startMockServer",
+        "declaration": "export const startMockServer"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル mockServer.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "本番の公開には使わない（認証・TLS・大量接続は想定外）。本文の上限は 5MB（超えると 413）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（mockServer.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/mockServer.ts",
+    "commit": null,
+    "sha256": "b5a182c16c948cdbfe4c483df7d48bdce1af053247094e21fcae04bcd5eab02e",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "mockServer.ts",
+      "path": "scripts/catalog/pc-library/mockServer.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "357194b2246f18af46c651ac30053027fb1b993463c971a0bde3e8cb176c39da",
+    "checkedAt": "2026-11-15T05:01:57.934Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-15T05:01:57.934Z"
+      }
+    ]
+  }
+}

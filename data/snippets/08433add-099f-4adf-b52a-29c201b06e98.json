@@ -1,0 +1,301 @@
+{
+  "schemaVersion": 2,
+  "id": "08433add-099f-4adf-b52a-29c201b06e98",
+  "title": "汎用 HTTP クライアント（再試行・指数バックオフ・Retry-After・タイムアウト・レート制限・サーキットブレーカー・ページング・GraphQL・冪等キー）",
+  "description": "fetch だけで動く API クライアント。冪等なメソッドは 408 / 425 / 429 / 5xx と通信エラーを指数バックオフ + フルジッターで再試行し、Retry-After（秒・日付）に従う。POST は冪等キー（Idempotency-Key・再試行でも同じ値）を付けたときだけ再試行する。1 回ごとのタイムアウト（本文の読み込み中も）、トークンバケットのレート制限、サーキットブレーカー（開く・半開き・閉じる）、応答の大きさの上限、baseUrl と別のオリジンへの送信の拒否、page / offset / cursor / Link ヘッダーのページング（無限ループの検出）、GraphQL（errors を例外に）を備える。\n前提・注意: POST・PATCH は既定では再試行しない（二重に実行されるため）。サーバーが冪等キーに対応していることを確かめてから idempotencyKey を使う。レート制限・サーキットブレーカーは 1 プロセス内の状態で、複数台では共有されない。リダイレクト時の Authorization は fetch の仕様（別オリジンでは外れる）に従う。実在の外部サービスへの接続は未検証（ローカルの HTTP サーバーで検証）。Node.js 20 以上 / Deno / Bun / Cloudflare Workers。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 同梱テスト（httpClient.test.ts・25 件）で、実際の HTTP サーバー（mockServer）に対して、再試行の回数と待ち時間・Retry-After・POST の冪等キー・通信エラー・タイムアウト・中断・応答の上限・オリジンの制限・レート制限（時計の差し替えと実時間）・サーキットブレーカーの状態遷移・4 種類のページングと無限ループの検出・GraphQL を検証済み。Retry-After の -5 や 1.5 の誤判定、Link の rel=nextpage の誤判定を修正済み。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "Web・API連携",
+    "http",
+    "api-client",
+    "retry",
+    "backoff",
+    "rate-limit",
+    "circuit-breaker",
+    "pagination",
+    "graphql",
+    "idempotency",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "httpClient.ts",
+      "language": "typescript",
+      "code": "// 汎用 HTTP クライアント: 再試行（指数バックオフ + ジッター・Retry-After）・タイムアウト・レート制限・サーキットブレーカー・ページング・GraphQL。\n// fetch（Node.js 20 以上・Deno・Bun・Workers）だけで動く。時計・待ち・乱数・fetch は差し替えられる。\n\nexport class HttpError extends Error {\n  constructor(message: string, readonly status: number, readonly body: string, readonly attempts: number, readonly url: string) {\n    super(message);\n    this.name = 'HttpError';\n  }\n}\nexport class NetworkError extends Error {\n  constructor(message: string, readonly attempts: number, readonly url: string, readonly timedOut = false, options?: { cause?: unknown }) {\n    super(message, options);\n    this.name = 'NetworkError';\n  }\n}\nexport class CircuitOpenError extends Error {\n  constructor(readonly retryAfterMs: number) {\n    super(`サーキットブレーカーが開いています（${Math.ceil(retryAfterMs / 1000)} 秒後に再試行できます）`);\n    this.name = 'CircuitOpenError';\n  }\n}\n\n// ---------------------------------------------------------------- Retry-After\n/** Retry-After（秒数か HTTP 日付）をミリ秒にする。読めなければ null。 */\nexport const parseRetryAfter = (value: string | null | undefined, now = Date.now()): number | null => {\n  if (!value) return null;\n  const v = value.trim();\n  if (/^\\d+$/.test(v)) return Math.min(Number(v), 2 ** 31) * 1000;\n  if (!/^[A-Za-z]/.test(v)) return null; // HTTP 日付は曜日の英字で始まる（Date.parse は '-5' や '1.5' のような文字列も日付として読んでしまう）\n  const t = Date.parse(v);\n  return Number.isNaN(t) ? null : Math.max(0, t - now);\n};\n\n// ---------------------------------------------------------------- レート制限（トークンバケット）\nexport interface RateLimiter {\n  /** 1 リクエスト分のトークンが取れるまで待つ。 */\n  acquire(signal?: AbortSignal): Promise<void>;\n}\nexport const createRateLimiter = ({ perSecond, burst = Math.max(1, Math.ceil(perSecond)), now = () => Date.now(), sleep = defaultSleep }: { perSecond: number; burst?: number; now?: () => number; sleep?: (ms: number, signal?: AbortSignal) => Promise<void> }): RateLimiter => {\n  if (!(perSecond > 0)) throw new RangeError('perSecond は正の数にしてください');\n  let tokens = burst;\n  let last = now();\n  let queue: Promise<void> = Promise.resolve();\n  const refill = () => {\n    const t = now();\n    tokens = Math.min(burst, tokens + ((t - last) / 1000) * perSecond);\n    last = t;\n  };\n  return {\n    // 順番待ち（先に呼んだものから順に通す）\n    acquire: (signal) => {\n      const run = queue.then(async () => {\n        for (;;) {\n          signal?.throwIfAborted();\n          refill();\n          if (tokens >= 1) {\n            tokens -= 1;\n            return;\n          }\n          await sleep(Math.ceil(((1 - tokens) / perSecond) * 1000), signal);\n        }\n      });\n      queue = run.catch(() => {});\n      return run;\n    },\n  };\n};\n\n// ---------------------------------------------------------------- サーキットブレーカー\nexport type BreakerState = 'closed' | 'open' | 'half-open';\nexport interface CircuitBreaker {\n  readonly state: BreakerState;\n  /** 呼べるか確かめる（開いていれば CircuitOpenError）。半開きでは試験の 1 件だけ通す。 */\n  before(): void;\n  success(): void;\n  failure(): void;\n}\n/** 連続の失敗が failureThreshold に達したら resetMs のあいだ開く（呼ばずに即エラー）。そのあと 1 件だけ試して、成功すれば閉じる。 */\nexport const createCircuitBreaker = ({ failureThreshold = 5, resetMs = 30_000, now = () => Date.now() }: { failureThreshold?: number; resetMs?: number; now?: () => number } = {}): CircuitBreaker => {\n  let failures = 0;\n  let openedAt = 0;\n  let state: BreakerState = 'closed';\n  let probing = false;\n  return {\n    get state() {\n      return state === 'open' && now() - openedAt >= resetMs ? 'half-open' : state;\n    },\n    before() {\n      if (state === 'open') {\n        const wait = resetMs - (now() - openedAt);\n        if (wait > 0) throw new CircuitOpenError(wait);\n        state = 'half-open';\n      }\n      if (state === 'half-open') {\n        if (probing) throw new CircuitOpenError(resetMs); // 試験の 1 件が実行中\n        probing = true;\n      }\n    },\n    success() {\n      failures = 0;\n      probing = false;\n      state = 'closed';\n    },\n    failure() {\n      probing = false;\n      failures++;\n      if (state === 'half-open' || failures >= failureThreshold) {\n        state = 'open';\n        openedAt = now();\n      }\n    },\n  };\n};\n\n// ---------------------------------------------------------------- クライアント\nconst defaultSleep = (ms: number, signal?: AbortSignal): Promise<void> =>\n  new Promise((resolve, reject) => {\n    if (signal?.aborted) return reject(signal.reason);\n    const t = setTimeout(() => {\n      signal?.removeEventListener('abort', onAbort);\n      resolve();\n    }, ms);\n    const onAbort = () => {\n      clearTimeout(t);\n      reject(signal!.reason);\n    };\n    signal?.addEventListener('abort', onAbort, { once: true });\n  });\n\nexport interface RetryOptions {\n  /** 再試行の回数（最初の 1 回を除く）。既定 3。 */\n  retries?: number;\n  baseMs?: number;\n  maxMs?: number;\n  /** 再試行する HTTP ステータス。既定は 408・425・429・500・502・503・504。 */\n  statuses?: number[];\n  /** 再試行してよいメソッド。既定は冪等なもの（GET・HEAD・PUT・DELETE・OPTIONS）。POST は idempotencyKey を付けたときだけ。 */\n  methods?: string[];\n}\nexport interface HttpClientOptions {\n  baseUrl?: string;\n  headers?: Record<string, string>;\n  /** 1 回の試行のタイムアウト（ms）。既定 30000。 */\n  timeoutMs?: number;\n  retry?: RetryOptions | false;\n  rateLimiter?: RateLimiter;\n  circuitBreaker?: CircuitBreaker;\n  /** 応答の本文の上限（バイト）。既定 10MB。 */\n  maxResponseBytes?: number;\n  /** baseUrl と別のオリジン（絶対 URL）を許す（既定 false。SSRF・認証情報の送り先の取り違えを防ぐ）。 */\n  allowAbsoluteUrls?: boolean;\n  fetch?: typeof fetch;\n  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;\n  random?: () => number;\n  now?: () => number;\n}\nexport interface RequestOptions {\n  query?: Record<string, string | number | boolean | null | undefined | (string | number | boolean)[]>;\n  headers?: Record<string, string>;\n  /** JSON として送る本文（Content-Type を付ける）。 */\n  json?: unknown;\n  /** そのまま送る本文。 */\n  body?: string | Uint8Array | URLSearchParams;\n  signal?: AbortSignal;\n  timeoutMs?: number;\n  /** POST などを安全に再試行するための冪等キー（Idempotency-Key ヘッダーに入れ、再試行でも同じ値を送る）。true なら自動で作る。 */\n  idempotencyKey?: string | true;\n  /** 'json'（既定: 本文が JSON なら解析）・'text'・'arrayBuffer'。 */\n  parse?: 'auto' | 'json' | 'text' | 'arrayBuffer';\n  /** 2xx 以外でも例外にしない。 */\n  throwOnError?: boolean;\n  retry?: RetryOptions | false;\n}\nexport interface HttpResponse<T = unknown> {\n  status: number;\n  headers: Headers;\n  data: T;\n  attempts: number;\n  url: string;\n}\nconst IDEMPOTENT = ['GET', 'HEAD', 'PUT', 'DELETE', 'OPTIONS'];\nconst RETRY_STATUSES = [408, 425, 429, 500, 502, 503, 504];\nconst SENSITIVE = /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key)$/i;\n\nexport interface HttpClient {\n  request<T = unknown>(method: string, path: string, options?: RequestOptions): Promise<HttpResponse<T>>;\n  get<T = unknown>(path: string, options?: RequestOptions): Promise<HttpResponse<T>>;\n  post<T = unknown>(path: string, options?: RequestOptions): Promise<HttpResponse<T>>;\n  put<T = unknown>(path: string, options?: RequestOptions): Promise<HttpResponse<T>>;\n  patch<T = unknown>(path: string, options?: RequestOptions): Promise<HttpResponse<T>>;\n  delete<T = unknown>(path: string, options?: RequestOptions): Promise<HttpResponse<T>>;\n}\nexport const createHttpClient = (o: HttpClientOptions = {}): HttpClient => {\n  const doFetch = o.fetch ?? fetch;\n  const sleep = o.sleep ?? defaultSleep;\n  const random = o.random ?? Math.random;\n  const now = o.now ?? Date.now;\n  const maxBytes = o.maxResponseBytes ?? 10 * 1024 * 1024;\n  const base = o.baseUrl ? new URL(o.baseUrl.endsWith('/') ? o.baseUrl : o.baseUrl + '/') : null;\n\n  const buildUrl = (path: string, query: RequestOptions['query']): URL => {\n    let url: URL;\n    if (/^[a-z][a-z0-9+.-]*:/i.test(path) || path.startsWith('//')) {\n      url = new URL(path);\n      if (!/^https?:$/.test(url.protocol)) throw new Error(`http / https 以外は使えません: ${url.protocol}`);\n      if (!o.allowAbsoluteUrls && (!base || url.origin !== base.origin)) throw new Error(`baseUrl と違うオリジンへは送れません（allowAbsoluteUrls: true で許可）: ${url.origin}`);\n    } else {\n      if (!base) throw new Error('相対パスには baseUrl が必要です');\n      url = new URL(path.replace(/^\\//, ''), base);\n      if (url.origin !== base.origin) throw new Error('パスがオリジンを変えています');\n    }\n    for (const [k, v] of Object.entries(query ?? {})) {\n      for (const x of Array.isArray(v) ? v : [v]) if (x !== undefined && x !== null) url.searchParams.append(k, String(x));\n    }\n    return url;\n  };\n  const backoff = (attempt: number, r: RetryOptions): number => {\n    const cap = Math.min(r.maxMs ?? 30_000, (r.baseMs ?? 500) * 2 ** attempt);\n    return Math.floor(random() * cap); // フルジッター: 0〜上限の一様乱数（同時に再試行が集中するのを避ける）\n  };\n  const readBody = async (res: Response, mode: NonNullable<RequestOptions['parse']>): Promise<unknown> => {\n    const declared = Number(res.headers.get('content-length'));\n    if (declared > maxBytes) {\n      await res.body?.cancel().catch(() => {});\n      throw new NetworkError(`応答が大きすぎます（${declared} バイト > ${maxBytes}）`, 0, res.url);\n    }\n    const chunks: Uint8Array[] = [];\n    let total = 0;\n    if (res.body) {\n      const reader = res.body.getReader();\n      for (;;) {\n        const { done, value } = await reader.read();\n        if (done) break;\n        total += value.length;\n        if (total > maxBytes) {\n          await reader.cancel().catch(() => {});\n          throw new NetworkError(`応答が大きすぎます（> ${maxBytes} バイト）`, 0, res.url);\n        }\n        chunks.push(value);\n      }\n    }\n    const buf = new Uint8Array(total);\n    let off = 0;\n    for (const c of chunks) {\n      buf.set(c, off);\n      off += c.length;\n    }\n    if (mode === 'arrayBuffer') return buf.buffer;\n    const text = new TextDecoder().decode(buf);\n    if (mode === 'text') return text;\n    if (mode === 'json' || (mode === 'auto' && /json/i.test(res.headers.get('content-type') ?? ''))) {\n      if (text === '') return null;\n      try {\n        return JSON.parse(text);\n      } catch (e) {\n        if (mode === 'json') throw new NetworkError(`JSON として読めません: ${(e as Error).message}`, 0, res.url);\n        return text;\n      }\n    }\n    return text;\n  };\n\n  const request = async <T,>(method: string, path: string, opts: RequestOptions = {}): Promise<HttpResponse<T>> => {\n    method = method.toUpperCase();\n    const url = buildUrl(path, opts.query);\n    const retry = opts.retry === false || o.retry === false ? false : { ...(o.retry || {}), ...(opts.retry || {}) };\n    const maxRetries = retry === false ? 0 : retry.retries ?? 3;\n    const idemKey = opts.idempotencyKey === true ? crypto.randomUUID() : opts.idempotencyKey;\n    const canRetry = retry !== false && ((retry.methods ?? IDEMPOTENT).includes(method) || idemKey !== undefined);\n    const statuses = (retry !== false && retry.statuses) || RETRY_STATUSES;\n    const headers = new Headers(o.headers);\n    for (const [k, v] of Object.entries(opts.headers ?? {})) headers.set(k, v);\n    if (idemKey !== undefined) headers.set('Idempotency-Key', idemKey);\n    let body: BodyInit | undefined;\n    if (opts.json !== undefined) {\n      body = JSON.stringify(opts.json);\n      if (!headers.has('content-type')) headers.set('content-type', 'application/json');\n      if (!headers.has('accept')) headers.set('accept', 'application/json');\n    } else if (opts.body !== undefined) body = opts.body as BodyInit;\n    const timeout = opts.timeoutMs ?? o.timeoutMs ?? 30_000;\n\n    let attempt = 0;\n    for (;;) {\n      attempt++;\n      opts.signal?.throwIfAborted();\n      o.circuitBreaker?.before();\n      await o.rateLimiter?.acquire(opts.signal);\n      let waitMs: number | null = null;\n      let failure: Error | null = null;\n      const ctl = new AbortController();\n      let timedOut = false;\n      const timer = setTimeout(() => {\n        timedOut = true;\n        ctl.abort(new Error('timeout'));\n      }, timeout);\n      const onAbort = () => ctl.abort(opts.signal!.reason);\n      opts.signal?.addEventListener('abort', onAbort, { once: true });\n      try {\n        const res = await doFetch(url, { method, headers, body, signal: ctl.signal });\n        const retryable = statuses.includes(res.status);\n        if (res.ok || !retryable) {\n          const data = await readBody(res, opts.parse ?? 'auto');\n          if (res.status >= 500) o.circuitBreaker?.failure();\n          else o.circuitBreaker?.success();\n          if (!res.ok && opts.throwOnError !== false) {\n            const text = typeof data === 'string' ? data : JSON.stringify(data);\n            throw new HttpError(`${method} ${url.origin}${url.pathname} → ${res.status}`, res.status, (text ?? '').slice(0, 2000), attempt, url.toString());\n          }\n          return { status: res.status, headers: res.headers, data: data as T, attempts: attempt, url: res.url || url.toString() };\n        }\n        // 再試行の対象のステータス\n        o.circuitBreaker?.failure();\n        waitMs = parseRetryAfter(res.headers.get('retry-after'), now());\n        const text = (await readBody(res, 'text').catch(() => '')) as string;\n        failure = new HttpError(`${method} ${url.origin}${url.pathname} → ${res.status}`, res.status, text.slice(0, 2000), attempt, url.toString());\n      } catch (e) {\n        if (e instanceof HttpError || e instanceof CircuitOpenError) throw e;\n        if (opts.signal?.aborted) throw opts.signal.reason ?? e; // 呼び出し側の中断は再試行しない\n        o.circuitBreaker?.failure();\n        failure = e instanceof NetworkError ? e : new NetworkError(timedOut ? `タイムアウトしました（${timeout}ms）` : `通信に失敗しました: ${(e as Error).message}`, attempt, url.toString(), timedOut, { cause: e });\n        if (e instanceof NetworkError && /大きすぎ/.test(e.message)) throw e; // 上限超過は再試行しない\n      } finally {\n        clearTimeout(timer);\n        opts.signal?.removeEventListener('abort', onAbort);\n      }\n      if (!canRetry || attempt > maxRetries) {\n        if (failure instanceof NetworkError) throw new NetworkError(failure.message, attempt, url.toString(), failure.timedOut, { cause: failure.cause });\n        throw failure!;\n      }\n      const delay = waitMs !== null ? Math.min(waitMs, (retry as RetryOptions).maxMs ?? 30_000) : backoff(attempt - 1, retry as RetryOptions);\n      await sleep(delay, opts.signal);\n    }\n  };\n  const verb = (m: string) => <T,>(path: string, opts?: RequestOptions) => request<T>(m, path, opts);\n  return { request, get: verb('GET'), post: verb('POST'), put: verb('PUT'), patch: verb('PATCH'), delete: verb('DELETE') };\n};\n\n/** ヘッダーのうち、秘密になりうるもの（Authorization・Cookie など）を伏せて、ログに出せる形にする。 */\nexport const redactHeaders = (h: Headers | Record<string, string>): Record<string, string> => {\n  const out: Record<string, string> = {};\n  const entries = h instanceof Headers ? [...h.entries()] : Object.entries(h);\n  for (const [k, v] of entries) out[k] = SENSITIVE.test(k) ? '[伏せました]' : v;\n  return out;\n};\n\n// ---------------------------------------------------------------- ページング\nexport type PageStrategy =\n  | { type: 'page'; param?: string; start?: number; pageSize?: number; sizeParam?: string }\n  | { type: 'offset'; param?: string; limitParam?: string; limit: number }\n  | { type: 'cursor'; param?: string; nextCursor: (data: any) => string | null | undefined }\n  | { type: 'link' };\n/** Link ヘッダー（rel=\"next\"）の URL を取り出す。 */\nexport const parseLinkNext = (header: string | null): string | null => {\n  for (const part of (header ?? '').split(/,(?=\\s*<)/)) {\n    const m = /^\\s*<([^>]*)>\\s*;(.*)$/.exec(part);\n    const rel = m ? /(?:^|;)\\s*rel\\s*=\\s*(?:\"([^\"]*)\"|([^\\s;,]+))/i.exec(m[2]!) : null;\n    if (m && rel && (rel[1] ?? rel[2] ?? '').toLowerCase().split(/\\s+/).includes('next')) return m[1]!;\n  }\n  return null;\n};\n/** ページ・オフセット・カーソル・Link ヘッダーのページングを、1 件ずつの非同期イテレータにする。無限ループ（同じカーソル・同じ URL の繰り返し）と maxPages を検出して止める。 */\nexport async function* paginate<T = unknown>(client: HttpClient, path: string, { strategy, extract = (d: any) => d as T[], query = {}, maxPages = 1000, options = {} }: { strategy: PageStrategy; extract?: (data: any) => T[]; query?: RequestOptions['query']; maxPages?: number; options?: RequestOptions }): AsyncGenerator<T> {\n  const seen = new Set<string>();\n  let page = strategy.type === 'page' ? strategy.start ?? 1 : 0;\n  let offset = 0;\n  let cursor: string | null | undefined;\n  let nextUrl: string | null = null;\n  for (let n = 0; n < maxPages; n++) {\n    const q: NonNullable<RequestOptions['query']> = { ...query };\n    let target = path;\n    if (strategy.type === 'page') {\n      q[strategy.param ?? 'page'] = page;\n      if (strategy.pageSize) q[strategy.sizeParam ?? 'per_page'] = strategy.pageSize;\n    } else if (strategy.type === 'offset') {\n      q[strategy.param ?? 'offset'] = offset;\n      q[strategy.limitParam ?? 'limit'] = strategy.limit;\n    } else if (strategy.type === 'cursor' && cursor) q[strategy.param ?? 'cursor'] = cursor;\n    else if (strategy.type === 'link' && nextUrl) {\n      target = nextUrl;\n      for (const k of Object.keys(q)) delete q[k];\n    }\n    const res = await client.get<any>(target, { ...options, query: q });\n    const items = extract(res.data) ?? [];\n    for (const it of items) yield it;\n    if (strategy.type === 'page') {\n      if (items.length === 0 || (strategy.pageSize !== undefined && items.length < strategy.pageSize)) return;\n      page++;\n    } else if (strategy.type === 'offset') {\n      if (items.length === 0 || items.length < strategy.limit) return;\n      offset += items.length;\n    } else if (strategy.type === 'cursor') {\n      cursor = strategy.nextCursor(res.data);\n      if (!cursor) return;\n      if (seen.has(cursor)) throw new Error(`ページングが同じカーソルを繰り返しています: ${cursor}`);\n      seen.add(cursor);\n    } else {\n      nextUrl = parseLinkNext(res.headers.get('link'));\n      if (!nextUrl) return;\n      if (seen.has(nextUrl)) throw new Error(`ページングが同じ URL を繰り返しています: ${nextUrl}`);\n      seen.add(nextUrl);\n    }\n  }\n  throw new Error(`ページ数が上限（${maxPages}）に達しました`);\n}\n\n// ---------------------------------------------------------------- GraphQL\nexport class GraphQLError extends Error {\n  constructor(readonly errors: { message: string; path?: (string | number)[]; extensions?: unknown }[], readonly data: unknown) {\n    super(errors.map((e) => e.message).join('; '));\n    this.name = 'GraphQLError';\n  }\n}\n/** GraphQL の呼び出し（POST + JSON）。errors があれば GraphQLError（部分的な data も持つ）。HTTP 200 で errors が返る仕様に対応する。 */\nexport const graphql = async <T = unknown>(client: HttpClient, path: string, query: string, variables?: Record<string, unknown>, { operationName, ...options }: RequestOptions & { operationName?: string } = {}): Promise<T> => {\n  // クエリは読み取りだけなので、POST でも再試行してよい（mutation という語を含むものは再試行しない）\n  const retry = options.retry ?? (/\\bmutation\\b/i.test(query) ? undefined : { methods: ['POST'] });\n  const res = await client.post<{ data?: T; errors?: GraphQLError['errors'] }>(path, { ...options, ...(retry === undefined ? {} : { retry }), json: { query, variables, operationName } });\n  if (res.data?.errors?.length) throw new GraphQLError(res.data.errors, res.data.data);\n  return res.data?.data as T;\n};\n",
+      "role": "implementation"
+    },
+    {
+      "name": "mockServer.ts",
+      "language": "typescript",
+      "code": "// テスト・開発用のモック HTTP サーバー（node:http）。応答の順番・遅延・接続切断・ヘッダーを指定でき、届いたリクエストを記録する。127.0.0.1 の空きポートで待ち受ける。\nimport { createServer, type IncomingMessage, type Server } from 'node:http';\nimport type { AddressInfo } from 'node:net';\n\nexport interface MockResponse {\n  status?: number;\n  headers?: Record<string, string | string[]>;\n  /** 文字列はそのまま、オブジェクトは JSON にして返す。 */\n  body?: string | Uint8Array;\n  json?: unknown;\n  /** 応答を返すまでの遅延（ms）。 */\n  delayMs?: number;\n  /** true なら、応答せずに接続を切る（通信エラーの再現）。 */\n  drop?: boolean;\n  /** 本文を、この間隔（ms）で 1 バイトずつ流す（遅い応答・タイムアウトの再現）。 */\n  trickleMs?: number;\n}\nexport interface RecordedRequest {\n  method: string;\n  path: string;\n  query: Record<string, string | string[]>;\n  headers: Record<string, string | string[] | undefined>;\n  body: string;\n  /** 受け取った順（0 から）。 */\n  index: number;\n}\nexport type MockHandler = MockResponse | MockResponse[] | ((req: RecordedRequest, n: number) => MockResponse | Promise<MockResponse>);\nexport interface MockServer {\n  /** 例: http://127.0.0.1:41234 */\n  url: string;\n  requests: RecordedRequest[];\n  /** 経路を登録する。配列は順番に 1 つずつ返し、最後のものを繰り返す。path は完全一致の文字列か正規表現。method を省略すると全メソッド。 */\n  on(method: string | '*', path: string | RegExp, handler: MockHandler): MockServer;\n  /** 登録した経路と記録を消す。 */\n  reset(): void;\n  close(): Promise<void>;\n}\nconst MAX_BODY = 5 * 1024 * 1024;\n\nexport const startMockServer = async (): Promise<MockServer> => {\n  const routes: { method: string; path: string | RegExp; handler: MockHandler; hits: number }[] = [];\n  const requests: RecordedRequest[] = [];\n  const sockets = new Set<import('node:net').Socket>();\n  const server: Server = createServer(async (req: IncomingMessage, res) => {\n    const chunks: Buffer[] = [];\n    let size = 0;\n    for await (const c of req) {\n      size += (c as Buffer).length;\n      if (size > MAX_BODY) {\n        res.statusCode = 413;\n        res.end();\n        return;\n      }\n      chunks.push(c as Buffer);\n    }\n    const url = new URL(req.url ?? '/', 'http://localhost');\n    const query: Record<string, string | string[]> = {};\n    for (const [k, v] of url.searchParams) {\n      const prev = query[k];\n      query[k] = prev === undefined ? v : Array.isArray(prev) ? [...prev, v] : [prev, v];\n    }\n    const rec: RecordedRequest = { method: req.method ?? 'GET', path: url.pathname, query, headers: { ...req.headers }, body: Buffer.concat(chunks).toString('utf8'), index: requests.length };\n    requests.push(rec);\n    const route = routes.find((r) => (r.method === '*' || r.method === rec.method) && (typeof r.path === 'string' ? r.path === rec.path : r.path.test(rec.path)));\n    let spec: MockResponse = { status: 404, json: { error: 'no route' } };\n    if (route) {\n      const n = route.hits++;\n      const h = route.handler;\n      spec = typeof h === 'function' ? await h(rec, n) : Array.isArray(h) ? h[Math.min(n, h.length - 1)]! : h;\n    }\n    if (spec.delayMs) await new Promise((r) => setTimeout(r, spec.delayMs));\n    if (spec.drop) {\n      req.socket.destroy();\n      return;\n    }\n    const body = spec.json !== undefined ? JSON.stringify(spec.json) : spec.body ?? '';\n    res.statusCode = spec.status ?? 200;\n    if (spec.json !== undefined) res.setHeader('content-type', 'application/json');\n    for (const [k, v] of Object.entries(spec.headers ?? {})) res.setHeader(k, v);\n    if (spec.trickleMs) {\n      res.flushHeaders();\n      const buf = Buffer.from(body);\n      for (let i = 0; i < buf.length && !res.destroyed; i++) {\n        res.write(buf.subarray(i, i + 1));\n        await new Promise((r) => setTimeout(r, spec.trickleMs));\n      }\n      res.end();\n    } else res.end(body);\n  });\n  server.on('connection', (s) => {\n    sockets.add(s);\n    s.on('close', () => sockets.delete(s));\n  });\n  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));\n  const port = (server.address() as AddressInfo).port;\n  const mock: MockServer = {\n    url: `http://127.0.0.1:${port}`,\n    requests,\n    on(method, path, handler) {\n      routes.push({ method: method.toUpperCase(), path, handler, hits: 0 });\n      return mock;\n    },\n    reset() {\n      routes.length = 0;\n      requests.length = 0;\n    },\n    close: () =>\n      new Promise((resolve) => {\n        for (const s of sockets) s.destroy();\n        server.close(() => resolve());\n      }),\n  };\n  return mock;\n};\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createCircuitBreaker, createHttpClient, createRateLimiter, graphql, HttpError, paginate } from './httpClient';\n\nconst api = createHttpClient({\n  baseUrl: 'https://api.example.com/v1', // 相対パスだけを使う（別のオリジンへは送らない）\n  headers: { authorization: `Bearer ${process.env.API_TOKEN ?? ''}` },\n  timeoutMs: 10_000, // 1 回の試行のタイムアウト\n  retry: { retries: 3, baseMs: 500, maxMs: 20_000 }, // 指数バックオフ + ジッター。Retry-After があれば従う\n  rateLimiter: createRateLimiter({ perSecond: 5, burst: 5 }), // 秒間 5 件まで\n  circuitBreaker: createCircuitBreaker({ failureThreshold: 5, resetMs: 30_000 }), // 連続で失敗したら 30 秒は呼ばない\n});\n\ntry {\n  const { data } = await api.get<{ name: string }>('/me'); // GET・PUT・DELETE は自動で再試行\n  console.log(data.name);\n  // POST は、冪等キーを付けたときだけ再試行する（再試行でも同じキーを送るので、二重に作られない）\n  await api.post('/orders', { json: { item: 'x' }, idempotencyKey: true });\n} catch (e) {\n  if (e instanceof HttpError) console.error(e.status, e.body); // 4xx / 5xx（再試行しても失敗）\n  else throw e; // NetworkError（通信・タイムアウト）や CircuitOpenError\n}\n\n// ページング（page / offset / cursor / Link ヘッダー）を 1 件ずつ\nfor await (const user of paginate<{ id: number }>(api, '/users', { strategy: { type: 'cursor', nextCursor: (d) => d.next }, extract: (d) => d.items })) console.log(user.id);\n\n// GraphQL\nconst data = await graphql<{ viewer: { login: string } }>(api, '/graphql', 'query { viewer { login } }');\nconsole.log(data.viewer.login);\n",
+      "role": "example"
+    },
+    {
+      "name": "httpClient.test.ts",
+      "language": "typescript",
+      "code": "import { afterEach, beforeEach, describe, expect, it } from 'vitest';\nimport {\n  CircuitOpenError, GraphQLError, HttpError, NetworkError, createCircuitBreaker, createHttpClient, createRateLimiter, graphql, paginate, parseLinkNext, parseRetryAfter, redactHeaders, type HttpClientOptions,\n} from './httpClient';\nimport { startMockServer, type MockServer } from './mockServer';\n\nlet mock: MockServer;\nbeforeEach(async () => { mock = await startMockServer(); });\nafterEach(async () => { await mock.close(); });\n\n/** 待ち時間を記録して、実際には待たない。乱数は固定（上限の半分）。 */\nconst fast = (extra: Partial<HttpClientOptions> = {}) => {\n  const waits: number[] = [];\n  const client = createHttpClient({ baseUrl: mock.url, sleep: async (ms) => { waits.push(ms); }, random: () => 0.5, ...extra });\n  return { client, waits };\n};\n\ndescribe('parseRetryAfter / parseLinkNext / redactHeaders', () => {\n  it('秒数・HTTP 日付・不正な値', () => {\n    expect(parseRetryAfter('120')).toBe(120_000);\n    expect(parseRetryAfter(' 5 ')).toBe(5000);\n    expect(parseRetryAfter('0')).toBe(0);\n    expect(parseRetryAfter('Wed, 21 Oct 2026 07:28:30 GMT', Date.parse('Wed, 21 Oct 2026 07:28:00 GMT'))).toBe(30_000);\n    expect(parseRetryAfter('Wed, 21 Oct 2026 07:28:30 GMT', Date.parse('Thu, 22 Oct 2026 07:28:00 GMT'))).toBe(0); // 過去は 0\n    for (const bad of [null, undefined, '', 'abc', '-5', '1.5']) expect(parseRetryAfter(bad as never)).toBeNull();\n    expect(parseRetryAfter('99999999999999')).toBeLessThanOrEqual(2 ** 31 * 1000);\n  });\n  it('Link ヘッダーの rel=next（引用符・複数の rel・コンマを含む URL）', () => {\n    expect(parseLinkNext('<https://x/p2>; rel=\"next\", <https://x/p9>; rel=\"last\"')).toBe('https://x/p2');\n    expect(parseLinkNext('<https://x/p1>; rel=\"prev\"')).toBeNull();\n    expect(parseLinkNext('<https://x/p9>; rel=\"last\", <https://x/p2>; rel=next')).toBe('https://x/p2');\n    expect(parseLinkNext('<https://x/p2?a=1,2>; rel=\"next\"')).toBe('https://x/p2?a=1,2');\n    expect(parseLinkNext('<https://x/p2>; rel=\"prev next\"')).toBe('https://x/p2');\n    expect(parseLinkNext('<https://x/p2>; rel=\"nextpage\"')).toBeNull();\n    expect(parseLinkNext(null)).toBeNull();\n    expect(parseLinkNext('garbage')).toBeNull();\n  });\n  it('秘密のヘッダーを伏せる', () => {\n    expect(redactHeaders({ Authorization: 'Bearer x', 'X-Api-Key': 'k', Cookie: 'a=1', Accept: 'json' })).toEqual({ Authorization: '[伏せました]', 'X-Api-Key': '[伏せました]', Cookie: '[伏せました]', Accept: 'json' });\n    expect(redactHeaders(new Headers({ authorization: 'x', a: 'b' }))).toEqual({ authorization: '[伏せました]', a: 'b' });\n  });\n});\n\ndescribe('再試行（実際の HTTP サーバーで）', () => {\n  it('503 → 503 → 200: 指数バックオフ（上限が倍々・ジッターは乱数 0.5）で再試行し、試行回数を返す', async () => {\n    mock.on('GET', '/x', [{ status: 503 }, { status: 503 }, { json: { ok: true } }]);\n    const { client, waits } = fast({ retry: { baseMs: 100, maxMs: 10_000 } });\n    const res = await client.get<{ ok: boolean }>('/x');\n    expect([res.status, res.data, res.attempts]).toEqual([200, { ok: true }, 3]);\n    expect(waits).toEqual([50, 100]); // 0.5 × (100, 200)\n    expect(mock.requests).toHaveLength(3);\n  });\n  it('Retry-After（秒・日付）に従う。maxMs で頭打ち。408・425・429・500・502・504 も再試行、404・400・401 は再試行しない', async () => {\n    mock.on('GET', '/ra', [{ status: 429, headers: { 'retry-after': '3' } }, { status: 429, headers: { 'retry-after': '9999' } }, { body: 'ok' }]);\n    const { client, waits } = fast({ retry: { maxMs: 20_000 } });\n    expect((await client.get('/ra')).data).toBe('ok');\n    expect(waits).toEqual([3000, 20_000]);\n    for (const status of [408, 425, 500, 502, 504]) {\n      mock.on('GET', `/s${status}`, [{ status }, { body: 'ok' }]);\n      expect((await client.get(`/s${status}`)).attempts).toBe(2);\n    }\n    for (const status of [400, 401, 403, 404, 422]) {\n      mock.on('GET', `/n${status}`, { status, json: { error: 'x' } });\n      await expect(client.get(`/n${status}`)).rejects.toMatchObject({ name: 'HttpError', status, attempts: 1 });\n    }\n  });\n  it('retries を使い切ったら最後の HttpError（本文つき）。retry: false なら再試行しない', async () => {\n    mock.on('GET', '/down', { status: 502, body: 'bad gateway body' });\n    const { client } = fast({ retry: { retries: 2 } });\n    const err = await client.get('/down').catch((e) => e);\n    expect(err).toBeInstanceOf(HttpError);\n    expect([err.status, err.body, err.attempts]).toEqual([502, 'bad gateway body', 3]);\n    expect(mock.requests).toHaveLength(3);\n    mock.reset();\n    mock.on('GET', '/down', { status: 502 });\n    const { client: c2 } = fast({ retry: false });\n    await expect(c2.get('/down')).rejects.toMatchObject({ attempts: 1 });\n    expect(mock.requests).toHaveLength(1);\n  });\n  it('POST は再試行しない（二重に作られるため）。冪等キーを付けたときだけ再試行し、同じキーを送る', async () => {\n    mock.on('POST', '/orders', [{ status: 503 }, { status: 503 }, { status: 201, json: { id: 1 } }]);\n    const { client } = fast();\n    await expect(client.post('/orders', { json: { a: 1 } })).rejects.toMatchObject({ status: 503, attempts: 1 });\n    expect(mock.requests).toHaveLength(1);\n    mock.reset();\n    mock.on('POST', '/orders', [{ status: 503 }, { status: 503 }, { status: 201, json: { id: 1 } }]);\n    const res = await client.post('/orders', { json: { a: 1 }, idempotencyKey: 'key-123' });\n    expect([res.status, res.attempts]).toEqual([201, 3]);\n    expect(mock.requests.map((r) => r.headers['idempotency-key'])).toEqual(['key-123', 'key-123', 'key-123']);\n    expect(mock.requests.map((r) => r.body)).toEqual(['{\"a\":1}', '{\"a\":1}', '{\"a\":1}']); // 本文も同じ\n    mock.reset();\n    mock.on('POST', '/o2', [{ status: 503 }, { status: 200 }]);\n    await client.post('/o2', { json: {}, idempotencyKey: true });\n    const keys = mock.requests.map((r) => r.headers['idempotency-key'] as string);\n    expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);\n    expect(keys[1]).toBe(keys[0]);\n    // methods で POST を許す設定も可能\n    mock.on('POST', '/o3', [{ status: 503 }, { status: 200 }]);\n    expect((await fast({ retry: { methods: ['POST'] } }).client.post('/o3')).attempts).toBe(2);\n  });\n  it('通信エラー（接続を切られる）は再試行し、使い切ったら NetworkError', async () => {\n    mock.on('GET', '/flaky', [{ drop: true }, { json: { ok: 1 } }]);\n    const { client } = fast();\n    expect((await client.get('/flaky')).attempts).toBe(2);\n    mock.on('GET', '/dead', { drop: true });\n    const err = await fast({ retry: { retries: 1 } }).client.get('/dead').catch((e) => e);\n    expect(err).toBeInstanceOf(NetworkError);\n    expect([err.attempts, err.timedOut]).toEqual([2, false]);\n  });\n  it('タイムアウト: 1 回ごと。再試行され、timedOut が立つ', async () => {\n    mock.on('GET', '/slow', { delayMs: 400, body: 'late' });\n    const { client } = fast({ timeoutMs: 80, retry: { retries: 1 } });\n    const t = Date.now();\n    const err = await client.get('/slow').catch((e) => e);\n    expect(err).toBeInstanceOf(NetworkError);\n    expect([err.timedOut, err.attempts, err.message]).toEqual([true, 2, 'タイムアウトしました（80ms）']);\n    expect(Date.now() - t).toBeLessThan(1500);\n    mock.on('GET', '/trickle', { body: 'abcdefghij', trickleMs: 60 }); // 本文の読み込み中もタイムアウトする\n    await expect(fast({ timeoutMs: 150, retry: false }).client.get('/trickle')).rejects.toMatchObject({ timedOut: true });\n    mock.on('GET', '/ok', [{ delayMs: 300 }, { json: 1 }]);\n    expect((await client.get('/ok', { timeoutMs: 1000 })).data).toBe(''); // リクエストごとの上書き（遅くても待つ。本文は空）\n  });\n  it('呼び出し側の中断（AbortSignal）は再試行せずに、その理由で終わる。待ち時間の最中でも', async () => {\n    mock.on('GET', '/slow', { delayMs: 500, body: 'x' });\n    const ctl = new AbortController();\n    const p = fast().client.get('/slow', { signal: ctl.signal });\n    setTimeout(() => ctl.abort(new Error('user cancelled')), 50);\n    await expect(p).rejects.toThrow('user cancelled');\n    expect(mock.requests).toHaveLength(1);\n    mock.on('GET', '/503', { status: 503 });\n    const ctl2 = new AbortController();\n    const client = createHttpClient({ baseUrl: mock.url, sleep: (ms, s) => new Promise((_, rej) => { setTimeout(() => ctl2.abort(new Error('during backoff')), 10); s?.addEventListener('abort', () => rej(s.reason)); }) });\n    await expect(client.get('/503', { signal: ctl2.signal })).rejects.toThrow('during backoff');\n    await expect(fast().client.get('/503', { signal: AbortSignal.abort(new Error('already')) })).rejects.toThrow('already');\n  });\n});\n\ndescribe('リクエストと応答', () => {\n  it('JSON・ヘッダー・クエリ（配列・null・undefined・特殊文字）・既定ヘッダーの上書き・baseUrl の末尾スラッシュ', async () => {\n    mock.on('POST', '/api/items', { json: { ok: true } });\n    const client = createHttpClient({ baseUrl: `${mock.url}/api/`, headers: { 'x-app': 'a', accept: 'text/plain' } });\n    await client.post('/items', { json: { name: '日本語' }, query: { q: 'a b&c=d', tags: ['x', 'y'], skip: null, none: undefined, n: 0, f: false }, headers: { 'x-app': 'override' } });\n    const r = mock.requests[0]!;\n    expect(r.query).toEqual({ q: 'a b&c=d', tags: ['x', 'y'], n: '0', f: 'false' });\n    expect(r.headers).toMatchObject({ 'x-app': 'override', 'content-type': 'application/json', accept: 'text/plain' });\n    expect(JSON.parse(r.body)).toEqual({ name: '日本語' });\n  });\n  it('応答の解析: JSON・テキスト・空・壊れた JSON（auto はテキスト、json 指定は NetworkError）・arrayBuffer・204', async () => {\n    const { client } = fast();\n    mock.on('GET', '/j', { json: { a: 1 } });\n    mock.on('GET', '/t', { body: 'plain', headers: { 'content-type': 'text/plain' } });\n    mock.on('GET', '/e', { status: 204 });\n    mock.on('GET', '/bad', { body: '{broken', headers: { 'content-type': 'application/json' } });\n    mock.on('GET', '/bin', { body: new Uint8Array([1, 2, 3]) });\n    expect((await client.get('/j')).data).toEqual({ a: 1 });\n    expect((await client.get('/t')).data).toBe('plain');\n    expect([(await client.get('/e')).status, (await client.get('/e')).data]).toEqual([204, '']);\n    expect((await client.get('/bad')).data).toBe('{broken');\n    await expect(client.get('/bad', { parse: 'json' })).rejects.toBeInstanceOf(NetworkError);\n    expect(new Uint8Array((await client.get<ArrayBuffer>('/bin', { parse: 'arrayBuffer' })).data)).toEqual(new Uint8Array([1, 2, 3]));\n    expect((await client.get('/j', { parse: 'text' })).data).toBe('{\"a\":1}');\n  });\n  it('エラーの応答: 本文は 2000 文字まで。throwOnError: false なら例外にしない。メッセージに URL の query（秘密）を含めない', async () => {\n    mock.on('GET', '/err', { status: 400, body: 'e'.repeat(5000) });\n    const { client } = fast();\n    const err = await client.get('/err', { query: { api_key: 'SECRET123' } }).catch((e) => e);\n    expect(err.body).toHaveLength(2000);\n    expect(err.message).not.toContain('SECRET123');\n    const res = await client.get('/err', { throwOnError: false });\n    expect(res.status).toBe(400);\n  });\n  it('応答が上限を超えたら読むのをやめて NetworkError（再試行しない）', async () => {\n    mock.on('GET', '/big', { body: 'x'.repeat(100_000) });\n    const { client } = fast({ maxResponseBytes: 10_000 });\n    await expect(client.get('/big')).rejects.toThrow(/大きすぎ/);\n    expect(mock.requests).toHaveLength(1);\n  });\n  it('baseUrl と別のオリジン・別のスキームへは送らない（認証情報の送り先の取り違え・SSRF）。allowAbsoluteUrls で許可', async () => {\n    const { client } = fast({ headers: { authorization: 'Bearer secret' } });\n    for (const p of ['http://evil.example/steal', '//evil.example/x', 'https://127.0.0.1:1/x', 'file:///etc/passwd', 'javascript:alert(1)', 'ftp://x/y']) await expect(client.get(p), p).rejects.toThrow();\n    expect((await client.get('/../../x', { throwOnError: false })).status).toBe(404); // パスの .. は同じオリジンの中\n    mock.on('GET', '/abs', { body: 'ok' });\n    expect((await fast({ allowAbsoluteUrls: true }).client.get(`${mock.url}/abs`)).data).toBe('ok');\n    await expect(createHttpClient().get('/rel')).rejects.toThrow(/baseUrl/);\n  });\n  it('別のオリジンへのリダイレクトでは Authorization が引き継がれない（fetch の仕様）', async () => {\n    const other = await startMockServer();\n    try {\n      other.on('GET', '/dest', { body: 'arrived' });\n      mock.on('GET', '/redir', { status: 302, headers: { location: `${other.url}/dest` } });\n      const { client } = fast({ headers: { authorization: 'Bearer secret' } });\n      expect((await client.get('/redir')).data).toBe('arrived');\n      expect(other.requests[0]!.headers.authorization).toBeUndefined();\n    } finally { await other.close(); }\n  });\n});\n\ndescribe('レート制限（時計を差し替え）', () => {\n  it('バースト分は待たずに通し、それ以降は 1/perSecond ずつ待つ。時間がたてば補充される。順番を守る', async () => {\n    let t = 0;\n    const waits: number[] = [];\n    const limiter = createRateLimiter({ perSecond: 2, burst: 3, now: () => t, sleep: async (ms) => { waits.push(ms); t += ms; } });\n    for (let i = 0; i < 3; i++) await limiter.acquire();\n    expect(waits).toEqual([]);\n    await limiter.acquire();\n    await limiter.acquire();\n    expect(waits).toEqual([500, 500]);\n    t += 10_000;\n    for (let i = 0; i < 3; i++) await limiter.acquire(); // 補充はバーストの上限まで\n    expect(waits).toEqual([500, 500]);\n    await limiter.acquire();\n    expect(waits).toHaveLength(3);\n    expect(() => createRateLimiter({ perSecond: 0 })).toThrow(RangeError);\n  });\n  it('同時に呼んでも、全体で守られる（実時間で 10 件 / 秒）', async () => {\n    mock.on('GET', '/r', { body: 'ok' });\n    const client = createHttpClient({ baseUrl: mock.url, rateLimiter: createRateLimiter({ perSecond: 20, burst: 1 }) });\n    const t = Date.now();\n    await Promise.all(Array.from({ length: 6 }, () => client.get('/r')));\n    expect(Date.now() - t).toBeGreaterThanOrEqual(230); // 5 件分 × 50ms\n    expect(mock.requests).toHaveLength(6);\n  });\n  it('待っている間の中断', async () => {\n    const limiter = createRateLimiter({ perSecond: 0.1, burst: 1 });\n    await limiter.acquire();\n    const ctl = new AbortController();\n    const p = limiter.acquire(ctl.signal);\n    setTimeout(() => ctl.abort(new Error('stop')), 20);\n    await expect(p).rejects.toThrow('stop');\n  });\n});\n\ndescribe('サーキットブレーカー', () => {\n  it('連続の失敗で開き、待ち時間のあいだは呼ばずに CircuitOpenError。半開きで 1 件だけ試し、成功で閉じる・失敗で開き直す', () => {\n    let t = 0;\n    const b = createCircuitBreaker({ failureThreshold: 3, resetMs: 1000, now: () => t });\n    expect(b.state).toBe('closed');\n    b.before(); b.failure(); b.before(); b.failure();\n    b.before(); b.success(); // 成功で数え直し\n    b.failure(); b.failure();\n    expect(b.state).toBe('closed');\n    b.failure();\n    expect(b.state).toBe('open');\n    t = 400;\n    expect(() => b.before()).toThrow(CircuitOpenError);\n    expect((() => { try { b.before(); } catch (e) { return (e as CircuitOpenError).retryAfterMs; } })()).toBe(600);\n    t = 1000;\n    expect(b.state).toBe('half-open');\n    b.before(); // 試験の 1 件\n    expect(() => b.before()).toThrow(CircuitOpenError); // 試験中は他を通さない\n    b.failure();\n    expect(b.state).toBe('open'); // 失敗 → 開き直し\n    t = 2000;\n    b.before();\n    b.success();\n    expect(b.state).toBe('closed');\n    b.before(); // 閉じたので通る\n  });\n  it('クライアントに組み込む: 5xx が続くと呼ばなくなり、4xx では開かない。時間がたって回復したら閉じる', async () => {\n    let t = 0;\n    const breaker = createCircuitBreaker({ failureThreshold: 2, resetMs: 5000, now: () => t });\n    const { client } = fast({ circuitBreaker: breaker, retry: false });\n    mock.on('GET', '/bad', { status: 500 });\n    mock.on('GET', '/notfound', { status: 404 });\n    await client.get('/bad').catch(() => {});\n    await client.get('/notfound').catch(() => {}); // 4xx は成功として数える（連続が途切れる）\n    await client.get('/bad').catch(() => {});\n    expect(breaker.state).toBe('closed');\n    await client.get('/bad').catch(() => {});\n    expect(breaker.state).toBe('open');\n    const before = mock.requests.length;\n    await expect(client.get('/bad')).rejects.toBeInstanceOf(CircuitOpenError);\n    expect(mock.requests.length).toBe(before); // サーバーには届いていない\n    t = 6000;\n    mock.on('GET', '/good', { body: 'ok' });\n    expect((await client.get('/good')).data).toBe('ok');\n    expect(breaker.state).toBe('closed');\n  });\n});\n\ndescribe('ページング', () => {\n  it('page: 空のページか、pageSize 未満で終わる。start・パラメータ名・追加のクエリ', async () => {\n    mock.on('GET', '/items', (req) => {\n      const p = Number(req.query.page);\n      return { json: { items: p <= 3 ? Array.from({ length: p === 3 ? 1 : 2 }, (_, i) => `p${p}-${i}`) : [] } };\n    });\n    const { client } = fast();\n    const all: string[] = [];\n    for await (const x of paginate<string>(client, '/items', { strategy: { type: 'page', pageSize: 2 }, extract: (d) => d.items, query: { filter: 'a' } })) all.push(x);\n    expect(all).toEqual(['p1-0', 'p1-1', 'p2-0', 'p2-1', 'p3-0']);\n    expect(mock.requests.map((r) => r.query.page)).toEqual(['1', '2', '3']); // pageSize 未満の 3 ページ目で終わる\n    expect(mock.requests[0]!.query).toMatchObject({ filter: 'a', per_page: '2' });\n    mock.reset();\n    mock.on('GET', '/items', (req) => ({ json: { items: Number(req.query.p) < 2 ? ['a', 'b'] : [] } }));\n    const two: string[] = [];\n    for await (const x of paginate<string>(client, '/items', { strategy: { type: 'page', param: 'p', start: 0 }, extract: (d) => d.items })) two.push(x);\n    expect(two).toEqual(['a', 'b', 'a', 'b']);\n  });\n  it('offset と cursor と link', async () => {\n    const data = Array.from({ length: 7 }, (_, i) => i);\n    mock.on('GET', '/off', (req) => ({ json: data.slice(Number(req.query.offset), Number(req.query.offset) + Number(req.query.limit)) }));\n    const { client } = fast();\n    const a: number[] = [];\n    for await (const x of paginate<number>(client, '/off', { strategy: { type: 'offset', limit: 3 } })) a.push(x);\n    expect(a).toEqual(data);\n    mock.on('GET', '/cur', (req) => { const c = Number(req.query.cursor ?? 0); return { json: { items: data.slice(c, c + 3), next: c + 3 < data.length ? String(c + 3) : null } }; });\n    const b: number[] = [];\n    for await (const x of paginate<number>(client, '/cur', { strategy: { type: 'cursor', nextCursor: (d) => d.next }, extract: (d) => d.items })) b.push(x);\n    expect(b).toEqual(data);\n    mock.on('GET', '/lnk', (req) => { const p = Number(req.query.page ?? 1); return { json: data.slice((p - 1) * 3, p * 3), headers: p < 3 ? { link: `<${mock.url}/lnk?page=${p + 1}>; rel=\"next\"` } : ({} as Record<string, string>) }; });\n    const c: number[] = [];\n    for await (const x of paginate<number>(client, '/lnk', { strategy: { type: 'link' }, query: { page: 1 } })) c.push(x);\n    expect(c).toEqual(data);\n  });\n  it('同じカーソル・同じ URL の繰り返し（無限ループ）と、ページ数の上限を検出して止まる。途中で break できる', async () => {\n    mock.on('GET', '/loop', { json: { items: [1], next: 'same' } });\n    const { client } = fast();\n    const run = async () => { for await (const _ of paginate(client, '/loop', { strategy: { type: 'cursor', nextCursor: (d) => d.next }, extract: (d) => d.items })) void _; };\n    await expect(run()).rejects.toThrow(/同じカーソル/);\n    mock.on('GET', '/lloop', { json: [1], headers: { link: `<${mock.url}/lloop>; rel=\"next\"` } });\n    await expect((async () => { for await (const _ of paginate(client, '/lloop', { strategy: { type: 'link' } })) void _; })()).rejects.toThrow(/同じ URL/);\n    mock.on('GET', '/endless', (req) => ({ json: { items: [1], next: `c${req.index}` } }));\n    await expect((async () => { for await (const _ of paginate(client, '/endless', { strategy: { type: 'cursor', nextCursor: (d) => d.next }, extract: (d) => d.items, maxPages: 5 })) void _; })()).rejects.toThrow(/上限/);\n    mock.on('GET', '/many', { json: { items: [1, 2, 3], next: 'x' } });\n    const got: number[] = [];\n    for await (const x of paginate<number>(client, '/many', { strategy: { type: 'cursor', nextCursor: () => 'y' }, extract: (d) => d.items })) { got.push(x); if (got.length === 2) break; }\n    expect(got).toEqual([1, 2]);\n    expect(mock.requests.filter((r) => r.path === '/many')).toHaveLength(1); // break したら次のページを取らない\n  });\n});\n\ndescribe('GraphQL', () => {\n  it('data を返す。errors があれば GraphQLError（部分的な data も持つ）。operationName・変数を送る', async () => {\n    mock.on('POST', '/graphql', (req) => {\n      const b = JSON.parse(req.body);\n      return b.query.includes('fail') ? { json: { data: { partial: 1 }, errors: [{ message: 'boom', path: ['a', 0] }, { message: 'second' }] } } : { json: { data: { echo: b.variables, op: b.operationName } } };\n    });\n    const { client } = fast();\n    expect(await graphql(client, '/graphql', 'query Q($x:Int){a}', { x: 1 }, { operationName: 'Q' })).toEqual({ echo: { x: 1 }, op: 'Q' });\n    const err = (await graphql(client, '/graphql', 'query { fail }').catch((e) => e)) as GraphQLError;\n    expect(err).toBeInstanceOf(GraphQLError);\n    expect([err.message, err.data, err.errors[0].path]).toEqual(['boom; second', { partial: 1 }, ['a', 0]]);\n    mock.on('POST', '/gql503', [{ status: 503 }, { json: { data: { ok: 1 } } }]);\n    expect(await graphql(client, '/gql503', 'query { ok }')).toEqual({ ok: 1 }); // クエリは読み取りなので、POST でも再試行する\n    mock.on('POST', '/gqlm', [{ status: 503 }, { json: { data: { ok: 1 } } }]);\n    await expect(graphql(client, '/gqlm', 'mutation { create }')).rejects.toMatchObject({ status: 503, attempts: 1 }); // mutation は再試行しない（二重実行を避ける）\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-15T04:58:24.594Z",
+  "updatedAt": "2026-11-15T04:58:46.938Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "fetch だけで動く API クライアント。冪等なメソッドは 408 / 425 / 429 / 5xx と通信エラーを指数バックオフ + フルジッターで再試行し、Retry-After（秒・日付）に従う。POST は冪等キー（Idempotency-Key・再試行でも同じ値）を付けたときだけ再試行する。1 回ごとのタイムアウト（本文の読み込み中も）、トークンバケットのレート制限、サーキットブレーカー（開く・半開き・閉じる）、応答の大きさの上限、baseUrl と別のオリジンへの送信の拒否、page / offset / cursor / Link ヘッダーのページング（無限ループの検出）、GraphQL（errors を例外に）を備える。",
+    "useCases": [
+      "汎用 HTTP クライアント（再試行・指数バックオフ・Retry-After・タイムアウト・レート制限・サーキットブレーカー・ページング・GraphQL・冪等キー）が必要な案件の実装で。",
+      "fetch だけで動く API クライアント。冪等なメソッドは 408 / 425 / 429 / 5xx と通信エラーを指数バックオフ + フルジッターで再試行し、Retry-After（秒・日付）に従う。POST は冪等キー（Idempotency-Key・再試行でも同じ値）を付けたときだけ再試行する。1 回ごとのタイムアウト（本文の読み込み中も）、トークンバケットのレート制限、サーキットブレーカー（開く・半開き・閉じる）、応答の大きさの上限、baseUrl と別のオリジンへの送信の拒否、page / offset / cursor / Link ヘッダーのページング（無限ループの検出）、GraphQL（errors を例外に）を備える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "httpClient",
+      "Web・API連携",
+      "REST APIクライアントを作りたい",
+      "APIの呼び出しを自動で再試行",
+      "指数バックオフでリトライ",
+      "レート制限を守ってAPIを叩く",
+      "ページネーションを全件取得",
+      "Retry-Afterに従う",
+      "GraphQLクライアント",
+      "HTTPリクエストのタイムアウト",
+      "サーキットブレーカー",
+      "冪等キーでPOSTを安全に再送",
+      "外部APIの障害時にフォールバック",
+      "APIクライアントの共通部品",
+      "http",
+      "api-client",
+      "retry",
+      "backoff",
+      "rate-limit",
+      "circuit-breaker",
+      "pagination",
+      "graphql",
+      "idempotency"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "http",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "net",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "httpClient.ts",
+        "name": "HttpError",
+        "declaration": "export class HttpError"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "NetworkError",
+        "declaration": "export class NetworkError"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "CircuitOpenError",
+        "declaration": "export class CircuitOpenError"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "parseRetryAfter",
+        "declaration": "export const parseRetryAfter"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "RateLimiter",
+        "declaration": "export interface RateLimiter {\n  /** 1 リクエスト分のトークンが取れるまで待つ。 */\n  acquire(signal?: AbortSignal): Promise<void>;\n}"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "createRateLimiter",
+        "declaration": "export const createRateLimiter"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "BreakerState",
+        "declaration": "export type BreakerState = 'closed' | 'open' | 'half-open';"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "CircuitBreaker",
+        "declaration": "export interface CircuitBreaker {\n  readonly state: BreakerState;\n  /** 呼べるか確かめる（開いていれば CircuitOpenError）。半開きでは試験の 1 件だけ通す。 */\n  before(): void;\n  success(): void;\n  failure(): void;\n}"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "createCircuitBreaker",
+        "declaration": "export const createCircuitBreaker"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "RetryOptions",
+        "declaration": "export interface RetryOptions {\n  /** 再試行の回数（最初の 1 回を除く）。既定 3。 */\n  retries?: number;\n  baseMs?: number;\n  maxMs?: number;\n  /** 再試行する HTTP ステータス。既定は 408・425・429・500・502・503・504。 */\n  statuses?: number[];\n  /** 再試行してよいメソッド。既定は冪等なもの（GET・HEAD・PUT・DELETE・OPTIONS）。POST は idempotencyKey を付けたときだけ。 */\n  methods?: string[];\n}"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "HttpClientOptions",
+        "declaration": "export interface HttpClientOptions {\n  baseUrl?: string;\n  headers?: Record<string, string>;\n  /** 1 回の試行のタイムアウト（ms）。既定 30000。 */\n  timeoutMs?: number;\n  retry?: RetryOptions | false;\n  rateLimiter?: RateLimiter;\n  circuitBreaker?: CircuitBreaker;\n  /** 応答の本文の上限（バイト）。既定 10MB。 */\n  maxResponseBytes?: number;\n  /** baseUrl と別のオリジン（絶対 URL）を許す（既定 false。SSRF・認証情報の送り先の取り違えを防ぐ）。 */\n  allowAbsoluteUrls?: boolean;\n  fetch?: typeof fetch;\n  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;\n  random?: () => number;\n  now?: () => number;\n}"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "RequestOptions",
+        "declaration": "export interface RequestOptions {\n  query?: Record<string, string | number | boolean | null | undefined | (string | number | boolean)[]>;\n  headers?: Record<string, string>;\n  /** JSON として送る本文（Content-Type を付ける）。 */\n  json?: unknown;\n  /** そのまま送る本文。 */\n  body?: string | Uint8Array | URLSearchParams;\n  signal?: AbortSignal;\n  timeoutMs?: number;\n  /** POST などを安全に再試行するための冪等キー（Idempotency-Key ヘッダーに入れ、再試行でも同じ値を送る）。true なら自動で作る。 */\n  idempotencyKey?: string | true;\n  /** 'json'（既定: 本文が JSON なら解析）・'text'・'arrayBuffer'。 */\n  parse?: 'auto' | 'json' | 'text' | 'arrayBuffer';\n  /** 2xx 以外でも例外にしない。 */\n  throwOnError?: boolean;\n  retry?: RetryOptions | false;\n}"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "HttpResponse",
+        "declaration": "export interface HttpResponse<T = unknown> {\n  status: number;\n  headers: Headers;\n  data: T;\n  attempts: number;\n  url: string;\n}"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "HttpClient",
+        "declaration": "export interface HttpClient {\n  request<T = unknown>(method: string, path: string, options?: RequestOptions): Promise<HttpResponse<T>>;\n  get<T = unknown>(path: string, options?: RequestOptions): Promise<HttpResponse<T>>;\n  post<T = unknown>(path: string, options?: RequestOptions): Promise<HttpResponse<T>>;\n  put<T = unknown>(path: string, options?: RequestOptions): Promise<HttpResponse<T>>;\n  patch<T = unknown>(path: string, options?: RequestOptions): Promise<HttpResponse<T>>;\n  delete<T = unknown>(path: string, options?: RequestOptions): Promise<HttpResponse<T>>;\n}"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "createHttpClient",
+        "declaration": "export const createHttpClient"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "redactHeaders",
+        "declaration": "export const redactHeaders"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "PageStrategy",
+        "declaration": "export type PageStrategy =\n  | { type: 'page'; param?: string; start?: number; pageSize?: number; sizeParam?: string }\n  | { type: 'offset'; param?: string; limitParam?: string; limit: number }\n  | { type: 'cursor'; param?: string; nextCursor: (data: any) => string | null | undefined }\n  | { type: 'link' };"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "parseLinkNext",
+        "declaration": "export const parseLinkNext"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "paginate",
+        "declaration": "export async function* paginate<T = unknown>(client: HttpClient, path: string, { strategy, extract = (d: any) => d as T[], query = {}, maxPages = 1000, options = {} }: { strategy: PageStrategy; extract?: (data: any) => T[]; query?: RequestOptions['query']; maxPages?: number; options?: RequestOptions }): AsyncGenerator<T>;"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "GraphQLError",
+        "declaration": "export class GraphQLError"
+      },
+      {
+        "file": "httpClient.ts",
+        "name": "graphql",
+        "declaration": "export const graphql"
+      },
+      {
+        "file": "mockServer.ts",
+        "name": "MockResponse",
+        "declaration": "export interface MockResponse {\n  status?: number;\n  headers?: Record<string, string | string[]>;\n  /** 文字列はそのまま、オブジェクトは JSON にして返す。 */\n  body?: string | Uint8Array;\n  json?: unknown;\n  /** 応答を返すまでの遅延（ms）。 */\n  delayMs?: number;\n  /** true なら、応答せずに接続を切る（通信エラーの再現）。 */\n  drop?: boolean;\n  /** 本文を、この間隔（ms）で 1 バイトずつ流す（遅い応答・タイムアウトの再現）。 */\n  trickleMs?: number;\n}"
+      },
+      {
+        "file": "mockServer.ts",
+        "name": "RecordedRequest",
+        "declaration": "export interface RecordedRequest {\n  method: string;\n  path: string;\n  query: Record<string, string | string[]>;\n  headers: Record<string, string | string[] | undefined>;\n  body: string;\n  /** 受け取った順（0 から）。 */\n  index: number;\n}"
+      },
+      {
+        "file": "mockServer.ts",
+        "name": "MockHandler",
+        "declaration": "export type MockHandler = MockResponse | MockResponse[] | ((req: RecordedRequest, n: number) => MockResponse | Promise<MockResponse>);"
+      },
+      {
+        "file": "mockServer.ts",
+        "name": "MockServer",
+        "declaration": "export interface MockServer {\n  /** 例: http://127.0.0.1:41234 */\n  url: string;\n  requests: RecordedRequest[];\n  /** 経路を登録する。配列は順番に 1 つずつ返し、最後のものを繰り返す。path は完全一致の文字列か正規表現。method を省略すると全メソッド。 */\n  on(method: string | '*', path: string | RegExp, handler: MockHandler): MockServer;\n  /** 登録した経路と記録を消す。 */\n  reset(): void;\n  close(): Promise<void>;\n}"
+      },
+      {
+        "file": "mockServer.ts",
+        "name": "startMockServer",
+        "declaration": "export const startMockServer"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル httpClient.ts、mockServer.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "POST・PATCH は既定では再試行しない（二重に実行されるため）。サーバーが冪等キーに対応していることを確かめてから idempotencyKey を使う。レート制限・サーキットブレーカーは 1 プロセス内の状態で、複数台では共有されない。リダイレクト時の Authorization は fetch の仕様（別オリジンでは外れる）に従う。実在の外部サービスへの接続は未検証（ローカルの HTTP サーバーで検証）。Node.js 20 以上 / Deno / Bun / Cloudflare Workers。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（httpClient.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/httpClient.ts",
+    "commit": null,
+    "sha256": "8c74f7657ecc2555f12e5c95b0d2c7303ea5909887ff7c8a791877a0ac0ce5ee",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "httpClient.ts",
+      "path": "scripts/catalog/pc-library/httpClient.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "mockServer.ts",
+      "path": "scripts/catalog/pc-library/mockServer.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "73465caa25ee6fdc3bade2b346adc3a99e50b2bbdf6a3c61a948d1f5dccc03b4",
+    "checkedAt": "2026-11-15T05:01:57.890Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-15T05:01:57.890Z"
+      }
+    ]
+  }
+}
