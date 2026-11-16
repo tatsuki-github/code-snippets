@@ -1,0 +1,288 @@
+{
+  "schemaVersion": 2,
+  "id": "28b37256-90f3-408c-b618-05dc185c1652",
+  "title": "ファイル保管（本体は Azure Blob・メタデータは Cosmos DB：アップロード・直接アップロード・期限つきダウンロード・持ち主の確認）",
+  "description": "Blob Storage にファイルの本体、Cosmos DB に記録（持ち主・名前・サイズ・状態）を置く定番構成の薄い層。azureBlobClient と azureCosmosClient（どちらも接続文字列・依存なし）を同梱する。サーバー経由のアップロード（Cosmos の保存に失敗したら Blob を消して巻き戻す）、ブラウザから直接アップロードさせる SAS URL の発行と完了確認（pending → active・実際のサイズを再検証）、持ち主だけへの期限つきダウンロード URL（他人の id は 404）、一覧、削除、サイズ上限・形式の許可リスト、ファイル名の無害化を備える。\n前提・注意: ownerId は必ず認証済みのセッションから取り、リクエストの値をそのまま使わない（他人のファイルの読み書きになる）。Cosmos のコンテナのパーティションキーは /ownerId で作る。直接アップロードは完了確認（completeUpload）を呼ぶまで active にならず、呼ばれない pending の記録と Blob は残るため、期限切れの掃除（定期ジョブ）を利用先で用意する。ブラウザからの直接アップロードにはストレージアカウントの CORS 設定が必要。ウイルス検査・画像の変換・暗号化は含まない。接続文字列（キー）の扱いは azureBlobClient・azureCosmosClient の注意に従う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 同梱テスト（azureFileStore.test.ts）で、Blob と Cosmos の保存・一覧・ダウンロード URL（保存名の UTF-8 エンコード）・削除、他人の id の拒否、Cosmos 失敗時の Blob の巻き戻し、サイズ上限・形式の許可リスト、直接アップロードの pending → 完了確認（未アップロード・実サイズの上限超過は拒否して後始末）、ファイル名の無害化を検証済み（Blob の署名・SAS は実物のクライアント、通信は疑似）。実際の Azure への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ処理・変換",
+    "azure",
+    "blob-storage",
+    "cosmos-db",
+    "file-upload",
+    "sas",
+    "metadata",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azureFileStore.ts",
+      "language": "typescript",
+      "code": "/**\n * ファイル保管の定番構成: 本体は Azure Blob Storage、メタデータ（持ち主・名前・サイズ・状態）は Cosmos DB。\n * azureBlobClient と azureCosmosClient（どちらも接続文字列・依存なし）の上に載せる薄い層。\n * 提供: サーバー経由のアップロード（Cosmos の保存に失敗したら Blob を消して巻き戻す）・ブラウザ直接アップロード用の SAS URL 発行と完了確認・\n * 期限つきダウンロード URL（持ち主だけ）・一覧・削除・ファイル名の無害化。\n */\nimport { BlobClient } from './azureBlobClient';\nimport { CosmosContainer, CosmosError, type CosmosItem } from './azureCosmosClient';\n\nexport interface StoredFile extends CosmosItem {\n  /** パーティションキー（Cosmos のコンテナは '/ownerId' で作る） */\n  ownerId: string;\n  fileName: string;\n  blobName: string;\n  contentType: string;\n  /** pending=直接アップロードの完了待ち / active=利用可 */\n  status: 'pending' | 'active';\n  size: number;\n  createdAt: string;\n}\n\nexport interface FileStoreOptions {\n  blob: BlobClient;\n  blobContainer: string;\n  files: CosmosContainer<StoredFile>;\n  /** ファイルの上限バイト数（既定 50 MB）。 */\n  maxBytes?: number;\n  /** 許可する Content-Type（既定は全部）。画像だけなら ['image/png', 'image/jpeg']。 */\n  allowedTypes?: string[];\n  now?: () => Date;\n  newId?: () => string;\n}\n\n/** ファイル名から、パス区切り・制御文字・先頭のドットを取り除く（blob 名・Content-Disposition に安全）。 */\nexport function safeFileName(name: string): string {\n  // eslint-disable-next-line no-control-regex\n  const base = name.split(/[\\\\/]/).pop()!.replace(/[\\u0000-\\u001f\\u007f\"<>:|?*]/g, '').replace(/^\\.+/, '').trim();\n  const out = base.slice(0, 120);\n  if (!out) throw new RangeError('ファイル名が空です');\n  return out;\n}\n\nexport class FileStore {\n  constructor(private readonly o: FileStoreOptions) {}\n  private id() { return (this.o.newId ?? (() => crypto.randomUUID()))(); }\n  private now() { return (this.o.now?.() ?? new Date()).toISOString(); }\n  private check(contentType: string, size?: number) {\n    if (this.o.allowedTypes && !this.o.allowedTypes.includes(contentType)) throw new RangeError(`許可されていないファイル形式です: ${contentType}`);\n    if (size !== undefined && size > (this.o.maxBytes ?? 50 * 1024 * 1024)) throw new RangeError(`ファイルが大きすぎます（上限 ${this.o.maxBytes ?? 50 * 1024 * 1024} バイト）`);\n  }\n\n  /** サーバー経由のアップロード。Blob → Cosmos の順に保存し、Cosmos が失敗したら Blob を消す。 */\n  async upload(ownerId: string, fileName: string, data: Uint8Array, contentType = 'application/octet-stream'): Promise<StoredFile> {\n    this.check(contentType, data.byteLength);\n    const id = this.id(), name = safeFileName(fileName), blobName = `${ownerId}/${id}/${name}`;\n    await this.o.blob.upload(this.o.blobContainer, blobName, data, { contentType, overwrite: false });\n    const rec: StoredFile = { id, ownerId, fileName: name, blobName, contentType, status: 'active', size: data.byteLength, createdAt: this.now() };\n    try { await this.o.files.create(rec); } catch (e) { await this.o.blob.delete(this.o.blobContainer, blobName).catch(() => false); throw e; }\n    return rec;\n  }\n\n  /** ブラウザから直接アップロードさせる: pending の記録と、書き込み専用・短命の SAS URL を返す。ブラウザは PUT（x-ms-blob-type: BlockBlob）する。 */\n  async issueUploadUrl(ownerId: string, fileName: string, contentType: string, expectedSize?: number, sasOptions: { protocol?: 'https' | 'https,http'; expiresInSec?: number } = {}) {\n    this.check(contentType, expectedSize);\n    const id = this.id(), name = safeFileName(fileName), blobName = `${ownerId}/${id}/${name}`;\n    const rec: StoredFile = { id, ownerId, fileName: name, blobName, contentType, status: 'pending', size: 0, createdAt: this.now() };\n    await this.o.files.create(rec);\n    const url = await this.o.blob.sasUrl(this.o.blobContainer, blobName, { permissions: 'cw', expiresInSec: sasOptions.expiresInSec ?? 600, protocol: sasOptions.protocol, contentType });\n    return { id, uploadUrl: url, headers: { 'x-ms-blob-type': 'BlockBlob', 'content-type': contentType } };\n  }\n  /** 直接アップロードの完了を確認し、実際のサイズで active にする（上限超過・未アップロードは拒否して後始末）。 */\n  async completeUpload(ownerId: string, id: string): Promise<StoredFile> {\n    const rec = await this.o.files.read(id, ownerId);\n    if (!rec) throw new CosmosError(`id=${id} が見つかりません`, 404);\n    const p = await this.o.blob.properties(this.o.blobContainer, rec.blobName);\n    if (!p) throw new CosmosError('ファイルがまだアップロードされていません', 409);\n    try { this.check(p.contentType || rec.contentType, p.size); } catch (e) { await this.delete(ownerId, id); throw e; }\n    return this.o.files.update(id, ownerId, (cur) => ({ ...cur, status: 'active', size: p.size }));\n  }\n\n  /** 持ち主のファイルだけ、期限つきのダウンロード URL を返す（他人の id は 404 と同じ）。 */\n  async downloadUrl(ownerId: string, id: string, expiresInSec = 300, sasOptions: { protocol?: 'https' | 'https,http' } = {}): Promise<{ url: string; file: StoredFile }> {\n    const rec = await this.o.files.read(id, ownerId);\n    if (!rec || rec.status !== 'active') throw new CosmosError('ファイルが見つかりません', 404);\n    const url = await this.o.blob.sasUrl(this.o.blobContainer, rec.blobName, { permissions: 'r', expiresInSec, protocol: sasOptions.protocol, contentDisposition: `attachment; filename*=UTF-8''${encodeURIComponent(rec.fileName)}`, contentType: rec.contentType });\n    return { url, file: rec };\n  }\n  /** 持ち主のファイル一覧（新しい順）。 */\n  async list(ownerId: string, maxItems = 200): Promise<StoredFile[]> {\n    return this.o.files.query<StoredFile>('SELECT * FROM c WHERE c.ownerId = @o AND c.status = \"active\" ORDER BY c.createdAt DESC', [{ name: '@o', value: ownerId }], { partitionKey: ownerId, maxItems });\n  }\n  /** 削除（Blob → 記録の順。Blob の削除に失敗したら記録は残す）。なければ false。 */\n  async delete(ownerId: string, id: string): Promise<boolean> {\n    const rec = await this.o.files.read(id, ownerId);\n    if (!rec) return false;\n    await this.o.blob.delete(this.o.blobContainer, rec.blobName);\n    return this.o.files.delete(id, ownerId);\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "azureBlobClient.ts",
+      "language": "typescript",
+      "code": "/**\n * Azure Blob Storage クライアント。接続文字列（DefaultEndpointsProtocol=…;AccountName=…;AccountKey=…）だけで動く。\n * 公式 SDK なし・依存なし（fetch と crypto.subtle のみ）。Shared Key 認証を自前で署名する。Azurite（UseDevelopmentStorage=true）にも対応。\n * 提供: 接続文字列の解析・コンテナ作成（なければ）・アップロード・ダウンロード・存在確認/プロパティ・削除・一覧（ページング）・\n * 期限つき SAS URL の発行（ブラウザから直接アップロード/ダウンロードさせる）・429/503 の再試行。\n */\nexport interface BlobConnection { account: string; key: string; endpoint: string }\n\nconst AZURITE_KEY = 'Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==';\n\n/** 接続文字列を解析する。UseDevelopmentStorage=true は Azurite の既定（http://127.0.0.1:10000/devstoreaccount1）。 */\nexport function parseBlobConnectionString(cs: string): BlobConnection {\n  const map = new Map<string, string>();\n  for (const part of cs.split(';')) {\n    const i = part.indexOf('=');\n    if (i > 0) map.set(part.slice(0, i).trim().toLowerCase(), part.slice(i + 1).trim());\n  }\n  if (map.get('usedevelopmentstorage')?.toLowerCase() === 'true') {\n    return { account: 'devstoreaccount1', key: AZURITE_KEY, endpoint: map.get('blobendpoint')?.replace(/\\/+$/, '') ?? 'http://127.0.0.1:10000/devstoreaccount1' };\n  }\n  const account = map.get('accountname'), key = map.get('accountkey');\n  if (!account || !key) throw new Error('接続文字列に AccountName と AccountKey が必要です（SAS 接続文字列は未対応）');\n  const explicit = map.get('blobendpoint');\n  const protocol = map.get('defaultendpointsprotocol') ?? 'https';\n  const suffix = map.get('endpointsuffix') ?? 'core.windows.net';\n  return { account, key, endpoint: (explicit ?? `${protocol}://${account}.blob.${suffix}`).replace(/\\/+$/, '') };\n}\n\nexport class BlobError extends Error {\n  constructor(message: string, readonly status: number, readonly code?: string) { super(message); this.name = 'BlobError'; }\n}\n\nexport interface BlobOptions {\n  /** 環境変数から渡し、ログ・リポジトリへ入れない。 */\n  connectionString: string;\n  fetch?: typeof fetch;\n  now?: () => Date;\n  maxRetries?: number;\n  sleep?: (ms: number) => Promise<void>;\n}\nexport interface BlobProperties { name: string; size: number; contentType: string; etag: string; lastModified: string; metadata: Record<string, string> }\nexport interface UploadOptions { contentType?: string; metadata?: Record<string, string>; /** 既存を上書きしない（If-None-Match: *）。既にあれば BlobError 409/412。 */ overwrite?: boolean; cacheControl?: string }\nexport interface SasOptions {\n  /** r=読み取り a=追加 c=作成 w=書き込み d=削除 l=一覧（コンテナのみ）。この順で指定（例: 'cw'）。 */\n  permissions: string;\n  /** 有効秒数（既定 900・上限 7 日）。短くする。 */\n  expiresInSec?: number;\n  /** ダウンロード時の Content-Disposition / Content-Type を上書きする。 */\n  contentDisposition?: string; contentType?: string;\n  /** 'https'（既定）。Azurite などの http では 'https,http'。 */\n  protocol?: 'https' | 'https,http';\n}\n\nconst enc = new TextEncoder();\nconst b64decode = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));\nconst b64encode = (b: ArrayBuffer) => { let s = ''; for (const x of new Uint8Array(b)) s += String.fromCharCode(x); return btoa(s); };\nasync function hmac(key: string, text: string): Promise<string> {\n  const k = await crypto.subtle.importKey('raw', b64decode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);\n  return b64encode(await crypto.subtle.sign('HMAC', k, enc.encode(text)));\n}\n\nexport function assertContainerName(name: string): string {\n  if (!/^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,62}$/.test(name)) throw new RangeError(`コンテナ名は 3〜63 文字の小文字・数字・ハイフン（先頭と末尾は英数字・連続ハイフン不可）: ${name}`);\n  return name;\n}\nexport function assertBlobName(name: string): string {\n  // eslint-disable-next-line no-control-regex\n  if (!name || name.length > 1024 || /[\\u0000-\\u001f\\u007f\\\\]/.test(name) || name.startsWith('/') || name.split('/').some((p) => p === '.' || p === '..')) {\n    throw new RangeError(`blob 名が不正です（空・1024 文字超・制御文字・バックスラッシュ・先頭の / ・. や .. の区間は不可）: ${name}`);\n  }\n  return name;\n}\nconst encodePath = (container: string, blob?: string) => '/' + [container, ...(blob === undefined ? [] : blob.split('/'))].map(encodeURIComponent).join('/');\nconst metaHeaders = (m: Record<string, string> = {}) => {\n  const h: Record<string, string> = {};\n  for (const [k, v] of Object.entries(m)) {\n    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) throw new RangeError(`メタデータのキーは英数字と _ のみ（先頭は数字不可）: ${k}`);\n    // eslint-disable-next-line no-control-regex\n    if (/[^ -~]/.test(v)) throw new RangeError(`メタデータの値は ASCII のみ（日本語などは encodeURIComponent してから渡す）: ${k}`);\n    h[`x-ms-meta-${k.toLowerCase()}`] = v;\n  }\n  return h;\n};\nconst xmlUnescape = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '\"').replace(/&apos;/g, \"'\").replace(/&#(\\d+);/g, (_, n) => String.fromCodePoint(Number(n))).replace(/&amp;/g, '&');\nconst iso = (d: Date) => d.toISOString().replace(/\\.\\d{3}Z$/, 'Z');\n\nexport class BlobClient {\n  readonly conn: BlobConnection;\n  private readonly f: typeof fetch;\n  constructor(private readonly o: BlobOptions) {\n    this.conn = parseBlobConnectionString(o.connectionString);\n    this.f = o.fetch ?? fetch;\n  }\n  private now() { return this.o.now?.() ?? new Date(); }\n\n  /** Shared Key の署名つきで呼び出す（429/503 は再試行）。 */\n  private async request(method: string, pathname: string, query: Record<string, string> = {}, o: { body?: Uint8Array; headers?: Record<string, string>; ok?: number[] } = {}): Promise<Response> {\n    const max = this.o.maxRetries ?? 3;\n    for (let attempt = 0; ; attempt++) {\n      const url = new URL(this.conn.endpoint + pathname);\n      for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);\n      const h: Record<string, string> = { 'x-ms-date': this.now().toUTCString(), 'x-ms-version': '2021-08-06', ...o.headers };\n      const lc = (n: string) => Object.entries(h).find(([k]) => k.toLowerCase() === n)?.[1] ?? '';\n      const len = o.body && o.body.byteLength > 0 ? String(o.body.byteLength) : '';\n      const canonHeaders = Object.entries(h).filter(([k]) => k.toLowerCase().startsWith('x-ms-')).map(([k, v]) => [k.toLowerCase(), v.trim()] as const).sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([k, v]) => `${k}:${v}\\n`).join('');\n      const names = [...new Set([...url.searchParams.keys()])].sort();\n      const canonResource = `/${this.conn.account}${url.pathname}` + names.map((n) => `\\n${n.toLowerCase()}:${url.searchParams.getAll(n).join(',')}`).join('');\n      const sts = [method, lc('content-encoding'), lc('content-language'), len, lc('content-md5'), lc('content-type'), '', lc('if-modified-since'), lc('if-match'), lc('if-none-match'), lc('if-unmodified-since'), lc('range')].join('\\n') + '\\n' + canonHeaders + canonResource;\n      h.authorization = `SharedKey ${this.conn.account}:${await hmac(this.conn.key, sts)}`;\n      const res = await this.f(url, { method, headers: h, body: o.body as BodyInit | undefined });\n      if ((res.status === 429 || res.status === 503) && attempt < max) {\n        await res.arrayBuffer();\n        const ra = Number(res.headers.get('retry-after'));\n        await (this.o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))))(Math.min(Number.isFinite(ra) && ra >= 0 ? ra * 1000 : 2 ** attempt * 500, 30_000));\n        continue;\n      }\n      if (res.ok || o.ok?.includes(res.status)) return res;\n      const text = method === 'HEAD' ? '' : await res.text();\n      const code = res.headers.get('x-ms-error-code') ?? /<Code>([^<]+)<\\/Code>/.exec(text)?.[1] ?? undefined;\n      throw new BlobError(`Blob ${method} ${pathname} に失敗しました (${res.status}${code ? ` ${code}` : ''})`, res.status, code);\n    }\n  }\n\n  /** コンテナがなければ作る（既にあれば何もしない）。作ったら true。 */\n  async createContainerIfNotExists(container: string): Promise<boolean> {\n    const res = await this.request('PUT', encodePath(assertContainerName(container)), { restype: 'container' }, { ok: [409] });\n    await res.arrayBuffer();\n    return res.status === 201;\n  }\n  async deleteContainer(container: string): Promise<boolean> {\n    const res = await this.request('DELETE', encodePath(assertContainerName(container)), { restype: 'container' }, { ok: [404] });\n    await res.arrayBuffer();\n    return res.status !== 404;\n  }\n\n  /** アップロード（文字列は UTF-8）。BlockBlob の一括アップロードで、大きなファイル（数百 MB 超）は分割が必要（未対応）。 */\n  async upload(container: string, blob: string, data: Uint8Array | string, o: UploadOptions = {}): Promise<{ etag: string; lastModified: string }> {\n    const body = typeof data === 'string' ? enc.encode(data) : data;\n    if (body.byteLength > 256 * 1024 * 1024) throw new RangeError('一括アップロードは 256 MB までです（ブロックに分けて送る実装が必要）');\n    const res = await this.request('PUT', encodePath(assertContainerName(container), assertBlobName(blob)), {}, {\n      body,\n      headers: {\n        'x-ms-blob-type': 'BlockBlob', 'content-type': o.contentType ?? (typeof data === 'string' ? 'text/plain; charset=utf-8' : 'application/octet-stream'),\n        ...(o.cacheControl ? { 'x-ms-blob-cache-control': o.cacheControl } : {}), ...(o.overwrite === false ? { 'if-none-match': '*' } : {}), ...metaHeaders(o.metadata),\n      },\n    });\n    await res.arrayBuffer();\n    return { etag: res.headers.get('etag') ?? '', lastModified: res.headers.get('last-modified') ?? '' };\n  }\n\n  /** ダウンロード。なければ undefined。maxBytes（既定 100 MB）を超えるなら読み込まず例外。 */\n  async download(container: string, blob: string, o: { maxBytes?: number } = {}): Promise<(BlobProperties & { data: Uint8Array }) | undefined> {\n    const res = await this.request('GET', encodePath(assertContainerName(container), assertBlobName(blob)), {}, { ok: [404] });\n    if (res.status === 404) { await res.arrayBuffer(); return undefined; }\n    const size = Number(res.headers.get('content-length') ?? 0);\n    if (size > (o.maxBytes ?? 100 * 1024 * 1024)) { await res.body?.cancel(); throw new RangeError(`サイズ ${size} が maxBytes を超えています`); }\n    const data = new Uint8Array(await res.arrayBuffer());\n    return { ...propsOf(blob, res.headers), data };\n  }\n  async downloadText(container: string, blob: string): Promise<string | undefined> {\n    const r = await this.download(container, blob);\n    return r ? new TextDecoder().decode(r.data) : undefined;\n  }\n  /** プロパティ（HEAD）。なければ undefined。 */\n  async properties(container: string, blob: string): Promise<BlobProperties | undefined> {\n    const res = await this.request('HEAD', encodePath(assertContainerName(container), assertBlobName(blob)), {}, { ok: [404] });\n    return res.status === 404 ? undefined : propsOf(blob, res.headers);\n  }\n  async exists(container: string, blob: string): Promise<boolean> { return (await this.properties(container, blob)) !== undefined; }\n  /** 削除。なければ false。 */\n  async delete(container: string, blob: string): Promise<boolean> {\n    const res = await this.request('DELETE', encodePath(assertContainerName(container), assertBlobName(blob)), {}, { ok: [404] });\n    await res.arrayBuffer();\n    return res.status !== 404;\n  }\n\n  /** 一覧（prefix・ページング自動）。maxItems（既定 10000）で打ち切る。 */\n  async *list(container: string, o: { prefix?: string; pageSize?: number; maxItems?: number } = {}): AsyncGenerator<Omit<BlobProperties, 'metadata'>> {\n    let marker = '', n = 0;\n    const max = o.maxItems ?? 10_000;\n    do {\n      const q: Record<string, string> = { restype: 'container', comp: 'list', maxresults: String(o.pageSize ?? 500) };\n      if (o.prefix) q.prefix = o.prefix;\n      if (marker) q.marker = marker;\n      const xml = await (await this.request('GET', encodePath(assertContainerName(container)), q)).text();\n      for (const m of xml.matchAll(/<Blob>([\\s\\S]*?)<\\/Blob>/g)) {\n        const b = m[1]!;\n        const tag = (t: string) => xmlUnescape(new RegExp(`<${t}>([\\\\s\\\\S]*?)</${t}>`).exec(b)?.[1] ?? '');\n        yield { name: tag('Name'), size: Number(tag('Content-Length')), contentType: tag('Content-Type'), etag: tag('Etag'), lastModified: tag('Last-Modified') };\n        if (++n >= max) return;\n      }\n      marker = xmlUnescape(/<NextMarker>([^<]*)<\\/NextMarker>/.exec(xml)?.[1] ?? '');\n    } while (marker);\n  }\n  async listAll(container: string, o: { prefix?: string; maxItems?: number } = {}) {\n    const out: Omit<BlobProperties, 'metadata'>[] = [];\n    for await (const b of this.list(container, o)) out.push(b);\n    return out;\n  }\n\n  /** 期限つきの SAS URL（アカウントキーで署名する service SAS）。ブラウザから直接アップロード（'cw'）・ダウンロード（'r'）させる。 */\n  async sasUrl(container: string, blob: string | undefined, o: SasOptions): Promise<string> {\n    assertContainerName(container);\n    if (blob !== undefined) assertBlobName(blob);\n    if (!/^(?:r?a?c?w?d?l?)$/.test(o.permissions) || !o.permissions) throw new RangeError(\"permissions は 'racwdl' をこの順で（例: 'r'・'cw'）\");\n    if (blob !== undefined && o.permissions.includes('l')) throw new RangeError(\"l（一覧）はコンテナの SAS だけ\");\n    const sec = o.expiresInSec ?? 900;\n    if (!(sec > 0) || sec > 7 * 86400) throw new RangeError('expiresInSec は 1 秒〜7 日');\n    const now = this.now();\n    const start = iso(new Date(now.getTime() - 5 * 60_000)); // 時計のずれの吸収\n    const expiry = iso(new Date(now.getTime() + sec * 1000));\n    const version = '2022-11-02', sr = blob === undefined ? 'c' : 'b', spr = o.protocol ?? 'https';\n    const resource = `/blob/${this.conn.account}/${container}${blob === undefined ? '' : '/' + blob}`;\n    const sts = [o.permissions, start, expiry, resource, '', '', spr, version, sr, '', '', '', o.contentDisposition ?? '', '', '', o.contentType ?? ''].join('\\n');\n    const q = new URLSearchParams({ sv: version, spr, st: start, se: expiry, sr, sp: o.permissions });\n    if (o.contentDisposition) q.set('rscd', o.contentDisposition);\n    if (o.contentType) q.set('rsct', o.contentType);\n    q.set('sig', await hmac(this.conn.key, sts));\n    return `${this.conn.endpoint}${encodePath(container, blob)}?${q}`;\n  }\n}\n\nfunction propsOf(name: string, h: Headers): BlobProperties {\n  const metadata: Record<string, string> = {};\n  h.forEach((v, k) => { if (k.startsWith('x-ms-meta-')) metadata[k.slice(10)] = v; });\n  return { name, size: Number(h.get('content-length') ?? 0), contentType: h.get('content-type') ?? '', etag: h.get('etag') ?? '', lastModified: h.get('last-modified') ?? '', metadata };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "azureCosmosClient.ts",
+      "language": "typescript",
+      "code": "/**\n * Azure Cosmos DB（NoSQL API）クライアント。接続文字列（AccountEndpoint=…;AccountKey=…;）だけで動く。\n * 公式 SDK なし・依存なし（fetch と crypto.subtle のみ）。REST API のマスターキー認証（HMAC-SHA256）を自前で署名する。\n * 提供: 接続文字列の解析・DB/コンテナの作成（なければ）・CRUD（create/upsert/read/replace/delete）・\n * パラメーター付きクエリ（継続トークンでの全件取得）・ETag による楽観ロック・429 の再試行・システムプロパティの除去。\n */\nexport interface CosmosConnection { endpoint: string; key: string }\n\n/** 'AccountEndpoint=https://x.documents.azure.com:443/;AccountKey=…;' を解析する（キーの '=' を壊さない）。 */\nexport function parseCosmosConnectionString(cs: string): CosmosConnection {\n  const map = new Map<string, string>();\n  for (const part of cs.split(';')) {\n    const i = part.indexOf('=');\n    if (i > 0) map.set(part.slice(0, i).trim().toLowerCase(), part.slice(i + 1).trim());\n  }\n  const endpoint = map.get('accountendpoint'), key = map.get('accountkey');\n  if (!endpoint || !key) throw new Error('接続文字列に AccountEndpoint と AccountKey が必要です');\n  if (!/^https?:\\/\\//i.test(endpoint)) throw new Error('AccountEndpoint は http(s):// で始めてください');\n  return { endpoint: endpoint.replace(/\\/+$/, ''), key };\n}\n\nexport class CosmosError extends Error {\n  constructor(message: string, readonly status: number, readonly body?: string, readonly retryAfterMs?: number) { super(message); this.name = 'CosmosError'; }\n}\n/** If-Match の ETag が古い（412）。取り直して再実行する。 */\nexport class CosmosConflictError extends CosmosError {}\n\nexport type PartitionKey = string | number | boolean | null | undefined;\nexport type CosmosItem = { id: string; [k: string]: unknown };\nexport interface CosmosQueryParam { name: string; value: unknown }\n\nexport interface CosmosOptions {\n  /** 'AccountEndpoint=…;AccountKey=…;'。環境変数から渡し、ログ・リポジトリへ入れない。 */\n  connectionString: string;\n  fetch?: typeof fetch;\n  now?: () => Date;\n  /** 429 の再試行回数（既定 5）。x-ms-retry-after-ms に従う。 */\n  maxRetries?: number;\n  sleep?: (ms: number) => Promise<void>;\n}\n\nconst enc = new TextEncoder();\nconst b64decode = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));\nconst b64encode = (b: ArrayBuffer) => { let s = ''; for (const x of new Uint8Array(b)) s += String.fromCharCode(x); return btoa(s); };\n\n/** Cosmos の Authorization ヘッダー値（type=master&ver=1.0&sig=…）。 */\nexport async function cosmosAuthToken(key: string, verb: string, resourceType: string, resourceLink: string, date: string): Promise<string> {\n  const k = await crypto.subtle.importKey('raw', b64decode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);\n  const text = `${verb.toLowerCase()}\\n${resourceType.toLowerCase()}\\n${resourceLink}\\n${date.toLowerCase()}\\n\\n`;\n  const sig = b64encode(await crypto.subtle.sign('HMAC', k, enc.encode(text)));\n  return encodeURIComponent(`type=master&ver=1.0&sig=${sig}`);\n}\n\n/** _rid / _self / _etag / _attachments / _ts を再帰的に除く（API の応答にそのまま出さないため）。 */\nexport function stripCosmosSystemProperties<T>(value: T): T {\n  if (Array.isArray(value)) return value.map(stripCosmosSystemProperties) as T;\n  if (value && typeof value === 'object') {\n    const out: Record<string, unknown> = {};\n    for (const [k, v] of Object.entries(value)) if (!['_rid', '_self', '_etag', '_attachments', '_ts', '_lsn'].includes(k)) out[k] = stripCosmosSystemProperties(v);\n    return out as T;\n  }\n  return value;\n}\n\nconst pkHeader = (pk: PartitionKey) => JSON.stringify([pk === undefined ? {} : pk]);\nconst seg = (s: string, what: string) => {\n  // id・コンテナ名は REST のパスに入る（署名には生の値、URL には request() で 1 区間ずつエンコードして使う）。'/'・'\\\\'・'?'・'#' は拒否（Cosmos の id でも使えない）。\n  if (!s || /[/\\\\?#]/.test(s) || s.length > 255) throw new RangeError(`${what} が不正です（空・255 文字超・/ \\\\ ? # を含む）: ${s}`);\n  return s;\n};\n\nexport class CosmosClient {\n  private readonly conn: CosmosConnection;\n  private readonly f: typeof fetch;\n  constructor(private readonly o: CosmosOptions) {\n    this.conn = parseCosmosConnectionString(o.connectionString);\n    this.f = o.fetch ?? fetch;\n  }\n\n  /** データベースを返す（なければ作る場合は createDatabaseIfNotExists を先に呼ぶ）。 */\n  database(id: string) { return new CosmosDatabase(this, id); }\n  async createDatabaseIfNotExists(id: string): Promise<void> {\n    const res = await this.request('POST', 'dbs', '', 'dbs', { id }, {}, [201, 409]);\n    await res.arrayBuffer();\n  }\n\n  /**\n   * @internal REST 呼び出し（署名・429 の再試行・エラー整形）。\n   * signLink は署名に使う資源リンク（アイテム単位は dbs/x/colls/y/docs/z、作成・クエリは親の dbs/x/colls/y、DB の作成は空）。\n   * path は URL のパス（dbs/x/colls/y/docs）。\n   */\n  async request(verb: string, resourceType: string, signLink: string, path: string, body?: unknown, headers: Record<string, string> = {}, okStatuses: number[] = []): Promise<Response> {\n    const max = this.o.maxRetries ?? 5;\n    for (let attempt = 0; ; attempt++) {\n      const date = (this.o.now?.() ?? new Date()).toUTCString();\n      const auth = await cosmosAuthToken(this.conn.key, verb, resourceType, signLink, date);\n      const res = await this.f(`${this.conn.endpoint}/${path.split('/').map(encodeURIComponent).join('/')}`, {\n        method: verb,\n        headers: {\n          authorization: auth, 'x-ms-date': date, 'x-ms-version': '2018-12-31', accept: 'application/json',\n          ...(body !== undefined ? { 'content-type': headers['content-type'] ?? 'application/json' } : {}), ...headers,\n        },\n        body: body === undefined ? undefined : JSON.stringify(body),\n      });\n      if (res.status === 429 && attempt < max) {\n        const ms = Number(res.headers.get('x-ms-retry-after-ms'));\n        await res.arrayBuffer();\n        await (this.o.sleep ?? ((t) => new Promise((r) => setTimeout(r, t))))(Math.min(Number.isFinite(ms) && ms >= 0 ? ms : 2 ** attempt * 100, 30_000));\n        continue;\n      }\n      if (res.ok || okStatuses.includes(res.status)) return res;\n      const text = await res.text();\n      const ra = Number(res.headers.get('x-ms-retry-after-ms'));\n      const msg = `Cosmos DB ${verb} ${path} に失敗しました (${res.status}): ${text.slice(0, 300)}`;\n      throw res.status === 412 ? new CosmosConflictError(msg, 412, text) : new CosmosError(msg, res.status, text, Number.isFinite(ra) ? ra : undefined);\n    }\n  }\n}\n\nexport class CosmosDatabase {\n  constructor(readonly client: CosmosClient, readonly id: string) { seg(id, 'データベース名'); }\n  container<T extends CosmosItem = CosmosItem>(id: string, partitionKeyPath = '/id') { return new CosmosContainer<T>(this.client, this.id, id, partitionKeyPath); }\n  /** コンテナがなければ作る（既にあれば何もしない）。partitionKeyPath は '/tenantId' など。 */\n  async createContainerIfNotExists<T extends CosmosItem = CosmosItem>(id: string, partitionKeyPath = '/id'): Promise<CosmosContainer<T>> {\n    const res = await this.client.request('POST', 'colls', `dbs/${seg(this.id, 'データベース名')}`, `dbs/${seg(this.id, 'データベース名')}/colls`, { id, partitionKey: { paths: [partitionKeyPath], kind: 'Hash', version: 2 } }, {}, [201, 409]);\n    await res.arrayBuffer();\n    return this.container<T>(id, partitionKeyPath);\n  }\n}\n\nexport interface QueryOptions { partitionKey?: PartitionKey; /** 1 ページの件数（既定 100） */ pageSize?: number; /** 上限件数（暴走防止。既定 10000） */ maxItems?: number }\n\nexport class CosmosContainer<T extends CosmosItem = CosmosItem> {\n  private readonly link: string;\n  constructor(private readonly client: CosmosClient, readonly databaseId: string, readonly id: string, readonly partitionKeyPath: string) {\n    this.link = `dbs/${seg(databaseId, 'データベース名')}/colls/${seg(id, 'コンテナ名')}`;\n  }\n  /** partitionKeyPath（'/tenantId'）に従って、アイテムからパーティションキーの値を取り出す。 */\n  partitionKeyOf(item: Record<string, unknown>): PartitionKey {\n    let v: unknown = item;\n    for (const p of this.partitionKeyPath.split('/').filter(Boolean)) v = (v as Record<string, unknown> | undefined)?.[p];\n    return v as PartitionKey;\n  }\n  private itemLink(id: string) { return `${this.link}/docs/${seg(id, 'id')}`; }\n\n  /** 作成（同じ id・パーティションキーが既にあれば CosmosError 409）。 */\n  async create(item: T): Promise<T & { _etag: string }> {\n    const res = await this.client.request('POST', 'docs', this.link, `${this.link}/docs`, item, { 'x-ms-documentdb-partitionkey': pkHeader(this.partitionKeyOf(item)) });\n    return (await res.json()) as T & { _etag: string };\n  }\n  /** なければ作り、あれば置き換える。 */\n  async upsert(item: T): Promise<T & { _etag: string }> {\n    const res = await this.client.request('POST', 'docs', this.link, `${this.link}/docs`, item, { 'x-ms-documentdb-partitionkey': pkHeader(this.partitionKeyOf(item)), 'x-ms-documentdb-is-upsert': 'True' });\n    return (await res.json()) as T & { _etag: string };\n  }\n  /** 1 件読む。なければ undefined。 */\n  async read(id: string, partitionKey: PartitionKey = id): Promise<(T & { _etag: string }) | undefined> {\n    const res = await this.client.request('GET', 'docs', this.itemLink(id), this.itemLink(id), undefined, { 'x-ms-documentdb-partitionkey': pkHeader(partitionKey) }, [404]);\n    if (res.status === 404) { await res.arrayBuffer(); return undefined; }\n    return (await res.json()) as T & { _etag: string };\n  }\n  /** 置き換える。etag を渡すと、他で更新されていれば CosmosConflictError（楽観ロック）。 */\n  async replace(item: T, etag?: string): Promise<T & { _etag: string }> {\n    const res = await this.client.request('PUT', 'docs', this.itemLink(item.id), this.itemLink(item.id), item, { 'x-ms-documentdb-partitionkey': pkHeader(this.partitionKeyOf(item)), ...(etag ? { 'if-match': etag } : {}) });\n    return (await res.json()) as T & { _etag: string };\n  }\n  /** 削除。なければ false。 */\n  async delete(id: string, partitionKey: PartitionKey = id, etag?: string): Promise<boolean> {\n    const res = await this.client.request('DELETE', 'docs', this.itemLink(id), this.itemLink(id), undefined, { 'x-ms-documentdb-partitionkey': pkHeader(partitionKey), ...(etag ? { 'if-match': etag } : {}) }, [404]);\n    await res.arrayBuffer();\n    return res.status !== 404;\n  }\n\n  /** 読み → 更新関数 → 置き換え。ETag が古ければ読み直して最大 retries 回やり直す（同時更新の取りこぼしを防ぐ）。 */\n  async update(id: string, partitionKey: PartitionKey, fn: (current: T) => T, retries = 3): Promise<T & { _etag: string }> {\n    for (let i = 0; ; i++) {\n      const cur = await this.read(id, partitionKey);\n      if (!cur) throw new CosmosError(`id=${id} が見つかりません`, 404);\n      try { return await this.replace({ ...fn(cur), id } as T, cur._etag); } catch (e) { if (!(e instanceof CosmosConflictError) || i >= retries) throw e; }\n    }\n  }\n\n  /** ページごとに返す（継続トークンをたどる）。パーティションキーを渡すとそのパーティションだけ、渡さないと全体（クロスパーティション）。 */\n  async *queryPages<R = T>(query: string, parameters: CosmosQueryParam[] = [], o: QueryOptions = {}): AsyncGenerator<R[]> {\n    let token: string | null = null, total = 0;\n    const max = o.maxItems ?? 10_000;\n    do {\n      const headers: Record<string, string> = {\n        'content-type': 'application/query+json', 'x-ms-documentdb-isquery': 'True', 'x-ms-max-item-count': String(o.pageSize ?? 100),\n        ...('partitionKey' in o ? { 'x-ms-documentdb-partitionkey': pkHeader(o.partitionKey) } : { 'x-ms-documentdb-query-enablecrosspartition': 'True' }),\n      };\n      if (token) headers['x-ms-continuation'] = token;\n      const res = await this.client.request('POST', 'docs', this.link, `${this.link}/docs`, { query, parameters }, headers);\n      const body = (await res.json()) as { Documents: R[] };\n      token = res.headers.get('x-ms-continuation');\n      const docs = body.Documents.slice(0, Math.max(0, max - total));\n      total += docs.length;\n      if (docs.length) yield docs;\n      if (total >= max) return;\n    } while (token);\n  }\n  /** 全件を配列で返す（maxItems で打ち切る）。件数が多いときは queryPages を使う。 */\n  async query<R = T>(query: string, parameters: CosmosQueryParam[] = [], o: QueryOptions = {}): Promise<R[]> {\n    const out: R[] = [];\n    for await (const page of this.queryPages<R>(query, parameters, o)) out.push(...page);\n    return out;\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { BlobClient } from './azureBlobClient';\nimport { CosmosClient } from './azureCosmosClient';\nimport { FileStore, type StoredFile } from './azureFileStore';\n\nconst blob = new BlobClient({ connectionString: process.env.AZURE_STORAGE_CONNECTION_STRING! });\nconst cosmos = new CosmosClient({ connectionString: process.env.COSMOS_CONNECTION_STRING! });\n\n// 初回だけ: コンテナを作る（Cosmos のパーティションキーは '/ownerId'）\nawait blob.createContainerIfNotExists('files');\nawait cosmos.createDatabaseIfNotExists('app');\nconst files = await cosmos.database('app').createContainerIfNotExists<StoredFile>('files', '/ownerId');\n\nconst store = new FileStore({ blob, blobContainer: 'files', files, maxBytes: 10 * 1024 * 1024, allowedTypes: ['image/png', 'image/jpeg', 'application/pdf'] });\n\n// A) サーバー経由（小さなファイル）。ownerId はログイン中のユーザー ID（リクエストの値ではなく、認証済みのセッションから）\nconst saved = await store.upload('user-1', '請求書.pdf', new Uint8Array([37, 80, 68, 70]), 'application/pdf');\n\n// B) ブラウザから直接（大きなファイル）: URL を渡す → ブラウザが PUT → 完了を確認する\nconst { id, uploadUrl, headers } = await store.issueUploadUrl('user-1', 'photo.png', 'image/png', 2_000_000);\n// ブラウザ: await fetch(uploadUrl, { method: 'PUT', headers, body: file })\n// そのあとサーバーへ「完了」を通知: await store.completeUpload('user-1', id)\n\nconsole.log(await store.list('user-1'));\nconst { url } = await store.downloadUrl('user-1', saved.id); // 5 分だけ有効・持ち主だけ\nconsole.log(url, id, uploadUrl, headers);\nawait store.delete('user-1', saved.id);\n",
+      "role": "example"
+    },
+    {
+      "name": "azureFileStore.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { BlobClient } from './azureBlobClient';\nimport { CosmosContainer } from './azureCosmosClient';\nimport { FileStore, safeFileName, type StoredFile } from './azureFileStore';\n\nconst KEY = Buffer.from('0123456789abcdef0123456789abcdef').toString('base64');\n/** 実物の署名・SAS 発行（BlobClient）はそのまま使い、通信だけをメモリ上の疑似にする。 */\nfunction setup(o: { cosmosFails?: boolean; maxBytes?: number; allowedTypes?: string[] } = {}) {\n  const blobs = new Map<string, { data: Uint8Array; type: string }>();\n  const docs = new Map<string, StoredFile>();\n  const blobFetch = (async (u: any, init: any) => {\n    const url = new URL(String(u)); const name = decodeURIComponent(url.pathname.split('/').slice(2).join('/')); const m = String(init.method);\n    if (m === 'PUT') { if (init.headers['if-none-match'] === '*' && blobs.has(name)) return new Response('', { status: 409 }); blobs.set(name, { data: new Uint8Array(init.body), type: init.headers['content-type'] }); return new Response(null, { status: 201 }); }\n    const b = blobs.get(name); if (!b) return new Response(null, { status: 404 });\n    if (m === 'DELETE') { blobs.delete(name); return new Response(null, { status: 202 }); }\n    return new Response(m === 'HEAD' ? null : (b.data as BodyInit), { status: 200, headers: { 'content-length': String(b.data.length), 'content-type': b.type } });\n  }) as any;\n  const blob = new BlobClient({ connectionString: `AccountName=acct;AccountKey=${KEY}`, fetch: blobFetch, now: () => new Date('2026-11-17T00:00:00Z') });\n  const files = {\n    create: async (r: StoredFile) => { if (o.cosmosFails) throw new Error('cosmos down'); docs.set(r.id, { ...r, _etag: 'e' } as any); return r; },\n    read: async (id: string, pk: string) => { const d = docs.get(id); return d && d.ownerId === pk ? d : undefined; },\n    update: async (id: string, _pk: string, fn: (c: StoredFile) => StoredFile) => { const n = fn(docs.get(id)!); docs.set(id, n); return n; },\n    delete: async (id: string) => docs.delete(id),\n    query: async (_q: string, p: { value: unknown }[]) => [...docs.values()].filter((d) => d.ownerId === p[0]!.value && d.status === 'active').sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)),\n  } as unknown as CosmosContainer<StoredFile>;\n  let n = 0;\n  const store = new FileStore({ blob, blobContainer: 'files', files, now: () => new Date(2026, 10, 17, 0, 0, n++), newId: () => `id${n}`, maxBytes: o.maxBytes, allowedTypes: o.allowedTypes });\n  return { store, blobs, docs };\n}\n\ndescribe('safeFileName', () => {\n  it('パス区切り・制御文字・先頭のドットを除く', () => {\n    expect(safeFileName('../../etc/passwd')).toBe('passwd');\n    expect(safeFileName('C:\\\\dir\\\\レポート 1.pdf')).toBe('レポート 1.pdf');\n    expect(safeFileName('..hidden\"<>.txt')).toBe('hidden.txt');\n    expect(() => safeFileName('///')).toThrow(RangeError);\n    expect(safeFileName('a'.repeat(300))).toHaveLength(120);\n  });\n});\n\ndescribe('サーバー経由', () => {\n  it('Blob と Cosmos の両方に保存し、一覧・ダウンロード URL（持ち主だけ）・削除ができる', async () => {\n    const { store, blobs, docs } = setup();\n    const f = await store.upload('u1', '../請求書.pdf', new Uint8Array([1, 2, 3]), 'application/pdf');\n    expect(f).toMatchObject({ ownerId: 'u1', fileName: '請求書.pdf', size: 3, status: 'active' });\n    expect(blobs.has(f.blobName)).toBe(true);\n    expect((await store.list('u1')).map((x) => x.id)).toEqual([f.id]);\n    expect(await store.list('u2')).toEqual([]);\n    const { url } = await store.downloadUrl('u1', f.id);\n    const q = new URL(url).searchParams;\n    expect(q.get('sp')).toBe('r'); expect(q.get('rscd')).toContain(\"filename*=UTF-8''%E8%AB%8B%E6%B1%82%E6%9B%B8.pdf\");\n    await expect(store.downloadUrl('u2', f.id)).rejects.toMatchObject({ status: 404 }); // 他人の id\n    expect(await store.delete('u2', f.id)).toBe(false);\n    expect(await store.delete('u1', f.id)).toBe(true);\n    expect(blobs.size).toBe(0); expect(docs.size).toBe(0);\n  });\n  it('Cosmos の保存に失敗したら Blob を消して巻き戻す', async () => {\n    const { store, blobs } = setup({ cosmosFails: true });\n    await expect(store.upload('u1', 'a.txt', new Uint8Array([1]))).rejects.toThrow('cosmos down');\n    expect(blobs.size).toBe(0);\n  });\n  it('サイズ上限・形式の許可リスト', async () => {\n    const { store } = setup({ maxBytes: 4, allowedTypes: ['image/png'] });\n    await expect(store.upload('u1', 'a.png', new Uint8Array(5), 'image/png')).rejects.toThrow(/大きすぎ/);\n    await expect(store.upload('u1', 'a.exe', new Uint8Array(1), 'application/x-msdownload')).rejects.toThrow(/許可されていない/);\n    await store.upload('u1', 'a.png', new Uint8Array(4), 'image/png');\n  });\n});\n\ndescribe('ブラウザ直接アップロード', () => {\n  it('pending → アップロード → 完了確認で active（実サイズ）', async () => {\n    const { store, blobs, docs } = setup();\n    const { id, uploadUrl, headers } = await store.issueUploadUrl('u1', 'photo.png', 'image/png', 10);\n    expect(docs.get(id)!.status).toBe('pending');\n    expect(new URL(uploadUrl).searchParams.get('sp')).toBe('cw');\n    expect(headers['x-ms-blob-type']).toBe('BlockBlob');\n    await expect(store.completeUpload('u1', id)).rejects.toMatchObject({ status: 409 }); // まだ\n    expect(await store.list('u1')).toEqual([]); // pending は一覧に出ない\n    await expect(store.downloadUrl('u1', id)).rejects.toMatchObject({ status: 404 });\n    blobs.set(docs.get(id)!.blobName, { data: new Uint8Array(7), type: 'image/png' });\n    expect(await store.completeUpload('u1', id)).toMatchObject({ status: 'active', size: 7 });\n    expect(await store.list('u1')).toHaveLength(1);\n  });\n  it('実際のサイズが上限を超えていたら拒否して消す', async () => {\n    const { store, blobs, docs } = setup({ maxBytes: 5 });\n    const { id } = await store.issueUploadUrl('u1', 'big.bin', 'application/octet-stream', 1);\n    blobs.set(docs.get(id)!.blobName, { data: new Uint8Array(9), type: 'application/octet-stream' });\n    await expect(store.completeUpload('u1', id)).rejects.toThrow(/大きすぎ/);\n    expect(blobs.size).toBe(0); expect(docs.size).toBe(0);\n  });\n  it('他人の id は完了できない', async () => {\n    const { store } = setup();\n    const { id } = await store.issueUploadUrl('u1', 'a.txt', 'text/plain');\n    await expect(store.completeUpload('u2', id)).rejects.toMatchObject({ status: 404 });\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-16T23:46:41.393Z",
+  "updatedAt": "2026-11-16T23:47:02.857Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Blob Storage にファイルの本体、Cosmos DB に記録（持ち主・名前・サイズ・状態）を置く定番構成の薄い層。azureBlobClient と azureCosmosClient（どちらも接続文字列・依存なし）を同梱する。サーバー経由のアップロード（Cosmos の保存に失敗したら Blob を消して巻き戻す）、ブラウザから直接アップロードさせる SAS URL の発行と完了確認（pending → active・実際のサイズを再検証）、持ち主だけへの期限つきダウンロード URL（他人の id は 404）、一覧、削除、サイズ上限・形式の許可リスト、ファイル名の無害化を備える。",
+    "useCases": [
+      "ファイル保管（本体は Azure Blob・メタデータは Cosmos DB：アップロード・直接アップロード・期限つきダウンロード・持ち主の確認）が必要な案件の実装で。",
+      "Blob Storage にファイルの本体、Cosmos DB に記録（持ち主・名前・サイズ・状態）を置く定番構成の薄い層。azureBlobClient と azureCosmosClient（どちらも接続文字列・依存なし）を同梱する。サーバー経由のアップロード（Cosmos の保存に失敗したら Blob を消して巻き戻す）、ブラウザから直接アップロードさせる SAS URL の発行と完了確認（pending → active・実際のサイズを再検証）、持ち主だけへの期限つきダウンロード URL（他人の id は 404）、一覧、削除、サイズ上限・形式の許可リスト、ファイル名の無害化を備える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "azureFileStore",
+      "データ処理・変換",
+      "ファイルアップロード機能を作りたい",
+      "Azure BlobとCosmos DBでファイル管理",
+      "アップロードしたファイルを一覧・ダウンロード",
+      "ファイルのメタデータをCosmosに保存",
+      "ブラウザから直接アップロード",
+      "添付ファイル機能",
+      "ファイル保管アプリ",
+      "CosmosとBlobを使うアプリ",
+      "azure",
+      "blob-storage",
+      "cosmos-db",
+      "file-upload",
+      "sas",
+      "metadata"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "azureFileStore.ts",
+        "name": "StoredFile",
+        "declaration": "export interface StoredFile extends CosmosItem {\n  /** パーティションキー（Cosmos のコンテナは '/ownerId' で作る） */\n  ownerId: string;\n  fileName: string;\n  blobName: string;\n  contentType: string;\n  /** pending=直接アップロードの完了待ち / active=利用可 */\n  status: 'pending' | 'active';\n  size: number;\n  createdAt: string;\n}"
+      },
+      {
+        "file": "azureFileStore.ts",
+        "name": "FileStoreOptions",
+        "declaration": "export interface FileStoreOptions {\n  blob: BlobClient;\n  blobContainer: string;\n  files: CosmosContainer<StoredFile>;\n  /** ファイルの上限バイト数（既定 50 MB）。 */\n  maxBytes?: number;\n  /** 許可する Content-Type（既定は全部）。画像だけなら ['image/png', 'image/jpeg']。 */\n  allowedTypes?: string[];\n  now?: () => Date;\n  newId?: () => string;\n}"
+      },
+      {
+        "file": "azureFileStore.ts",
+        "name": "safeFileName",
+        "declaration": "export function safeFileName(name: string): string;"
+      },
+      {
+        "file": "azureFileStore.ts",
+        "name": "FileStore",
+        "declaration": "export class FileStore"
+      },
+      {
+        "file": "azureBlobClient.ts",
+        "name": "BlobConnection",
+        "declaration": "export interface BlobConnection { account: string; key: string; endpoint: string }"
+      },
+      {
+        "file": "azureBlobClient.ts",
+        "name": "parseBlobConnectionString",
+        "declaration": "export function parseBlobConnectionString(cs: string): BlobConnection;"
+      },
+      {
+        "file": "azureBlobClient.ts",
+        "name": "BlobError",
+        "declaration": "export class BlobError"
+      },
+      {
+        "file": "azureBlobClient.ts",
+        "name": "BlobOptions",
+        "declaration": "export interface BlobOptions {\n  /** 環境変数から渡し、ログ・リポジトリへ入れない。 */\n  connectionString: string;\n  fetch?: typeof fetch;\n  now?: () => Date;\n  maxRetries?: number;\n  sleep?: (ms: number) => Promise<void>;\n}"
+      },
+      {
+        "file": "azureBlobClient.ts",
+        "name": "BlobProperties",
+        "declaration": "export interface BlobProperties { name: string; size: number; contentType: string; etag: string; lastModified: string; metadata: Record<string, string> }"
+      },
+      {
+        "file": "azureBlobClient.ts",
+        "name": "UploadOptions",
+        "declaration": "export interface UploadOptions { contentType?: string; metadata?: Record<string, string>; /** 既存を上書きしない（If-None-Match: *）。既にあれば BlobError 409/412。 */ overwrite?: boolean; cacheControl?: string }"
+      },
+      {
+        "file": "azureBlobClient.ts",
+        "name": "SasOptions",
+        "declaration": "export interface SasOptions {\n  /** r=読み取り a=追加 c=作成 w=書き込み d=削除 l=一覧（コンテナのみ）。この順で指定（例: 'cw'）。 */\n  permissions: string;\n  /** 有効秒数（既定 900・上限 7 日）。短くする。 */\n  expiresInSec?: number;\n  /** ダウンロード時の Content-Disposition / Content-Type を上書きする。 */\n  contentDisposition?: string; contentType?: string;\n  /** 'https'（既定）。Azurite などの http では 'https,http'。 */\n  protocol?: 'https' | 'https,http';\n}"
+      },
+      {
+        "file": "azureBlobClient.ts",
+        "name": "assertContainerName",
+        "declaration": "export function assertContainerName(name: string): string;"
+      },
+      {
+        "file": "azureBlobClient.ts",
+        "name": "assertBlobName",
+        "declaration": "export function assertBlobName(name: string): string;"
+      },
+      {
+        "file": "azureBlobClient.ts",
+        "name": "BlobClient",
+        "declaration": "export class BlobClient"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosConnection",
+        "declaration": "export interface CosmosConnection { endpoint: string; key: string }"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "parseCosmosConnectionString",
+        "declaration": "export function parseCosmosConnectionString(cs: string): CosmosConnection;"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosError",
+        "declaration": "export class CosmosError"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosConflictError",
+        "declaration": "export class CosmosConflictError"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "PartitionKey",
+        "declaration": "export type PartitionKey = string | number | boolean | null | undefined;"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosItem",
+        "declaration": "export type CosmosItem = { id: string; [k: string]: unknown };"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosQueryParam",
+        "declaration": "export interface CosmosQueryParam { name: string; value: unknown }"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosOptions",
+        "declaration": "export interface CosmosOptions {\n  /** 'AccountEndpoint=…;AccountKey=…;'。環境変数から渡し、ログ・リポジトリへ入れない。 */\n  connectionString: string;\n  fetch?: typeof fetch;\n  now?: () => Date;\n  /** 429 の再試行回数（既定 5）。x-ms-retry-after-ms に従う。 */\n  maxRetries?: number;\n  sleep?: (ms: number) => Promise<void>;\n}"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "cosmosAuthToken",
+        "declaration": "export async function cosmosAuthToken(key: string, verb: string, resourceType: string, resourceLink: string, date: string): Promise<string>;"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "stripCosmosSystemProperties",
+        "declaration": "export function stripCosmosSystemProperties<T>(value: T): T;"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosClient",
+        "declaration": "export class CosmosClient"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosDatabase",
+        "declaration": "export class CosmosDatabase"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "QueryOptions",
+        "declaration": "export interface QueryOptions { partitionKey?: PartitionKey; /** 1 ページの件数（既定 100） */ pageSize?: number; /** 上限件数（暴走防止。既定 10000） */ maxItems?: number }"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosContainer",
+        "declaration": "export class CosmosContainer"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル azureFileStore.ts、azureBlobClient.ts、azureCosmosClient.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "ownerId は必ず認証済みのセッションから取り、リクエストの値をそのまま使わない（他人のファイルの読み書きになる）。Cosmos のコンテナのパーティションキーは /ownerId で作る。直接アップロードは完了確認（completeUpload）を呼ぶまで active にならず、呼ばれない pending の記録と Blob は残るため、期限切れの掃除（定期ジョブ）を利用先で用意する。ブラウザからの直接アップロードにはストレージアカウントの CORS 設定が必要。ウイルス検査・画像の変換・暗号化は含まない。接続文字列（キー）の扱いは azureBlobClient・azureCosmosClient の注意に従う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（azureFileStore.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/azureFileStore.ts",
+    "commit": null,
+    "sha256": "777987542b5ad195a063e008b757c608f3905054a9c608bd6cab01f83032ca64",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azureFileStore.ts",
+      "path": "scripts/catalog/pc-library/azureFileStore.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "azureBlobClient.ts",
+      "path": "scripts/catalog/pc-library/azureBlobClient.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "azureCosmosClient.ts",
+      "path": "scripts/catalog/pc-library/azureCosmosClient.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}

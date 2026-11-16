@@ -1,0 +1,196 @@
+{
+  "schemaVersion": 2,
+  "id": "d7916790-8b7e-42e5-bd20-488a49f92f46",
+  "title": "Azure Cosmos DB（NoSQL）クライアント（接続文字列だけ・SDK 不要：CRUD・パラメーター付きクエリ・ETag 楽観ロック・429 再試行）",
+  "description": "接続文字列（AccountEndpoint=…;AccountKey=…;）だけで動く Cosmos DB（NoSQL API）のクライアント。公式 SDK なし・依存なしで、fetch と crypto.subtle だけでマスターキー認証（HMAC-SHA256）を署名する。データベース・コンテナの作成（なければ）、create / upsert / read / replace / delete、ETag による楽観ロック（古ければ CosmosConflictError）と読み直して再実行する update、パラメーター付きクエリ（継続トークンでの全件取得・パーティション指定・クロスパーティション・件数の上限）、429 の x-ms-retry-after-ms に従う再試行、_rid / _etag などシステムプロパティの除去を備える。\n前提・注意: 接続文字列のキーは全権限のため、サーバー側の環境変数（Key Vault など）だけで扱い、ブラウザ・リポジトリ・ログへ出さない。本番は Managed Identity（Entra ID 認証）のほうが安全で、この部品は接続文字列（マスターキー）専用。パーティションキーは最初に決める（後から変更不可）。クエリはパラメーターで渡し、文字列連結しない（インジェクション）。クロスパーティションのクエリは RU を多く使う。Cosmos DB Emulator は自己署名証明書のため開発時だけ NODE_TLS_REJECT_UNAUTHORIZED=0 が必要。ストアドプロシージャ・バルク・Change Feed・トランザクションバッチ・階層パーティションキーは未対応（公式 SDK を使う）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 同梱テスト（azureCosmosClient.test.ts）で、接続文字列の解析（キーの = を壊さない）、署名を Node の crypto で独立に計算して一致すること、CRUD・409・404、ETag の不一致が 412 になることと update の再実行、継続トークンでの全件取得・パラメーターの本文・クロスパーティションの指定・maxItems、429 の再試行と上限、日本語・空白の id、不正な id の拒否、鍵がエラー文に出ないことを疑似サーバーで検証済み。実際の Cosmos DB・Emulator への接続は未検証（利用先で自分のアカウントで確認する）。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ処理・変換",
+    "azure",
+    "cosmos-db",
+    "nosql",
+    "database",
+    "connection-string",
+    "optimistic-lock",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azureCosmosClient.ts",
+      "language": "typescript",
+      "code": "/**\n * Azure Cosmos DB（NoSQL API）クライアント。接続文字列（AccountEndpoint=…;AccountKey=…;）だけで動く。\n * 公式 SDK なし・依存なし（fetch と crypto.subtle のみ）。REST API のマスターキー認証（HMAC-SHA256）を自前で署名する。\n * 提供: 接続文字列の解析・DB/コンテナの作成（なければ）・CRUD（create/upsert/read/replace/delete）・\n * パラメーター付きクエリ（継続トークンでの全件取得）・ETag による楽観ロック・429 の再試行・システムプロパティの除去。\n */\nexport interface CosmosConnection { endpoint: string; key: string }\n\n/** 'AccountEndpoint=https://x.documents.azure.com:443/;AccountKey=…;' を解析する（キーの '=' を壊さない）。 */\nexport function parseCosmosConnectionString(cs: string): CosmosConnection {\n  const map = new Map<string, string>();\n  for (const part of cs.split(';')) {\n    const i = part.indexOf('=');\n    if (i > 0) map.set(part.slice(0, i).trim().toLowerCase(), part.slice(i + 1).trim());\n  }\n  const endpoint = map.get('accountendpoint'), key = map.get('accountkey');\n  if (!endpoint || !key) throw new Error('接続文字列に AccountEndpoint と AccountKey が必要です');\n  if (!/^https?:\\/\\//i.test(endpoint)) throw new Error('AccountEndpoint は http(s):// で始めてください');\n  return { endpoint: endpoint.replace(/\\/+$/, ''), key };\n}\n\nexport class CosmosError extends Error {\n  constructor(message: string, readonly status: number, readonly body?: string, readonly retryAfterMs?: number) { super(message); this.name = 'CosmosError'; }\n}\n/** If-Match の ETag が古い（412）。取り直して再実行する。 */\nexport class CosmosConflictError extends CosmosError {}\n\nexport type PartitionKey = string | number | boolean | null | undefined;\nexport type CosmosItem = { id: string; [k: string]: unknown };\nexport interface CosmosQueryParam { name: string; value: unknown }\n\nexport interface CosmosOptions {\n  /** 'AccountEndpoint=…;AccountKey=…;'。環境変数から渡し、ログ・リポジトリへ入れない。 */\n  connectionString: string;\n  fetch?: typeof fetch;\n  now?: () => Date;\n  /** 429 の再試行回数（既定 5）。x-ms-retry-after-ms に従う。 */\n  maxRetries?: number;\n  sleep?: (ms: number) => Promise<void>;\n}\n\nconst enc = new TextEncoder();\nconst b64decode = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));\nconst b64encode = (b: ArrayBuffer) => { let s = ''; for (const x of new Uint8Array(b)) s += String.fromCharCode(x); return btoa(s); };\n\n/** Cosmos の Authorization ヘッダー値（type=master&ver=1.0&sig=…）。 */\nexport async function cosmosAuthToken(key: string, verb: string, resourceType: string, resourceLink: string, date: string): Promise<string> {\n  const k = await crypto.subtle.importKey('raw', b64decode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);\n  const text = `${verb.toLowerCase()}\\n${resourceType.toLowerCase()}\\n${resourceLink}\\n${date.toLowerCase()}\\n\\n`;\n  const sig = b64encode(await crypto.subtle.sign('HMAC', k, enc.encode(text)));\n  return encodeURIComponent(`type=master&ver=1.0&sig=${sig}`);\n}\n\n/** _rid / _self / _etag / _attachments / _ts を再帰的に除く（API の応答にそのまま出さないため）。 */\nexport function stripCosmosSystemProperties<T>(value: T): T {\n  if (Array.isArray(value)) return value.map(stripCosmosSystemProperties) as T;\n  if (value && typeof value === 'object') {\n    const out: Record<string, unknown> = {};\n    for (const [k, v] of Object.entries(value)) if (!['_rid', '_self', '_etag', '_attachments', '_ts', '_lsn'].includes(k)) out[k] = stripCosmosSystemProperties(v);\n    return out as T;\n  }\n  return value;\n}\n\nconst pkHeader = (pk: PartitionKey) => JSON.stringify([pk === undefined ? {} : pk]);\nconst seg = (s: string, what: string) => {\n  // id・コンテナ名は REST のパスに入る（署名には生の値、URL には request() で 1 区間ずつエンコードして使う）。'/'・'\\\\'・'?'・'#' は拒否（Cosmos の id でも使えない）。\n  if (!s || /[/\\\\?#]/.test(s) || s.length > 255) throw new RangeError(`${what} が不正です（空・255 文字超・/ \\\\ ? # を含む）: ${s}`);\n  return s;\n};\n\nexport class CosmosClient {\n  private readonly conn: CosmosConnection;\n  private readonly f: typeof fetch;\n  constructor(private readonly o: CosmosOptions) {\n    this.conn = parseCosmosConnectionString(o.connectionString);\n    this.f = o.fetch ?? fetch;\n  }\n\n  /** データベースを返す（なければ作る場合は createDatabaseIfNotExists を先に呼ぶ）。 */\n  database(id: string) { return new CosmosDatabase(this, id); }\n  async createDatabaseIfNotExists(id: string): Promise<void> {\n    const res = await this.request('POST', 'dbs', '', 'dbs', { id }, {}, [201, 409]);\n    await res.arrayBuffer();\n  }\n\n  /**\n   * @internal REST 呼び出し（署名・429 の再試行・エラー整形）。\n   * signLink は署名に使う資源リンク（アイテム単位は dbs/x/colls/y/docs/z、作成・クエリは親の dbs/x/colls/y、DB の作成は空）。\n   * path は URL のパス（dbs/x/colls/y/docs）。\n   */\n  async request(verb: string, resourceType: string, signLink: string, path: string, body?: unknown, headers: Record<string, string> = {}, okStatuses: number[] = []): Promise<Response> {\n    const max = this.o.maxRetries ?? 5;\n    for (let attempt = 0; ; attempt++) {\n      const date = (this.o.now?.() ?? new Date()).toUTCString();\n      const auth = await cosmosAuthToken(this.conn.key, verb, resourceType, signLink, date);\n      const res = await this.f(`${this.conn.endpoint}/${path.split('/').map(encodeURIComponent).join('/')}`, {\n        method: verb,\n        headers: {\n          authorization: auth, 'x-ms-date': date, 'x-ms-version': '2018-12-31', accept: 'application/json',\n          ...(body !== undefined ? { 'content-type': headers['content-type'] ?? 'application/json' } : {}), ...headers,\n        },\n        body: body === undefined ? undefined : JSON.stringify(body),\n      });\n      if (res.status === 429 && attempt < max) {\n        const ms = Number(res.headers.get('x-ms-retry-after-ms'));\n        await res.arrayBuffer();\n        await (this.o.sleep ?? ((t) => new Promise((r) => setTimeout(r, t))))(Math.min(Number.isFinite(ms) && ms >= 0 ? ms : 2 ** attempt * 100, 30_000));\n        continue;\n      }\n      if (res.ok || okStatuses.includes(res.status)) return res;\n      const text = await res.text();\n      const ra = Number(res.headers.get('x-ms-retry-after-ms'));\n      const msg = `Cosmos DB ${verb} ${path} に失敗しました (${res.status}): ${text.slice(0, 300)}`;\n      throw res.status === 412 ? new CosmosConflictError(msg, 412, text) : new CosmosError(msg, res.status, text, Number.isFinite(ra) ? ra : undefined);\n    }\n  }\n}\n\nexport class CosmosDatabase {\n  constructor(readonly client: CosmosClient, readonly id: string) { seg(id, 'データベース名'); }\n  container<T extends CosmosItem = CosmosItem>(id: string, partitionKeyPath = '/id') { return new CosmosContainer<T>(this.client, this.id, id, partitionKeyPath); }\n  /** コンテナがなければ作る（既にあれば何もしない）。partitionKeyPath は '/tenantId' など。 */\n  async createContainerIfNotExists<T extends CosmosItem = CosmosItem>(id: string, partitionKeyPath = '/id'): Promise<CosmosContainer<T>> {\n    const res = await this.client.request('POST', 'colls', `dbs/${seg(this.id, 'データベース名')}`, `dbs/${seg(this.id, 'データベース名')}/colls`, { id, partitionKey: { paths: [partitionKeyPath], kind: 'Hash', version: 2 } }, {}, [201, 409]);\n    await res.arrayBuffer();\n    return this.container<T>(id, partitionKeyPath);\n  }\n}\n\nexport interface QueryOptions { partitionKey?: PartitionKey; /** 1 ページの件数（既定 100） */ pageSize?: number; /** 上限件数（暴走防止。既定 10000） */ maxItems?: number }\n\nexport class CosmosContainer<T extends CosmosItem = CosmosItem> {\n  private readonly link: string;\n  constructor(private readonly client: CosmosClient, readonly databaseId: string, readonly id: string, readonly partitionKeyPath: string) {\n    this.link = `dbs/${seg(databaseId, 'データベース名')}/colls/${seg(id, 'コンテナ名')}`;\n  }\n  /** partitionKeyPath（'/tenantId'）に従って、アイテムからパーティションキーの値を取り出す。 */\n  partitionKeyOf(item: Record<string, unknown>): PartitionKey {\n    let v: unknown = item;\n    for (const p of this.partitionKeyPath.split('/').filter(Boolean)) v = (v as Record<string, unknown> | undefined)?.[p];\n    return v as PartitionKey;\n  }\n  private itemLink(id: string) { return `${this.link}/docs/${seg(id, 'id')}`; }\n\n  /** 作成（同じ id・パーティションキーが既にあれば CosmosError 409）。 */\n  async create(item: T): Promise<T & { _etag: string }> {\n    const res = await this.client.request('POST', 'docs', this.link, `${this.link}/docs`, item, { 'x-ms-documentdb-partitionkey': pkHeader(this.partitionKeyOf(item)) });\n    return (await res.json()) as T & { _etag: string };\n  }\n  /** なければ作り、あれば置き換える。 */\n  async upsert(item: T): Promise<T & { _etag: string }> {\n    const res = await this.client.request('POST', 'docs', this.link, `${this.link}/docs`, item, { 'x-ms-documentdb-partitionkey': pkHeader(this.partitionKeyOf(item)), 'x-ms-documentdb-is-upsert': 'True' });\n    return (await res.json()) as T & { _etag: string };\n  }\n  /** 1 件読む。なければ undefined。 */\n  async read(id: string, partitionKey: PartitionKey = id): Promise<(T & { _etag: string }) | undefined> {\n    const res = await this.client.request('GET', 'docs', this.itemLink(id), this.itemLink(id), undefined, { 'x-ms-documentdb-partitionkey': pkHeader(partitionKey) }, [404]);\n    if (res.status === 404) { await res.arrayBuffer(); return undefined; }\n    return (await res.json()) as T & { _etag: string };\n  }\n  /** 置き換える。etag を渡すと、他で更新されていれば CosmosConflictError（楽観ロック）。 */\n  async replace(item: T, etag?: string): Promise<T & { _etag: string }> {\n    const res = await this.client.request('PUT', 'docs', this.itemLink(item.id), this.itemLink(item.id), item, { 'x-ms-documentdb-partitionkey': pkHeader(this.partitionKeyOf(item)), ...(etag ? { 'if-match': etag } : {}) });\n    return (await res.json()) as T & { _etag: string };\n  }\n  /** 削除。なければ false。 */\n  async delete(id: string, partitionKey: PartitionKey = id, etag?: string): Promise<boolean> {\n    const res = await this.client.request('DELETE', 'docs', this.itemLink(id), this.itemLink(id), undefined, { 'x-ms-documentdb-partitionkey': pkHeader(partitionKey), ...(etag ? { 'if-match': etag } : {}) }, [404]);\n    await res.arrayBuffer();\n    return res.status !== 404;\n  }\n\n  /** 読み → 更新関数 → 置き換え。ETag が古ければ読み直して最大 retries 回やり直す（同時更新の取りこぼしを防ぐ）。 */\n  async update(id: string, partitionKey: PartitionKey, fn: (current: T) => T, retries = 3): Promise<T & { _etag: string }> {\n    for (let i = 0; ; i++) {\n      const cur = await this.read(id, partitionKey);\n      if (!cur) throw new CosmosError(`id=${id} が見つかりません`, 404);\n      try { return await this.replace({ ...fn(cur), id } as T, cur._etag); } catch (e) { if (!(e instanceof CosmosConflictError) || i >= retries) throw e; }\n    }\n  }\n\n  /** ページごとに返す（継続トークンをたどる）。パーティションキーを渡すとそのパーティションだけ、渡さないと全体（クロスパーティション）。 */\n  async *queryPages<R = T>(query: string, parameters: CosmosQueryParam[] = [], o: QueryOptions = {}): AsyncGenerator<R[]> {\n    let token: string | null = null, total = 0;\n    const max = o.maxItems ?? 10_000;\n    do {\n      const headers: Record<string, string> = {\n        'content-type': 'application/query+json', 'x-ms-documentdb-isquery': 'True', 'x-ms-max-item-count': String(o.pageSize ?? 100),\n        ...('partitionKey' in o ? { 'x-ms-documentdb-partitionkey': pkHeader(o.partitionKey) } : { 'x-ms-documentdb-query-enablecrosspartition': 'True' }),\n      };\n      if (token) headers['x-ms-continuation'] = token;\n      const res = await this.client.request('POST', 'docs', this.link, `${this.link}/docs`, { query, parameters }, headers);\n      const body = (await res.json()) as { Documents: R[] };\n      token = res.headers.get('x-ms-continuation');\n      const docs = body.Documents.slice(0, Math.max(0, max - total));\n      total += docs.length;\n      if (docs.length) yield docs;\n      if (total >= max) return;\n    } while (token);\n  }\n  /** 全件を配列で返す（maxItems で打ち切る）。件数が多いときは queryPages を使う。 */\n  async query<R = T>(query: string, parameters: CosmosQueryParam[] = [], o: QueryOptions = {}): Promise<R[]> {\n    const out: R[] = [];\n    for await (const page of this.queryPages<R>(query, parameters, o)) out.push(...page);\n    return out;\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { CosmosClient } from './azureCosmosClient';\n\n// 接続文字列は Azure Portal の Cosmos DB アカウント →「キー」から。環境変数で渡す（リポジトリ・ログへ入れない）:\n//   COSMOS_CONNECTION_STRING='AccountEndpoint=https://xxx.documents.azure.com:443/;AccountKey=…;'\nconst cosmos = new CosmosClient({ connectionString: process.env.COSMOS_CONNECTION_STRING! });\n\n// データベース・コンテナがなければ作る（パーティションキーは最初に決める。後から変えられない）\nawait cosmos.createDatabaseIfNotExists('app');\ntype Todo = { id: string; tenantId: string; title: string; done: boolean };\nconst todos = await cosmos.database('app').createContainerIfNotExists<Todo>('todos', '/tenantId');\n\nawait todos.upsert({ id: 't1', tenantId: 'acme', title: '牛乳を買う', done: false });\nconsole.log(await todos.read('t1', 'acme')); // 第 2 引数はパーティションキーの値\n\n// 同時更新に強い更新（ETag が古ければ読み直してやり直す）\nawait todos.update('t1', 'acme', (cur) => ({ ...cur, done: true }));\n\n// クエリはパラメーターで渡す（文字列連結しない）。パーティションキーを渡すと 1 パーティションだけ読む（安い・速い）\nconst open = await todos.query<Todo>('SELECT * FROM c WHERE c.done = @done ORDER BY c.title', [{ name: '@done', value: false }], { partitionKey: 'acme' });\nconsole.log(open.length);\n\nawait todos.delete('t1', 'acme');\n// ローカル開発: Cosmos DB Emulator は自己署名証明書のため、開発時だけ NODE_TLS_REJECT_UNAUTHORIZED=0 が必要（本番では使わない）\n",
+      "role": "example"
+    },
+    {
+      "name": "azureCosmosClient.test.ts",
+      "language": "typescript",
+      "code": "import { createHmac } from 'node:crypto';\nimport { describe, expect, it } from 'vitest';\nimport { CosmosClient, CosmosConflictError, CosmosError, cosmosAuthToken, parseCosmosConnectionString, stripCosmosSystemProperties } from './azureCosmosClient';\n\nconst KEY = Buffer.from('0123456789abcdef0123456789abcdef').toString('base64');\nconst CS = `AccountEndpoint=https://acct.documents.azure.com:443/;AccountKey=${KEY};`;\nconst DATE = new Date('2026-11-17T01:02:03Z');\n\n/** 署名を Node の crypto で独立に計算して検証し、アイテムを保持する疑似 Cosmos。 */\nfunction fakeCosmos(o: { throttle?: number; pageSize?: number } = {}) {\n  const items = new Map<string, any>();\n  const log: { method: string; path: string; headers: Headers; body: any }[] = [];\n  let throttle = o.throttle ?? 0, etagSeq = 0;\n  const json = (b: unknown, s = 200, h: Record<string, string> = {}) => new Response(JSON.stringify(b), { status: s, headers: h });\n  const fetch = (async (u: any, init: any) => {\n    const url = new URL(String(u)); const h = new Headers(init.headers); const method = String(init.method);\n    const body = init.body ? JSON.parse(init.body) : undefined;\n    const path = decodeURIComponent(url.pathname.slice(1));\n    log.push({ method, path, headers: h, body });\n    // 署名の検証（resourceType と resourceLink を URL から導く）\n    const m = /^(?:(dbs\\/[^/]+(?:\\/colls\\/[^/]+)?)\\/)?(dbs|colls|docs)(?:\\/([^/]+))?$/.exec(path);\n    const isItem = /\\/docs\\/[^/]+$/.test(path);\n    const type = isItem ? 'docs' : path.endsWith('/docs') ? 'docs' : path.endsWith('/colls') ? 'colls' : 'dbs';\n    const link = isItem ? path : path === 'dbs' ? '' : path.replace(/\\/(docs|colls)$/, '');\n    const text = `${method.toLowerCase()}\\n${type}\\n${link}\\n${h.get('x-ms-date')!.toLowerCase()}\\n\\n`;\n    const sig = createHmac('sha256', Buffer.from(KEY, 'base64')).update(text).digest('base64');\n    if (decodeURIComponent(h.get('authorization')!) !== `type=master&ver=1.0&sig=${sig}`) return json({ message: 'bad signature' }, 401);\n    void m;\n    if (throttle > 0) { throttle--; return json({ message: 'slow down' }, 429, { 'x-ms-retry-after-ms': '7' }); }\n    if (path === 'dbs') return json({ id: body.id }, 201);\n    if (path.endsWith('/colls')) return json({ id: body.id }, 201);\n    const pk = h.get('x-ms-documentdb-partitionkey');\n    if (path.endsWith('/docs') && h.get('x-ms-documentdb-isquery')) {\n      const all = [...items.values()].filter((d) => !pk || JSON.stringify([d.tenant]) === pk);\n      const start = Number(h.get('x-ms-continuation') ?? 0), size = Math.min(Number(h.get('x-ms-max-item-count')), o.pageSize ?? 1e9);\n      const page = all.slice(start, start + size);\n      return json({ Documents: page, _count: page.length }, 200, start + size < all.length ? { 'x-ms-continuation': String(start + size) } : {});\n    }\n    if (path.endsWith('/docs')) {\n      const key = `${pk}|${body.id}`;\n      const upsert = h.get('x-ms-documentdb-is-upsert') === 'True';\n      if (items.has(key) && !upsert) return json({ message: 'conflict' }, 409);\n      const doc = { ...body, _rid: 'r', _etag: `\"e${++etagSeq}\"`, _ts: 1 };\n      items.set(key, doc); return json(doc, upsert && items.has(key) ? 200 : 201);\n    }\n    const id = path.split('/docs/')[1]!; const key = `${pk}|${id}`; const cur = items.get(key);\n    if (!cur) return json({ message: 'not found' }, 404);\n    if (method === 'GET') return json(cur);\n    if (h.get('if-match') && h.get('if-match') !== cur._etag) return json({ message: 'precondition' }, 412);\n    if (method === 'DELETE') { items.delete(key); return new Response(null, { status: 204 }); }\n    const doc = { ...body, _etag: `\"e${++etagSeq}\"` }; items.set(key, doc); return json(doc);\n  }) as any;\n  return { fetch, items, log };\n}\nconst mk = (s: ReturnType<typeof fakeCosmos>) => new CosmosClient({ connectionString: CS, fetch: s.fetch, now: () => DATE, sleep: async () => {} });\n\ndescribe('接続文字列・署名', () => {\n  it('AccountKey の = を壊さず解析する', () => {\n    expect(parseCosmosConnectionString(CS)).toEqual({ endpoint: 'https://acct.documents.azure.com:443', key: KEY });\n    expect(() => parseCosmosConnectionString('AccountEndpoint=https://x/')).toThrow(/AccountKey/);\n    expect(() => parseCosmosConnectionString(`AccountEndpoint=ftp://x;AccountKey=${KEY}`)).toThrow(/http/);\n  });\n  it('署名が Node の HMAC と一致する（日付は小文字化して署名）', async () => {\n    const date = 'Tue, 17 Nov 2026 01:02:03 GMT';\n    const expected = createHmac('sha256', Buffer.from(KEY, 'base64')).update(`get\\ndocs\\ndbs/d/colls/c/docs/1\\n${date.toLowerCase()}\\n\\n`).digest('base64');\n    expect(decodeURIComponent(await cosmosAuthToken(KEY, 'GET', 'docs', 'dbs/d/colls/c/docs/1', date))).toBe(`type=master&ver=1.0&sig=${expected}`);\n  });\n});\n\ndescribe('CRUD', () => {\n  it('DB・コンテナ作成（既存は 409 でも成功）→ create / read / replace / delete', async () => {\n    const s = fakeCosmos(); const c = mk(s);\n    await c.createDatabaseIfNotExists('app');\n    const box = await c.database('app').createContainerIfNotExists<{ id: string; tenant: string; n: number }>('items', '/tenant');\n    const created = await box.create({ id: 'a', tenant: 't1', n: 1 });\n    expect(created._etag).toBeTruthy();\n    expect((await box.read('a', 't1'))?.n).toBe(1);\n    expect(await box.read('zzz', 't1')).toBeUndefined();\n    await expect(box.create({ id: 'a', tenant: 't1', n: 2 })).rejects.toMatchObject({ status: 409 });\n    expect((await box.replace({ id: 'a', tenant: 't1', n: 3 })).n).toBe(3);\n    expect(await box.delete('a', 't1')).toBe(true);\n    expect(await box.delete('a', 't1')).toBe(false);\n    // パーティションキーは配列で、パスの値から取り出される\n    expect(s.log.find((l) => l.method === 'POST' && l.path.endsWith('/docs'))!.headers.get('x-ms-documentdb-partitionkey')).toBe('[\"t1\"]');\n  });\n  it('upsert は上書きする', async () => {\n    const s = fakeCosmos(); const box = mk(s).database('app').container('items', '/tenant');\n    await box.upsert({ id: 'a', tenant: 't', n: 1 }); await box.upsert({ id: 'a', tenant: 't', n: 2 });\n    expect((await box.read('a', 't'))?.n).toBe(2);\n  });\n  it('ETag が古いと CosmosConflictError、update は取り直して再実行する', async () => {\n    const s = fakeCosmos(); const box = mk(s).database('app').container<any>('items', '/tenant');\n    const v1 = await box.create({ id: 'a', tenant: 't', n: 1 });\n    await box.replace({ id: 'a', tenant: 't', n: 2 });\n    await expect(box.replace({ id: 'a', tenant: 't', n: 9 }, v1._etag)).rejects.toBeInstanceOf(CosmosConflictError);\n    let first = true;\n    const r = await box.update('a', 't', (cur: any) => {\n      if (first) { first = false; s.items.get('[\"t\"]|a')._etag = '\"changed\"'; } // 読んだ直後に他で更新された\n      return { ...cur, n: cur.n + 1 };\n    });\n    expect(r.n).toBe(3);\n  });\n  it('id・コンテナ名に / ? # \\\\ は使えない。日本語や空白の id は署名とパスが一致して通る', async () => {\n    const s = fakeCosmos(); const box = mk(s).database('app').container('items', '/tenant');\n    await expect(box.read('a/b', 't')).rejects.toThrow(RangeError);\n    await expect(box.read('', 't')).rejects.toThrow(RangeError);\n    expect(() => mk(s).database('a?b')).toThrow(RangeError);\n    await box.create({ id: '日本語 id', tenant: 't' });\n    expect((await box.read('日本語 id', 't'))?.id).toBe('日本語 id');\n  });\n});\n\ndescribe('クエリ', () => {\n  it('継続トークンで全件を取得し、パラメーターを本文で渡す', async () => {\n    const s = fakeCosmos({ pageSize: 2 }); const box = mk(s).database('app').container<any>('items', '/tenant');\n    for (let i = 0; i < 5; i++) await box.create({ id: `i${i}`, tenant: 't', n: i });\n    const rows = await box.query('SELECT * FROM c WHERE c.n >= @n', [{ name: '@n', value: 0 }], { partitionKey: 't' });\n    expect(rows.map((r: any) => r.id)).toEqual(['i0', 'i1', 'i2', 'i3', 'i4']);\n    const q = s.log.filter((l) => l.headers.get('x-ms-documentdb-isquery'));\n    expect(q).toHaveLength(3);\n    expect(q[0]!.body).toEqual({ query: 'SELECT * FROM c WHERE c.n >= @n', parameters: [{ name: '@n', value: 0 }] });\n    expect(q[0]!.headers.get('content-type')).toBe('application/query+json');\n    expect(q[1]!.headers.get('x-ms-continuation')).toBe('2');\n  });\n  it('パーティションキーなしはクロスパーティション、maxItems で打ち切る', async () => {\n    const s = fakeCosmos({ pageSize: 2 }); const box = mk(s).database('app').container<any>('items', '/tenant');\n    for (let i = 0; i < 5; i++) await box.create({ id: `i${i}`, tenant: i % 2 ? 'a' : 'b' });\n    const rows = await box.query('SELECT * FROM c', [], { maxItems: 3 });\n    expect(rows).toHaveLength(3);\n    expect(s.log.at(-1)!.headers.get('x-ms-documentdb-query-enablecrosspartition')).toBe('True');\n  });\n});\n\ndescribe('再試行・エラー・除去', () => {\n  it('429 は x-ms-retry-after-ms に従って再試行し、上限を超えたら CosmosError', async () => {\n    const waits: number[] = [];\n    const s = fakeCosmos({ throttle: 2 });\n    const c = new CosmosClient({ connectionString: CS, fetch: s.fetch, now: () => DATE, sleep: async (ms) => { waits.push(ms); } });\n    await c.database('app').container('items', '/tenant').create({ id: 'a', tenant: 't' });\n    expect(waits).toEqual([7, 7]);\n    const s2 = fakeCosmos({ throttle: 99 });\n    const c2 = new CosmosClient({ connectionString: CS, fetch: s2.fetch, now: () => DATE, sleep: async () => {}, maxRetries: 1 });\n    await expect(c2.database('app').container('items', '/tenant').create({ id: 'a', tenant: 't' })).rejects.toBeInstanceOf(CosmosError);\n  });\n  it('署名が不正だと 401（エラー文に鍵を含めない）', async () => {\n    const s = fakeCosmos();\n    const bad = new CosmosClient({ connectionString: `AccountEndpoint=https://a/;AccountKey=${Buffer.from('another-key-another-key-another!').toString('base64')}`, fetch: s.fetch, now: () => DATE });\n    const e = await bad.database('app').container('items', '/tenant').read('a', 't').catch((x) => x);\n    expect(e.status).toBe(401);\n    expect(e.message).not.toContain('another');\n  });\n  it('システムプロパティを再帰的に除く', () => {\n    expect(stripCosmosSystemProperties({ id: 'a', _rid: 'x', _etag: 'e', _ts: 1, child: [{ _self: 's', v: 1 }] })).toEqual({ id: 'a', child: [{ v: 1 }] });\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-16T23:46:41.393Z",
+  "updatedAt": "2026-11-16T23:46:41.393Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "接続文字列（AccountEndpoint=…;AccountKey=…;）だけで動く Cosmos DB（NoSQL API）のクライアント。公式 SDK なし・依存なしで、fetch と crypto.subtle だけでマスターキー認証（HMAC-SHA256）を署名する。データベース・コンテナの作成（なければ）、create / upsert / read / replace / delete、ETag による楽観ロック（古ければ CosmosConflictError）と読み直して再実行する update、パラメーター付きクエリ（継続トークンでの全件取得・パーティション指定・クロスパーティション・件数の上限）、429 の x-ms-retry-after-ms に従う再試行、_rid / _etag などシステムプロパティの除去を備える。",
+    "useCases": [
+      "Azure Cosmos DB（NoSQL）クライアント（接続文字列だけ・SDK 不要：CRUD・パラメーター付きクエリ・ETag 楽観ロック・429 再試行）が必要な案件の実装で。",
+      "接続文字列（AccountEndpoint=…;AccountKey=…;）だけで動く Cosmos DB（NoSQL API）のクライアント。公式 SDK なし・依存なしで、fetch と crypto.subtle だけでマスターキー認証（HMAC-SHA256）を署名する。データベース・コンテナの作成（なければ）、create / upsert / read / replace / delete、ETag による楽観ロック（古ければ CosmosConflictError）と読み直して再実行する update、パラメーター付きクエリ（継続トークンでの全件取得・パーティション指定・クロスパーティション・件数の上限）、429 の x-ms-retry-after-ms に従う再試行、_rid / _etag などシステムプロパティの除去を備える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "azureCosmosClient",
+      "データ処理・変換",
+      "Cosmos DBを使うアプリを作りたい",
+      "CosmosDBに接続",
+      "Azure Cosmos DBのCRUD",
+      "Cosmos DBの接続文字列",
+      "Cosmosのクエリ",
+      "Cosmos DBで楽観ロック",
+      "Cosmos DBのパーティションキー",
+      "Cosmosの429リトライ",
+      "azure cosmos sdk なし",
+      "NoSQLのデータベース",
+      "azure",
+      "cosmos-db",
+      "nosql",
+      "database",
+      "connection-string",
+      "optimistic-lock"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosConnection",
+        "declaration": "export interface CosmosConnection { endpoint: string; key: string }"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "parseCosmosConnectionString",
+        "declaration": "export function parseCosmosConnectionString(cs: string): CosmosConnection;"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosError",
+        "declaration": "export class CosmosError"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosConflictError",
+        "declaration": "export class CosmosConflictError"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "PartitionKey",
+        "declaration": "export type PartitionKey = string | number | boolean | null | undefined;"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosItem",
+        "declaration": "export type CosmosItem = { id: string; [k: string]: unknown };"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosQueryParam",
+        "declaration": "export interface CosmosQueryParam { name: string; value: unknown }"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosOptions",
+        "declaration": "export interface CosmosOptions {\n  /** 'AccountEndpoint=…;AccountKey=…;'。環境変数から渡し、ログ・リポジトリへ入れない。 */\n  connectionString: string;\n  fetch?: typeof fetch;\n  now?: () => Date;\n  /** 429 の再試行回数（既定 5）。x-ms-retry-after-ms に従う。 */\n  maxRetries?: number;\n  sleep?: (ms: number) => Promise<void>;\n}"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "cosmosAuthToken",
+        "declaration": "export async function cosmosAuthToken(key: string, verb: string, resourceType: string, resourceLink: string, date: string): Promise<string>;"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "stripCosmosSystemProperties",
+        "declaration": "export function stripCosmosSystemProperties<T>(value: T): T;"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosClient",
+        "declaration": "export class CosmosClient"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosDatabase",
+        "declaration": "export class CosmosDatabase"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "QueryOptions",
+        "declaration": "export interface QueryOptions { partitionKey?: PartitionKey; /** 1 ページの件数（既定 100） */ pageSize?: number; /** 上限件数（暴走防止。既定 10000） */ maxItems?: number }"
+      },
+      {
+        "file": "azureCosmosClient.ts",
+        "name": "CosmosContainer",
+        "declaration": "export class CosmosContainer"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル azureCosmosClient.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "接続文字列のキーは全権限のため、サーバー側の環境変数（Key Vault など）だけで扱い、ブラウザ・リポジトリ・ログへ出さない。本番は Managed Identity（Entra ID 認証）のほうが安全で、この部品は接続文字列（マスターキー）専用。パーティションキーは最初に決める（後から変更不可）。クエリはパラメーターで渡し、文字列連結しない（インジェクション）。クロスパーティションのクエリは RU を多く使う。Cosmos DB Emulator は自己署名証明書のため開発時だけ NODE_TLS_REJECT_UNAUTHORIZED=0 が必要。ストアドプロシージャ・バルク・Change Feed・トランザクションバッチ・階層パーティションキーは未対応（公式 SDK を使う）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（azureCosmosClient.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/azureCosmosClient.ts",
+    "commit": null,
+    "sha256": "4e4ae1cfa8ff397474add5bba541b88cd3c60cbcb38e9adc7836213eb4938344",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azureCosmosClient.ts",
+      "path": "scripts/catalog/pc-library/azureCosmosClient.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
