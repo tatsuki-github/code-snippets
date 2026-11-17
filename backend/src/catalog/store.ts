@@ -97,7 +97,10 @@ export class CatalogStore {
         } catch (e) {
           // A deletion can finish between reading the directory and opening the file.
           if (e instanceof CatalogError && e.status === 404) return undefined;
-          throw e;
+          // Skip corrupt / schema-incompatible entries so one bad file cannot break search.
+          const detail = e instanceof Error ? e.message : String(e);
+          console.warn(`[catalog] skip invalid snippet ${id}: ${detail}`);
+          return undefined;
         }
       }),
     );

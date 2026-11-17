@@ -248673,7 +248673,9 @@ var CatalogStore = class {
           return await this.get(id2);
         } catch (e) {
           if (e instanceof CatalogError && e.status === 404) return void 0;
-          throw e;
+          const detail = e instanceof Error ? e.message : String(e);
+          console.warn(`[catalog] skip invalid snippet ${id2}: ${detail}`);
+          return void 0;
         }
       })
     );
