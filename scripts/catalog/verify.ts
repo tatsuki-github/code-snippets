@@ -1,8 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { CatalogStore, projectRoot } from "../../backend/src/catalog/store";
 import { analyzeFiles, fingerprint } from "../../backend/src/catalog/analyze";
+// --only <id>[,<id>...] で、追加・修正した部品だけ検証記録を更新する（全件の checkedAt を書き換えないため）
+const onlyArg = process.argv.indexOf("--only");
+const only =
+  onlyArg >= 0 ? new Set((process.argv[onlyArg + 1] ?? "").split(",")) : null;
 const store = new CatalogStore();
-const snippets = await store.list();
+const snippets = (await store.list()).filter((s) => !only || only.has(s.id));
+if (only && snippets.length !== only.size)
+  throw Error("--only に存在しない id があります");
 // Refresh inferred API declarations before checking, never infer supported version ranges.
 for (const s of snippets) {
   const exports = analyzeFiles(s.files).exports;
