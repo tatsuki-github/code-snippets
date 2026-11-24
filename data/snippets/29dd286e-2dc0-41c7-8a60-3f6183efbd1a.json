@@ -1,0 +1,161 @@
+{
+  "schemaVersion": 2,
+  "id": "29dd286e-2dc0-41c7-8a60-3f6183efbd1a",
+  "title": "確率的データ構造（HyperLogLog・Bloom フィルター・Count-Min・Top-K）",
+  "description": "巨大なログ・イベントを一定のメモリで近似集計する。HyperLogLog でユニーク数、Bloom フィルターで既出の判定、Count-Min で出現回数の上限、Space-Saving で上位 k 件。どれも merge でき、MurmurHash3 は公開のテストベクトルで確認済み。\n前提・注意: 近似値であり、誤差の範囲を理解して使う。ハッシュは暗号用ではないため、攻撃者が値を選べる入力（ハッシュ衝突を狙う）には使わない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ処理・変換",
+    "sketch",
+    "approximate",
+    "streaming",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "approxSketches.ts",
+      "language": "typescript",
+      "code": "/**\n * 確率的データ構造（スケッチ）: 巨大なログ・イベントを、一定のメモリで近似集計する。どれも別々に集計した結果を merge できる。\n *\n * - HyperLogLog: 異なる値の数（ユニークユーザー数など）。精度 p（2^p 個のレジスタ）で標準誤差 ≈ 1.04 / √(2^p)。\n *   少ないうちは linear counting に切り替えて正確に近い値を返す\n * - BloomFilter: 「見たことがあるか」。偽陽性（見ていないのに「ある」）はあるが偽陰性は無い。件数と許容誤り率から大きさを決める\n * - CountMinSketch: 値ごとの出現回数の上限付き近似（実際より少なくは数えない）\n * - TopK（Space-Saving）: 出現回数の上位 k 件。誤差の上限（error）付き\n * - ハッシュは 32 bit の MurmurHash3 を 2 つの種で使う（暗号用ではない。攻撃者が値を選べる入力には向かない）\n */\n\nconst enc = new TextEncoder();\n\n/** MurmurHash3 x86 32 bit */\nexport function murmur3(input: string | Uint8Array, seed = 0): number {\n  const data = typeof input === 'string' ? enc.encode(input) : input;\n  let h = seed >>> 0;\n  const c1 = 0xcc9e2d51;\n  const c2 = 0x1b873593;\n  const n = data.length & ~3;\n  for (let i = 0; i < n; i += 4) {\n    let k = data[i]! | (data[i + 1]! << 8) | (data[i + 2]! << 16) | (data[i + 3]! << 24);\n    k = Math.imul(k, c1);\n    k = (k << 15) | (k >>> 17);\n    k = Math.imul(k, c2);\n    h ^= k;\n    h = (h << 13) | (h >>> 19);\n    h = (Math.imul(h, 5) + 0xe6546b64) | 0;\n  }\n  let k = 0;\n  switch (data.length & 3) {\n    case 3:\n      k ^= data[n + 2]! << 16;\n    // falls through\n    case 2:\n      k ^= data[n + 1]! << 8;\n    // falls through\n    case 1:\n      k ^= data[n]!;\n      k = Math.imul(k, c1);\n      k = (k << 15) | (k >>> 17);\n      k = Math.imul(k, c2);\n      h ^= k;\n  }\n  h ^= data.length;\n  h ^= h >>> 16;\n  h = Math.imul(h, 0x85ebca6b);\n  h ^= h >>> 13;\n  h = Math.imul(h, 0xc2b2ae35);\n  h ^= h >>> 16;\n  return h >>> 0;\n}\n\nexport class HyperLogLog {\n  readonly registers: Uint8Array;\n  private readonly m: number;\n  constructor(readonly precision = 14) {\n    if (!Number.isInteger(precision) || precision < 4 || precision > 16) throw new RangeError('precision must be 4..16');\n    this.m = 1 << precision;\n    this.registers = new Uint8Array(this.m);\n  }\n  add(value: string): this {\n    // 2 つの 32 bit ハッシュから、先頭 p bit を番地、残りの 64 - p bit の先頭の 0 の数 + 1 を値にする\n    const h1 = murmur3(value, 0x9747b28c);\n    const h2 = murmur3(value, 0x5bd1e995);\n    const idx = h1 >>> (32 - this.precision);\n    const restHigh = (h1 << this.precision) >>> 0; // 残りの上位（32 - p bit）\n    let rank: number;\n    if (restHigh !== 0) rank = Math.clz32(restHigh) + 1;\n    else rank = 32 - this.precision + (h2 === 0 ? 32 : Math.clz32(h2)) + 1;\n    if (rank > this.registers[idx]!) this.registers[idx] = rank;\n    return this;\n  }\n  count(): number {\n    const m = this.m;\n    let sum = 0;\n    let zeros = 0;\n    for (const r of this.registers) {\n      sum += 2 ** -r;\n      if (r === 0) zeros++;\n    }\n    const alpha = m === 16 ? 0.673 : m === 32 ? 0.697 : m === 64 ? 0.709 : 0.7213 / (1 + 1.079 / m);\n    const raw = (alpha * m * m) / sum;\n    if (raw <= 2.5 * m && zeros > 0) return Math.round(m * Math.log(m / zeros)); // 少ない件数は linear counting\n    return Math.round(raw);\n  }\n  merge(other: HyperLogLog): this {\n    if (other.precision !== this.precision) throw new RangeError('precision mismatch');\n    for (let i = 0; i < this.m; i++) if (other.registers[i]! > this.registers[i]!) this.registers[i] = other.registers[i]!;\n    return this;\n  }\n  /** 保存・転送用（バイト列） */\n  toBytes(): Uint8Array {\n    return Uint8Array.of(this.precision, ...this.registers);\n  }\n  static fromBytes(b: Uint8Array): HyperLogLog {\n    const h = new HyperLogLog(b[0]);\n    if (b.length !== h.registers.length + 1) throw new RangeError('invalid HyperLogLog bytes');\n    h.registers.set(b.subarray(1));\n    return h;\n  }\n}\n\nexport class BloomFilter {\n  readonly bits: Uint8Array;\n  readonly size: number;\n  readonly hashes: number;\n  constructor(expectedItems: number, falsePositiveRate = 0.01) {\n    if (!(expectedItems > 0) || !(falsePositiveRate > 0 && falsePositiveRate < 1)) throw new RangeError('invalid bloom filter parameters');\n    this.size = Math.max(8, Math.ceil((-expectedItems * Math.log(falsePositiveRate)) / Math.LN2 ** 2));\n    this.hashes = Math.max(1, Math.round((this.size / expectedItems) * Math.LN2));\n    this.bits = new Uint8Array(Math.ceil(this.size / 8));\n  }\n  private *positions(value: string) {\n    // Kirsch–Mitzenmacher: 2 つのハッシュから k 個の位置を作る\n    const a = murmur3(value, 0);\n    const b = murmur3(value, a) | 1;\n    for (let i = 0; i < this.hashes; i++) yield ((a + Math.imul(i, b)) >>> 0) % this.size;\n  }\n  add(value: string): this {\n    for (const p of this.positions(value)) this.bits[p >> 3]! |= 1 << (p & 7);\n    return this;\n  }\n  /** false なら確実に未登録。true は「たぶん登録済み」 */\n  has(value: string): boolean {\n    for (const p of this.positions(value)) if (!(this.bits[p >> 3]! & (1 << (p & 7)))) return false;\n    return true;\n  }\n  merge(other: BloomFilter): this {\n    if (other.size !== this.size || other.hashes !== this.hashes) throw new RangeError('bloom filter shape mismatch');\n    for (let i = 0; i < this.bits.length; i++) this.bits[i]! |= other.bits[i]!;\n    return this;\n  }\n}\n\nexport class CountMinSketch {\n  readonly table: Uint32Array;\n  readonly width: number;\n  readonly depth: number;\n  total = 0;\n  /** epsilon: 誤差の幅（総数に対する割合）、delta: その幅を超える確率 */\n  constructor(epsilon = 0.001, delta = 0.01) {\n    this.width = Math.ceil(Math.E / epsilon);\n    this.depth = Math.ceil(Math.log(1 / delta));\n    this.table = new Uint32Array(this.width * this.depth);\n  }\n  private idx(value: string, row: number) {\n    return row * this.width + (murmur3(value, row * 0x9e3779b1) % this.width);\n  }\n  add(value: string, count = 1): this {\n    for (let r = 0; r < this.depth; r++) this.table[this.idx(value, r)]! += count;\n    this.total += count;\n    return this;\n  }\n  /** 実際の回数以上の値（多めに見積もる） */\n  estimate(value: string): number {\n    let min = Infinity;\n    for (let r = 0; r < this.depth; r++) min = Math.min(min, this.table[this.idx(value, r)]!);\n    return min;\n  }\n  merge(other: CountMinSketch): this {\n    if (other.width !== this.width || other.depth !== this.depth) throw new RangeError('count-min shape mismatch');\n    for (let i = 0; i < this.table.length; i++) this.table[i]! += other.table[i]!;\n    this.total += other.total;\n    return this;\n  }\n}\n\n/** 上位 k 件（Space-Saving 法）。容量は k より大きく取るほど正確（既定 10k） */\nexport class TopK {\n  private counts = new Map<string, { count: number; error: number }>();\n  constructor(readonly k: number, readonly capacity = Math.max(k * 10, 100)) {}\n  add(value: string, n = 1): this {\n    const e = this.counts.get(value);\n    if (e) e.count += n;\n    else if (this.counts.size < this.capacity) this.counts.set(value, { count: n, error: 0 });\n    else {\n      // 最小の項目を置き換える。置き換えた値の誤差はその最小値まで\n      let minKey = '';\n      let min = Infinity;\n      for (const [key, v] of this.counts) if (v.count < min) [minKey, min] = [key, v.count];\n      this.counts.delete(minKey);\n      this.counts.set(value, { count: min + n, error: min });\n    }\n    return this;\n  }\n  /** count は上限、count - error は下限 */\n  top(): { value: string; count: number; error: number }[] {\n    return [...this.counts].map(([value, v]) => ({ value, ...v })).sort((a, b) => b.count - a.count || (a.value < b.value ? -1 : 1)).slice(0, this.k);\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { BloomFilter, CountMinSketch, HyperLogLog, TopK } from './approxSketches';\n\n// アクセスログからの日次集計（1 億行でもメモリは数十 KB〜数 MB で一定）\nconst uu = new HyperLogLog(14); // 16 KB・誤差 約 0.8%\nconst pages = new TopK(10);\nconst perPage = new CountMinSketch(0.0001, 0.01);\nconst seenOrders = new BloomFilter(1_000_000, 0.001);\n\nfor (let i = 0; i < 200_000; i++) {\n  const user = `user-${i % 50_000}`;\n  const page = `/items/${i % 37 === 0 ? 'sale' : i % 1000}`;\n  uu.add(user);\n  pages.add(page);\n  perPage.add(page);\n}\nconsole.log('ユニークユーザー（約）', uu.count()); // ≈ 50000\nconsole.log('人気ページ', pages.top().slice(0, 3));\nconsole.log('/items/sale の閲覧数（以上）', perPage.estimate('/items/sale'));\n\n// 取り込みの重複チェック: false なら確実に初めて\nconsole.log(seenOrders.has('ORD-1'), seenOrders.add('ORD-1').has('ORD-1')); // false true\n\n// 時間ごとの HyperLogLog を足し合わせて日次のユニーク数にする（ユーザー ID を保存しなくてよい）\nconst morning = new HyperLogLog(14).add('a').add('b');\nconst evening = new HyperLogLog(14).add('b').add('c');\nconsole.log(morning.merge(evening).count()); // 3\n",
+      "role": "example"
+    },
+    {
+      "name": "approxSketches.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { BloomFilter, CountMinSketch, HyperLogLog, TopK, murmur3 } from './approxSketches';\n\ndescribe('murmur3', () => {\n  it('公開されている MurmurHash3 x86_32 のテストベクトルと一致する', () => {\n    expect(murmur3('', 0)).toBe(0);\n    expect(murmur3('', 1)).toBe(0x514e28b7);\n    expect(murmur3('', 0xffffffff)).toBe(0x81f16f39);\n    expect(murmur3(new Uint8Array([0xff, 0xff, 0xff, 0xff]), 0)).toBe(0x76293b50);\n    expect(murmur3(new Uint8Array([0x21, 0x43, 0x65, 0x87]), 0)).toBe(0xf55b516b);\n    expect(murmur3(new Uint8Array([0x21, 0x43, 0x65]), 0)).toBe(0x7e4a8634);\n    expect(murmur3('Hello, world!', 0x9747b28c)).toBe(0x24884cba);\n    expect(murmur3('The quick brown fox jumps over the lazy dog', 0x9747b28c)).toBe(0x2fa826cd);\n  });\n});\n\ndescribe('HyperLogLog', () => {\n  it('少数から 100 万件まで誤差 3% 以内（p=14）。同じ値を何度足しても増えない', () => {\n    for (const n of [1, 10, 1000, 50_000, 1_000_000]) {\n      const h = new HyperLogLog(14);\n      for (let i = 0; i < n; i++) h.add(`id-${i}`);\n      for (let i = 0; i < Math.min(n, 1000); i++) h.add(`id-${i}`);\n      expect(Math.abs(h.count() - n) / n, `n=${n}`).toBeLessThan(n < 100 ? 0.01 : 0.03);\n    }\n    expect(new HyperLogLog(10).count()).toBe(0);\n  });\n  it('merge は和集合のユニーク数。保存して戻せる。精度が違うものは merge できない', () => {\n    const a = new HyperLogLog(12);\n    const b = new HyperLogLog(12);\n    for (let i = 0; i < 20_000; i++) a.add(`u${i}`);\n    for (let i = 10_000; i < 30_000; i++) b.add(`u${i}`);\n    expect(Math.abs(a.merge(b).count() - 30_000) / 30_000).toBeLessThan(0.05);\n    expect(HyperLogLog.fromBytes(a.toBytes()).count()).toBe(a.count());\n    expect(() => a.merge(new HyperLogLog(10))).toThrow(RangeError);\n    expect(() => new HyperLogLog(3)).toThrow(RangeError);\n  });\n});\n\ndescribe('BloomFilter', () => {\n  it('偽陰性は無く、偽陽性率はほぼ指定どおり', () => {\n    const f = new BloomFilter(10_000, 0.01);\n    for (let i = 0; i < 10_000; i++) f.add(`in-${i}`);\n    for (let i = 0; i < 10_000; i++) expect(f.has(`in-${i}`)).toBe(true);\n    let fp = 0;\n    for (let i = 0; i < 20_000; i++) if (f.has(`out-${i}`)) fp++;\n    expect(fp / 20_000).toBeLessThan(0.02);\n    expect(f.hashes).toBe(7);\n    const g = new BloomFilter(10_000, 0.01).add('x');\n    expect(f.merge(g).has('x')).toBe(true);\n    expect(() => f.merge(new BloomFilter(10, 0.5))).toThrow(RangeError);\n    expect(() => new BloomFilter(0)).toThrow(RangeError);\n  });\n});\n\ndescribe('CountMinSketch / TopK', () => {\n  // 偏りのある分布: 値 i の出現回数は 1000 / (i + 1)\n  const stream: string[] = [];\n  for (let i = 0; i < 200; i++) for (let j = 0; j < Math.floor(1000 / (i + 1)); j++) stream.push(`v${i}`);\n  for (let i = stream.length - 1; i > 0; i--) {\n    const j = (i * 7919) % (i + 1);\n    [stream[i], stream[j]] = [stream[j]!, stream[i]!];\n  }\n  it('Count-Min は少なく数えず、誤差は epsilon × 総数 以内', () => {\n    const cm = new CountMinSketch(0.001, 0.01);\n    for (const v of stream) cm.add(v);\n    for (let i = 0; i < 200; i += 17) {\n      const truth = Math.floor(1000 / (i + 1));\n      const est = cm.estimate(`v${i}`);\n      expect(est).toBeGreaterThanOrEqual(truth);\n      expect(est - truth).toBeLessThanOrEqual(Math.ceil(0.001 * cm.total));\n    }\n    const other = new CountMinSketch(0.001, 0.01).add('v0', 5);\n    expect(cm.merge(other).estimate('v0')).toBeGreaterThanOrEqual(1005);\n  });\n  it('TopK は容量が小さくても上位の順番を当て、count-error ≦ 真の値 ≦ count', () => {\n    const t = new TopK(5, 50);\n    for (const v of stream) t.add(v);\n    const top = t.top();\n    expect(top.map((x) => x.value)).toEqual(['v0', 'v1', 'v2', 'v3', 'v4']);\n    for (const x of top) {\n      const truth = Math.floor(1000 / (Number(x.value.slice(1)) + 1));\n      expect(x.count - x.error).toBeLessThanOrEqual(truth);\n      expect(x.count).toBeGreaterThanOrEqual(truth);\n    }\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:20:28.648Z",
+  "updatedAt": "2026-11-24T13:20:28.648Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "巨大なログ・イベントを一定のメモリで近似集計する。HyperLogLog でユニーク数、Bloom フィルターで既出の判定、Count-Min で出現回数の上限、Space-Saving で上位 k 件。どれも merge でき、MurmurHash3 は公開のテストベクトルで確認済み。",
+    "useCases": [
+      "確率的データ構造（HyperLogLog・Bloom フィルター・Count-Min・Top-K）が必要な案件の実装で。",
+      "巨大なログ・イベントを一定のメモリで近似集計する。HyperLogLog でユニーク数、Bloom フィルターで既出の判定、Count-Min で出現回数の上限、Space-Saving で上位 k 件。どれも merge でき、MurmurHash3 は公開のテストベクトルで確認済み。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "approxSketches",
+      "データ処理・変換",
+      "HyperLogLog",
+      "ブルームフィルター",
+      "Bloom filter",
+      "Count-Min Sketch",
+      "Top-K",
+      "ユニーク数",
+      "近似集計",
+      "UU",
+      "sketch",
+      "approximate",
+      "streaming"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "approxSketches.ts",
+        "name": "murmur3",
+        "declaration": "export function murmur3(input: string | Uint8Array, seed = 0): number;"
+      },
+      {
+        "file": "approxSketches.ts",
+        "name": "HyperLogLog",
+        "declaration": "export class HyperLogLog"
+      },
+      {
+        "file": "approxSketches.ts",
+        "name": "BloomFilter",
+        "declaration": "export class BloomFilter"
+      },
+      {
+        "file": "approxSketches.ts",
+        "name": "CountMinSketch",
+        "declaration": "export class CountMinSketch"
+      },
+      {
+        "file": "approxSketches.ts",
+        "name": "TopK",
+        "declaration": "export class TopK"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル approxSketches.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "近似値であり、誤差の範囲を理解して使う。ハッシュは暗号用ではないため、攻撃者が値を選べる入力（ハッシュ衝突を狙う）には使わない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（approxSketches.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/approxSketches.ts",
+    "commit": null,
+    "sha256": "946db41effac70e13acaab6497e7c4c45d2f73de202ff37a3175ed45b8c023e1",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "approxSketches.ts",
+      "path": "scripts/catalog/pc-library/approxSketches.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "4ac8371b04eafca0a6f3706151132a563829ab36e0432bca591a57e4077c2543",
+    "checkedAt": "2026-11-24T13:20:53.325Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T13:20:46.517Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:20:53.325Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,170 @@
+{
+  "schemaVersion": 2,
+  "id": "2b2f4ce1-d64f-41cf-8a69-59d85a5d8f30",
+  "title": "標本の抽出（リザーバー・重み付き・層化・ID のハッシュで固定）",
+  "description": "件数の分からないストリームから偏りなく k 件（Algorithm L）、重みに比例した非復元抽出、層ごとの比例・均等配分（最大剰余法・最小件数）、ID のハッシュで常に同じ人を選ぶ抽出。seed で再現できる。\n前提・注意: 疑似乱数は統計用で暗号用ではない。監査で使う場合は seed と母集団の件数を記録しておく。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ処理・変換",
+    "sampling",
+    "statistics",
+    "audit",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "sampling.ts",
+      "language": "typescript",
+      "code": "/**\n * 標本の抽出（検品・監査・品質チェック・機械学習の検証データ）\n *\n * - reservoirSample: 件数の分からないストリームから、偏りなく k 件（Algorithm L。読み飛ばしで速い）\n * - weightedSample: 重み付きの非復元抽出 k 件（Efraimidis–Spirakis の A-ExpJ 相当。重み 0 は選ばない）\n * - stratifiedSample: 層（部署・地域・月など）ごとに、比例配分・均等配分・最小件数つきで抽出\n * - hashSample: ID のハッシュで決める「この ID は 5% に入るか」。何度実行しても、別のシステムでも同じ ID が選ばれる\n * - 乱数は seed を渡すと再現できる（監査で同じ標本を再抽出できるように）。暗号用途には使わない\n */\n\n/** 再現できる疑似乱数（mulberry32） */\nexport function seededRandom(seed: number): () => number {\n  let a = seed >>> 0;\n  return () => {\n    a = (a + 0x6d2b79f5) >>> 0;\n    let t = a;\n    t = Math.imul(t ^ (t >>> 15), t | 1);\n    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);\n    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;\n  };\n}\n\n/** ストリームから一様に k 件（順序は読み込み順を保つ） */\nexport function reservoirSample<T>(items: Iterable<T>, k: number, random: () => number = Math.random): T[] {\n  if (!Number.isInteger(k) || k < 0) throw new RangeError('k must be a non-negative integer');\n  if (k === 0) return [];\n  const res: { item: T; index: number }[] = [];\n  const it = items[Symbol.iterator]();\n  let index = 0;\n  for (; index < k; index++) {\n    const n = it.next();\n    if (n.done) return res.map((r) => r.item);\n    res.push({ item: n.value, index });\n  }\n  // Algorithm L（Li 1994）\n  let w = Math.exp(Math.log(random() || Number.MIN_VALUE) / k);\n  for (;;) {\n    const skip = Math.floor(Math.log(random() || Number.MIN_VALUE) / Math.log(1 - w));\n    let n: IteratorResult<T>;\n    for (let s = 0; s < skip; s++) {\n      n = it.next();\n      if (n.done) return res.sort((a, b) => a.index - b.index).map((r) => r.item);\n      index++;\n    }\n    n = it.next();\n    if (n.done) return res.sort((a, b) => a.index - b.index).map((r) => r.item);\n    res[Math.floor(random() * k)] = { item: n.value, index: index++ };\n    w *= Math.exp(Math.log(random() || Number.MIN_VALUE) / k);\n  }\n}\n\n/** 重み付きの非復元抽出（重みに比例して選ばれやすい） */\nexport function weightedSample<T>(items: Iterable<T>, k: number, weight: (item: T) => number, random: () => number = Math.random): T[] {\n  const keyed: { item: T; key: number }[] = [];\n  for (const item of items) {\n    const w = weight(item);\n    if (!(w > 0) || !Number.isFinite(w)) continue;\n    keyed.push({ item, key: Math.log(random() || Number.MIN_VALUE) / w }); // u^(1/w) の対数（大きいほど選ばれる）\n  }\n  return keyed.sort((a, b) => b.key - a.key).slice(0, k).map((x) => x.item);\n}\n\nexport interface StratifiedOptions {\n  /** 合計の抽出件数 */\n  total: number;\n  /** proportional: 層の大きさに比例 / equal: 均等 */\n  allocation?: 'proportional' | 'equal';\n  /** どの層からも最低この件数（層の件数が少なければ全件） */\n  minPerStratum?: number;\n  random?: () => number;\n}\n\n/** 最大剰余法で、合計 total を層へ配分する（合計がずれない） */\nexport function allocate(sizes: Record<string, number>, { total, allocation = 'proportional', minPerStratum = 0 }: Omit<StratifiedOptions, 'random'>): Record<string, number> {\n  const keys = Object.keys(sizes).sort();\n  const out: Record<string, number> = Object.fromEntries(keys.map((k) => [k, Math.min(sizes[k]!, minPerStratum)]));\n  let left = Math.min(total, keys.reduce((a, k) => a + sizes[k]!, 0)) - Object.values(out).reduce((a, b) => a + b, 0);\n  while (left > 0) {\n    const open = keys.filter((k) => out[k]! < sizes[k]!);\n    if (!open.length) break;\n    const weights = open.map((k) => (allocation === 'equal' ? 1 : sizes[k]! - out[k]!));\n    const sum = weights.reduce((a, b) => a + b, 0);\n    const raw = open.map((k, i) => ({ k, exact: (left * weights[i]!) / sum }));\n    let given = 0;\n    for (const r of raw) {\n      const add = Math.min(Math.floor(r.exact), sizes[r.k]! - out[r.k]!);\n      out[r.k]! += add;\n      given += add;\n    }\n    let rest = left - given;\n    // 端数の大きい順に 1 件ずつ（同じなら層の名前順）\n    for (const r of raw.sort((a, b) => (b.exact % 1) - (a.exact % 1) || (a.k < b.k ? -1 : 1))) {\n      if (rest <= 0) break;\n      if (out[r.k]! < sizes[r.k]!) {\n        out[r.k]!++;\n        rest--;\n      }\n    }\n    if (rest === left - given && given === 0) break; // 進まない（すべて満杯）\n    left = rest;\n  }\n  return out;\n}\n\nexport function stratifiedSample<T>(items: T[], stratum: (item: T) => string, opts: StratifiedOptions): { sample: T[]; allocation: Record<string, number>; population: Record<string, number> } {\n  const groups = new Map<string, T[]>();\n  for (const item of items) {\n    const key = stratum(item);\n    const g = groups.get(key);\n    if (g) g.push(item);\n    else groups.set(key, [item]);\n  }\n  const population = Object.fromEntries([...groups].map(([k, v]) => [k, v.length]));\n  const plan = allocate(population, opts);\n  const random = opts.random ?? Math.random;\n  const sample = Object.keys(plan).sort().flatMap((k) => reservoirSample(groups.get(k)!, plan[k]!, random));\n  return { sample, allocation: plan, population };\n}\n\n/** ID のハッシュ（FNV-1a）で、rate（0〜1）の割合に入るかを決める。salt を変えると別の標本になる */\nexport function hashSample(id: string, rate: number, salt = ''): boolean {\n  if (rate <= 0) return false;\n  if (rate >= 1) return true;\n  let h = 0x811c9dc5;\n  for (const ch of `${salt}\\u0000${id}`) {\n    h ^= ch.codePointAt(0)!;\n    h = Math.imul(h, 0x01000193) >>> 0;\n  }\n  h ^= h >>> 16;\n  h = Math.imul(h, 0x85ebca6b) >>> 0;\n  h = (h ^ (h >>> 13)) >>> 0; // ^ の結果は符号付きになるので、符号なしに戻してから割合にする\n  return h / 4294967296 < rate;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { hashSample, reservoirSample, seededRandom, stratifiedSample } from './sampling';\n\ntype Invoice = { id: string; dept: string; amount: number };\nconst invoices: Invoice[] = Array.from({ length: 1000 }, (_, i) => ({ id: `INV-${i}`, dept: ['営業', '開発', '総務'][i % 10 === 0 ? 2 : i % 3 === 0 ? 1 : 0]!, amount: (i * 7919) % 500_000 }));\n\n// 監査用: 部署ごとに比例配分で 50 件、どの部署からも最低 5 件。seed を記録しておけば同じ標本を再抽出できる\nconst audit = stratifiedSample(invoices, (x) => x.dept, { total: 50, minPerStratum: 5, random: seededRandom(20261124) });\nconsole.log(audit.population, audit.allocation, audit.sample.length);\n\n// 件数の分からない巨大ファイルから 10 件だけ目視確認する\nconsole.log(reservoirSample(invoices.values(), 10, seededRandom(1)).map((x) => x.id));\n\n// 「5% の利用者だけ新しい集計を試す」をどの処理でも同じ人にする\nconsole.log(invoices.filter((x) => hashSample(x.id, 0.05, 'new-report')).length); // 約 50\n",
+      "role": "example"
+    },
+    {
+      "name": "sampling.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { allocate, hashSample, reservoirSample, seededRandom, stratifiedSample, weightedSample } from './sampling';\n\nconst range = (n: number) => Array.from({ length: n }, (_, i) => i);\n\ndescribe('reservoirSample', () => {\n  it('件数が足りなければ全件、k 件なら重複なく読み込み順。seed で再現できる', () => {\n    expect(reservoirSample(range(3), 5)).toEqual([0, 1, 2]);\n    expect(reservoirSample(range(3), 0)).toEqual([]);\n    const a = reservoirSample(range(10_000), 20, seededRandom(42));\n    expect(a).toHaveLength(20);\n    expect(new Set(a).size).toBe(20);\n    expect([...a].sort((x, y) => x - y)).toEqual(a);\n    expect(reservoirSample(range(10_000), 20, seededRandom(42))).toEqual(a);\n    expect(() => reservoirSample(range(3), -1)).toThrow(RangeError);\n  });\n  it('どの要素もほぼ同じ確率で選ばれる（カイ二乗検定・有意水準 0.1%）', () => {\n    const n = 20;\n    const counts = new Array(n).fill(0);\n    const rnd = seededRandom(7);\n    const trials = 20_000;\n    for (let t = 0; t < trials; t++) for (const x of reservoirSample(range(n), 5, rnd)) counts[x]++;\n    const expected = (trials * 5) / n;\n    const chi2 = counts.reduce((s, c) => s + (c - expected) ** 2 / expected, 0);\n    expect(chi2).toBeLessThan(43.82); // 自由度 19 の 99.9% 点\n  });\n});\n\ndescribe('weightedSample', () => {\n  it('重みに比例して選ばれ、重み 0 は選ばれない', () => {\n    const rnd = seededRandom(3);\n    let heavy = 0;\n    for (let t = 0; t < 5000; t++) {\n      const s = weightedSample(['heavy', 'light', 'zero'], 1, (x) => ({ heavy: 9, light: 1, zero: 0 })[x]!, rnd);\n      expect(s).not.toContain('zero');\n      if (s[0] === 'heavy') heavy++;\n    }\n    expect(heavy / 5000).toBeGreaterThan(0.88);\n    expect(heavy / 5000).toBeLessThan(0.92);\n    expect(weightedSample([1, 2], 5, () => NaN)).toEqual([]);\n  });\n});\n\ndescribe('allocate / stratifiedSample', () => {\n  it('最大剰余法で合計が total に一致し、最小件数と層の大きさを守る', () => {\n    expect(allocate({ a: 600, b: 300, c: 100 }, { total: 10 })).toEqual({ a: 6, b: 3, c: 1 });\n    expect(allocate({ a: 1, b: 1, c: 1 }, { total: 2 })).toEqual({ a: 1, b: 1, c: 0 });\n    const r = allocate({ big: 9000, small: 3, mid: 997 }, { total: 100, minPerStratum: 5 });\n    expect(Object.values(r).reduce((a, b) => a + b, 0)).toBe(100);\n    expect(r.small).toBe(3);\n    expect(r.mid).toBeGreaterThanOrEqual(5);\n    expect(allocate({ a: 10, b: 2 }, { total: 8, allocation: 'equal' })).toEqual({ a: 6, b: 2 });\n    expect(allocate({ a: 2, b: 2 }, { total: 100 })).toEqual({ a: 2, b: 2 });\n  });\n  it('層ごとに抽出し、再現できる', () => {\n    const items = range(1000).map((i) => ({ i, g: i < 700 ? 'A' : i < 950 ? 'B' : 'C' }));\n    const a = stratifiedSample(items, (x) => x.g, { total: 40, minPerStratum: 4, random: seededRandom(1) });\n    expect(a.population).toEqual({ A: 700, B: 250, C: 50 });\n    expect(a.sample).toHaveLength(40);\n    expect(a.sample.filter((x) => x.g === 'C').length).toBe(a.allocation.C);\n    expect(a.allocation.C).toBeGreaterThanOrEqual(4);\n    expect(stratifiedSample(items, (x) => x.g, { total: 40, minPerStratum: 4, random: seededRandom(1) }).sample).toEqual(a.sample);\n  });\n});\n\ndescribe('hashSample', () => {\n  it('同じ ID は常に同じ結果で、割合はほぼ rate。salt で別の標本になり、rate を上げても外れない', () => {\n    const ids = range(50_000).map((i) => `user-${i}`);\n    const five = ids.filter((id) => hashSample(id, 0.05));\n    expect(five.length / ids.length).toBeGreaterThan(0.045);\n    expect(five.length / ids.length).toBeLessThan(0.055);\n    expect(five.every((id) => hashSample(id, 0.1))).toBe(true);\n    const salted = new Set(ids.filter((id) => hashSample(id, 0.05, 'x')));\n    expect(five.filter((id) => salted.has(id)).length / five.length).toBeLessThan(0.15);\n    expect([hashSample('a', 0), hashSample('a', 1)]).toEqual([false, true]);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:20:28.648Z",
+  "updatedAt": "2026-11-24T13:20:28.648Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "件数の分からないストリームから偏りなく k 件（Algorithm L）、重みに比例した非復元抽出、層ごとの比例・均等配分（最大剰余法・最小件数）、ID のハッシュで常に同じ人を選ぶ抽出。seed で再現できる。",
+    "useCases": [
+      "標本の抽出（リザーバー・重み付き・層化・ID のハッシュで固定）が必要な案件の実装で。",
+      "件数の分からないストリームから偏りなく k 件（Algorithm L）、重みに比例した非復元抽出、層ごとの比例・均等配分（最大剰余法・最小件数）、ID のハッシュで常に同じ人を選ぶ抽出。seed で再現できる。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "sampling",
+      "データ処理・変換",
+      "サンプリング",
+      "リザーバーサンプリング",
+      "層化抽出",
+      "無作為抽出",
+      "監査サンプル",
+      "抜き取り検査",
+      "重み付き抽出",
+      "sampling",
+      "statistics",
+      "audit"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "sampling.ts",
+        "name": "seededRandom",
+        "declaration": "export function seededRandom(seed: number): () => number;"
+      },
+      {
+        "file": "sampling.ts",
+        "name": "reservoirSample",
+        "declaration": "export function reservoirSample<T>(items: Iterable<T>, k: number, random: () => number = Math.random): T[];"
+      },
+      {
+        "file": "sampling.ts",
+        "name": "weightedSample",
+        "declaration": "export function weightedSample<T>(items: Iterable<T>, k: number, weight: (item: T) => number, random: () => number = Math.random): T[];"
+      },
+      {
+        "file": "sampling.ts",
+        "name": "StratifiedOptions",
+        "declaration": "export interface StratifiedOptions {\n  /** 合計の抽出件数 */\n  total: number;\n  /** proportional: 層の大きさに比例 / equal: 均等 */\n  allocation?: 'proportional' | 'equal';\n  /** どの層からも最低この件数（層の件数が少なければ全件） */\n  minPerStratum?: number;\n  random?: () => number;\n}"
+      },
+      {
+        "file": "sampling.ts",
+        "name": "allocate",
+        "declaration": "export function allocate(sizes: Record<string, number>, { total, allocation = 'proportional', minPerStratum = 0 }: Omit<StratifiedOptions, 'random'>): Record<string, number>;"
+      },
+      {
+        "file": "sampling.ts",
+        "name": "stratifiedSample",
+        "declaration": "export function stratifiedSample<T>(items: T[], stratum: (item: T) => string, opts: StratifiedOptions): { sample: T[]; allocation: Record<string, number>; population: Record<string, number> };"
+      },
+      {
+        "file": "sampling.ts",
+        "name": "hashSample",
+        "declaration": "export function hashSample(id: string, rate: number, salt = ''): boolean;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル sampling.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "疑似乱数は統計用で暗号用ではない。監査で使う場合は seed と母集団の件数を記録しておく。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（sampling.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/sampling.ts",
+    "commit": null,
+    "sha256": "8ddcf170e1b5a0d22a5cc97393483a95b6c505bebbcac57b58b0401697f8ea47",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "sampling.ts",
+      "path": "scripts/catalog/pc-library/sampling.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "22e8a85b2cc3980b7f272a43aa3bebcc64fa243d064baaec550acf08bd76a1f6",
+    "checkedAt": "2026-11-24T13:20:53.325Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T13:20:46.518Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:20:53.325Z"
+      }
+    ]
+  }
+}

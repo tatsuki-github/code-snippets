@@ -1,0 +1,179 @@
+{
+  "schemaVersion": 2,
+  "id": "d24142b6-5a83-4001-8ca8-65939f2520e1",
+  "title": "外部ソート（メモリに乗らない巨大ファイルの並べ替え・重複除去）",
+  "description": "巨大な NDJSON・CSV・ログを一定件数ずつ並べ替えて一時ファイルに書き、k-way マージで 1 本にする。安定ソート・降順・複合キー・重複キーの除去・見出し行の保持に対応し、一時ファイルは失敗時も消す。\n前提・注意: 行の区切りは改行（引用符の中に改行を含む CSV は csvStream で 1 行ずつにしてから渡す）。一時ファイルは入力と同程度のディスクを使う。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ処理・変換",
+    "sort",
+    "big-data",
+    "streaming",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "externalSort.ts",
+      "language": "typescript",
+      "code": "/**\n * 外部ソート: メモリに乗らない巨大なファイル（NDJSON・CSV・ログの行）を、一時ファイルを使って並べ替える。\n *\n * - 入力を maxRecordsInMemory 件ずつ読んでメモリ上で並べ替え、一時ファイル（ラン）に書く。最後に k-way マージ（ヒープ）で 1 本にする\n * - 安定ソート（同じキーの行は入力順のまま）。unique: true で同じキーの重複を 1 行にする（最初の行を残す）\n * - 比較はキー関数（文字列・数値・その配列）で行う。文字列は既定でコードポイント順（ロケール順にしたいときは compare を渡す）\n * - 行は改行で区切られた文字列として扱う（NDJSON なら parse を渡してオブジェクトでキーを取る）。一時ファイルは終了時・失敗時に必ず消す\n */\n\nimport { createReadStream, createWriteStream } from 'node:fs';\nimport { mkdtemp, rm } from 'node:fs/promises';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nimport { once } from 'node:events';\n\nexport type SortKey = string | number | (string | number)[];\n\nexport function compareKeys(a: SortKey, b: SortKey): number {\n  if (Array.isArray(a) && Array.isArray(b)) {\n    for (let i = 0; i < Math.min(a.length, b.length); i++) {\n      const c = compareKeys(a[i]!, b[i]!);\n      if (c) return c;\n    }\n    return a.length - b.length;\n  }\n  if (typeof a === 'number' && typeof b === 'number') return a < b ? -1 : a > b ? 1 : 0;\n  // 数値と文字列が混ざったら数値を先に\n  if (typeof a === 'number') return -1;\n  if (typeof b === 'number') return 1;\n  return a < b ? -1 : a > b ? 1 : 0;\n}\n\nexport interface ExternalSortOptions<T> {\n  /** 行からキーを作る */\n  key: (record: T, line: string) => SortKey;\n  /** 行を解釈する（既定は行の文字列そのもの） */\n  parse?: (line: string) => T;\n  compare?: (a: SortKey, b: SortKey) => number;\n  descending?: boolean;\n  unique?: boolean;\n  maxRecordsInMemory?: number;\n  /** 最初の行を見出しとして並べ替えずに先頭へ残す（CSV 用） */\n  header?: boolean;\n  tmpDir?: string;\n}\n\n/**\n * ファイルを 1 行ずつ読む。readline の非同期イテレーターは、複数のファイルから交互に少しずつ読むと\n * 「readline was closed」で失敗することがあるので、ストリームのチャンクを自分で行に分ける（CRLF も可）\n */\nasync function* readLines(path: string): AsyncGenerator<string> {\n  let rest = '';\n  for await (const chunk of createReadStream(path, { encoding: 'utf8' }) as AsyncIterable<string>) {\n    const parts = (rest + chunk).split('\\n');\n    rest = parts.pop()!;\n    for (const line of parts) yield line.endsWith('\\r') ? line.slice(0, -1) : line;\n  }\n  if (rest) yield rest.endsWith('\\r') ? rest.slice(0, -1) : rest;\n}\n\nasync function writeLines(path: string, lines: Iterable<string>) {\n  const ws = createWriteStream(path, { encoding: 'utf8' });\n  for (const l of lines) if (!ws.write(`${l}\\n`)) await once(ws, 'drain');\n  ws.end();\n  await once(ws, 'finish');\n}\n\n/** 小さなヒープ（k-way マージ用） */\nclass Heap<T> {\n  private a: T[] = [];\n  constructor(private less: (x: T, y: T) => boolean) {}\n  get size() {\n    return this.a.length;\n  }\n  push(x: T) {\n    const a = this.a;\n    a.push(x);\n    let i = a.length - 1;\n    while (i > 0) {\n      const p = (i - 1) >> 1;\n      if (!this.less(a[i]!, a[p]!)) break;\n      [a[i], a[p]] = [a[p]!, a[i]!];\n      i = p;\n    }\n  }\n  pop(): T | undefined {\n    const a = this.a;\n    const top = a[0];\n    const last = a.pop();\n    if (a.length && last !== undefined) {\n      a[0] = last;\n      let i = 0;\n      for (;;) {\n        const l = 2 * i + 1;\n        const r = l + 1;\n        let m = i;\n        if (l < a.length && this.less(a[l]!, a[m]!)) m = l;\n        if (r < a.length && this.less(a[r]!, a[m]!)) m = r;\n        if (m === i) break;\n        [a[i], a[m]] = [a[m]!, a[i]!];\n        i = m;\n      }\n    }\n    return top;\n  }\n}\n\n/** ファイルを並べ替えて output に書く。返り値は件数とランの数 */\nexport async function externalSort<T = string>(input: string, output: string, opts: ExternalSortOptions<T>): Promise<{ records: number; written: number; runs: number }> {\n  const { key, parse = (l: string) => l as unknown as T, descending = false, unique = false, maxRecordsInMemory = 100_000, header = false } = opts;\n  const cmp0 = opts.compare ?? compareKeys;\n  const cmp = descending ? (a: SortKey, b: SortKey) => -cmp0(a, b) : cmp0;\n  const dir = await mkdtemp(join(opts.tmpDir ?? tmpdir(), 'extsort-'));\n  try {\n    const runs: string[] = [];\n    let buf: { k: SortKey; seq: number; line: string }[] = [];\n    let seq = 0;\n    let headerLine: string | null = null;\n    const flush = async () => {\n      if (!buf.length) return;\n      buf.sort((x, y) => cmp(x.k, y.k) || x.seq - y.seq); // seq で安定にする\n      const path = join(dir, `run-${runs.length}.ndjson`);\n      // ランにはキーと順番も保存して、マージで計算し直さない\n      await writeLines(path, buf.map((r) => JSON.stringify([r.k, r.seq, r.line])));\n      runs.push(path);\n      buf = [];\n    };\n    for await (const line of readLines(input)) {\n      if (header && headerLine === null) {\n        headerLine = line;\n        continue;\n      }\n      if (line === '') continue;\n      buf.push({ k: key(parse(line), line), seq: seq++, line });\n      if (buf.length >= maxRecordsInMemory) await flush();\n    }\n    await flush();\n\n    // k-way マージ\n    type Item = { k: SortKey; seq: number; line: string; src: AsyncGenerator<string> };\n    const heap = new Heap<Item>((x, y) => {\n      const c = cmp(x.k, y.k);\n      return c < 0 || (c === 0 && x.seq < y.seq);\n    });\n    const next = async (src: AsyncGenerator<string>) => {\n      const r = await src.next();\n      if (!r.done) {\n        const [k, s, line] = JSON.parse(r.value) as [SortKey, number, string];\n        heap.push({ k, seq: s, line, src });\n      }\n    };\n    for (const p of runs) await next(readLines(p));\n    const ws = createWriteStream(output, { encoding: 'utf8' });\n    let written = 0;\n    let lastKey: SortKey | undefined;\n    if (headerLine !== null && !ws.write(`${headerLine}\\n`)) await once(ws, 'drain');\n    while (heap.size) {\n      const it = heap.pop()!;\n      if (!unique || lastKey === undefined || cmp(lastKey, it.k) !== 0) {\n        if (!ws.write(`${it.line}\\n`)) await once(ws, 'drain');\n        written++;\n      }\n      lastKey = it.k;\n      await next(it.src);\n    }\n    ws.end();\n    await once(ws, 'finish');\n    return { records: seq, written, runs: runs.length };\n  } finally {\n    await rm(dir, { recursive: true, force: true });\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { writeFileSync } from 'node:fs';\nimport { externalSort } from './externalSort';\n\n// 数 GB のアクセスログ（NDJSON）を、利用者 ID → 時刻の順に並べ替える（メモリは 10 万行分だけ使う）\nwriteFileSync('events.ndjson', ['{\"user\":\"b\",\"at\":3}', '{\"user\":\"a\",\"at\":2}', '{\"user\":\"b\",\"at\":1}', '{\"user\":\"a\",\"at\":1}'].join('\\n'));\n\nconst r = await externalSort<{ user: string; at: number }>('events.ndjson', 'events.sorted.ndjson', {\n  parse: (line) => JSON.parse(line),\n  key: (e) => [e.user, e.at],\n  maxRecordsInMemory: 100_000,\n});\nconsole.log(r); // { records: 4, written: 4, runs: 1 }\n\n// 見出しつき CSV を 1 列目で並べ替え、重複するキーを 1 行にする\nwriteFileSync('customers.csv', 'id,name\\n3,佐藤\\n1,山田\\n3,佐藤（重複）\\n2,鈴木\\n');\nconsole.log(await externalSort('customers.csv', 'customers.sorted.csv', { header: true, unique: true, key: (line) => Number(line.split(',')[0]) }));\n",
+      "role": "example"
+    },
+    {
+      "name": "externalSort.test.ts",
+      "language": "typescript",
+      "code": "import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nimport { afterAll, describe, expect, it } from 'vitest';\nimport { compareKeys, externalSort } from './externalSort';\n\nconst dir = mkdtempSync(join(tmpdir(), 'extsort-test-'));\nafterAll(() => rmSync(dir, { recursive: true, force: true }));\nconst lines = (p: string) => readFileSync(p, 'utf8').split('\\n').filter(Boolean);\n\ndescribe('externalSort', () => {\n  it('メモリの上限より大きな入力を、メモリ上のソートと同じ結果に並べ替える（安定）', async () => {\n    let seed = 3;\n    const r = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32);\n    const rows = Array.from({ length: 5000 }, (_, i) => JSON.stringify({ k: Math.floor(r() * 300), i, name: `名前${i}` }));\n    const input = join(dir, 'in.ndjson');\n    const output = join(dir, 'out.ndjson');\n    writeFileSync(input, rows.join('\\n') + '\\n');\n    const tmpBase = mkdtempSync(join(dir, 'tmp-'));\n    const res = await externalSort<{ k: number; i: number }>(input, output, { parse: JSON.parse, key: (o) => o.k, maxRecordsInMemory: 333, tmpDir: tmpBase });\n    expect(res).toEqual({ records: 5000, written: 5000, runs: 16 });\n    const expected = [...rows].map((l) => JSON.parse(l)).sort((a, b) => a.k - b.k || a.i - b.i).map((o) => JSON.stringify(o));\n    expect(lines(output)).toEqual(expected);\n    expect(readdirSync(tmpBase)).toEqual([]); // 一時ファイルは消える\n  });\n\n  it('降順・複合キー・重複の除去・見出し行・空行', async () => {\n    const input = join(dir, 'c.csv');\n    writeFileSync(input, 'dept,name,age\\n営業,b,30\\n開発,a,25\\n\\n営業,a,41\\n営業,b,30\\n開発,a,20\\n');\n    const out = join(dir, 'c.out.csv');\n    const cols = (l: string) => l.split(',');\n    await externalSort(input, out, { header: true, maxRecordsInMemory: 2, key: (l) => [cols(l)[0]!, cols(l)[1]!] });\n    expect(lines(out)).toEqual(['dept,name,age', '営業,a,41', '営業,b,30', '営業,b,30', '開発,a,25', '開発,a,20']);\n    const r = await externalSort(input, out, { header: true, unique: true, maxRecordsInMemory: 2, key: (l) => [cols(l)[0]!, cols(l)[1]!] });\n    expect(r.written).toBe(3);\n    expect(lines(out)).toEqual(['dept,name,age', '営業,a,41', '営業,b,30', '開発,a,25']); // 重複は最初の行を残す\n    await externalSort(input, out, { header: true, descending: true, key: (l) => Number(cols(l)[2]) });\n    expect(lines(out).slice(1).map((l) => cols(l)[2])).toEqual(['41', '30', '30', '25', '20']);\n  });\n\n  it('空のファイル・キー関数の例外でも一時ファイルを残さない', async () => {\n    const empty = join(dir, 'empty.txt');\n    writeFileSync(empty, '');\n    expect(await externalSort(empty, join(dir, 'e.out'), { key: (l) => l })).toEqual({ records: 0, written: 0, runs: 0 });\n    const tmpBase = mkdtempSync(join(dir, 'tmp2-'));\n    const bad = join(dir, 'bad.ndjson');\n    writeFileSync(bad, '{\"a\":1}\\nnot json\\n');\n    await expect(externalSort(bad, join(dir, 'b.out'), { parse: JSON.parse, key: (o: { a: number }) => o.a, tmpDir: tmpBase })).rejects.toThrow(SyntaxError);\n    expect(readdirSync(tmpBase)).toEqual([]);\n  });\n\n  it('compareKeys: 配列は辞書順、数値は文字列より前', () => {\n    expect(compareKeys([1, 'b'], [1, 'a'])).toBeGreaterThan(0);\n    expect(compareKeys([1], [1, 'a'])).toBeLessThan(0);\n    expect(compareKeys(10, 9)).toBeGreaterThan(0);\n    expect(compareKeys(5, 'a')).toBeLessThan(0);\n    expect(compareKeys('あ', 'a')).toBeGreaterThan(0);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:20:28.648Z",
+  "updatedAt": "2026-11-24T13:20:28.648Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "巨大な NDJSON・CSV・ログを一定件数ずつ並べ替えて一時ファイルに書き、k-way マージで 1 本にする。安定ソート・降順・複合キー・重複キーの除去・見出し行の保持に対応し、一時ファイルは失敗時も消す。",
+    "useCases": [
+      "外部ソート（メモリに乗らない巨大ファイルの並べ替え・重複除去）が必要な案件の実装で。",
+      "巨大な NDJSON・CSV・ログを一定件数ずつ並べ替えて一時ファイルに書き、k-way マージで 1 本にする。安定ソート・降順・複合キー・重複キーの除去・見出し行の保持に対応し、一時ファイルは失敗時も消す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "externalSort",
+      "データ処理・変換",
+      "外部ソート",
+      "巨大ファイルの並べ替え",
+      "マージソート",
+      "sort コマンド",
+      "重複除去",
+      "k-way マージ",
+      "sort",
+      "big-data",
+      "streaming"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "fs",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "os",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "path",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "events",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "externalSort.ts",
+        "name": "SortKey",
+        "declaration": "export type SortKey = string | number | (string | number)[];"
+      },
+      {
+        "file": "externalSort.ts",
+        "name": "compareKeys",
+        "declaration": "export function compareKeys(a: SortKey, b: SortKey): number;"
+      },
+      {
+        "file": "externalSort.ts",
+        "name": "ExternalSortOptions",
+        "declaration": "export interface ExternalSortOptions<T> {\n  /** 行からキーを作る */\n  key: (record: T, line: string) => SortKey;\n  /** 行を解釈する（既定は行の文字列そのもの） */\n  parse?: (line: string) => T;\n  compare?: (a: SortKey, b: SortKey) => number;\n  descending?: boolean;\n  unique?: boolean;\n  maxRecordsInMemory?: number;\n  /** 最初の行を見出しとして並べ替えずに先頭へ残す（CSV 用） */\n  header?: boolean;\n  tmpDir?: string;\n}"
+      },
+      {
+        "file": "externalSort.ts",
+        "name": "externalSort",
+        "declaration": "export async function externalSort<T = string>(input: string, output: string, opts: ExternalSortOptions<T>): Promise<{ records: number; written: number; runs: number }>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル externalSort.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "行の区切りは改行（引用符の中に改行を含む CSV は csvStream で 1 行ずつにしてから渡す）。一時ファイルは入力と同程度のディスクを使う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（externalSort.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/externalSort.ts",
+    "commit": null,
+    "sha256": "dd8e460d2fb57df3f3c6c098599f47c87e3e764ad7d3fc68b81dde06712b9427",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "externalSort.ts",
+      "path": "scripts/catalog/pc-library/externalSort.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "67c6c1bea1b4be44e86bfa91fd3ed977cf5410b766dd6af3fd93fc16ec4533bf",
+    "checkedAt": "2026-11-24T13:20:53.329Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T13:20:46.521Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:20:53.329Z"
+      }
+    ]
+  }
+}

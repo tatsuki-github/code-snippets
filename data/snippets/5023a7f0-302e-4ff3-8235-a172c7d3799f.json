@@ -1,0 +1,165 @@
+{
+  "schemaVersion": 2,
+  "id": "5023a7f0-302e-4ff3-8235-a172c7d3799f",
+  "title": "データのプロファイリング（列ごとの型・欠損・種類・最頻値・値の形・注意すべき値）",
+  "description": "受け取った CSV・JSON の各列について、推定した型と型ごとの件数、欠損の割合、異なる値の数、最頻値、数値の範囲と平均・標準偏差、文字数、値の形（999-9999 など）、前後の空白・全角数字・制御文字・先頭 0 の件数を、ストリームで要約する。\n前提・注意: 型の推定は値の見た目による多数決（95%）。日付の形式は代表的なものだけ。異なる値の数は distinctLimit までは正確で、それ以上は下限として返す。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ処理・変換",
+    "profiling",
+    "data-quality",
+    "eda",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "dataProfile.ts",
+      "language": "typescript",
+      "code": "/**\n * データのプロファイリング: 初めて受け取った CSV・JSON・DB の抽出結果を、列ごとに調べて要約する。\n *\n * 列ごとに: 推定した型（integer / number / boolean / date / datetime / email / url / string / empty）と型ごとの件数、\n * 欠損（null・空文字・\"NULL\" \"N/A\" \"-\" など）の件数と割合、異なる値の数（distinctLimit まで正確、それ以上は「以上」）、\n * 最頻値の上位、最小・最大・平均・標準偏差（数値）、最短・最長の文字数、値の形（\"999-9999\" \"AAA-999\" のようなパターン）の上位、\n * 前後の空白・全角数字・制御文字などの「注意すべき値」の件数を返す。\n * - 先頭 0 の数字（郵便番号・社員番号）や 16 桁を超える数字は、数値にすると壊れるので string として扱う\n * - 行はイテレータで受け取り、メモリは列数 × distinctLimit 程度に抑える（巨大 CSV でもストリームで回せる）\n */\n\nexport type ValueType = 'empty' | 'integer' | 'number' | 'boolean' | 'date' | 'datetime' | 'email' | 'url' | 'string';\n\nconst NULLS = new Set(['', 'null', 'NULL', 'Null', 'N/A', 'n/a', 'NA', '#N/A', '-', 'なし', 'nil', 'None', 'undefined']);\n\nexport function classify(v: unknown): ValueType {\n  if (v === null || v === undefined) return 'empty';\n  if (typeof v === 'boolean') return 'boolean';\n  if (typeof v === 'number') return Number.isFinite(v) ? (Number.isInteger(v) ? 'integer' : 'number') : 'string';\n  if (v instanceof Date) return 'datetime';\n  const s = String(v).trim();\n  if (NULLS.has(s)) return 'empty';\n  if (/^-?(0|[1-9]\\d{0,15})$/.test(s)) return 'integer';\n  if (/^-?(0|[1-9]\\d*)\\.\\d+$/.test(s) && s.replace(/[-.]/g, '').length <= 16) return 'number';\n  if (/^(true|false|TRUE|FALSE|True|False)$/.test(s)) return 'boolean';\n  if (/^\\d{4}[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\\d|3[01])$/.test(s)) return 'date';\n  if (/^\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}(:\\d{2}(\\.\\d+)?)?(Z|[+-]\\d{2}:?\\d{2})?$/.test(s)) return 'datetime';\n  if (/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(s)) return 'email';\n  if (/^https?:\\/\\/[^\\s]+$/i.test(s)) return 'url';\n  return 'string';\n}\n\n/** 値の形: 数字 → 9、英大文字 → A、英小文字 → a、かな・漢字 → あ、それ以外はそのまま。連続は 6 文字以上で省略 */\nexport function patternOf(v: string): string {\n  let out = '';\n  for (const ch of v) {\n    const c = /[0-9]/.test(ch) ? '9' : /[A-Z]/.test(ch) ? 'A' : /[a-z]/.test(ch) ? 'a' : /[぀-ヿ㐀-鿿ｦ-ﾟ]/.test(ch) ? 'あ' : ch;\n    out += c;\n  }\n  return out.replace(/(9|A|a|あ)\\1{5,}/g, (m, c: string) => `${c}{${m.length}}`).slice(0, 40);\n}\n\nexport interface ColumnProfile {\n  name: string;\n  count: number;\n  missing: number;\n  missingRate: number;\n  inferredType: ValueType;\n  types: Partial<Record<ValueType, number>>;\n  distinct: number;\n  distinctIsLowerBound: boolean;\n  top: { value: string; count: number }[];\n  patterns: { pattern: string; count: number }[];\n  numeric?: { min: number; max: number; mean: number; stddev: number };\n  length: { min: number; max: number };\n  issues: { leadingTrailingSpace: number; fullWidthDigits: number; controlChars: number; leadingZero: number };\n}\n\ninterface Acc {\n  count: number;\n  missing: number;\n  types: Map<ValueType, number>;\n  values: Map<string, number>;\n  overflow: boolean;\n  patterns: Map<string, number>;\n  n: number;\n  mean: number;\n  m2: number;\n  min: number;\n  max: number;\n  lenMin: number;\n  lenMax: number;\n  issues: ColumnProfile['issues'];\n}\n\nconst newAcc = (): Acc => ({ count: 0, missing: 0, types: new Map(), values: new Map(), overflow: false, patterns: new Map(), n: 0, mean: 0, m2: 0, min: Infinity, max: -Infinity, lenMin: Infinity, lenMax: 0, issues: { leadingTrailingSpace: 0, fullWidthDigits: 0, controlChars: 0, leadingZero: 0 } });\n\n/** 型の多数決。ただし integer と number が混ざれば number、日付と日時なら datetime。空以外の 95% 以上を占める型が無ければ string */\nfunction inferType(types: Map<ValueType, number>): ValueType {\n  const nonEmpty = [...types].filter(([t]) => t !== 'empty');\n  const total = nonEmpty.reduce((a, [, n]) => a + n, 0);\n  if (total === 0) return 'empty';\n  const get = (t: ValueType) => types.get(t) ?? 0;\n  if (get('integer') + get('number') >= total * 0.95) return get('number') ? 'number' : 'integer';\n  if (get('date') + get('datetime') >= total * 0.95) return get('datetime') ? 'datetime' : 'date';\n  const [best, n] = nonEmpty.sort((a, b) => b[1] - a[1])[0]!;\n  return n >= total * 0.95 ? best : 'string';\n}\n\nexport function profile(rows: Iterable<Record<string, unknown>>, { distinctLimit = 10_000, topN = 5, maxPatterns = 200 }: { distinctLimit?: number; topN?: number; maxPatterns?: number } = {}): { rows: number; columns: ColumnProfile[] } {\n  const accs = new Map<string, Acc>();\n  let rowCount = 0;\n  for (const row of rows) {\n    rowCount++;\n    for (const key of Object.keys(row)) if (!accs.has(key)) {\n      const a = newAcc();\n      a.count = rowCount - 1; // 途中から現れた列: それまでの行は欠損\n      a.missing = rowCount - 1;\n      if (rowCount > 1) a.types.set('empty', rowCount - 1);\n      accs.set(key, a);\n    }\n    for (const [key, a] of accs) {\n      const v = row[key];\n      a.count++;\n      const t = classify(v);\n      a.types.set(t, (a.types.get(t) ?? 0) + 1);\n      if (t === 'empty') {\n        a.missing++;\n        continue;\n      }\n      const s = v instanceof Date ? v.toISOString() : String(v);\n      if (a.values.has(s)) a.values.set(s, a.values.get(s)! + 1);\n      else if (a.values.size < distinctLimit) a.values.set(s, 1);\n      else a.overflow = true;\n      const p = patternOf(s.trim());\n      if (a.patterns.has(p) || a.patterns.size < maxPatterns) a.patterns.set(p, (a.patterns.get(p) ?? 0) + 1);\n      const len = [...s].length;\n      a.lenMin = Math.min(a.lenMin, len);\n      a.lenMax = Math.max(a.lenMax, len);\n      if (s !== s.trim()) a.issues.leadingTrailingSpace++;\n      if (/[０-９]/.test(s)) a.issues.fullWidthDigits++;\n      // eslint-disable-next-line no-control-regex\n      if (/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]/.test(s)) a.issues.controlChars++;\n      if (/^0\\d+$/.test(s.trim())) a.issues.leadingZero++;\n      if (t === 'integer' || t === 'number') {\n        const x = Number(s);\n        a.n++;\n        const d = x - a.mean;\n        a.mean += d / a.n; // Welford 法（桁落ちしにくい）\n        a.m2 += d * (x - a.mean);\n        a.min = Math.min(a.min, x);\n        a.max = Math.max(a.max, x);\n      }\n    }\n  }\n  const columns = [...accs].map(([name, a]): ColumnProfile => {\n    let inferred = inferType(a.types);\n    if (a.issues.leadingZero > 0 && inferred === 'string' && (a.types.get('integer') ?? 0) > 0) inferred = 'string';\n    const top = [...a.values].sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1)).slice(0, topN).map(([value, count]) => ({ value, count }));\n    const patterns = [...a.patterns].sort((x, y) => y[1] - x[1]).slice(0, topN).map(([pattern, count]) => ({ pattern, count }));\n    return {\n      name,\n      count: a.count,\n      missing: a.missing,\n      missingRate: a.count ? a.missing / a.count : 0,\n      inferredType: inferred,\n      types: Object.fromEntries(a.types),\n      distinct: a.values.size,\n      distinctIsLowerBound: a.overflow,\n      top,\n      patterns,\n      ...(a.n ? { numeric: { min: a.min, max: a.max, mean: a.mean, stddev: a.n > 1 ? Math.sqrt(a.m2 / (a.n - 1)) : 0 } } : {}),\n      length: { min: a.lenMin === Infinity ? 0 : a.lenMin, max: a.lenMax },\n      issues: a.issues,\n    };\n  });\n  // 先頭 0 を含む数字の列は、数値にすると 0 が消えるので string にする\n  for (const c of columns) if (c.issues.leadingZero > 0 && (c.inferredType === 'integer' || c.inferredType === 'number')) c.inferredType = 'string';\n  return { rows: rowCount, columns };\n}\n\n/** 要約を人が読む 1 列 1 行の文字列にする（レポート・ログ用） */\nexport function formatProfile(p: ReturnType<typeof profile>): string {\n  const pct = (x: number) => `${(x * 100).toFixed(1)}%`;\n  return [`${p.rows} 行 × ${p.columns.length} 列`, ...p.columns.map((c) => {\n    const warn = Object.entries(c.issues).filter(([, n]) => n > 0).map(([k, n]) => `${k}=${n}`);\n    return `${c.name}: ${c.inferredType} 欠損 ${pct(c.missingRate)} 種類 ${c.distinct}${c.distinctIsLowerBound ? '+' : ''}${c.numeric ? ` 範囲 ${c.numeric.min}〜${c.numeric.max}` : ''}${c.top[0] ? ` 最頻 \"${c.top[0].value}\"(${c.top[0].count})` : ''}${warn.length ? ` 注意 ${warn.join(' ')}` : ''}`;\n  })].join('\\n');\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { formatProfile, profile } from './dataProfile';\n\n// 受け取った顧客 CSV を読み込んだ結果（csvStream などで 1 行ずつ渡してもよい）\nconst rows = [\n  { id: '1', zip: '0600001', name: '山田 太郎', email: 'taro@example.com', amount: '12000', joined: '2024/04/01' },\n  { id: '2', zip: '1000001', name: ' 鈴木 花子', email: 'N/A', amount: '８５００', joined: '2024/05/12' },\n  { id: '3', zip: '5300001', name: '佐藤 次郎', email: 'jiro@example.com', amount: '', joined: '2024-06-30' },\n];\n\nconst p = profile(rows);\nconsole.log(formatProfile(p));\n// 3 行 × 6 列\n// zip: string 欠損 0.0% 種類 3 最頻 \"0600001\"(1) 注意 leadingZero=1   ← 先頭 0 があるので数値にしない\n// amount: string … 注意 fullWidthDigits=1                         ← 全角数字が混ざっている\nconsole.log(p.columns.find((c) => c.name === 'email')?.missingRate); // 0.333…\n",
+      "role": "example"
+    },
+    {
+      "name": "dataProfile.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { classify, formatProfile, patternOf, profile } from './dataProfile';\n\ndescribe('classify / patternOf', () => {\n  it('値の型を推定する（先頭 0 と 16 桁超は数値にしない）', () => {\n    expect(['12', '-3', '0', '3.14', 'true', '2024/4/1', '2024-04-01T09:00:00+09:00', 'a@b.jp', 'https://x.jp/a', 'abc', '', 'N/A', null].map(classify)).toEqual(['integer', 'integer', 'integer', 'number', 'boolean', 'date', 'datetime', 'email', 'url', 'string', 'empty', 'empty', 'empty']);\n    expect(classify('0123')).toBe('string');\n    expect(classify('12345678901234567')).toBe('string'); // 17 桁\n    expect(classify(1.5)).toBe('number');\n    expect(classify(NaN)).toBe('string');\n    expect(classify('2024/13/01')).toBe('string');\n  });\n  it('値の形を作り、長い連続は省略する', () => {\n    expect(patternOf('060-0001')).toBe('999-9999');\n    expect(patternOf('AB-12x')).toBe('AA-99a');\n    expect(patternOf('山田タロウ')).toBe('あああああ'); // 5 文字までは省略しない\n    expect(patternOf('ヤマダタロウ')).toBe('あ{6}');\n    expect(patternOf('4111111111111111')).toBe('9{16}');\n  });\n});\n\ndescribe('profile', () => {\n  it('列ごとの欠損・種類・最頻値・数値の統計・注意すべき値', () => {\n    const rows = [\n      { zip: '0600001', amount: '100', note: 'a' },\n      { zip: '1000001', amount: '300', note: ' a' },\n      { zip: '1000001', amount: '', note: 'b\\u0007' },\n      { zip: '5300001', amount: '200', note: '１２' },\n    ];\n    const p = profile(rows);\n    const col = (n: string) => p.columns.find((c) => c.name === n)!;\n    expect(p.rows).toBe(4);\n    expect(col('zip')).toMatchObject({ inferredType: 'string', distinct: 3, top: [{ value: '1000001', count: 2 }, { value: '0600001', count: 1 }, { value: '5300001', count: 1 }], issues: { leadingZero: 1 } });\n    expect(col('amount')).toMatchObject({ inferredType: 'integer', missing: 1, missingRate: 0.25, numeric: { min: 100, max: 300, mean: 200, stddev: 100 } });\n    expect(col('note').issues).toEqual({ leadingTrailingSpace: 1, fullWidthDigits: 1, controlChars: 1, leadingZero: 0 });\n    expect(col('note').length).toEqual({ min: 1, max: 2 });\n    expect(formatProfile(p)).toMatch(/^4 行 × 3 列\\nzip: string/);\n  });\n\n  it('混ざった型は 95% ルールで決め、途中から現れた列はそれまでを欠損に数える', () => {\n    const rows: Record<string, unknown>[] = [];\n    for (let i = 0; i < 100; i++) rows.push({ v: i < 97 ? String(i) : 'x', d: i % 2 ? '2024-01-01' : '2024-01-01 10:00' });\n    rows.push({ v: '1.5', extra: 'late' });\n    const p = profile(rows);\n    expect(p.columns.find((c) => c.name === 'v')!.inferredType).toBe('number');\n    expect(p.columns.find((c) => c.name === 'd')!.inferredType).toBe('datetime');\n    expect(p.columns.find((c) => c.name === 'extra')).toMatchObject({ count: 101, missing: 100 });\n    const mixed = profile([{ a: '1' }, { a: 'x' }, { a: 'y' }]);\n    expect(mixed.columns[0]!.inferredType).toBe('string');\n    expect(profile([{ a: null }]).columns[0]!.inferredType).toBe('empty');\n  });\n\n  it('種類が上限を超えたら「以上」とし、数値の統計は桁落ちしない', () => {\n    const rows = (function* () {\n      for (let i = 0; i < 5000; i++) yield { id: String(i), big: String(1e9 + (i % 2)) };\n    })();\n    const p = profile(rows, { distinctLimit: 100 });\n    expect(p.columns[0]).toMatchObject({ distinct: 100, distinctIsLowerBound: true });\n    expect(p.columns[1]!.numeric!.mean).toBeCloseTo(1e9 + 0.5, 6);\n    expect(p.columns[1]!.numeric!.stddev).toBeCloseTo(0.50005, 4);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:20:28.648Z",
+  "updatedAt": "2026-11-24T13:20:28.648Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "受け取った CSV・JSON の各列について、推定した型と型ごとの件数、欠損の割合、異なる値の数、最頻値、数値の範囲と平均・標準偏差、文字数、値の形（999-9999 など）、前後の空白・全角数字・制御文字・先頭 0 の件数を、ストリームで要約する。",
+    "useCases": [
+      "データのプロファイリング（列ごとの型・欠損・種類・最頻値・値の形・注意すべき値）が必要な案件の実装で。",
+      "受け取った CSV・JSON の各列について、推定した型と型ごとの件数、欠損の割合、異なる値の数、最頻値、数値の範囲と平均・標準偏差、文字数、値の形（999-9999 など）、前後の空白・全角数字・制御文字・先頭 0 の件数を、ストリームで要約する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "dataProfile",
+      "データ処理・変換",
+      "データプロファイリング",
+      "データの概要",
+      "列の統計",
+      "欠損率",
+      "型の推定",
+      "データ調査",
+      "EDA",
+      "profiling",
+      "data-quality",
+      "eda"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "dataProfile.ts",
+        "name": "ValueType",
+        "declaration": "export type ValueType = 'empty' | 'integer' | 'number' | 'boolean' | 'date' | 'datetime' | 'email' | 'url' | 'string';"
+      },
+      {
+        "file": "dataProfile.ts",
+        "name": "classify",
+        "declaration": "export function classify(v: unknown): ValueType;"
+      },
+      {
+        "file": "dataProfile.ts",
+        "name": "patternOf",
+        "declaration": "export function patternOf(v: string): string;"
+      },
+      {
+        "file": "dataProfile.ts",
+        "name": "ColumnProfile",
+        "declaration": "export interface ColumnProfile {\n  name: string;\n  count: number;\n  missing: number;\n  missingRate: number;\n  inferredType: ValueType;\n  types: Partial<Record<ValueType, number>>;\n  distinct: number;\n  distinctIsLowerBound: boolean;\n  top: { value: string; count: number }[];\n  patterns: { pattern: string; count: number }[];\n  numeric?: { min: number; max: number; mean: number; stddev: number };\n  length: { min: number; max: number };\n  issues: { leadingTrailingSpace: number; fullWidthDigits: number; controlChars: number; leadingZero: number };\n}"
+      },
+      {
+        "file": "dataProfile.ts",
+        "name": "profile",
+        "declaration": "export function profile(rows: Iterable<Record<string, unknown>>, { distinctLimit = 10_000, topN = 5, maxPatterns = 200 }: { distinctLimit?: number; topN?: number; maxPatterns?: number } = {}): { rows: number; columns: ColumnProfile[] };"
+      },
+      {
+        "file": "dataProfile.ts",
+        "name": "formatProfile",
+        "declaration": "export function formatProfile(p: ReturnType<typeof profile>): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル dataProfile.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "型の推定は値の見た目による多数決（95%）。日付の形式は代表的なものだけ。異なる値の数は distinctLimit までは正確で、それ以上は下限として返す。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（dataProfile.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/dataProfile.ts",
+    "commit": null,
+    "sha256": "01073e13902bac26207f5a07452d6cb4df53f851557461e39659c04fff6a47b3",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "dataProfile.ts",
+      "path": "scripts/catalog/pc-library/dataProfile.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "6fd8efd62d2897fa2cd3390c580521705e5bd2b0393897208a6eb84cff5f7594",
+    "checkedAt": "2026-11-24T13:20:53.327Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T13:20:46.519Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:20:53.327Z"
+      }
+    ]
+  }
+}

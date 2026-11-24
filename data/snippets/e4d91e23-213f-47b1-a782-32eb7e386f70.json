@@ -1,0 +1,255 @@
+{
+  "schemaVersion": 2,
+  "id": "e4d91e23-213f-47b1-a782-32eb7e386f70",
+  "title": "全銀フォーマット（総合振込・給与振込）のファイル作成と検証",
+  "description": "全銀協の 120 バイト形式でヘッダー・データ・トレーラー・エンドを作り、件数と合計金額を計算する。受取人名を全銀で使える半角カナに直し（小さいカナ・長音・ひらがな・全角英数）、使えない文字や桁あふれを何件目かを付けてエラーにする。読み取りと件数・合計の突き合わせつき。\n前提・注意: 形式は全銀協の標準（総合振込・給与振込）。改行・EOF の有無、依頼人コード・新規コード・EDI 情報の扱いは銀行ごとの仕様に合わせる。「株式会社」などの略語への置き換えは呼び出し側で行う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/pc-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ処理・変換",
+    "zengin",
+    "bank",
+    "payment",
+    "fixed-width",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "zenginTransfer.ts",
+      "language": "typescript",
+      "code": "/**\n * 全銀フォーマット（総合振込・給与振込）のファイル作成と読み取り\n *\n * - 1 レコード 120 バイト。ヘッダー（1）・データ（2）・トレーラー（8）・エンド（9）。文字は半角英数大文字・半角カナ・一部の記号（JIS X 0201）\n * - 受取人名・依頼人名は toZenginKana で全角カナ・ひらがな・小文字・小さいカナ・長音を、銀行が受け付ける半角カナに直す\n *   （小さいカナ ｧｨｩｪｫｬｭｮｯ は大きいカナに、「ー」は「-」に）。使えない文字が残ればエラー\n * - トレーラーの件数・合計金額は自動で計算し、読み取り時は突き合わせる\n * - 種別コード: 21 = 総合振込、11 = 給与振込、12 = 賞与振込。預金種目: 1 = 普通、2 = 当座、4 = 貯蓄、9 = その他\n * - バイト列（Shift_JIS の 1 バイト文字）に変換して銀行へ渡す。改行（CRLF）の有無・EOF の要否は銀行の仕様に合わせる\n */\n\nimport { encodeSjisSingleByte, formatRecord, parseFile, recordWidth, type Layout } from './fixedWidth';\n\nexport const HEADER: Layout = [\n  { name: 'kind', width: 1, value: '1' },\n  { name: 'typeCode', width: 2, type: 'number' },\n  { name: 'codeDivision', width: 1, value: '0' },\n  { name: 'requesterCode', width: 10, type: 'number' },\n  { name: 'requesterName', width: 40 },\n  { name: 'transferDate', width: 4, type: 'number' },\n  { name: 'bankCode', width: 4, type: 'number' },\n  { name: 'bankName', width: 15 },\n  { name: 'branchCode', width: 3, type: 'number' },\n  { name: 'branchName', width: 15 },\n  { name: 'accountType', width: 1, type: 'number' },\n  { name: 'accountNumber', width: 7, type: 'number' },\n  { name: 'dummy', width: 17 },\n];\n\nexport const DATA: Layout = [\n  { name: 'kind', width: 1, value: '2' },\n  { name: 'bankCode', width: 4, type: 'number' },\n  { name: 'bankName', width: 15 },\n  { name: 'branchCode', width: 3, type: 'number' },\n  { name: 'branchName', width: 15 },\n  { name: 'clearingHouse', width: 4 },\n  { name: 'accountType', width: 1, type: 'number' },\n  { name: 'accountNumber', width: 7, type: 'number' },\n  { name: 'payeeName', width: 30 },\n  { name: 'amount', width: 10, type: 'number' },\n  { name: 'newCode', width: 1, type: 'number' },\n  { name: 'customerCode1', width: 10 },\n  { name: 'customerCode2', width: 10 },\n  { name: 'transferType', width: 1 },\n  { name: 'identification', width: 1 },\n  { name: 'dummy', width: 7 },\n];\n\nexport const TRAILER: Layout = [\n  { name: 'kind', width: 1, value: '8' },\n  { name: 'count', width: 6, type: 'number' },\n  { name: 'total', width: 12, type: 'number' },\n  { name: 'dummy', width: 101 },\n];\n\nexport const END: Layout = [{ name: 'kind', width: 1, value: '9' }, { name: 'dummy', width: 119 }];\n\n// 全角カナ → 半角カナの表を Unicode の互換分解（NFKC）から作る（手書きの表の誤りを避ける）。濁点・半濁点つきは 2 文字になる\nconst HALF: Record<string, string> = { ヰ: 'ｲ', ヱ: 'ｴ', ヮ: 'ﾜ' };\nfor (let c = 0xff66; c <= 0xff9d; c++) {\n  const h = String.fromCharCode(c);\n  HALF[h.normalize('NFKC')] = h;\n  for (const mark of ['ﾞ', 'ﾟ']) {\n    const full = (h + mark).normalize('NFKC');\n    if (full.length === 1) HALF[full] = h + mark;\n  }\n}\nconst SMALL_HALF: Record<string, string> = { ｧ: 'ｱ', ｨ: 'ｲ', ｩ: 'ｳ', ｪ: 'ｴ', ｫ: 'ｵ', ｬ: 'ﾔ', ｭ: 'ﾕ', ｮ: 'ﾖ', ｯ: 'ﾂ' };\nconst ALLOWED = /^[0-9A-Z ｦ-ﾟ().,\\-/\\\\｢｣]*$/;\n\n/** 名義を全銀で使える半角カナ・英数字にする。使えない文字（漢字など）が残ればエラー */\nexport function toZenginKana(input: string): string {\n  let s = input.normalize('NFKC'); // 全角英数・記号を半角に（半角カナは全角カナになる）\n  s = s.replace(/[ぁ-ゖ]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 0x60)); // ひらがな → カタカナ\n  s = s.toUpperCase().replace(/[ー－‐−―]/g, '-').replace(/[　\\s]+/g, ' ').replace(/[・]/g, ' ').replace(/「/g, '｢').replace(/」/g, '｣').replace(/[、]/g, ',').replace(/[。]/g, '.');\n  s = [...s].map((c) => HALF[c] ?? c).join('');\n  s = [...s].map((c) => SMALL_HALF[c] ?? c).join('').trim();\n  const bad = [...s].filter((c) => !ALLOWED.test(c));\n  if (bad.length) throw new RangeError(`全銀で使えない文字があります: ${[...new Set(bad)].join('')}（\"${input}\"）`);\n  return s;\n}\n\nexport interface ZenginHeader {\n  typeCode?: 21 | 11 | 12;\n  requesterCode: string | number;\n  requesterName: string;\n  /** 振込指定日 \"MMDD\" か Date */\n  transferDate: string | Date;\n  bankCode: string;\n  bankName: string;\n  branchCode: string;\n  branchName: string;\n  accountType: 1 | 2 | 4 | 9;\n  accountNumber: string;\n}\n\nexport interface ZenginTransfer {\n  bankCode: string;\n  bankName: string;\n  branchCode: string;\n  branchName: string;\n  accountType: 1 | 2 | 4 | 9;\n  accountNumber: string;\n  payeeName: string;\n  amount: number;\n  customerCode1?: string;\n  customerCode2?: string;\n  /** 新規コード: 1 = 第 1 回の振込、2 = 変更、0 = その他 */\n  newCode?: 0 | 1 | 2;\n}\n\nconst digits = (v: string | number, n: number, label: string) => {\n  const s = String(v);\n  if (!new RegExp(`^\\\\d{1,${n}}$`).test(s)) throw new RangeError(`${label} は ${n} 桁以内の数字: \"${s}\"`);\n  return s.padStart(n, '0');\n};\n\nexport function buildZenginFile(header: ZenginHeader, transfers: ZenginTransfer[], { lineBreak = '\\r\\n' }: { lineBreak?: string } = {}): { text: string; bytes: Uint8Array; count: number; total: number } {\n  const mmdd = header.transferDate instanceof Date ? `${String(header.transferDate.getMonth() + 1).padStart(2, '0')}${String(header.transferDate.getDate()).padStart(2, '0')}` : header.transferDate;\n  if (!/^(0[1-9]|1[0-2])(0[1-9]|[12]\\d|3[01])$/.test(mmdd)) throw new RangeError(`振込指定日は MMDD: \"${mmdd}\"`);\n  const lines = [\n    formatRecord({ typeCode: header.typeCode ?? 21, requesterCode: digits(header.requesterCode, 10, '依頼人コード'), requesterName: toZenginKana(header.requesterName), transferDate: mmdd, bankCode: digits(header.bankCode, 4, '仕向銀行番号'), bankName: toZenginKana(header.bankName), branchCode: digits(header.branchCode, 3, '仕向支店番号'), branchName: toZenginKana(header.branchName), accountType: header.accountType, accountNumber: digits(header.accountNumber, 7, '口座番号') }, HEADER),\n  ];\n  let total = 0;\n  transfers.forEach((t, i) => {\n    if (!Number.isInteger(t.amount) || t.amount <= 0 || t.amount > 9_999_999_999) throw new RangeError(`${i + 1} 件目: 金額は 1〜9,999,999,999 の整数: ${t.amount}`);\n    total += t.amount;\n    try {\n      lines.push(formatRecord({ bankCode: digits(t.bankCode, 4, '銀行番号'), bankName: toZenginKana(t.bankName), branchCode: digits(t.branchCode, 3, '支店番号'), branchName: toZenginKana(t.branchName), accountType: t.accountType, accountNumber: digits(t.accountNumber, 7, '口座番号'), payeeName: toZenginKana(t.payeeName), amount: t.amount, newCode: t.newCode ?? 0, customerCode1: t.customerCode1 ?? '', customerCode2: t.customerCode2 ?? '' }, DATA));\n    } catch (e) {\n      throw new RangeError(`${i + 1} 件目: ${(e as Error).message}`);\n    }\n  });\n  if (total > 999_999_999_999) throw new RangeError('合計金額が 12 桁を超えます');\n  lines.push(formatRecord({ count: transfers.length, total }, TRAILER), formatRecord({}, END));\n  for (const l of lines) if (l.length !== 120) throw new Error('internal: record length');\n  const text = lines.join(lineBreak) + lineBreak;\n  return { text, bytes: encodeSjisSingleByte(text), count: transfers.length, total };\n}\n\n/** 全銀ファイルを読み、トレーラーの件数・合計を突き合わせる */\nexport function parseZenginFile(text: string) {\n  const recs = parseFile(text, (l) => ({ '1': HEADER, '2': DATA, '8': TRAILER, '9': END })[l[0]!] ?? null);\n  const header = recs.find((r) => r.layout === HEADER)?.record;\n  const data = recs.filter((r) => r.layout === DATA).map((r) => r.record);\n  const trailer = recs.find((r) => r.layout === TRAILER)?.record;\n  if (!header || !trailer) throw new RangeError('ヘッダーまたはトレーラーがありません');\n  const total = data.reduce((n, d) => n + Number(d.amount), 0);\n  const problems: string[] = [];\n  if (Number(trailer.count) !== data.length) problems.push(`件数が合いません（トレーラー ${trailer.count} / データ ${data.length}）`);\n  if (Number(trailer.total) !== total) problems.push(`合計金額が合いません（トレーラー ${trailer.total} / データ ${total}）`);\n  return { header, data, trailer, problems, recordWidth: recordWidth(DATA) };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "fixedWidth.ts",
+      "language": "typescript",
+      "code": "/**\n * 固定長レコードの読み書き（銀行・基幹システム・メインフレーム連携の「1 行 N バイト」のファイル）\n *\n * - 項目の並び（名前・バイト数・種類）を宣言して、1 行を読み（parseRecord）・書く（formatRecord）\n * - 幅は Shift_JIS のバイト数で数える: ASCII と半角カナは 1、それ以外（全角）は 2。全角文字の途中で切れる位置はエラー\n * - text: 左詰め・右を空白で埋める（right: 'pad-left' で右詰め）。number: 右詰め・左を 0 で埋める（負数は不可）\n * - 書くときに幅を超える値はエラー（黙って切り捨てない。truncate: true の項目だけ切り捨てる）\n * - バイト列との変換は encodeSjisSingleByte / decodeSjisSingleByte（ASCII と半角カナだけの 1 バイト文字。全銀・JIS X 0201 用）\n */\n\nexport type FieldType = 'text' | 'number';\n\nexport interface Field {\n  name: string;\n  width: number;\n  type?: FieldType;\n  /** text の詰め方（既定は左詰め） */\n  align?: 'left' | 'right';\n  /** 書くときに幅を超えたら切り捨てる（既定はエラー） */\n  truncate?: boolean;\n  /** 書くときの固定値（データ区分など） */\n  value?: string | number;\n}\n\nexport type Layout = Field[];\n\nexport class FixedWidthError extends Error {\n  constructor(message: string, readonly field?: string, readonly line?: number) {\n    super(message);\n    this.name = 'FixedWidthError';\n  }\n}\n\n/** Shift_JIS でのバイト数（ASCII・半角カナは 1、その他は 2） */\nexport const charBytes = (ch: string) => {\n  const c = ch.codePointAt(0)!;\n  return c <= 0x7f || (c >= 0xff61 && c <= 0xff9f) ? 1 : 2;\n};\nexport const byteLength = (s: string) => [...s].reduce((n, ch) => n + charBytes(ch), 0);\n\nexport const recordWidth = (layout: Layout) => layout.reduce((n, f) => n + f.width, 0);\n\n/** バイト幅で切り出す。全角文字をまたぐ位置ならエラー */\nfunction sliceBytes(s: string, start: number, width: number, field: string): string {\n  let pos = 0;\n  let out = '';\n  for (const ch of s) {\n    const b = charBytes(ch);\n    if (pos >= start && pos + b <= start + width) out += ch;\n    else if (pos < start + width && pos + b > start) throw new FixedWidthError(`全角文字が項目の境目をまたいでいます（${field}）`, field);\n    pos += b;\n    if (pos >= start + width) break;\n  }\n  return out;\n}\n\nexport function parseRecord(line: string, layout: Layout, { lineNo, strictLength = true }: { lineNo?: number; strictLength?: boolean } = {}): Record<string, string | number> {\n  const total = recordWidth(layout);\n  const len = byteLength(line);\n  if (strictLength && len !== total) throw new FixedWidthError(`レコード長が ${len} バイトです（${total} バイトのはず）`, undefined, lineNo);\n  const out: Record<string, string | number> = {};\n  let pos = 0;\n  for (const f of layout) {\n    let raw: string;\n    try {\n      raw = sliceBytes(line, pos, f.width, f.name);\n    } catch (e) {\n      throw new FixedWidthError((e as Error).message, f.name, lineNo);\n    }\n    pos += f.width;\n    if (f.type === 'number') {\n      const t = raw.trim();\n      if (t === '') out[f.name] = 0;\n      else if (!/^\\d+$/.test(t)) throw new FixedWidthError(`数字ではありません（${f.name}: \"${raw}\"）`, f.name, lineNo);\n      else out[f.name] = t.length > 15 ? t : Number(t); // 15 桁を超える数字（口座番号の連結など）は文字列のまま\n    } else out[f.name] = f.align === 'right' ? raw.replace(/^ +/, '') : raw.replace(/ +$/, '');\n  }\n  return out;\n}\n\nconst padBytes = (s: string, width: number, left: boolean, fill = ' ') => {\n  const pad = fill.repeat(Math.max(0, width - byteLength(s)));\n  return left ? pad + s : s + pad;\n};\n\nfunction cutBytes(s: string, width: number): string {\n  let out = '';\n  let n = 0;\n  for (const ch of s) {\n    if (n + charBytes(ch) > width) break;\n    out += ch;\n    n += charBytes(ch);\n  }\n  return out;\n}\n\nexport function formatRecord(values: Record<string, unknown>, layout: Layout, { lineNo }: { lineNo?: number } = {}): string {\n  return layout\n    .map((f) => {\n      const v = f.value ?? values[f.name];\n      if (f.type === 'number') {\n        const n = v === undefined || v === null || v === '' ? '0' : String(v);\n        if (!/^\\d+$/.test(n)) throw new FixedWidthError(`0 以上の整数ではありません（${f.name}: ${n}）`, f.name, lineNo);\n        if (n.length > f.width) throw new FixedWidthError(`桁数が多すぎます（${f.name}: ${n.length} 桁 > ${f.width} 桁）`, f.name, lineNo);\n        return n.padStart(f.width, '0');\n      }\n      let s = v === undefined || v === null ? '' : String(v);\n      if (/[\\r\\n]/.test(s)) throw new FixedWidthError(`改行は入れられません（${f.name}）`, f.name, lineNo);\n      if (byteLength(s) > f.width) {\n        if (!f.truncate) throw new FixedWidthError(`長すぎます（${f.name}: ${byteLength(s)} バイト > ${f.width} バイト）`, f.name, lineNo);\n        s = cutBytes(s, f.width);\n      }\n      return padBytes(s, f.width, f.align === 'right');\n    })\n    .join('');\n}\n\n/** 複数のレイアウト（ヘッダー・データ・トレーラーなど）を先頭の区分で選んで読む */\nexport function parseFile(text: string, pick: (line: string) => Layout | null, opts: { strictLength?: boolean } = {}): { layout: Layout; record: Record<string, string | number> }[] {\n  return text\n    .split(/\\r?\\n/)\n    .map((line, i) => ({ line, i }))\n    .filter(({ line }) => line !== '' && line !== '\\u001a') // 末尾の空行と EOF 文字は読み飛ばす\n    .map(({ line, i }) => {\n      const layout = pick(line);\n      if (!layout) throw new FixedWidthError(`レコードの種類が分かりません: \"${line.slice(0, 1)}\"`, undefined, i + 1);\n      return { layout, record: parseRecord(line, layout, { lineNo: i + 1, ...opts }) };\n    });\n}\n\n/** ASCII と半角カナ（JIS X 0201）だけの文字列を Shift_JIS の 1 バイト列にする。ほかの文字はエラー */\nexport function encodeSjisSingleByte(s: string): Uint8Array {\n  const out = new Uint8Array(s.length);\n  for (let i = 0; i < s.length; i++) {\n    const c = s.charCodeAt(i);\n    if (c <= 0x7f) out[i] = c;\n    else if (c >= 0xff61 && c <= 0xff9f) out[i] = c - 0xff61 + 0xa1;\n    else throw new FixedWidthError(`1 バイトで表せない文字です: \"${s[i]}\"`);\n  }\n  return out;\n}\n\nexport function decodeSjisSingleByte(b: Uint8Array): string {\n  let s = '';\n  for (const x of b) {\n    if (x <= 0x7f) s += String.fromCharCode(x);\n    else if (x >= 0xa1 && x <= 0xdf) s += String.fromCharCode(x - 0xa1 + 0xff61);\n    else throw new FixedWidthError(`1 バイト文字ではありません: 0x${x.toString(16)}`);\n  }\n  return s;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { writeFileSync } from 'node:fs';\nimport { buildZenginFile, parseZenginFile, toZenginKana } from './zenginTransfer';\n\nconsole.log(toZenginKana('ヤマダ　タロウ')); // ﾔﾏﾀﾞ ﾀﾛｳ\nconsole.log(toZenginKana('ｶ)ﾃｽﾄショウジ')); // ｶ)ﾃｽﾄｼﾖｳｼﾞ（小さいカナは大きいカナに）\n// 「株式会社」などの漢字は使えないので、略語（ｶ) / (ｶ など）にしてから渡す\n\n// 月末の支払いを総合振込のファイルにする\nconst file = buildZenginFile(\n  { requesterCode: '1234567890', requesterName: 'ｶ)ｻﾝﾌﾟﾙ', transferDate: '1125', bankCode: '0001', bankName: 'ﾐｽﾞﾎ', branchCode: '001', branchName: 'ﾄｳｷﾖｳｴｲｷﾞﾖｳﾌﾞ', accountType: 1, accountNumber: '1234567' },\n  [\n    { bankCode: '0005', bankName: 'ﾐﾂﾋﾞｼﾕｰｴﾌｼﾞｴｲ', branchCode: '001', branchName: 'ﾎﾝﾃﾝ', accountType: 1, accountNumber: '7654321', payeeName: 'ゆうげんがいしゃ　ヤマダ', amount: 108_000, customerCode1: 'INV-0042' },\n    { bankCode: '0009', bankName: 'ﾐﾂｲｽﾐﾄﾓ', branchCode: '220', branchName: 'ｼﾌﾞﾔ', accountType: 2, accountNumber: '0001111', payeeName: 'スズキ　ハナコ', amount: 55_000 },\n  ],\n);\nconsole.log(file.count, file.total); // 2 163000\nwriteFileSync('sogo-furikomi.txt', file.bytes); // Shift_JIS（1 バイト文字）のまま銀行の画面からアップロードする\n\n// 戻ってきたファイルや作ったファイルの検証\nconsole.log(parseZenginFile(file.text).problems); // []\n",
+      "role": "example"
+    },
+    {
+      "name": "zenginTransfer.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { byteLength, recordWidth } from './fixedWidth';\nimport { buildZenginFile, DATA, END, HEADER, parseZenginFile, toZenginKana, TRAILER } from './zenginTransfer';\n\nconst header = { requesterCode: '123', requesterName: 'ｶ)ﾃｽﾄ', transferDate: '0401', bankCode: '1', bankName: 'ﾃｽﾄｷﾞﾝｺｳ', branchCode: '1', branchName: 'ﾎﾝﾃﾝ', accountType: 1 as const, accountNumber: '1234567' };\nconst t = (amount: number, payeeName = 'ﾔﾏﾀﾞ ﾀﾛｳ') => ({ bankCode: '9', bankName: 'ｱｲｳ', branchCode: '12', branchName: 'ｴｵ', accountType: 1 as const, accountNumber: '7', payeeName, amount });\n\ndescribe('レイアウト', () => {\n  it('どのレコードも 120 バイト（全銀協の規定）', () => {\n    for (const l of [HEADER, DATA, TRAILER, END]) expect(recordWidth(l)).toBe(120);\n  });\n});\n\ndescribe('toZenginKana', () => {\n  it('全角カナ・ひらがな・濁点・半濁点・小さいカナ・長音・全角英数を半角にそろえる', () => {\n    expect(toZenginKana('ヤマダ　タロウ')).toBe('ﾔﾏﾀﾞ ﾀﾛｳ');\n    expect(toZenginKana('がっこう パーク')).toBe('ｶﾞﾂｺｳ ﾊﾟ-ｸ');\n    expect(toZenginKana('ヴィクトリア')).toBe('ｳﾞｲｸﾄﾘｱ');\n    expect(toZenginKana('ｶﾞｯｺｳ')).toBe('ｶﾞﾂｺｳ'); // 半角の入力もそのまま（小さいカナだけ直す）\n    expect(toZenginKana('ＡＢＣ　ｓｈｏｐ（カ）')).toBe('ABC SHOP(ｶ)');\n    expect(toZenginKana('ヰヱヲ')).toBe('ｲｴｦ');\n    expect(() => toZenginKana('山田')).toThrow(/使えない文字があります: 山田/);\n    expect(() => toZenginKana('A&B')).toThrow(/&/);\n  });\n  it('全角カタカナ 86 字すべてを、使える半角カナに直せる', () => {\n    for (let c = 0x30a1; c <= 0x30f4; c++) expect(() => toZenginKana(String.fromCharCode(c))).not.toThrow();\n  });\n});\n\ndescribe('buildZenginFile / parseZenginFile', () => {\n  it('ヘッダー・データ・トレーラー・エンドを作り、件数と合計を計算する', () => {\n    const f = buildZenginFile(header, [t(1000), t(2500, 'スズキ ハナコ')]);\n    const lines = f.text.split('\\r\\n').filter(Boolean);\n    expect(lines.map((l) => l[0])).toEqual(['1', '2', '2', '8', '9']);\n    for (const l of lines) expect(byteLength(l)).toBe(120);\n    expect(lines[0]!.slice(0, 16)).toBe('12100000000123ｶ)'); // 区分 1・種別 21・コード区分 0・依頼人コード 10 桁\n    expect(lines[1]!.slice(0, 8)).toBe('20009ｱｲｳ');\n    expect(lines[3]!.slice(0, 19)).toBe('8000002000000003500');\n    expect(f.bytes.length).toBe(5 * 122);\n    expect(f).toMatchObject({ count: 2, total: 3500 });\n    const p = parseZenginFile(f.text);\n    expect(p.problems).toEqual([]);\n    expect(p.data.map((d) => [d.payeeName, d.amount, d.accountNumber])).toEqual([['ﾔﾏﾀﾞ ﾀﾛｳ', 1000, 7], ['ｽｽﾞｷ ﾊﾅｺ', 2500, 7]]);\n    expect(new TextDecoder('shift_jis').decode(f.bytes)).toBe(f.text);\n  });\n  it('金額・桁数・日付・名義の誤りは何件目かを付けてエラー', () => {\n    expect(() => buildZenginFile(header, [t(0)])).toThrow(/1 件目: 金額は/);\n    expect(() => buildZenginFile(header, [t(1), t(1.5)])).toThrow(/2 件目/);\n    expect(() => buildZenginFile(header, [t(1, '山田')])).toThrow(/1 件目: 全銀で使えない文字/);\n    expect(() => buildZenginFile(header, [t(1, 'ｱ'.repeat(31))])).toThrow(/長すぎます/);\n    expect(() => buildZenginFile({ ...header, transferDate: '1301' }, [])).toThrow(/MMDD/);\n    expect(() => buildZenginFile({ ...header, accountNumber: '12345678' }, [])).toThrow(/7 桁以内/);\n    expect(buildZenginFile({ ...header, transferDate: new Date(2026, 2, 5) }, []).text.slice(54, 58)).toBe('0305'); // 1+2+1+10+40 バイト目の後ろ\n  });\n  it('件数・合計が合わないファイルを見つける', () => {\n    const f = buildZenginFile(header, [t(1000), t(2000)]);\n    const lines = f.text.split('\\r\\n');\n    const broken = [lines[0], lines[1], lines[3], lines[4], ''].join('\\r\\n'); // データ 1 件を消す\n    expect(parseZenginFile(broken).problems).toEqual(['件数が合いません（トレーラー 2 / データ 1）', '合計金額が合いません（トレーラー 3000 / データ 1000）']);\n    expect(() => parseZenginFile(lines[1]!)).toThrow(/ヘッダーまたはトレーラー/);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:20:28.648Z",
+  "updatedAt": "2026-11-24T13:20:28.648Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "全銀協の 120 バイト形式でヘッダー・データ・トレーラー・エンドを作り、件数と合計金額を計算する。受取人名を全銀で使える半角カナに直し（小さいカナ・長音・ひらがな・全角英数）、使えない文字や桁あふれを何件目かを付けてエラーにする。読み取りと件数・合計の突き合わせつき。",
+    "useCases": [
+      "全銀フォーマット（総合振込・給与振込）のファイル作成と検証が必要な案件の実装で。",
+      "全銀協の 120 バイト形式でヘッダー・データ・トレーラー・エンドを作り、件数と合計金額を計算する。受取人名を全銀で使える半角カナに直し（小さいカナ・長音・ひらがな・全角英数）、使えない文字や桁あふれを何件目かを付けてエラーにする。読み取りと件数・合計の突き合わせつき。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "zenginTransfer",
+      "データ処理・変換",
+      "全銀フォーマット",
+      "全銀",
+      "総合振込",
+      "給与振込",
+      "振込データ",
+      "FB データ",
+      "半角カナ",
+      "口座名義",
+      "zengin",
+      "bank",
+      "payment",
+      "fixed-width"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "zenginTransfer.ts",
+        "name": "HEADER",
+        "declaration": "export const HEADER: Layout"
+      },
+      {
+        "file": "zenginTransfer.ts",
+        "name": "DATA",
+        "declaration": "export const DATA: Layout"
+      },
+      {
+        "file": "zenginTransfer.ts",
+        "name": "TRAILER",
+        "declaration": "export const TRAILER: Layout"
+      },
+      {
+        "file": "zenginTransfer.ts",
+        "name": "END",
+        "declaration": "export const END: Layout"
+      },
+      {
+        "file": "zenginTransfer.ts",
+        "name": "toZenginKana",
+        "declaration": "export function toZenginKana(input: string): string;"
+      },
+      {
+        "file": "zenginTransfer.ts",
+        "name": "ZenginHeader",
+        "declaration": "export interface ZenginHeader {\n  typeCode?: 21 | 11 | 12;\n  requesterCode: string | number;\n  requesterName: string;\n  /** 振込指定日 \"MMDD\" か Date */\n  transferDate: string | Date;\n  bankCode: string;\n  bankName: string;\n  branchCode: string;\n  branchName: string;\n  accountType: 1 | 2 | 4 | 9;\n  accountNumber: string;\n}"
+      },
+      {
+        "file": "zenginTransfer.ts",
+        "name": "ZenginTransfer",
+        "declaration": "export interface ZenginTransfer {\n  bankCode: string;\n  bankName: string;\n  branchCode: string;\n  branchName: string;\n  accountType: 1 | 2 | 4 | 9;\n  accountNumber: string;\n  payeeName: string;\n  amount: number;\n  customerCode1?: string;\n  customerCode2?: string;\n  /** 新規コード: 1 = 第 1 回の振込、2 = 変更、0 = その他 */\n  newCode?: 0 | 1 | 2;\n}"
+      },
+      {
+        "file": "zenginTransfer.ts",
+        "name": "buildZenginFile",
+        "declaration": "export function buildZenginFile(header: ZenginHeader, transfers: ZenginTransfer[], { lineBreak = '\\r\\n' }: { lineBreak?: string } = {}): { text: string; bytes: Uint8Array; count: number; total: number };"
+      },
+      {
+        "file": "zenginTransfer.ts",
+        "name": "parseZenginFile",
+        "declaration": "export function parseZenginFile(text: string);"
+      },
+      {
+        "file": "fixedWidth.ts",
+        "name": "FieldType",
+        "declaration": "export type FieldType = 'text' | 'number';"
+      },
+      {
+        "file": "fixedWidth.ts",
+        "name": "Field",
+        "declaration": "export interface Field {\n  name: string;\n  width: number;\n  type?: FieldType;\n  /** text の詰め方（既定は左詰め） */\n  align?: 'left' | 'right';\n  /** 書くときに幅を超えたら切り捨てる（既定はエラー） */\n  truncate?: boolean;\n  /** 書くときの固定値（データ区分など） */\n  value?: string | number;\n}"
+      },
+      {
+        "file": "fixedWidth.ts",
+        "name": "Layout",
+        "declaration": "export type Layout = Field[];"
+      },
+      {
+        "file": "fixedWidth.ts",
+        "name": "FixedWidthError",
+        "declaration": "export class FixedWidthError"
+      },
+      {
+        "file": "fixedWidth.ts",
+        "name": "charBytes",
+        "declaration": "export const charBytes"
+      },
+      {
+        "file": "fixedWidth.ts",
+        "name": "byteLength",
+        "declaration": "export const byteLength"
+      },
+      {
+        "file": "fixedWidth.ts",
+        "name": "recordWidth",
+        "declaration": "export const recordWidth"
+      },
+      {
+        "file": "fixedWidth.ts",
+        "name": "parseRecord",
+        "declaration": "export function parseRecord(line: string, layout: Layout, { lineNo, strictLength = true }: { lineNo?: number; strictLength?: boolean } = {}): Record<string, string | number>;"
+      },
+      {
+        "file": "fixedWidth.ts",
+        "name": "formatRecord",
+        "declaration": "export function formatRecord(values: Record<string, unknown>, layout: Layout, { lineNo }: { lineNo?: number } = {}): string;"
+      },
+      {
+        "file": "fixedWidth.ts",
+        "name": "parseFile",
+        "declaration": "export function parseFile(text: string, pick: (line: string) => Layout | null, opts: { strictLength?: boolean } = {}): { layout: Layout; record: Record<string, string | number> }[];"
+      },
+      {
+        "file": "fixedWidth.ts",
+        "name": "encodeSjisSingleByte",
+        "declaration": "export function encodeSjisSingleByte(s: string): Uint8Array;"
+      },
+      {
+        "file": "fixedWidth.ts",
+        "name": "decodeSjisSingleByte",
+        "declaration": "export function decodeSjisSingleByte(b: Uint8Array): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル zenginTransfer.ts、fixedWidth.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "形式は全銀協の標準（総合振込・給与振込）。改行・EOF の有無、依頼人コード・新規コード・EDI 情報の扱いは銀行ごとの仕様に合わせる。「株式会社」などの略語への置き換えは呼び出し側で行う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（zenginTransfer.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/pc-library/zenginTransfer.ts",
+    "commit": null,
+    "sha256": "c9cf39ea633fb527d30d16eecf97af0a33c0b065a8d11032996b7666b0862523",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "zenginTransfer.ts",
+      "path": "scripts/catalog/pc-library/zenginTransfer.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "fixedWidth.ts",
+      "path": "scripts/catalog/pc-library/fixedWidth.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "11d861e4ab3526e73cb3d17cab28b6bdce29adfd0eb30bf280a26184ae6d30a1",
+    "checkedAt": "2026-11-24T13:20:53.329Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T13:20:46.522Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:20:53.329Z"
+      }
+    ]
+  }
+}
