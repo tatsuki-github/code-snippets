@@ -1,8 +1,8 @@
 # テキストの差分（Myers 法の最小の編集・unified diff の生成と適用・語 / 文字単位・HTML への描画）
 
 ID: 7df4fb22-bc05-4f35-8ab9-4b75dd7a8241
-Revision: 3
-Fingerprint: 2066c76a86365ec7565335eb28f3ac67de106f53c258b5f03fbcb5b1c4c6825c
+Revision: 4
+Fingerprint: 31d48a7a28cca9888255d2b84b7f04f5eb517bdc76bd6083f88d679bc6bf3be7
 
 ## 用途
 配列・行・語・文字の最小の編集列（Myers の O(ND) 法。先頭と末尾の共通部分を除き、計算量の上限つき）、GNU diff -u と同じ形式の unified diff の生成（文脈の行数・ハンクの結合・「\ No newline at end of file」）と適用（行がずれていても文脈の合う場所に適用し、合わなければ何も変えずにエラー）、語（日本語は 1 文字ずつ）単位の差分、変更箇所を <del> / <ins> で示すエスケープ済みの HTML への描画を備える。
@@ -50,7 +50,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- unit: Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

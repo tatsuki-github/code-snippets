@@ -36,8 +36,12 @@ it('lists the remaining snippets if one is deleted during a read',async()=>{
   });
   expect(await store.list()).toEqual([kept]);
   await expect(get(deleted.id)).rejects.toMatchObject({status:404});
+  // 壊れた1件で一覧（MCP 検索）全体が失敗しないよう、読めない部品は警告して飛ばす
   await writeFile(join(dir,`${kept.id}.json`),'{invalid JSON');
-  await expect(store.list()).rejects.toBeInstanceOf(SyntaxError);
+  const warn=vi.spyOn(console,'warn').mockImplementation(()=>{});
+  expect(await store.list()).toEqual([]);
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining(kept.id));
+  warn.mockRestore();
  }finally{await rm(dir,{recursive:true,force:true})}
 });
 

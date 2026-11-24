@@ -1,7 +1,8 @@
 /**
  * 同梱テスト（role: test）を持つスニペットを、利用先と同じ形（実装と同じ階層）で展開して vitest で実行する。
  * 成功したスニペットには unit の検証記録を残す（--no-record で省略）。
- * Usage: tsx scripts/catalog/run-snippet-tests.ts [--no-record]
+ * Usage: tsx scripts/catalog/run-snippet-tests.ts [--no-record] [--only <id>[,<id>...]]
+ * --only は直したスニペットだけを再検証する（全件の checkedAt を書き換えないため）。
  */
 import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -12,10 +13,17 @@ import { fingerprint } from "../../backend/src/catalog/analyze";
 const record = !process.argv.includes("--no-record");
 const store = new CatalogStore(join(projectRoot, "data/snippets"));
 // vitest で実行するテスト（*.test.ts）だけを対象にする。pytest のテストは run-databricks-tests.ts が実行する
-const targets = (await store.list()).filter((s) =>
-  s.files.some((f) => f.role === "test" && /\.test\.tsx?$/.test(f.name)),
+const onlyArg = process.argv.indexOf("--only");
+const only =
+  onlyArg >= 0 ? new Set((process.argv[onlyArg + 1] ?? "").split(",")) : null;
+const targets = (await store.list()).filter(
+  (s) =>
+    (!only || only.has(s.id)) &&
+    s.files.some((f) => f.role === "test" && /\.test\.tsx?$/.test(f.name)),
 );
 if (!targets.length) throw Error("同梱テストを持つスニペットがありません");
+if (only && targets.length !== only.size)
+  throw Error(`--only の id に同梱テストのないもの・存在しないものがあります`);
 const root = await mkdtemp(resolve(projectRoot, ".snippet-test-"));
 try {
   const dirs = new Map<string, (typeof targets)[number]>();

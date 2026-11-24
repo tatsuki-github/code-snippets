@@ -821,6 +821,8 @@ const renderInline = (src: string, ctx: InlineCtx): string => {
     }
   };
   const text = src;
+  let tickRuns: Map<number, number[]> | null = null; // バッククォートの列の長さ → 開始位置（昇順）
+  const tickCursor = new Map<number, number>();
   while (pos < n) {
     const c = text[pos]!;
     switch (c) {
@@ -857,9 +859,25 @@ const renderInline = (src: string, ctx: InlineCtx): string => {
       case '`': {
         let ticks = 0;
         while (text[pos + ticks] === '`') ticks++;
-        const re = new RegExp('(?<!`)`{' + ticks + '}(?!`)', 'g');
-        re.lastIndex = pos + ticks;
-        const m = re.exec(text);
+        // 閉じる側（同じ長さのバッククォートの列）を、列の位置の索引から探す。
+        // 毎回正規表現で先を走査すると、閉じない列が多い入力で O(n^2) になる
+        if (!tickRuns) {
+          tickRuns = new Map();
+          for (let i = 0; i < n; ) {
+            if (text[i] !== '`') { i++; continue; }
+            let j = i;
+            while (text[j] === '`') j++;
+            const list = tickRuns.get(j - i);
+            if (list) list.push(i);
+            else tickRuns.set(j - i, [i]);
+            i = j;
+          }
+        }
+        const runs = tickRuns.get(ticks) ?? [];
+        let cur = tickCursor.get(ticks) ?? 0;
+        while (cur < runs.length && runs[cur]! < pos + ticks) cur++; // pos は増える一方なので、索引の読み位置も戻らない
+        tickCursor.set(ticks, cur);
+        const m = cur < runs.length ? { index: runs[cur]! } : null;
         if (!m) {
           pushText('`'.repeat(ticks));
           pos += ticks;

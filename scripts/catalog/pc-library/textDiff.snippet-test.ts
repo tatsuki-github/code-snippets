@@ -7,7 +7,9 @@ import { PatchApplyError, applyUnifiedDiff, diffChars, diffLines, diffSequences,
 
 const rng = (seed: number) => () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32);
 const hasTool = (cmd: string) => spawnSync(cmd, ['--version'], { encoding: 'utf8' }).status === 0;
-const tools = hasTool('diff') && hasTool('patch');
+// 比較相手は GNU diff（--minimal で最小の編集）。macOS の Apple diff（FreeBSD 系）は最小でないことがあるので使わない
+const isGnuDiff = () => /GNU diffutils/.test(spawnSync('diff', ['--version'], { encoding: 'utf8' }).stdout ?? '');
+const tools = hasTool('diff') && hasTool('patch') && isGnuDiff();
 const cost = (ops: { type: string; items: unknown[] }[]) => ops.filter((o) => o.type !== 'equal').reduce((n, o) => n + o.items.length, 0);
 const rebuild = <T,>(ops: { type: string; items: T[] }[]) => ({ a: ops.filter((o) => o.type !== 'insert').flatMap((o) => o.items), b: ops.filter((o) => o.type !== 'delete').flatMap((o) => o.items) });
 
