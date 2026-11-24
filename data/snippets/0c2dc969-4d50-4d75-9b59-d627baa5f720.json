@@ -1,0 +1,185 @@
+{
+  "schemaVersion": 2,
+  "id": "0c2dc969-4d50-4d75-9b59-d627baa5f720",
+  "title": "ほぼ同じ文書の検出（MinHash・LSH・SimHash・まとまりと残す文書の選択）",
+  "description": "文字 n-gram の MinHash と LSH で候補の組だけを比べ、正確な Jaccard 類似度で確かめて重複のまとまりを作り、各まとまりで残す文書を決める。短い文の変更検知用の SimHash つき。\n前提・注意: 表層の文字の重なりで判定する（言い換えた文書は検出しない）。しきい値はデータで確かめて決める。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "dedup",
+    "rag",
+    "minhash",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "nearDuplicate.ts",
+      "language": "typescript",
+      "code": "/**\n * ほぼ同じ文書の検出（RAG の取り込み・学習データ・評価データの重複除去）\n *\n * - shingles: 文字 n-gram（日本語でも分かち書き不要。空白・記号・全角半角の違いは正規化して無視）\n * - MinHash: 文書を numHashes 個の最小ハッシュ値で表し、一致率で Jaccard 類似度を推定する\n * - LSH（バンド分割）: bands × rows に分け、どこかのバンドが一致した組だけを候補にする（全組の比較を避ける）。\n *   しきい値 ≒ (1 / bands)^(1 / rows) 付近で候補になる確率が急に上がる\n * - 候補は正確な Jaccard 類似度で確かめ、union-find でまとまり（クラスタ）にして、各まとまりで残す 1 件を決める\n * - SimHash: 64 bit の指紋とハミング距離（短い文・更新の検出向け）\n */\n\nconst FNV_OFFSET = 0x811c9dc5;\nfunction fnv1a(s: string, seed = 0): number {\n  let h = (FNV_OFFSET ^ seed) >>> 0;\n  for (let i = 0; i < s.length; i++) {\n    h ^= s.charCodeAt(i);\n    h = Math.imul(h, 0x01000193) >>> 0;\n  }\n  // 拡散（下位 bit の偏りを減らす）\n  h ^= h >>> 15;\n  h = Math.imul(h, 0x2c1b3c6d) >>> 0;\n  h ^= h >>> 12;\n  return h >>> 0;\n}\n\nexport const normalizeText = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[\\s\\p{P}\\p{S}]+/gu, '');\n\n/** 文字 n-gram の集合（短い文字列は全体を 1 つ） */\nexport function shingles(text: string, n = 5): Set<string> {\n  const chars = [...normalizeText(text)];\n  const out = new Set<string>();\n  if (chars.length === 0) return out;\n  if (chars.length <= n) {\n    out.add(chars.join(''));\n    return out;\n  }\n  for (let i = 0; i + n <= chars.length; i++) out.add(chars.slice(i, i + n).join(''));\n  return out;\n}\n\nexport function jaccard(a: Set<string>, b: Set<string>): number {\n  if (a.size === 0 && b.size === 0) return 1;\n  let inter = 0;\n  const [small, big] = a.size <= b.size ? [a, b] : [b, a];\n  for (const x of small) if (big.has(x)) inter++;\n  return inter / (a.size + b.size - inter);\n}\n\nexport function minhash(set: Set<string>, numHashes = 128): Uint32Array {\n  const sig = new Uint32Array(numHashes).fill(0xffffffff);\n  const base = [...set].map((s) => [fnv1a(s, 0x9e3779b9), fnv1a(s, 0x85ebca6b) | 1] as const);\n  for (let i = 0; i < numHashes; i++) {\n    let min = 0xffffffff;\n    for (const [a, b] of base) {\n      const h = (a + Math.imul(i, b)) >>> 0; // ハッシュ関数の族（2 つのハッシュの線形結合）\n      if (h < min) min = h;\n    }\n    sig[i] = min;\n  }\n  return sig;\n}\n\nexport const estimatedJaccard = (a: Uint32Array, b: Uint32Array) => {\n  let same = 0;\n  for (let i = 0; i < a.length; i++) if (a[i] === b[i]) same++;\n  return same / a.length;\n};\n\nexport interface Doc {\n  id: string;\n  text: string;\n}\n\nexport interface DedupOptions {\n  threshold?: number;\n  ngram?: number;\n  bands?: number;\n  rows?: number;\n  /** まとまりの中で残す文書を選ぶ（既定は最も長い文書、同じなら id の小さい方） */\n  keep?: (a: Doc, b: Doc) => number;\n}\n\n/** 近い文書のまとまりを見つけ、残す文書と除く文書を返す */\nexport function findNearDuplicates(docs: Doc[], opts: DedupOptions = {}) {\n  const { threshold = 0.8, ngram = 5, bands = 32, rows = 4 } = opts;\n  const keep = opts.keep ?? ((a: Doc, b: Doc) => b.text.length - a.text.length || (a.id < b.id ? -1 : 1));\n  const sets = docs.map((d) => shingles(d.text, ngram));\n  const sigs = sets.map((s) => minhash(s, bands * rows));\n  // LSH: バンドごとのバケット\n  const candidates = new Set<string>();\n  for (let b = 0; b < bands; b++) {\n    const buckets = new Map<string, number[]>();\n    sigs.forEach((sig, i) => {\n      if (sets[i]!.size === 0) return;\n      const key = Array.from(sig.subarray(b * rows, (b + 1) * rows)).join(',');\n      const list = buckets.get(key);\n      if (list) list.push(i);\n      else buckets.set(key, [i]);\n    });\n    for (const list of buckets.values()) for (let x = 0; x < list.length; x++) for (let y = x + 1; y < list.length; y++) candidates.add(`${list[x]},${list[y]}`);\n  }\n  // 候補を正確に確かめ、union-find でまとめる\n  const parent = docs.map((_, i) => i);\n  const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i]!)));\n  const pairs: { a: string; b: string; similarity: number }[] = [];\n  for (const c of candidates) {\n    const [x, y] = c.split(',').map(Number) as [number, number];\n    const sim = jaccard(sets[x]!, sets[y]!);\n    if (sim >= threshold) {\n      pairs.push({ a: docs[x]!.id, b: docs[y]!.id, similarity: Math.round(sim * 1000) / 1000 });\n      parent[find(x)] = find(y);\n    }\n  }\n  const groups = new Map<number, Doc[]>();\n  docs.forEach((d, i) => {\n    const r = find(i);\n    const g = groups.get(r);\n    if (g) g.push(d);\n    else groups.set(r, [d]);\n  });\n  const clusters = [...groups.values()].filter((g) => g.length > 1).map((g) => [...g].sort(keep));\n  const removed = new Set(clusters.flatMap((g) => g.slice(1).map((d) => d.id)));\n  return {\n    keep: docs.filter((d) => !removed.has(d.id)).map((d) => d.id),\n    removed: [...removed],\n    clusters: clusters.map((g) => ({ kept: g[0]!.id, duplicates: g.slice(1).map((d) => d.id) })),\n    pairs: pairs.sort((p, q) => q.similarity - p.similarity),\n    candidatesChecked: candidates.size,\n  };\n}\n\n/** SimHash（64 bit を 16 進 16 桁で返す） */\nexport function simhash(text: string, ngram = 3): string {\n  const v = new Array<number>(64).fill(0);\n  const grams = new Map<string, number>();\n  const chars = [...normalizeText(text)];\n  for (let i = 0; i + ngram <= Math.max(chars.length, ngram); i++) {\n    const g = chars.slice(i, i + ngram).join('');\n    if (g) grams.set(g, (grams.get(g) ?? 0) + 1);\n  }\n  for (const [g, w] of grams) {\n    const hi = fnv1a(g, 1);\n    const lo = fnv1a(g, 2);\n    for (let b = 0; b < 32; b++) {\n      v[b] += hi & (1 << b) ? w : -w;\n      v[b + 32] += lo & (1 << b) ? w : -w;\n    }\n  }\n  let hi = 0;\n  let lo = 0;\n  for (let b = 0; b < 32; b++) {\n    if (v[b]! > 0) hi |= 1 << b;\n    if (v[b + 32]! > 0) lo |= 1 << b;\n  }\n  return (hi >>> 0).toString(16).padStart(8, '0') + (lo >>> 0).toString(16).padStart(8, '0');\n}\n\nexport function hammingDistance(a: string, b: string): number {\n  let d = 0;\n  for (let i = 0; i < 16; i += 8) {\n    let x = (parseInt(a.slice(i, i + 8), 16) ^ parseInt(b.slice(i, i + 8), 16)) >>> 0;\n    while (x) {\n      x &= x - 1;\n      d++;\n    }\n  }\n  return d;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { findNearDuplicates, hammingDistance, simhash } from './nearDuplicate';\n\n// RAG に取り込む社内文書。版違い・コピーが混ざっている\nconst docs = [\n  { id: 'rule-v1', text: '経費精算は毎月25日までに申請してください。領収書の原本を添付すること。' },\n  { id: 'rule-v2', text: '経費精算は毎月25日までに申請してください。領収書の原本を必ず添付すること。' },\n  { id: 'rule-copy', text: '経費精算は毎月25日までに申請してください。 領収書の原本を添付すること。' },\n  { id: 'travel', text: '出張の申請は、出発の3営業日前までにワークフローで行ってください。' },\n];\n\nconst r = findNearDuplicates(docs, { threshold: 0.7, ngram: 4 });\nconsole.log(r.clusters); // [{ kept: 'rule-v2', duplicates: ['rule-copy', 'rule-v1'] }]（最も長い版を残す）\nconsole.log(r.keep); // ['rule-v2', 'travel'] → これだけを埋め込みに回す\n\n// 短い文の変更検知は SimHash の距離で\nconsole.log(hammingDistance(simhash(docs[0]!.text), simhash(docs[1]!.text))); // 小さい（数ビット）\n",
+      "role": "example"
+    },
+    {
+      "name": "nearDuplicate.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { estimatedJaccard, findNearDuplicates, hammingDistance, jaccard, minhash, normalizeText, shingles, simhash } from './nearDuplicate';\n\nlet seed = 1;\nconst rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32);\nconst words = '経費 精算 申請 領収書 出張 承認 部長 規程 締め日 支払 会議 予算 稟議 契約 請求 納品 検収 発注'.split(' ');\nconst randomDoc = (n: number) => Array.from({ length: n }, () => words[Math.floor(rnd() * words.length)]).join('');\nconst mutate = (s: string, rate: number) => [...s].map((c) => (rnd() < rate ? words[Math.floor(rnd() * words.length)]![0] : c)).join('');\n\ndescribe('shingles / jaccard / minhash', () => {\n  it('空白・記号・全角半角の違いは無視する', () => {\n    expect(normalizeText('Ｈｅｌｌｏ、 World!')).toBe('helloworld');\n    expect(jaccard(shingles('経費精算の申請'), shingles('経費 精算 の 申請。'))).toBe(1);\n    expect(shingles('abc', 5)).toEqual(new Set(['abc']));\n    expect(jaccard(new Set(), new Set())).toBe(1);\n  });\n  it('MinHash の一致率は Jaccard 類似度の近似になる（誤差 0.1 以内）', () => {\n    for (let t = 0; t < 30; t++) {\n      const a = randomDoc(40);\n      const b = mutate(a, rnd() * 0.3);\n      const sa = shingles(a, 3);\n      const sb = shingles(b, 3);\n      expect(Math.abs(estimatedJaccard(minhash(sa, 256), minhash(sb, 256)) - jaccard(sa, sb))).toBeLessThan(0.1);\n    }\n  });\n});\n\ndescribe('findNearDuplicates', () => {\n  it('ほぼ同じ文書をまとめ、最も長いものを残す。無関係な文書はまとめない', () => {\n    const base = randomDoc(60);\n    const docs = [\n      { id: 'a', text: base },\n      { id: 'b', text: base + '以上' },\n      { id: 'c', text: mutate(base, 0.01) },\n      ...Array.from({ length: 50 }, (_, i) => ({ id: `x${i}`, text: randomDoc(60) })),\n    ];\n    const r = findNearDuplicates(docs, { threshold: 0.7, ngram: 4 });\n    expect(r.clusters).toEqual([{ kept: 'b', duplicates: expect.arrayContaining(['a', 'c']) }]);\n    expect(r.removed.sort()).toEqual(['a', 'c']);\n    expect(r.keep).toHaveLength(51);\n    expect(r.pairs.every((p) => p.similarity >= 0.7)).toBe(true);\n    // LSH で全組（53×52/2 = 1378 組）よりずっと少ない組だけを確かめる\n    expect(r.candidatesChecked).toBeLessThan(200);\n  });\n  it('連鎖する重複（a≈b, b≈c）は 1 つのまとまりにし、残す文書を選べる', () => {\n    const a = randomDoc(80);\n    const b = mutate(a, 0.02);\n    const c = mutate(b, 0.02);\n    const r = findNearDuplicates([{ id: 'a', text: a }, { id: 'b', text: b }, { id: 'c', text: c }, { id: 'empty', text: '' }], { threshold: 0.6, ngram: 4, keep: (x, y) => (x.id < y.id ? -1 : 1) });\n    expect(r.clusters).toEqual([{ kept: 'a', duplicates: ['b', 'c'] }]);\n    expect(r.keep).toContain('empty');\n  });\n});\n\ndescribe('simhash', () => {\n  it('似た文は距離が小さく、違う文は大きい', () => {\n    const a = randomDoc(50);\n    expect(simhash(a)).toMatch(/^[0-9a-f]{16}$/);\n    expect(hammingDistance(simhash(a), simhash(a))).toBe(0);\n    const near = hammingDistance(simhash(a), simhash(mutate(a, 0.02)));\n    const far = hammingDistance(simhash(a), simhash(randomDoc(50)));\n    expect(near).toBeLessThan(far);\n    expect(far).toBeGreaterThan(15);\n    expect(hammingDistance('ffffffffffffffff', '0000000000000000')).toBe(64);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:43:13.883Z",
+  "updatedAt": "2026-11-24T13:43:13.883Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "文字 n-gram の MinHash と LSH で候補の組だけを比べ、正確な Jaccard 類似度で確かめて重複のまとまりを作り、各まとまりで残す文書を決める。短い文の変更検知用の SimHash つき。",
+    "useCases": [
+      "ほぼ同じ文書の検出（MinHash・LSH・SimHash・まとまりと残す文書の選択）が必要な案件の実装で。",
+      "文字 n-gram の MinHash と LSH で候補の組だけを比べ、正確な Jaccard 類似度で確かめて重複のまとまりを作り、各まとまりで残す文書を決める。短い文の変更検知用の SimHash つき。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "nearDuplicate",
+      "生成AI",
+      "重複除去",
+      "近似重複",
+      "MinHash",
+      "LSH",
+      "SimHash",
+      "版違いの文書",
+      "RAG の取り込み",
+      "dedup",
+      "rag",
+      "minhash"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "nearDuplicate.ts",
+        "name": "normalizeText",
+        "declaration": "export const normalizeText"
+      },
+      {
+        "file": "nearDuplicate.ts",
+        "name": "shingles",
+        "declaration": "export function shingles(text: string, n = 5): Set<string>;"
+      },
+      {
+        "file": "nearDuplicate.ts",
+        "name": "jaccard",
+        "declaration": "export function jaccard(a: Set<string>, b: Set<string>): number;"
+      },
+      {
+        "file": "nearDuplicate.ts",
+        "name": "minhash",
+        "declaration": "export function minhash(set: Set<string>, numHashes = 128): Uint32Array;"
+      },
+      {
+        "file": "nearDuplicate.ts",
+        "name": "estimatedJaccard",
+        "declaration": "export const estimatedJaccard"
+      },
+      {
+        "file": "nearDuplicate.ts",
+        "name": "Doc",
+        "declaration": "export interface Doc {\n  id: string;\n  text: string;\n}"
+      },
+      {
+        "file": "nearDuplicate.ts",
+        "name": "DedupOptions",
+        "declaration": "export interface DedupOptions {\n  threshold?: number;\n  ngram?: number;\n  bands?: number;\n  rows?: number;\n  /** まとまりの中で残す文書を選ぶ（既定は最も長い文書、同じなら id の小さい方） */\n  keep?: (a: Doc, b: Doc) => number;\n}"
+      },
+      {
+        "file": "nearDuplicate.ts",
+        "name": "findNearDuplicates",
+        "declaration": "export function findNearDuplicates(docs: Doc[], opts: DedupOptions = {});"
+      },
+      {
+        "file": "nearDuplicate.ts",
+        "name": "simhash",
+        "declaration": "export function simhash(text: string, ngram = 3): string;"
+      },
+      {
+        "file": "nearDuplicate.ts",
+        "name": "hammingDistance",
+        "declaration": "export function hammingDistance(a: string, b: string): number;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル nearDuplicate.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "表層の文字の重なりで判定する（言い換えた文書は検出しない）。しきい値はデータで確かめて決める。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（nearDuplicate.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/nearDuplicate.ts",
+    "commit": null,
+    "sha256": "325fa976055498bdc8c0fb0b849b82baf32e0f07b9063bd385823b8946a7758f",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "nearDuplicate.ts",
+      "path": "scripts/catalog/biz-library/nearDuplicate.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "e44e49b30fdf552289cc92f382d3da8294aaf822fa07d3a3be5c891295a497c6",
+    "checkedAt": "2026-11-24T13:43:38.525Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T13:43:31.820Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:43:38.525Z"
+      }
+    ]
+  }
+}

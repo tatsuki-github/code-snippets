@@ -1,0 +1,164 @@
+{
+  "schemaVersion": 2,
+  "id": "64ae2ece-5e38-40f8-8712-f73e29d254b5",
+  "title": "自己整合性の多数決（答えの正規化・数値の許容誤差・確信が持てたら打ち切り）",
+  "description": "同じ質問への複数の回答を正規化（表記ゆれ・同義語・数値の許容誤差）して多数決し、一致率を確信度の目安として返す。1 回ずつ取りに行き、逆転できなくなるか一致率が届いたら打ち切って費用を抑える。\n前提・注意: 正しさの保証ではなく、ばらつきの指標。同じ誤りに偏るモデル・プロンプトでは多数決でも誤る。回答の取得（API 呼び出し）は呼び出し側で行う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "self-consistency",
+    "voting",
+    "reliability",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "selfConsistency.ts",
+      "language": "typescript",
+      "code": "/**\n * 自己整合性（self-consistency）: 同じ質問に複数回答えさせ、多数決で答えと確信度を決める\n *\n * - 答えを正規化してから数える（全角半角・大文字小文字・前後の空白と句読点・「1,000」と「1000」・「はい」と「yes」の同一視など）\n * - 数値の答えは許容誤差（相対・絶対）の範囲で同じとみなせる\n * - 結果: 最多の答え・票数・一致率（確信度の目安）・同票か・票の内訳。一致率がしきい値未満なら「人の確認へ」の判断に使う\n * - sampleUntilConfident: 1 回ずつ答えを取りに行き、残りの回数で逆転できなくなったら打ち切る（API の費用を抑える）\n */\n\nexport interface VoteOptions {\n  /** 数値として比べる（\"約 1,200 円\" → 1200） */\n  numeric?: boolean;\n  relativeTolerance?: number;\n  absoluteTolerance?: number;\n  /** 同じ意味の答えの対応（正規化後の文字列 → 代表の答え） */\n  synonyms?: Record<string, string>;\n}\n\nconst DEFAULT_SYNONYMS: Record<string, string> = { yes: 'yes', はい: 'yes', true: 'yes', 正しい: 'yes', no: 'no', いいえ: 'no', false: 'no', 誤り: 'no' };\n\nexport function normalizeAnswer(answer: string, synonyms: Record<string, string> = DEFAULT_SYNONYMS): string {\n  const s = answer.normalize('NFKC').trim().toLowerCase().replace(/^[「『\"'(（\\s]+|[」』\"')）。．.!！?？、,\\s]+$/g, '').replace(/\\s+/g, ' ');\n  return synonyms[s] ?? s;\n}\n\nexport function parseNumber(answer: string): number | null {\n  const m = /-?\\d[\\d,]*(?:\\.\\d+)?/.exec(answer.normalize('NFKC'));\n  return m ? Number(m[0].replace(/,/g, '')) : null;\n}\n\nexport interface VoteResult {\n  answer: string | null;\n  votes: number;\n  total: number;\n  agreement: number;\n  tie: boolean;\n  /** 正規化した答え → 票数（多い順）。各グループの元の回答の例も付ける */\n  breakdown: { answer: string; votes: number; examples: string[] }[];\n  /** 答えにならなかった回答（数値モードで数字が無い等） */\n  invalid: number;\n}\n\nexport function vote(answers: string[], opts: VoteOptions = {}): VoteResult {\n  const { numeric = false, relativeTolerance = 0, absoluteTolerance = 0, synonyms } = opts;\n  const groups: { key: string; value?: number; votes: number; examples: string[] }[] = [];\n  let invalid = 0;\n  for (const a of answers) {\n    if (numeric) {\n      const v = parseNumber(a);\n      if (v === null) {\n        invalid++;\n        continue;\n      }\n      const g = groups.find((x) => Math.abs(x.value! - v) <= Math.max(absoluteTolerance, relativeTolerance * Math.max(Math.abs(x.value!), Math.abs(v))));\n      if (g) {\n        g.votes++;\n        if (g.examples.length < 3) g.examples.push(a);\n      } else groups.push({ key: String(v), value: v, votes: 1, examples: [a] });\n    } else {\n      const key = normalizeAnswer(a, synonyms ? { ...DEFAULT_SYNONYMS, ...synonyms } : DEFAULT_SYNONYMS);\n      if (!key) {\n        invalid++;\n        continue;\n      }\n      const g = groups.find((x) => x.key === key);\n      if (g) {\n        g.votes++;\n        if (g.examples.length < 3) g.examples.push(a);\n      } else groups.push({ key, votes: 1, examples: [a] });\n    }\n  }\n  // 同じ票数なら先に出た答えを上に（安定）\n  const sorted = groups.map((g, i) => ({ g, i })).sort((a, b) => b.g.votes - a.g.votes || a.i - b.i).map((x) => x.g);\n  const total = answers.length - invalid;\n  const top = sorted[0];\n  return {\n    answer: top ? top.key : null,\n    votes: top?.votes ?? 0,\n    total,\n    agreement: top && total ? top.votes / total : 0,\n    tie: sorted.length > 1 && sorted[1]!.votes === top!.votes,\n    breakdown: sorted.map((g) => ({ answer: g.key, votes: g.votes, examples: g.examples })),\n    invalid,\n  };\n}\n\n/**\n * 答えを 1 つずつ取り、minSamples 以上取ったあと、残りの回数で 2 位が追いつけなくなるか、\n * 一致率が targetAgreement 以上になったら止める\n */\nexport async function sampleUntilConfident(sample: (i: number) => Promise<string>, { minSamples = 3, maxSamples = 9, targetAgreement = 0.8, ...voteOpts }: VoteOptions & { minSamples?: number; maxSamples?: number; targetAgreement?: number } = {}): Promise<VoteResult & { samples: number; stoppedEarly: boolean }> {\n  const answers: string[] = [];\n  for (let i = 0; i < maxSamples; i++) {\n    answers.push(await sample(i));\n    if (answers.length < minSamples) continue;\n    const r = vote(answers, voteOpts);\n    const remaining = maxSamples - answers.length;\n    const second = r.breakdown[1]?.votes ?? 0;\n    const decided = r.votes > second + remaining;\n    if ((decided || r.agreement >= targetAgreement) && !r.tie) return { ...r, samples: answers.length, stoppedEarly: remaining > 0 };\n  }\n  return { ...vote(answers, voteOpts), samples: answers.length, stoppedEarly: false };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { sampleUntilConfident, vote } from './selfConsistency';\n\n// 契約書の条文から「解約予告の期間（日数）」を 5 回読み取らせた結果\nconsole.log(vote(['30日', '３０日前', '30', '60日', '30 日'], { numeric: true }));\n// { answer: '30', votes: 4, total: 5, agreement: 0.8, tie: false, ... }\n\n// はい / いいえ の判定を、確信が持てるまで最大 7 回（API の呼び出しは実際には @anthropic-ai/sdk で行う）\nconst fakeModel = async (i: number) => (i === 1 ? 'いいえ。' : 'はい');\nconst r = await sampleUntilConfident(fakeModel, { minSamples: 3, maxSamples: 7, targetAgreement: 0.75 });\nconsole.log(r.answer, r.agreement, r.samples, r.stoppedEarly); // yes 0.75 4 true\nif (r.agreement < 0.75) console.log('人の確認へ回す');\n",
+      "role": "example"
+    },
+    {
+      "name": "selfConsistency.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { normalizeAnswer, parseNumber, sampleUntilConfident, vote } from './selfConsistency';\n\ndescribe('normalizeAnswer / parseNumber', () => {\n  it('表記ゆれと同義語をそろえる', () => {\n    expect(['「東京」。', 'Tokyo', 'TOKYO ', 'はい', 'True', 'いいえ!'].map((a) => normalizeAnswer(a))).toEqual(['東京', 'tokyo', 'tokyo', 'yes', 'yes', 'no']);\n    expect(normalizeAnswer('承認', { 承認: 'approve' })).toBe('approve');\n    expect([parseNumber('約 1,200 円'), parseNumber('－5'), parseNumber('３.５%'), parseNumber('なし')]).toEqual([1200, -5, 3.5, null]); // 全角のマイナスも負数\n  });\n});\n\ndescribe('vote', () => {\n  it('多数決・一致率・同票・内訳', () => {\n    const r = vote(['A', 'b', 'a', 'B', 'c']);\n    expect(r).toMatchObject({ answer: 'a', votes: 2, total: 5, agreement: 0.4, tie: true, invalid: 0 });\n    expect(r.breakdown.map((g) => [g.answer, g.votes])).toEqual([['a', 2], ['b', 2], ['c', 1]]);\n    expect(vote([])).toMatchObject({ answer: null, agreement: 0, tie: false });\n    expect(vote(['。', 'x'])).toMatchObject({ answer: 'x', invalid: 1, total: 1, agreement: 1 });\n  });\n  it('数値は許容誤差の範囲でまとめ、数字の無い回答は数えない', () => {\n    expect(vote(['100', '101', '99.5', '120', '答えられません'], { numeric: true, relativeTolerance: 0.02 })).toMatchObject({ answer: '100', votes: 3, total: 4, invalid: 1 });\n    expect(vote(['1.0', '1.004', '0.996'], { numeric: true, absoluteTolerance: 0.005 }).votes).toBe(3);\n    expect(vote(['100', '101'], { numeric: true }).tie).toBe(true);\n  });\n});\n\ndescribe('sampleUntilConfident', () => {\n  it('逆転できなくなったら止め、決まらなければ上限まで取る', async () => {\n    const calls: number[] = [];\n    const r = await sampleUntilConfident(async (i) => {\n      calls.push(i);\n      return 'A';\n    }, { minSamples: 3, maxSamples: 9 });\n    expect(r).toMatchObject({ answer: 'a', samples: 3, stoppedEarly: true });\n    const seq = ['A', 'B', 'A', 'B', 'A', 'B', 'C'];\n    const r2 = await sampleUntilConfident(async (i) => seq[i]!, { minSamples: 3, maxSamples: 7, targetAgreement: 0.9 });\n    expect(r2.samples).toBe(7);\n    expect(r2.stoppedEarly).toBe(false);\n    expect(r2.agreement).toBeCloseTo(3 / 7);\n  });\n  it('一致率がしきい値に届けば止める（同票なら止めない）', async () => {\n    const seq = ['A', 'A', 'B', 'A', 'A', 'B', 'B', 'B', 'B'];\n    const r = await sampleUntilConfident(async (i) => seq[i]!, { minSamples: 2, maxSamples: 9, targetAgreement: 0.75 });\n    expect(r).toMatchObject({ samples: 2, answer: 'a' }); // 2 票中 2 票で一致率 1\n    const tie = ['A', 'B', 'A', 'B', 'C'];\n    const t = await sampleUntilConfident(async (i) => tie[i]!, { minSamples: 2, maxSamples: 5, targetAgreement: 0.5 });\n    expect(t.samples).toBe(3); // 2 件目は同票なので続け、3 件目で A が 2/3\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:43:13.883Z",
+  "updatedAt": "2026-11-24T13:43:13.883Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "同じ質問への複数の回答を正規化（表記ゆれ・同義語・数値の許容誤差）して多数決し、一致率を確信度の目安として返す。1 回ずつ取りに行き、逆転できなくなるか一致率が届いたら打ち切って費用を抑える。",
+    "useCases": [
+      "自己整合性の多数決（答えの正規化・数値の許容誤差・確信が持てたら打ち切り）が必要な案件の実装で。",
+      "同じ質問への複数の回答を正規化（表記ゆれ・同義語・数値の許容誤差）して多数決し、一致率を確信度の目安として返す。1 回ずつ取りに行き、逆転できなくなるか一致率が届いたら打ち切って費用を抑える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "selfConsistency",
+      "生成AI",
+      "自己整合性",
+      "多数決",
+      "self-consistency",
+      "回答のばらつき",
+      "確信度",
+      "複数回答",
+      "self-consistency",
+      "voting",
+      "reliability"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "selfConsistency.ts",
+        "name": "VoteOptions",
+        "declaration": "export interface VoteOptions {\n  /** 数値として比べる（\"約 1,200 円\" → 1200） */\n  numeric?: boolean;\n  relativeTolerance?: number;\n  absoluteTolerance?: number;\n  /** 同じ意味の答えの対応（正規化後の文字列 → 代表の答え） */\n  synonyms?: Record<string, string>;\n}"
+      },
+      {
+        "file": "selfConsistency.ts",
+        "name": "normalizeAnswer",
+        "declaration": "export function normalizeAnswer(answer: string, synonyms: Record<string, string> = DEFAULT_SYNONYMS): string;"
+      },
+      {
+        "file": "selfConsistency.ts",
+        "name": "parseNumber",
+        "declaration": "export function parseNumber(answer: string): number | null;"
+      },
+      {
+        "file": "selfConsistency.ts",
+        "name": "VoteResult",
+        "declaration": "export interface VoteResult {\n  answer: string | null;\n  votes: number;\n  total: number;\n  agreement: number;\n  tie: boolean;\n  /** 正規化した答え → 票数（多い順）。各グループの元の回答の例も付ける */\n  breakdown: { answer: string; votes: number; examples: string[] }[];\n  /** 答えにならなかった回答（数値モードで数字が無い等） */\n  invalid: number;\n}"
+      },
+      {
+        "file": "selfConsistency.ts",
+        "name": "vote",
+        "declaration": "export function vote(answers: string[], opts: VoteOptions = {}): VoteResult;"
+      },
+      {
+        "file": "selfConsistency.ts",
+        "name": "sampleUntilConfident",
+        "declaration": "export async function sampleUntilConfident(sample: (i: number) => Promise<string>, { minSamples = 3, maxSamples = 9, targetAgreement = 0.8, ...voteOpts }: VoteOptions & { minSamples?: number; maxSamples?: number; targetAgreement?: number } = {}): Promise<VoteResult & { samples: number; stoppedEarly: boolean }>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル selfConsistency.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "正しさの保証ではなく、ばらつきの指標。同じ誤りに偏るモデル・プロンプトでは多数決でも誤る。回答の取得（API 呼び出し）は呼び出し側で行う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（selfConsistency.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/selfConsistency.ts",
+    "commit": null,
+    "sha256": "d0effb64b360390ddf675afb339dee6eb22128c8173922f4980375232690e14f",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "selfConsistency.ts",
+      "path": "scripts/catalog/biz-library/selfConsistency.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "d19ddf7d65e13c785a6ed977994553d4bf6a7a6470790a55b54e4df524e90622",
+    "checkedAt": "2026-11-24T13:43:38.528Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T13:43:31.823Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:43:38.528Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,176 @@
+{
+  "schemaVersion": 2,
+  "id": "6549a353-0f30-438b-a061-3610ca11e7d9",
+  "title": "LLM の分類の評価（混同行列・適合率 / 再現率 / F1・κ・信頼区間・McNemar 検定）",
+  "description": "正解ラベルと予測から混同行列・ラベルごとの適合率 / 再現率 / F1・マクロ / 加重平均・判定保留のカバー率・Cohen の κ・正解率の Wilson 信頼区間を出し、2 つのプロンプト・モデルの差を McNemar 検定で比べる。\n前提・注意: 評価データの偏り（ラベルの比率・難易度）で結果が変わる。小さなデータでの差は信頼区間・検定の結果と合わせて判断する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "evaluation",
+    "classification",
+    "metrics",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "classifierMetrics.ts",
+      "language": "typescript",
+      "code": "/**\n * LLM の分類（問い合わせの振り分け・感情・要否判定）を正解ラベルと比べて評価する\n *\n * - 混同行列、ラベルごとの適合率（precision）・再現率（recall）・F1・件数、正解率、マクロ平均・加重平均\n * - Cohen の κ（偶然の一致を除いた一致度。LLM と人、人と人の判定のばらつきを見る）\n * - 「判定保留（abstain）」を許す分類では、カバー率（答えた割合）と答えた中での正解率を分けて出す\n * - 正解率の 95% 信頼区間（Wilson）。2 つのプロンプト・モデルを同じデータで比べる McNemar 検定（差が偶然かどうか）\n * - 予測の表記ゆれ（\"請求。\" \"請求 \" \"Billing\"）は normalize で正規化してから比べる\n */\n\nexport interface MetricsOptions {\n  /** 判定保留を表す予測値（数えずにカバー率に反映する） */\n  abstain?: string[];\n  normalize?: (label: string) => string;\n  /** ラベルの一覧（予測に出なかったラベルも表に出す） */\n  labels?: string[];\n}\n\nexport interface LabelMetrics {\n  label: string;\n  precision: number;\n  recall: number;\n  f1: number;\n  support: number;\n}\n\nconst r4 = (x: number) => Math.round(x * 10000) / 10000;\nconst defaultNormalize = (s: string) => s.normalize('NFKC').trim().replace(/[。．.、,]+$/, '');\n\nexport function evaluate(gold: string[], predicted: string[], opts: MetricsOptions = {}) {\n  if (gold.length !== predicted.length) throw new RangeError(`正解 ${gold.length} 件と予測 ${predicted.length} 件の数が違います`);\n  const norm = opts.normalize ?? defaultNormalize;\n  const abstain = new Set((opts.abstain ?? []).map(norm));\n  const g = gold.map(norm);\n  const p = predicted.map(norm);\n  const labels = [...new Set([...(opts.labels ?? []).map(norm), ...g, ...p.filter((x) => !abstain.has(x))])].sort();\n  const idx = new Map(labels.map((l, i) => [l, i]));\n  const matrix = labels.map(() => labels.map(() => 0));\n  let answered = 0;\n  let correct = 0;\n  for (let i = 0; i < g.length; i++) {\n    if (abstain.has(p[i]!)) continue;\n    answered++;\n    if (g[i] === p[i]) correct++;\n    matrix[idx.get(g[i]!)!]![idx.get(p[i]!)!]!++;\n  }\n  const perLabel: LabelMetrics[] = labels.map((l, i) => {\n    const tp = matrix[i]![i]!;\n    const predictedAs = matrix.reduce((s, row) => s + row[i]!, 0);\n    const actual = g.filter((x) => x === l).length;\n    const precision = predictedAs ? tp / predictedAs : 0;\n    const recall = actual ? tp / actual : 0; // 保留した分は取りこぼしとして数える\n    const f1 = precision + recall ? (2 * precision * recall) / (precision + recall) : 0;\n    return { label: l, precision: r4(precision), recall: r4(recall), f1: r4(f1), support: actual };\n  });\n  const withSupport = perLabel.filter((m) => m.support > 0);\n  const macro = (k: 'precision' | 'recall' | 'f1') => r4(withSupport.reduce((s, m) => s + m[k], 0) / (withSupport.length || 1));\n  const weighted = (k: 'precision' | 'recall' | 'f1') => r4(withSupport.reduce((s, m) => s + m[k] * m.support, 0) / (g.length || 1));\n  return {\n    labels,\n    matrix,\n    perLabel,\n    accuracy: r4(g.length ? correct / g.length : 0),\n    coverage: r4(g.length ? answered / g.length : 0),\n    accuracyWhenAnswered: r4(answered ? correct / answered : 0),\n    macro: { precision: macro('precision'), recall: macro('recall'), f1: macro('f1') },\n    weighted: { precision: weighted('precision'), recall: weighted('recall'), f1: weighted('f1') },\n    accuracyCI95: wilson(correct, g.length),\n    kappa: cohensKappa(g, p.map((x) => (abstain.has(x) ? '\\u0000abstain' : x))),\n  };\n}\n\n/** 2 人（または人と LLM）の判定の一致度。1 = 完全一致、0 = 偶然と同じ */\nexport function cohensKappa(a: string[], b: string[]): number {\n  if (a.length !== b.length || a.length === 0) return 0;\n  const n = a.length;\n  let agree = 0;\n  const ca = new Map<string, number>();\n  const cb = new Map<string, number>();\n  for (let i = 0; i < n; i++) {\n    if (a[i] === b[i]) agree++;\n    ca.set(a[i]!, (ca.get(a[i]!) ?? 0) + 1);\n    cb.set(b[i]!, (cb.get(b[i]!) ?? 0) + 1);\n  }\n  const po = agree / n;\n  let pe = 0;\n  for (const [k, v] of ca) pe += (v / n) * ((cb.get(k) ?? 0) / n);\n  return pe === 1 ? 1 : r4((po - pe) / (1 - pe));\n}\n\n/** 割合の 95% 信頼区間（Wilson 法。件数が少ないときも 0〜1 に収まる） */\nexport function wilson(successes: number, n: number, z = 1.96): [number, number] {\n  if (n === 0) return [0, 1];\n  const ph = successes / n;\n  const denom = 1 + (z * z) / n;\n  const center = (ph + (z * z) / (2 * n)) / denom;\n  const half = (z * Math.sqrt((ph * (1 - ph)) / n + (z * z) / (4 * n * n))) / denom;\n  return [r4(Math.max(0, center - half)), r4(Math.min(1, center + half))];\n}\n\n/**\n * McNemar 検定: 同じデータで A と B の正誤が分かれた件数（A だけ正解 b、B だけ正解 c）から、差が偶然かを調べる。\n * 連続補正つきのカイ二乗（自由度 1）の p 値。件数が少ない（b + c < 25）ときは正確な二項検定\n */\nexport function mcnemar(gold: string[], a: string[], b: string[], normalize: (s: string) => string = defaultNormalize) {\n  let onlyA = 0;\n  let onlyB = 0;\n  for (let i = 0; i < gold.length; i++) {\n    const g = normalize(gold[i]!);\n    const okA = normalize(a[i]!) === g;\n    const okB = normalize(b[i]!) === g;\n    if (okA && !okB) onlyA++;\n    if (okB && !okA) onlyB++;\n  }\n  const n = onlyA + onlyB;\n  let p: number;\n  if (n === 0) p = 1;\n  else if (n < 25) {\n    // 二項分布 B(n, 0.5) の両側\n    const k = Math.min(onlyA, onlyB);\n    let tail = 0;\n    let coef = 1;\n    for (let i = 0; i <= k; i++) {\n      if (i > 0) coef = (coef * (n - i + 1)) / i;\n      tail += coef;\n    }\n    p = Math.min(1, (2 * tail) / 2 ** n);\n  } else {\n    const chi = (Math.abs(onlyA - onlyB) - 1) ** 2 / n;\n    p = chiSquare1Sf(chi);\n  }\n  return { onlyA, onlyB, pValue: r4(p), significant: p < 0.05 };\n}\n\n/** 自由度 1 のカイ二乗分布の上側確率 = erfc(sqrt(x / 2)) */\nfunction chiSquare1Sf(x: number): number {\n  const z = Math.sqrt(x / 2);\n  // erfc の近似（Numerical Recipes の erfcc、誤差 1.2e-7）\n  const t = 1 / (1 + 0.5 * z);\n  const r = t * Math.exp(-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))));\n  return r;\n}\n\n/** 表示幅（全角 2・半角 1） */\nexport const displayWidth = (s: string) => [...s].reduce((n, ch) => n + (/[\\u1100-\\u115f\\u2e80-\\ua4cf\\uac00-\\ud7a3\\uf900-\\ufaff\\ufe30-\\ufe4f\\uff00-\\uff60\\uffe0-\\uffe6]/.test(ch) ? 2 : 1), 0);\nconst padEndW = (s: string, w: number) => s + ' '.repeat(Math.max(0, w - displayWidth(s)));\nconst padStartW = (s: string, w: number) => ' '.repeat(Math.max(0, w - displayWidth(s))) + s;\n\n/** 混同行列を表の文字列にする（レポート用。全角のラベルでも列がそろう） */\nexport function formatConfusion(labels: string[], matrix: number[][]): string {\n  const corner = '正解＼予測';\n  const first = Math.max(displayWidth(corner), ...labels.map(displayWidth)) + 1;\n  const w = Math.max(6, ...labels.map((l) => displayWidth(l) + 1), ...matrix.flat().map((n) => String(n).length + 1));\n  const head = padEndW(corner, first) + labels.map((l) => padStartW(l, w)).join('');\n  return [head, ...matrix.map((row, i) => padEndW(labels[i]!, first) + row.map((n) => padStartW(String(n), w)).join(''))].join('\\n');\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { evaluate, formatConfusion, mcnemar } from './classifierMetrics';\n\n// 人が付けた正解と、LLM の分類結果（プロンプト A・B）\nconst gold = ['請求', '請求', 'アカウント', '解約', '請求', 'アカウント', '解約', '請求', 'アカウント', '請求'];\nconst promptA = ['請求。', '請求', 'アカウント', '請求', '請求', '不明', '解約', '請求', 'アカウント', 'アカウント'];\nconst promptB = ['請求', '請求', 'アカウント', '解約', '請求', 'アカウント', '解約', '請求', '請求', '請求'];\n\nconst m = evaluate(gold, promptA, { abstain: ['不明'] });\nconsole.log(m.accuracy, m.coverage, m.accuracyWhenAnswered, m.macro.f1, m.kappa);\nconsole.log(formatConfusion(m.labels, m.matrix));\nconsole.log(m.perLabel); // ラベルごとの適合率・再現率・F1\n\n// B のほうが良さそうだが、差は偶然の範囲か？\nconsole.log(mcnemar(gold, promptA, promptB)); // { onlyA, onlyB, pValue, significant }（10 件では判断できないことが多い）\n",
+      "role": "example"
+    },
+    {
+      "name": "classifierMetrics.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { cohensKappa, displayWidth, evaluate, formatConfusion, mcnemar, wilson } from './classifierMetrics';\n\ndescribe('evaluate', () => {\n  it('混同行列とラベルごとの指標（手計算と一致）', () => {\n    const gold = ['a', 'a', 'a', 'b', 'b', 'c'];\n    const pred = ['a', 'a', 'b', 'b', 'a', 'c'];\n    const m = evaluate(gold, pred);\n    expect(m.labels).toEqual(['a', 'b', 'c']);\n    expect(m.matrix).toEqual([[2, 1, 0], [1, 1, 0], [0, 0, 1]]);\n    // a: P = 2/3, R = 2/3。b: P = 1/2, R = 1/2。c: 1, 1\n    expect(m.perLabel).toEqual([\n      { label: 'a', precision: 0.6667, recall: 0.6667, f1: 0.6667, support: 3 },\n      { label: 'b', precision: 0.5, recall: 0.5, f1: 0.5, support: 2 },\n      { label: 'c', precision: 1, recall: 1, f1: 1, support: 1 },\n    ]);\n    expect(m.accuracy).toBe(0.6667);\n    expect(m.macro.f1).toBe(0.7222);\n    expect(m.weighted.f1).toBe(0.6667); // (0.6667×3 + 0.5×2 + 1×1) / 6\n  });\n  it('判定保留はカバー率に反映し、表記ゆれは正規化して比べる', () => {\n    const m = evaluate(['請求', '請求', '解約', '解約'], ['請求。', '不明', '解約 ', '請求'], { abstain: ['不明'], labels: ['請求', '解約', 'アカウント'] });\n    expect(m).toMatchObject({ accuracy: 0.5, coverage: 0.75, accuracyWhenAnswered: 0.6667 });\n    expect(m.labels).toEqual(['アカウント', '解約', '請求']);\n    expect(m.perLabel.find((x) => x.label === '請求')).toMatchObject({ precision: 0.5, recall: 0.5 }); // 保留は取りこぼし\n    expect(() => evaluate(['a'], [])).toThrow(RangeError);\n  });\n});\n\ndescribe('cohensKappa / wilson / mcnemar', () => {\n  it('κ: 完全一致は 1、偶然程度は 0 付近、教科書の例', () => {\n    expect(cohensKappa(['a', 'b', 'a'], ['a', 'b', 'a'])).toBe(1);\n    // 例: 50 件中、両者 yes 20・両者 no 15・A だけ yes 5・B だけ yes 10 → po = 0.7, pe = 0.5 → κ = 0.4\n    const a = [...Array(20).fill('y'), ...Array(15).fill('n'), ...Array(5).fill('y'), ...Array(10).fill('n')];\n    const b = [...Array(20).fill('y'), ...Array(15).fill('n'), ...Array(5).fill('n'), ...Array(10).fill('y')];\n    expect(cohensKappa(a, b)).toBe(0.4);\n    expect(cohensKappa([], [])).toBe(0);\n  });\n  it('Wilson の信頼区間（既知の値）', () => {\n    expect(wilson(8, 10)).toEqual([0.4902, 0.9433]);\n    expect(wilson(0, 10)[0]).toBe(0);\n    expect(wilson(10, 10)[1]).toBe(1);\n    expect(wilson(0, 0)).toEqual([0, 1]);\n  });\n  it('McNemar: 件数が少なければ二項検定、多ければカイ二乗（連続補正）', () => {\n    const gold = Array(40).fill('x');\n    // A だけ正解 10 件、B だけ正解 2 件 → 正確な二項検定の両側 p = 2 × P(X ≤ 2 | n=12) = 0.0386\n    const a = [...Array(10).fill('x'), ...Array(2).fill('y'), ...Array(28).fill('x')];\n    const b = [...Array(10).fill('y'), ...Array(2).fill('x'), ...Array(28).fill('x')];\n    expect(mcnemar(gold, a, b)).toEqual({ onlyA: 10, onlyB: 2, pValue: 0.0386, significant: true });\n    // 30 件対 10 件 → χ² = (|30-10|-1)² / 40 = 9.025 → p ≈ 0.00266\n    const g2 = Array(40).fill('x');\n    const a2 = [...Array(30).fill('x'), ...Array(10).fill('y')];\n    const b2 = [...Array(30).fill('y'), ...Array(10).fill('x')];\n    expect(mcnemar(g2, a2, b2).pValue).toBeCloseTo(0.0027, 3);\n    expect(mcnemar(['x'], ['x'], ['x'])).toMatchObject({ pValue: 1, significant: false });\n  });\n  it('formatConfusion は全角のラベルでも列がそろう', () => {\n    const t = formatConfusion(['請求', 'アカウント', 'b'], [[12, 0, 1], [2, 30, 0], [0, 1, 5]]);\n    const widths = t.split('\\n').map(displayWidth);\n    expect(new Set(widths).size).toBe(1);\n    expect(t.split('\\n')[2]).toMatch(/^アカウント\\s+2\\s+30\\s+0$/);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:43:13.883Z",
+  "updatedAt": "2026-11-24T13:43:13.883Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "正解ラベルと予測から混同行列・ラベルごとの適合率 / 再現率 / F1・マクロ / 加重平均・判定保留のカバー率・Cohen の κ・正解率の Wilson 信頼区間を出し、2 つのプロンプト・モデルの差を McNemar 検定で比べる。",
+    "useCases": [
+      "LLM の分類の評価（混同行列・適合率 / 再現率 / F1・κ・信頼区間・McNemar 検定）が必要な案件の実装で。",
+      "正解ラベルと予測から混同行列・ラベルごとの適合率 / 再現率 / F1・マクロ / 加重平均・判定保留のカバー率・Cohen の κ・正解率の Wilson 信頼区間を出し、2 つのプロンプト・モデルの差を McNemar 検定で比べる。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "classifierMetrics",
+      "生成AI",
+      "分類の評価",
+      "混同行列",
+      "F1",
+      "適合率",
+      "再現率",
+      "カッパ係数",
+      "McNemar",
+      "プロンプトの比較",
+      "evaluation",
+      "classification",
+      "metrics"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "classifierMetrics.ts",
+        "name": "MetricsOptions",
+        "declaration": "export interface MetricsOptions {\n  /** 判定保留を表す予測値（数えずにカバー率に反映する） */\n  abstain?: string[];\n  normalize?: (label: string) => string;\n  /** ラベルの一覧（予測に出なかったラベルも表に出す） */\n  labels?: string[];\n}"
+      },
+      {
+        "file": "classifierMetrics.ts",
+        "name": "LabelMetrics",
+        "declaration": "export interface LabelMetrics {\n  label: string;\n  precision: number;\n  recall: number;\n  f1: number;\n  support: number;\n}"
+      },
+      {
+        "file": "classifierMetrics.ts",
+        "name": "evaluate",
+        "declaration": "export function evaluate(gold: string[], predicted: string[], opts: MetricsOptions = {});"
+      },
+      {
+        "file": "classifierMetrics.ts",
+        "name": "cohensKappa",
+        "declaration": "export function cohensKappa(a: string[], b: string[]): number;"
+      },
+      {
+        "file": "classifierMetrics.ts",
+        "name": "wilson",
+        "declaration": "export function wilson(successes: number, n: number, z = 1.96): [number, number];"
+      },
+      {
+        "file": "classifierMetrics.ts",
+        "name": "mcnemar",
+        "declaration": "export function mcnemar(gold: string[], a: string[], b: string[], normalize: (s: string) => string = defaultNormalize);"
+      },
+      {
+        "file": "classifierMetrics.ts",
+        "name": "displayWidth",
+        "declaration": "export const displayWidth"
+      },
+      {
+        "file": "classifierMetrics.ts",
+        "name": "formatConfusion",
+        "declaration": "export function formatConfusion(labels: string[], matrix: number[][]): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル classifierMetrics.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "評価データの偏り（ラベルの比率・難易度）で結果が変わる。小さなデータでの差は信頼区間・検定の結果と合わせて判断する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（classifierMetrics.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/classifierMetrics.ts",
+    "commit": null,
+    "sha256": "0d8c7ed272d026287ed74bb690e4f6bf9524daad147dfbd81363a20700100e64",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "classifierMetrics.ts",
+      "path": "scripts/catalog/biz-library/classifierMetrics.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "f098e0eed9c4691aab5e1752089341d8d122d037427aec2208ce8dee2bb6f6cc",
+    "checkedAt": "2026-11-24T13:43:38.528Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T13:43:31.824Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:43:38.528Z"
+      }
+    ]
+  }
+}

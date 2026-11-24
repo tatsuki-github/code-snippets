@@ -1,0 +1,189 @@
+{
+  "schemaVersion": 2,
+  "id": "920c8752-4cdf-4674-bbd0-5540e7c96ef4",
+  "title": "Claude の Message Batches の前後処理（依頼の分割・custom_id・結果の突き合わせ・再試行）",
+  "description": "項目から custom_id 付きの依頼を作り（形式と重複の検査・使えない ID の置き換え・10 万件 / 256 MB での分割・バッチで使えない指定の検出）、順不同の結果を元の項目へ戻して種類ごとに分け、使用量を合計し、再試行する項目と直す必要がある項目を分ける。\n前提・注意: API の呼び出し（create / retrieve / results）は @anthropic-ai/sdk で行う。上限・使えない指定は 2026-11 時点のドキュメントによる。結果は作成から 29 日で取得できなくなる。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "claude",
+    "batch",
+    "cost",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "messageBatches.ts",
+      "language": "typescript",
+      "code": "/**\n * Claude の Message Batches API（非同期で 50% の料金）を使うときの前後の処理\n *\n * API の呼び出し自体は @anthropic-ai/sdk の client.messages.batches.create / retrieve / results で行う。この部品は:\n * - buildBatches: 処理したい項目から { custom_id, params } の依頼を作り、custom_id の形式（英数字・_・- の 1〜64 文字）と\n *   重複を確かめ、1 バッチの上限（10 万件・256 MB）に収まるように分ける。項目の ID が形式に合わなければ安全な ID に置き換え、対応表を返す\n * - collectResults: 結果（順不同で届く）を custom_id で元の項目に戻し、succeeded / errored / canceled / expired に分け、\n *   使用量の合計を出す。結果が届かなかった項目も見つける\n * - retryPlan: errored のうち再試行してよいもの（過負荷・サーバーエラーなど）と、expired / canceled / 結果なしを、次のバッチの依頼にする。\n *   invalid_request_error（依頼の誤り）は直さない限り同じ結果になるので再試行しない\n * - 上限・形式は 2026-11 時点のドキュメントによる。バッチでは stream・speed・fallbacks・max_tokens: 0 は使えない\n */\n\nexport const MAX_REQUESTS_PER_BATCH = 100_000;\nexport const MAX_BATCH_BYTES = 256 * 1024 * 1024;\nconst CUSTOM_ID = /^[a-zA-Z0-9_-]{1,64}$/;\n\nexport interface BatchRequest<P = Record<string, unknown>> {\n  custom_id: string;\n  params: P;\n}\n\nexport interface BuildResult<P> {\n  batches: BatchRequest<P>[][];\n  /** custom_id → 元の項目の ID（置き換えたときだけ違う） */\n  idMap: Record<string, string>;\n}\n\nconst FORBIDDEN_PARAMS = ['stream', 'speed', 'fallbacks'] as const;\n\n/** 項目の ID を custom_id に使える形にする（使えなければハッシュで短くする） */\nexport function toCustomId(id: string): string {\n  if (CUSTOM_ID.test(id)) return id;\n  const safe = id.normalize('NFKC').replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40);\n  let h = 0x811c9dc5;\n  for (const ch of id) {\n    h ^= ch.codePointAt(0)!;\n    h = Math.imul(h, 0x01000193) >>> 0;\n  }\n  return `${safe || 'item'}-${h.toString(36)}`.slice(0, 64);\n}\n\nexport function buildBatches<T, P extends Record<string, unknown>>(items: T[], { id, params, maxRequests = MAX_REQUESTS_PER_BATCH, maxBytes = MAX_BATCH_BYTES }: { id: (item: T) => string; params: (item: T) => P; maxRequests?: number; maxBytes?: number }): BuildResult<P> {\n  const idMap: Record<string, string> = {};\n  const batches: BatchRequest<P>[][] = [];\n  let cur: BatchRequest<P>[] = [];\n  let bytes = 2; // [ ]\n  const enc = new TextEncoder();\n  for (const item of items) {\n    const original = id(item);\n    const custom_id = toCustomId(original);\n    if (custom_id in idMap) throw new RangeError(`custom_id が重複しています: ${custom_id}（元の ID: ${idMap[custom_id]} と ${original}）`);\n    idMap[custom_id] = original;\n    const p = params(item);\n    for (const k of FORBIDDEN_PARAMS) if (k in p) throw new RangeError(`バッチでは ${k} を指定できません（${original}）`);\n    if ((p as { max_tokens?: unknown }).max_tokens === 0) throw new RangeError(`バッチでは max_tokens: 0 を指定できません（${original}）`);\n    const req = { custom_id, params: p };\n    const size = enc.encode(JSON.stringify(req)).length + 1;\n    if (size + 2 > maxBytes) throw new RangeError(`1 件の依頼が大きすぎます（${original}: ${size} バイト）`);\n    if (cur.length >= maxRequests || bytes + size > maxBytes) {\n      batches.push(cur);\n      cur = [];\n      bytes = 2;\n    }\n    cur.push(req);\n    bytes += size;\n  }\n  if (cur.length) batches.push(cur);\n  return { batches, idMap };\n}\n\n/** SDK が返す結果の形（必要な部分だけ） */\nexport interface BatchResult {\n  custom_id: string;\n  result:\n    | { type: 'succeeded'; message: { content: { type: string; text?: string }[]; stop_reason?: string | null; usage?: { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null } } }\n    | { type: 'errored'; error: { type?: string; error?: { type: string; message?: string } } }\n    | { type: 'canceled' }\n    | { type: 'expired' };\n}\n\nexport interface Collected {\n  succeeded: { id: string; text: string; stopReason: string | null }[];\n  errored: { id: string; errorType: string; message: string }[];\n  canceled: string[];\n  expired: string[];\n  /** 依頼したのに結果が無い項目 */\n  missing: string[];\n  usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number };\n}\n\nexport async function collectResults(results: Iterable<BatchResult> | AsyncIterable<BatchResult>, idMap: Record<string, string>): Promise<Collected> {\n  const out: Collected = { succeeded: [], errored: [], canceled: [], expired: [], missing: [], usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } };\n  const seen = new Set<string>();\n  for await (const r of results as AsyncIterable<BatchResult>) {\n    const id = idMap[r.custom_id];\n    if (id === undefined) throw new RangeError(`依頼していない custom_id の結果です: ${r.custom_id}`);\n    if (seen.has(r.custom_id)) continue;\n    seen.add(r.custom_id);\n    const res = r.result;\n    if (res.type === 'succeeded') {\n      const text = res.message.content.filter((b) => b.type === 'text').map((b) => b.text ?? '').join('');\n      out.succeeded.push({ id, text, stopReason: res.message.stop_reason ?? null });\n      const u = res.message.usage;\n      if (u) {\n        out.usage.input_tokens += u.input_tokens;\n        out.usage.output_tokens += u.output_tokens;\n        out.usage.cache_read_input_tokens += u.cache_read_input_tokens ?? 0;\n        out.usage.cache_creation_input_tokens += u.cache_creation_input_tokens ?? 0;\n      }\n    } else if (res.type === 'errored') {\n      const e = res.error.error ?? { type: res.error.type ?? 'unknown_error' };\n      out.errored.push({ id, errorType: e.type, message: (e as { message?: string }).message ?? '' });\n    } else if (res.type === 'canceled') out.canceled.push(id);\n    else out.expired.push(id);\n  }\n  out.missing = Object.entries(idMap).filter(([cid]) => !seen.has(cid)).map(([, id]) => id);\n  return out;\n}\n\nconst RETRYABLE = new Set(['overloaded_error', 'api_error', 'rate_limit_error', 'timeout_error']);\n\n/** 次のバッチで再試行する項目の ID と、再試行しない（依頼を直す必要がある）項目 */\nexport function retryPlan(c: Collected, { retryErrorTypes = RETRYABLE }: { retryErrorTypes?: Set<string> } = {}) {\n  const retry = [...c.errored.filter((e) => retryErrorTypes.has(e.errorType)).map((e) => e.id), ...c.expired, ...c.canceled, ...c.missing];\n  const needsFix = c.errored.filter((e) => !retryErrorTypes.has(e.errorType));\n  // max_tokens で切れた成功も、上限を上げて再試行の候補として返す\n  const truncated = c.succeeded.filter((s) => s.stopReason === 'max_tokens').map((s) => s.id);\n  return { retry, needsFix, truncated };\n}\n\n/** バッチの状態（retrieve の結果）から、終わったか・どれだけ進んだかを読む */\nexport function batchProgress(b: { processing_status: string; request_counts: { processing: number; succeeded: number; errored: number; canceled: number; expired: number } }) {\n  const c = b.request_counts;\n  const total = c.processing + c.succeeded + c.errored + c.canceled + c.expired;\n  return { ended: b.processing_status === 'ended', total, done: total - c.processing, ratio: total ? (total - c.processing) / total : 1 };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { batchProgress, buildBatches, collectResults, retryPlan, type BatchResult } from './messageBatches';\n\n// 問い合わせ 3 件を一晩でまとめて分類する（バッチは料金が半分）\nconst tickets = [\n  { id: 'T-001', body: '請求書が届きません' },\n  { id: 'T-002', body: 'パスワードを忘れました' },\n  { id: 'T/003 (再送)', body: '解約したい' }, // custom_id に使えない文字 → 安全な ID に置き換える\n];\n\nconst { batches, idMap } = buildBatches(tickets, {\n  id: (t) => t.id,\n  params: (t) => ({ model: 'claude-haiku-5-5', max_tokens: 256, messages: [{ role: 'user', content: `次の問い合わせを 請求 / アカウント / 解約 のどれか 1 語で分類: ${t.body}` }] }),\n});\nconsole.log(batches.length, Object.keys(idMap)); // 1 ['T-001', 'T-002', 'T_003_-…']\n\n// 本番は @anthropic-ai/sdk で:\n//   const batch = await client.messages.batches.create({ requests: batches[0] });\n//   … client.messages.batches.retrieve(batch.id) を数分おきに見て batchProgress(b).ended まで待つ\n//   const collected = await collectResults(await client.messages.batches.results(batch.id), idMap);\nconsole.log(batchProgress({ processing_status: 'in_progress', request_counts: { processing: 1, succeeded: 2, errored: 0, canceled: 0, expired: 0 } }));\n\nconst fakeResults: BatchResult[] = [\n  { custom_id: 'T-002', result: { type: 'succeeded', message: { content: [{ type: 'text', text: 'アカウント' }], stop_reason: 'end_turn', usage: { input_tokens: 40, output_tokens: 3 } } } },\n  { custom_id: 'T-001', result: { type: 'errored', error: { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } } } },\n];\nconst collected = await collectResults(fakeResults, idMap);\nconsole.log(collected.succeeded, collected.missing); // 結果は custom_id で元の ID に戻る。T/003 は結果なし\nconsole.log(retryPlan(collected).retry); // ['T-001', 'T/003 (再送)'] → 次のバッチで再試行\n",
+      "role": "example"
+    },
+    {
+      "name": "messageBatches.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { batchProgress, buildBatches, collectResults, retryPlan, toCustomId, type BatchResult } from './messageBatches';\n\nconst params = (n: number) => ({ model: 'claude-haiku-5-5', max_tokens: 100, messages: [{ role: 'user', content: 'x'.repeat(n) }] });\n\ndescribe('toCustomId / buildBatches', () => {\n  it('使える ID はそのまま、使えない ID は形式に合う一意な ID にする', () => {\n    expect(toCustomId('order_123-A')).toBe('order_123-A');\n    const a = toCustomId('注文/1');\n    const b = toCustomId('注文/2');\n    expect(a).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);\n    expect(a).not.toBe(b);\n    expect(toCustomId('x'.repeat(100))).toMatch(/^[a-zA-Z0-9_-]{1,64}$/); // 長すぎる ID も 64 文字以内に\n  });\n  it('件数・バイト数の上限で分け、対応表を返す', () => {\n    const items = Array.from({ length: 25 }, (_, i) => ({ id: `item-${i}` }));\n    const r = buildBatches(items, { id: (x) => x.id, params: () => params(10), maxRequests: 10 });\n    expect(r.batches.map((b) => b.length)).toEqual([10, 10, 5]);\n    expect(r.idMap['item-0']).toBe('item-0');\n    const bySize = buildBatches(items, { id: (x) => x.id, params: () => params(400), maxBytes: 2000 });\n    expect(bySize.batches.length).toBeGreaterThan(3);\n    for (const b of bySize.batches) expect(new TextEncoder().encode(JSON.stringify(b)).length).toBeLessThanOrEqual(2000);\n  });\n  it('重複・バッチで使えないパラメータ・大きすぎる 1 件はエラー', () => {\n    expect(() => buildBatches([{ id: 'a' }, { id: 'a' }], { id: (x) => x.id, params: () => params(1) })).toThrow(/重複/);\n    expect(() => buildBatches([{ id: 'a' }], { id: (x) => x.id, params: () => ({ ...params(1), stream: true }) })).toThrow(/stream/);\n    expect(() => buildBatches([{ id: 'a' }], { id: (x) => x.id, params: () => ({ ...params(1), max_tokens: 0 }) })).toThrow(/max_tokens: 0/);\n    expect(() => buildBatches([{ id: 'a' }], { id: (x) => x.id, params: () => params(5000), maxBytes: 1000 })).toThrow(/大きすぎます/);\n  });\n});\n\ndescribe('collectResults / retryPlan', () => {\n  const { idMap } = buildBatches(['a', 'b', 'c', 'd', 'e', '文書/f'].map((id) => ({ id })), { id: (x) => x.id, params: () => params(1) });\n  const fId = Object.keys(idMap).find((k) => idMap[k] === '文書/f')!;\n  const results: BatchResult[] = [\n    { custom_id: 'c', result: { type: 'errored', error: { type: 'error', error: { type: 'invalid_request_error', message: 'max_tokens too large' } } } },\n    { custom_id: fId, result: { type: 'succeeded', message: { content: [{ type: 'thinking' }, { type: 'text', text: '途中' }], stop_reason: 'max_tokens', usage: { input_tokens: 5, output_tokens: 100 } } } },\n    { custom_id: 'a', result: { type: 'succeeded', message: { content: [{ type: 'text', text: '請求' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 2, cache_read_input_tokens: 8, cache_creation_input_tokens: null } } } },\n    { custom_id: 'b', result: { type: 'errored', error: { type: 'error', error: { type: 'overloaded_error' } } } },\n    { custom_id: 'd', result: { type: 'expired' } },\n    { custom_id: 'a', result: { type: 'succeeded', message: { content: [{ type: 'text', text: '重複' }] } } },\n  ];\n  it('順不同の結果を元の ID に戻し、種類ごとに分けて使用量を合計する', async () => {\n    async function* stream() {\n      yield* results;\n    }\n    const c = await collectResults(stream(), idMap);\n    expect(c.succeeded).toEqual([{ id: '文書/f', text: '途中', stopReason: 'max_tokens' }, { id: 'a', text: '請求', stopReason: 'end_turn' }]);\n    expect(c.errored).toEqual([{ id: 'c', errorType: 'invalid_request_error', message: 'max_tokens too large' }, { id: 'b', errorType: 'overloaded_error', message: '' }]);\n    expect([c.expired, c.canceled, c.missing]).toEqual([['d'], [], ['e']]);\n    expect(c.usage).toEqual({ input_tokens: 15, output_tokens: 102, cache_read_input_tokens: 8, cache_creation_input_tokens: 0 });\n    expect(retryPlan(c)).toEqual({ retry: ['b', 'd', 'e'], needsFix: [{ id: 'c', errorType: 'invalid_request_error', message: 'max_tokens too large' }], truncated: ['文書/f'] });\n  });\n  it('依頼していない custom_id はエラー', async () => {\n    await expect(collectResults([{ custom_id: 'zzz', result: { type: 'expired' } }], idMap)).rejects.toThrow(/依頼していない/);\n  });\n  it('batchProgress', () => {\n    expect(batchProgress({ processing_status: 'ended', request_counts: { processing: 0, succeeded: 8, errored: 1, canceled: 0, expired: 1 } })).toEqual({ ended: true, total: 10, done: 10, ratio: 1 });\n    expect(batchProgress({ processing_status: 'in_progress', request_counts: { processing: 3, succeeded: 1, errored: 0, canceled: 0, expired: 0 } }).ratio).toBe(0.25);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:43:13.883Z",
+  "updatedAt": "2026-11-24T13:43:13.883Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "項目から custom_id 付きの依頼を作り（形式と重複の検査・使えない ID の置き換え・10 万件 / 256 MB での分割・バッチで使えない指定の検出）、順不同の結果を元の項目へ戻して種類ごとに分け、使用量を合計し、再試行する項目と直す必要がある項目を分ける。",
+    "useCases": [
+      "Claude の Message Batches の前後処理（依頼の分割・custom_id・結果の突き合わせ・再試行）が必要な案件の実装で。",
+      "項目から custom_id 付きの依頼を作り（形式と重複の検査・使えない ID の置き換え・10 万件 / 256 MB での分割・バッチで使えない指定の検出）、順不同の結果を元の項目へ戻して種類ごとに分け、使用量を合計し、再試行する項目と直す必要がある項目を分ける。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "messageBatches",
+      "生成AI",
+      "バッチ API",
+      "Message Batches",
+      "一括処理",
+      "非同期処理",
+      "料金半額",
+      "custom_id",
+      "claude",
+      "batch",
+      "cost"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "messageBatches.ts",
+        "name": "MAX_REQUESTS_PER_BATCH",
+        "declaration": "export const MAX_REQUESTS_PER_BATCH"
+      },
+      {
+        "file": "messageBatches.ts",
+        "name": "MAX_BATCH_BYTES",
+        "declaration": "export const MAX_BATCH_BYTES"
+      },
+      {
+        "file": "messageBatches.ts",
+        "name": "BatchRequest",
+        "declaration": "export interface BatchRequest<P = Record<string, unknown>> {\n  custom_id: string;\n  params: P;\n}"
+      },
+      {
+        "file": "messageBatches.ts",
+        "name": "BuildResult",
+        "declaration": "export interface BuildResult<P> {\n  batches: BatchRequest<P>[][];\n  /** custom_id → 元の項目の ID（置き換えたときだけ違う） */\n  idMap: Record<string, string>;\n}"
+      },
+      {
+        "file": "messageBatches.ts",
+        "name": "toCustomId",
+        "declaration": "export function toCustomId(id: string): string;"
+      },
+      {
+        "file": "messageBatches.ts",
+        "name": "buildBatches",
+        "declaration": "export function buildBatches<T, P extends Record<string, unknown>>(items: T[], { id, params, maxRequests = MAX_REQUESTS_PER_BATCH, maxBytes = MAX_BATCH_BYTES }: { id: (item: T) => string; params: (item: T) => P; maxRequests?: number; maxBytes?: number }): BuildResult<P>;"
+      },
+      {
+        "file": "messageBatches.ts",
+        "name": "BatchResult",
+        "declaration": "export interface BatchResult {\n  custom_id: string;\n  result:\n    | { type: 'succeeded'; message: { content: { type: string; text?: string }[]; stop_reason?: string | null; usage?: { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null } } }\n    | { type: 'errored'; error: { type?: string; error?: { type: string; message?: string } } }\n    | { type: 'canceled' }\n    | { type: 'expired' };\n}"
+      },
+      {
+        "file": "messageBatches.ts",
+        "name": "Collected",
+        "declaration": "export interface Collected {\n  succeeded: { id: string; text: string; stopReason: string | null }[];\n  errored: { id: string; errorType: string; message: string }[];\n  canceled: string[];\n  expired: string[];\n  /** 依頼したのに結果が無い項目 */\n  missing: string[];\n  usage: { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number };\n}"
+      },
+      {
+        "file": "messageBatches.ts",
+        "name": "collectResults",
+        "declaration": "export async function collectResults(results: Iterable<BatchResult> | AsyncIterable<BatchResult>, idMap: Record<string, string>): Promise<Collected>;"
+      },
+      {
+        "file": "messageBatches.ts",
+        "name": "retryPlan",
+        "declaration": "export function retryPlan(c: Collected, { retryErrorTypes = RETRYABLE }: { retryErrorTypes?: Set<string> } = {});"
+      },
+      {
+        "file": "messageBatches.ts",
+        "name": "batchProgress",
+        "declaration": "export function batchProgress(b: { processing_status: string; request_counts: { processing: number; succeeded: number; errored: number; canceled: number; expired: number } });"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル messageBatches.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "API の呼び出し（create / retrieve / results）は @anthropic-ai/sdk で行う。上限・使えない指定は 2026-11 時点のドキュメントによる。結果は作成から 29 日で取得できなくなる。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（messageBatches.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/messageBatches.ts",
+    "commit": null,
+    "sha256": "12c43688cc99f9b7f82243d171ee35170b2d6d9dff5da5697e8ed2e0ebde75ff",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "messageBatches.ts",
+      "path": "scripts/catalog/biz-library/messageBatches.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "e97772dd156eccfa464fbdd9eaaa65a330a115b9caedde30f097cd09a5cdef22",
+    "checkedAt": "2026-11-24T13:43:38.529Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T13:43:31.825Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:43:38.529Z"
+      }
+    ]
+  }
+}

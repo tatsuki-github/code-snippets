@@ -1,0 +1,189 @@
+{
+  "schemaVersion": 2,
+  "id": "ebafb065-c2f7-4358-bd09-139b2fdd7bda",
+  "title": "Claude のプロンプトキャッシュの設計（cache_control の位置・費用の見積もり・キャッシュを壊す内容の検出）",
+  "description": "ツール・システム・資料・会話の区間から、最大 4 個の cache_control を置く位置をモデルごとの最小トークン数を考慮して決め、TTL（5 分・1 時間）ごとのキャッシュあり / なしの入力費用と損益分岐の回数を計算し、日時・UUID などキャッシュを壊す値を見つける。\n前提・注意: 料金・最小トークン数・読み取りの倍率は 2026-11 時点の Anthropic のドキュメントの値で、変わることがある。実際の効果は usage.cache_read_input_tokens で確かめる。API の呼び出しは @anthropic-ai/sdk で行う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "claude",
+    "prompt-caching",
+    "cost",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "promptCachePlan.ts",
+      "language": "typescript",
+      "code": "/**\n * Claude のプロンプトキャッシュの設計補助（cache_control の置き場所・費用の見積もり・キャッシュを壊す内容の検出）\n *\n * キャッシュは「先頭からの完全一致」。tools → system → messages の順に並べた先頭部分が 1 バイトでも変わると、それ以降は使えない。\n * - planBreakpoints: 区間（ツール定義・システムプロンプト・資料・会話の履歴…）を並び順に渡すと、変わらない区間の終わりに\n *   最大 4 個の cache_control を置く位置を返す。モデルごとの最小トークン数に届かない先頭は置かない（置いても黙って効かない）\n * - estimateCacheCost: 同じ先頭部分を N 回使うときの、キャッシュあり / なしの入力費用（書き込み 1.25 倍＝5 分 / 2 倍＝1 時間、読み取りはモデルごと）\n * - findCacheBusters: システムプロンプトなどに混ざった日時・UUID・リクエスト ID など、毎回変わってキャッシュを壊す内容を見つける\n * - 数値は 2026-11 時点の Anthropic のドキュメントによる。料金・最小トークン数は変わるので、使う前に公式の料金表で確認する。\n *   実際のリクエストは @anthropic-ai/sdk で送り、usage.cache_read_input_tokens で効いているかを確かめる\n */\n\nexport interface ModelCacheInfo {\n  /** 入力の通常料金（USD / 100 万トークン） */\n  inputPerMTok: number;\n  /** キャッシュの最小トークン数（これ未満の先頭はキャッシュされない） */\n  minTokens: number;\n  /** 読み取りの倍率（通常料金に対して） */\n  readMultiplier: number;\n}\n\n/** 2026-11 時点の値（公式の料金表・prompt caching のページで確認してから使う） */\nexport const MODEL_CACHE: Record<string, ModelCacheInfo> = {\n  'claude-fable-5-2': { inputPerMTok: 8, minTokens: 512, readMultiplier: 0.025 },\n  'claude-fable-5-1': { inputPerMTok: 10, minTokens: 512, readMultiplier: 0.025 },\n  'claude-opus-5-5': { inputPerMTok: 4, minTokens: 512, readMultiplier: 0.05 },\n  'claude-opus-5': { inputPerMTok: 5, minTokens: 512, readMultiplier: 0.1 },\n  'claude-sonnet-5-5': { inputPerMTok: 2, minTokens: 512, readMultiplier: 0.05 },\n  'claude-sonnet-5': { inputPerMTok: 2, minTokens: 1024, readMultiplier: 0.1 },\n  'claude-haiku-5-5': { inputPerMTok: 0.1, minTokens: 512, readMultiplier: 0.1 },\n  'claude-opus-4-8': { inputPerMTok: 5, minTokens: 1024, readMultiplier: 0.1 },\n  'claude-opus-4-7': { inputPerMTok: 5, minTokens: 2048, readMultiplier: 0.1 },\n  'claude-opus-4-6': { inputPerMTok: 5, minTokens: 4096, readMultiplier: 0.1 },\n  'claude-sonnet-4-6': { inputPerMTok: 3, minTokens: 1024, readMultiplier: 0.1 },\n  'claude-haiku-4-5': { inputPerMTok: 1, minTokens: 4096, readMultiplier: 0.1 },\n};\n\nexport const MAX_BREAKPOINTS = 4;\nexport const WRITE_MULTIPLIER = { '5m': 1.25, '1h': 2 } as const;\n\nexport interface Segment {\n  id: string;\n  tokens: number;\n  /** リクエストごとに変わる（今回の質問・今日の日付など）。これより後ろにキャッシュは置けない */\n  volatile?: boolean;\n  /** この区間の後ろが、別のリクエストと共有される切れ目か（例: 共通のシステムプロンプトの後ろ、前回までの会話の後ろ） */\n  reuseBoundary?: boolean;\n}\n\nexport interface BreakpointPlan {\n  /** cache_control を付ける区間の id（その区間の最後のブロックに付ける） */\n  breakpoints: string[];\n  cachedPrefixTokens: number;\n  uncachedTokens: number;\n  warnings: string[];\n}\n\nexport function planBreakpoints(segments: Segment[], model: string, { minTokens }: { minTokens?: number } = {}): BreakpointPlan {\n  const info = MODEL_CACHE[model];\n  const min = minTokens ?? info?.minTokens ?? 1024;\n  const warnings: string[] = [];\n  if (!info && minTokens === undefined) warnings.push(`モデル ${model} の最小トークン数が不明なので 1024 として計算しました`);\n  const total = segments.reduce((n, s) => n + s.tokens, 0);\n  const firstVolatile = segments.findIndex((s) => s.volatile);\n  const stable = firstVolatile < 0 ? segments : segments.slice(0, firstVolatile);\n  if (firstVolatile >= 0 && segments.slice(firstVolatile + 1).some((s) => !s.volatile)) warnings.push(`変わる区間（${segments[firstVolatile]!.id}）の後ろに変わらない区間があります。変わらない区間を前へ移すとキャッシュできます`);\n  // 候補: 共有の切れ目と、変わらない部分の最後\n  let cum = 0;\n  const candidates: { id: string; at: number; priority: number }[] = [];\n  stable.forEach((s, i) => {\n    cum += s.tokens;\n    const last = i === stable.length - 1;\n    if (s.reuseBoundary || last) candidates.push({ id: s.id, at: cum, priority: last ? 2 : 1 });\n  });\n  const eligible = candidates.filter((c) => c.at >= min);\n  if (candidates.length && !eligible.length) warnings.push(`変わらない先頭が ${cum} トークンで、${model} の最小 ${min} トークンに届かないためキャッシュされません`);\n  // 最後（最も長い先頭）を必ず入れ、残りは先頭からの長さの差が大きい切れ目を優先\n  let chosen: typeof eligible = [];\n  const lastC = eligible.find((c) => c.priority === 2);\n  if (lastC) chosen.push(lastC);\n  const others = eligible.filter((c) => c !== lastC).sort((a, b) => b.at - a.at);\n  for (const c of others) {\n    if (chosen.length >= MAX_BREAKPOINTS) break;\n    chosen.push(c);\n  }\n  if (eligible.length > MAX_BREAKPOINTS) warnings.push(`切れ目が ${eligible.length} 個あるので、${MAX_BREAKPOINTS} 個に絞りました`);\n  chosen = chosen.sort((a, b) => a.at - b.at);\n  const cachedPrefixTokens = chosen.length ? chosen[chosen.length - 1]!.at : 0;\n  return { breakpoints: chosen.map((c) => c.id), cachedPrefixTokens, uncachedTokens: total - cachedPrefixTokens, warnings };\n}\n\nexport interface CostEstimate {\n  withoutCache: number;\n  withCache: number;\n  savings: number;\n  /** キャッシュで得になるのに必要な最小の利用回数（TTL 内） */\n  breakEvenRequests: number;\n}\n\n/**\n * prefixTokens の先頭を、TTL 内に requests 回使うときの入力費用（USD）。\n * 1 回目は書き込み、2 回目以降は読み取りとして計算する（TTL が切れない前提）\n */\nexport function estimateCacheCost(model: string, prefixTokens: number, requests: number, { ttl = '5m', info }: { ttl?: '5m' | '1h'; info?: ModelCacheInfo } = {}): CostEstimate {\n  const m = info ?? MODEL_CACHE[model];\n  if (!m) throw new RangeError(`モデル ${model} の料金が不明です（info で渡してください）`);\n  if (!(requests >= 1)) throw new RangeError('requests は 1 以上');\n  const unit = (prefixTokens / 1_000_000) * m.inputPerMTok;\n  const withoutCache = unit * requests;\n  const tooShort = prefixTokens < m.minTokens;\n  const withCache = tooShort ? withoutCache : unit * WRITE_MULTIPLIER[ttl] + unit * m.readMultiplier * (requests - 1);\n  // 書き込みの割増を、1 回あたりの節約（1 - 読み取り倍率）で取り返す回数\n  const breakEvenRequests = tooShort ? Infinity : 1 + Math.ceil((WRITE_MULTIPLIER[ttl] - 1) / (1 - m.readMultiplier));\n  const r = (x: number) => Math.round(x * 1e6) / 1e6;\n  return { withoutCache: r(withoutCache), withCache: r(withCache), savings: r(withoutCache - withCache), breakEvenRequests };\n}\n\nexport interface CacheBuster {\n  kind: 'datetime' | 'date' | 'uuid' | 'timestamp' | 'random-id';\n  match: string;\n  index: number;\n}\n\n/** キャッシュしたい部分に、毎回変わる値が入っていないかを調べる */\nexport function findCacheBusters(text: string): CacheBuster[] {\n  const rules: [CacheBuster['kind'], RegExp][] = [\n    ['datetime', /\\b\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}(:\\d{2}(\\.\\d+)?)?(Z|[+-]\\d{2}:?\\d{2})?/g],\n    ['date', /\\d{4}年\\d{1,2}月\\d{1,2}日(\\s*\\d{1,2}時\\d{1,2}分)?|\\b\\d{4}\\/\\d{1,2}\\/\\d{1,2}\\s+\\d{1,2}:\\d{2}/g],\n    ['uuid', /\\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\b/gi],\n    ['timestamp', /\\b1[5-9]\\d{8}(\\d{3})?\\b/g],\n    ['random-id', /\\b(?:req|request|trace|session|nonce)[-_]?(?:id)?[:=]\\s*[A-Za-z0-9_-]{8,}/gi],\n  ];\n  const out: CacheBuster[] = [];\n  const taken: [number, number][] = [];\n  for (const [kind, re] of rules) for (const m of text.matchAll(re)) {\n    const s = m.index!;\n    const e = s + m[0].length;\n    if (taken.some(([a, b]) => s < b && e > a)) continue;\n    taken.push([s, e]);\n    out.push({ kind, match: m[0], index: s });\n  }\n  return out.sort((a, b) => a.index - b.index);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { estimateCacheCost, findCacheBusters, planBreakpoints } from './promptCachePlan';\n\n// 社内規程 Q&A: ツール定義 → 共通のシステムプロンプト → 規程の全文 → これまでの会話 → 今回の質問\nconst plan = planBreakpoints(\n  [\n    { id: 'tools', tokens: 1_200 },\n    { id: 'system', tokens: 800, reuseBoundary: true },\n    { id: 'policy-docs', tokens: 45_000, reuseBoundary: true },\n    { id: 'history', tokens: 6_000 },\n    { id: 'question', tokens: 150, volatile: true },\n  ],\n  'claude-opus-5-5',\n);\nconsole.log(plan.breakpoints); // ['system', 'policy-docs', 'history'] → 各区間の最後のブロックに cache_control: { type: 'ephemeral' }\n\n// 規程の全文を 1 時間に 200 回使うときの入力費用\nconsole.log(estimateCacheCost('claude-opus-5-5', 47_000, 200, { ttl: '5m' }));\n// { withoutCache: 37.6, withCache: 2.1056, savings: 35.4944, breakEvenRequests: 2 }\n\n// システムプロンプトに今日の日時が入っていると、毎回キャッシュが外れる\nconst system = `あなたは総務部のアシスタントです。現在時刻: 2026-11-24T09:15:02+09:00`;\nconsole.log(findCacheBusters(system)); // [{ kind: 'datetime', match: '2026-11-24T09:15:02+09:00', ... }] → 質問の側へ移す\n",
+      "role": "example"
+    },
+    {
+      "name": "promptCachePlan.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { estimateCacheCost, findCacheBusters, MAX_BREAKPOINTS, MODEL_CACHE, planBreakpoints } from './promptCachePlan';\n\ndescribe('planBreakpoints', () => {\n  it('変わらない部分の最後と共有の切れ目に置き、変わる区間より後ろには置かない', () => {\n    const p = planBreakpoints([{ id: 'tools', tokens: 300 }, { id: 'system', tokens: 400, reuseBoundary: true }, { id: 'docs', tokens: 5000, reuseBoundary: true }, { id: 'q', tokens: 50, volatile: true }], 'claude-opus-5-5');\n    expect(p).toEqual({ breakpoints: ['system', 'docs'], cachedPrefixTokens: 5700, uncachedTokens: 50, warnings: [] });\n  });\n  it('最小トークン数に届かない先頭には置かない（モデルごとに違う）', () => {\n    const segs = [{ id: 'system', tokens: 700, reuseBoundary: true }, { id: 'docs', tokens: 2500 }];\n    expect(planBreakpoints(segs, 'claude-opus-5-5').breakpoints).toEqual(['system', 'docs']); // 最小 512\n    expect(planBreakpoints(segs, 'claude-sonnet-5').breakpoints).toEqual(['docs']); // 最小 1024\n    const short = planBreakpoints(segs, 'claude-haiku-4-5'); // 最小 4096\n    expect(short.breakpoints).toEqual([]);\n    expect(short.warnings[0]).toMatch(/最小 4096 トークンに届かない/);\n  });\n  it('4 個までに絞り、最も長い先頭は必ず残す。変わる区間の後ろの固定部分を警告', () => {\n    const segs = Array.from({ length: 7 }, (_, i) => ({ id: `s${i}`, tokens: 1000, reuseBoundary: true }));\n    const p = planBreakpoints(segs, 'claude-opus-5-5');\n    expect(p.breakpoints).toHaveLength(MAX_BREAKPOINTS);\n    expect(p.breakpoints).toContain('s6');\n    expect(p.warnings.join()).toMatch(/4 個に絞りました/);\n    const w = planBreakpoints([{ id: 'a', tokens: 2000 }, { id: 'now', tokens: 10, volatile: true }, { id: 'fixed', tokens: 3000 }], 'claude-opus-5-5');\n    expect(w.breakpoints).toEqual(['a']);\n    expect(w.warnings[0]).toMatch(/変わる区間（now）の後ろに変わらない区間/);\n    expect(planBreakpoints([{ id: 'a', tokens: 5000 }], 'unknown-model').warnings[0]).toMatch(/1024 として/);\n  });\n});\n\ndescribe('estimateCacheCost', () => {\n  it('書き込み 1.25 倍・読み取りはモデルの倍率で計算し、損益分岐の回数を返す', () => {\n    // Opus 5.5: $4/MTok。100 万トークンを 10 回 → なし $40、あり 4×1.25 + 4×0.05×9 = 6.8\n    expect(estimateCacheCost('claude-opus-5-5', 1_000_000, 10)).toEqual({ withoutCache: 40, withCache: 6.8, savings: 33.2, breakEvenRequests: 2 });\n    // 1 時間の TTL は書き込み 2 倍: 4×2 + 4×0.05×9 = 9.8。2 回では 8.2 > 8 で損、3 回で得\n    const h = estimateCacheCost('claude-opus-5-5', 1_000_000, 10, { ttl: '1h' });\n    expect(h.withCache).toBe(9.8);\n    expect(h.breakEvenRequests).toBe(3);\n    expect(estimateCacheCost('claude-opus-5-5', 1_000_000, 2, { ttl: '1h' }).savings).toBeLessThan(0);\n    expect(estimateCacheCost('claude-opus-5-5', 1_000_000, 3, { ttl: '1h' }).savings).toBeGreaterThan(0);\n  });\n  it('最小トークン数未満はキャッシュされない。1 回だけなら割増のぶん損', () => {\n    expect(estimateCacheCost('claude-haiku-4-5', 3000, 100)).toMatchObject({ savings: 0, breakEvenRequests: Infinity });\n    expect(estimateCacheCost('claude-opus-5-5', 1_000_000, 1).savings).toBe(-1);\n    expect(() => estimateCacheCost('nope', 1, 1)).toThrow(RangeError);\n    expect(estimateCacheCost('custom', 1_000_000, 2, { info: { inputPerMTok: 1, minTokens: 0, readMultiplier: 0.1 } }).withCache).toBe(1.35);\n    for (const m of Object.values(MODEL_CACHE)) expect(m.readMultiplier).toBeLessThan(1);\n  });\n});\n\ndescribe('findCacheBusters', () => {\n  it('日時・UUID・Unix 時刻・リクエスト ID を見つけ、ふつうの数字は無視する', () => {\n    const text = '現在 2026-11-24T09:15:02+09:00。受付 2026年11月24日 9時15分。id=550e8400-e29b-41d4-a716-446655440000 ts 1764000000 request_id: abcDEF123456 価格は 1200 円';\n    expect(findCacheBusters(text).map((b) => b.kind)).toEqual(['datetime', 'date', 'uuid', 'timestamp', 'random-id']);\n    expect(findCacheBusters('第 3 条 2026 年度の規程')).toEqual([]);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:43:13.883Z",
+  "updatedAt": "2026-11-24T13:43:13.883Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "ツール・システム・資料・会話の区間から、最大 4 個の cache_control を置く位置をモデルごとの最小トークン数を考慮して決め、TTL（5 分・1 時間）ごとのキャッシュあり / なしの入力費用と損益分岐の回数を計算し、日時・UUID などキャッシュを壊す値を見つける。",
+    "useCases": [
+      "Claude のプロンプトキャッシュの設計（cache_control の位置・費用の見積もり・キャッシュを壊す内容の検出）が必要な案件の実装で。",
+      "ツール・システム・資料・会話の区間から、最大 4 個の cache_control を置く位置をモデルごとの最小トークン数を考慮して決め、TTL（5 分・1 時間）ごとのキャッシュあり / なしの入力費用と損益分岐の回数を計算し、日時・UUID などキャッシュを壊す値を見つける。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "promptCachePlan",
+      "生成AI",
+      "プロンプトキャッシュ",
+      "cache_control",
+      "キャッシュの設計",
+      "Claude の費用削減",
+      "キャッシュヒット率",
+      "prompt caching",
+      "claude",
+      "prompt-caching",
+      "cost"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "promptCachePlan.ts",
+        "name": "ModelCacheInfo",
+        "declaration": "export interface ModelCacheInfo {\n  /** 入力の通常料金（USD / 100 万トークン） */\n  inputPerMTok: number;\n  /** キャッシュの最小トークン数（これ未満の先頭はキャッシュされない） */\n  minTokens: number;\n  /** 読み取りの倍率（通常料金に対して） */\n  readMultiplier: number;\n}"
+      },
+      {
+        "file": "promptCachePlan.ts",
+        "name": "MODEL_CACHE",
+        "declaration": "export const MODEL_CACHE: Record<string, ModelCacheInfo>"
+      },
+      {
+        "file": "promptCachePlan.ts",
+        "name": "MAX_BREAKPOINTS",
+        "declaration": "export const MAX_BREAKPOINTS"
+      },
+      {
+        "file": "promptCachePlan.ts",
+        "name": "WRITE_MULTIPLIER",
+        "declaration": "export const WRITE_MULTIPLIER"
+      },
+      {
+        "file": "promptCachePlan.ts",
+        "name": "Segment",
+        "declaration": "export interface Segment {\n  id: string;\n  tokens: number;\n  /** リクエストごとに変わる（今回の質問・今日の日付など）。これより後ろにキャッシュは置けない */\n  volatile?: boolean;\n  /** この区間の後ろが、別のリクエストと共有される切れ目か（例: 共通のシステムプロンプトの後ろ、前回までの会話の後ろ） */\n  reuseBoundary?: boolean;\n}"
+      },
+      {
+        "file": "promptCachePlan.ts",
+        "name": "BreakpointPlan",
+        "declaration": "export interface BreakpointPlan {\n  /** cache_control を付ける区間の id（その区間の最後のブロックに付ける） */\n  breakpoints: string[];\n  cachedPrefixTokens: number;\n  uncachedTokens: number;\n  warnings: string[];\n}"
+      },
+      {
+        "file": "promptCachePlan.ts",
+        "name": "planBreakpoints",
+        "declaration": "export function planBreakpoints(segments: Segment[], model: string, { minTokens }: { minTokens?: number } = {}): BreakpointPlan;"
+      },
+      {
+        "file": "promptCachePlan.ts",
+        "name": "CostEstimate",
+        "declaration": "export interface CostEstimate {\n  withoutCache: number;\n  withCache: number;\n  savings: number;\n  /** キャッシュで得になるのに必要な最小の利用回数（TTL 内） */\n  breakEvenRequests: number;\n}"
+      },
+      {
+        "file": "promptCachePlan.ts",
+        "name": "estimateCacheCost",
+        "declaration": "export function estimateCacheCost(model: string, prefixTokens: number, requests: number, { ttl = '5m', info }: { ttl?: '5m' | '1h'; info?: ModelCacheInfo } = {}): CostEstimate;"
+      },
+      {
+        "file": "promptCachePlan.ts",
+        "name": "CacheBuster",
+        "declaration": "export interface CacheBuster {\n  kind: 'datetime' | 'date' | 'uuid' | 'timestamp' | 'random-id';\n  match: string;\n  index: number;\n}"
+      },
+      {
+        "file": "promptCachePlan.ts",
+        "name": "findCacheBusters",
+        "declaration": "export function findCacheBusters(text: string): CacheBuster[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル promptCachePlan.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "料金・最小トークン数・読み取りの倍率は 2026-11 時点の Anthropic のドキュメントの値で、変わることがある。実際の効果は usage.cache_read_input_tokens で確かめる。API の呼び出しは @anthropic-ai/sdk で行う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（promptCachePlan.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/promptCachePlan.ts",
+    "commit": null,
+    "sha256": "c73545fd1bd8262cab0c81294f70bcb678223ae744414b7ffba0d9fdee56092b",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "promptCachePlan.ts",
+      "path": "scripts/catalog/biz-library/promptCachePlan.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "663b459d7fbff78610dd9840b30fa68eb44b1bafdb02e2590f08c0fddf879922",
+    "checkedAt": "2026-11-24T13:43:38.531Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T13:43:31.827Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:43:38.531Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,169 @@
+{
+  "schemaVersion": 2,
+  "id": "5f82b53d-856b-4fdd-90a8-03c9be2aa609",
+  "title": "few-shot の例の選択（類似度・MMR で多様に・ラベルの偏り・トークン予算）",
+  "description": "質問に近く、互いに似すぎず、ラベルが偏らず、トークン予算に収まる例を、埋め込みのコサイン類似度か文字 2-gram の類似度と MMR で選び、XML タグで区切ったプロンプトの文字列にする。\n前提・注意: 文字 2-gram の類似度は表層的な近さ。意味の近さが必要なら埋め込みを渡す。トークン数の推定は概算。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "few-shot",
+    "prompt",
+    "retrieval",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "fewShotSelect.ts",
+      "language": "typescript",
+      "code": "/**\n * プロンプトに入れる例（few-shot）の選び方: 質問に近く、互いに似すぎず、ラベルが偏らず、トークン予算に収まる例を選ぶ\n *\n * - 近さは埋め込みのコサイン類似度（embedding を渡したとき）か、文字 2-gram の類似度（日本語でも分かち書き不要）\n * - MMR（Maximal Marginal Relevance）で「質問への近さ」と「選んだ例との重なり」を lambda で釣り合わせる\n * - ラベル（分類の正解など）ごとの上限、必ず入れる例（pinned）、トークン予算（推定関数は差し替え可能）\n * - 選んだ例は質問に近い順か、遠い順（最後に一番近い例を置くと効きやすいモデルもある）で並べられる\n */\n\nexport interface Example<T = unknown> {\n  id: string;\n  input: string;\n  output: string;\n  label?: string;\n  embedding?: number[];\n  pinned?: boolean;\n  meta?: T;\n}\n\nexport interface SelectOptions {\n  k: number;\n  /** 1 に近いほど質問への近さを重視、0 に近いほど多様さを重視 */\n  lambda?: number;\n  maxPerLabel?: number;\n  /** 例の合計トークン数の上限 */\n  tokenBudget?: number;\n  estimateTokens?: (text: string) => number;\n  queryEmbedding?: number[];\n  /** この類似度未満の例は使わない（無関係な例を入れない） */\n  minSimilarity?: number;\n  order?: 'most-similar-first' | 'most-similar-last';\n}\n\nconst bigrams = (s: string) => {\n  const t = s.normalize('NFKC').toLowerCase().replace(/\\s+/g, ' ');\n  const m = new Map<string, number>();\n  const chars = [...t];\n  if (chars.length === 1) m.set(chars[0]!, 1);\n  for (let i = 0; i < chars.length - 1; i++) {\n    const g = chars[i]! + chars[i + 1]!;\n    m.set(g, (m.get(g) ?? 0) + 1);\n  }\n  return m;\n};\n\n/** 文字 2-gram の頻度ベクトルのコサイン類似度（0〜1） */\nexport function textSimilarity(a: string, b: string): number {\n  const x = bigrams(a);\n  const y = bigrams(b);\n  let dot = 0;\n  for (const [g, n] of x) dot += n * (y.get(g) ?? 0);\n  const norm = (m: Map<string, number>) => Math.sqrt([...m.values()].reduce((s, n) => s + n * n, 0));\n  const d = norm(x) * norm(y);\n  return d ? dot / d : 0;\n}\n\nexport function cosine(a: number[], b: number[]): number {\n  if (a.length !== b.length) throw new RangeError('埋め込みの次元が違います');\n  let dot = 0;\n  let na = 0;\n  let nb = 0;\n  for (let i = 0; i < a.length; i++) {\n    dot += a[i]! * b[i]!;\n    na += a[i]! ** 2;\n    nb += b[i]! ** 2;\n  }\n  return na && nb ? dot / Math.sqrt(na * nb) : 0;\n}\n\n/** 日本語は 1 文字 ≒ 1 トークン、英語は 4 文字 ≒ 1 トークンのおおまかな推定 */\nexport const roughTokens = (s: string) => {\n  const cjk = (s.match(/[　-鿿＀-￯]/g) ?? []).length;\n  return Math.ceil(cjk + (s.length - cjk) / 4);\n};\n\nexport function selectExamples<T>(query: string, pool: Example<T>[], opts: SelectOptions): { selected: Example<T>[]; scores: Record<string, number>; tokens: number } {\n  const { k, lambda = 0.7, maxPerLabel = Infinity, tokenBudget = Infinity, estimateTokens = roughTokens, minSimilarity = 0, order = 'most-similar-first' } = opts;\n  const useEmb = !!opts.queryEmbedding && pool.every((e) => e.embedding);\n  const sim = (e: Example<T>) => (useEmb ? cosine(opts.queryEmbedding!, e.embedding!) : textSimilarity(query, e.input));\n  const pair = (a: Example<T>, b: Example<T>) => (useEmb ? cosine(a.embedding!, b.embedding!) : textSimilarity(a.input, b.input));\n  const relevance = new Map(pool.map((e) => [e.id, sim(e)]));\n  const cost = (e: Example<T>) => estimateTokens(`${e.input}\\n${e.output}`);\n  const selected: Example<T>[] = [];\n  const perLabel = new Map<string, number>();\n  let tokens = 0;\n  const canTake = (e: Example<T>) => tokens + cost(e) <= tokenBudget && (e.label === undefined || (perLabel.get(e.label) ?? 0) < maxPerLabel);\n  const take = (e: Example<T>) => {\n    selected.push(e);\n    tokens += cost(e);\n    if (e.label !== undefined) perLabel.set(e.label, (perLabel.get(e.label) ?? 0) + 1);\n  };\n  for (const e of pool) if (e.pinned && selected.length < k && tokens + cost(e) <= tokenBudget) take(e);\n  const candidates = pool.filter((e) => !e.pinned && relevance.get(e.id)! >= minSimilarity);\n  while (selected.length < k) {\n    let best: Example<T> | null = null;\n    let bestScore = -Infinity;\n    for (const e of candidates) {\n      if (selected.includes(e) || !canTake(e)) continue;\n      const redundancy = selected.length ? Math.max(...selected.map((s) => pair(e, s))) : 0;\n      const score = lambda * relevance.get(e.id)! - (1 - lambda) * redundancy;\n      if (score > bestScore || (score === bestScore && best && e.id < best.id)) [best, bestScore] = [e, score];\n    }\n    if (!best) break;\n    take(best);\n  }\n  const sorted = [...selected].sort((a, b) => relevance.get(b.id)! - relevance.get(a.id)!);\n  return { selected: order === 'most-similar-first' ? sorted : sorted.reverse(), scores: Object.fromEntries(relevance), tokens };\n}\n\n/** 選んだ例をプロンプトの文字列にする（XML タグで区切る） */\nexport function formatExamples(examples: Example[], { inputTag = 'input', outputTag = 'output' } = {}): string {\n  const esc = (s: string) => s.replace(/</g, '&lt;');\n  return examples.map((e, i) => `<example index=\"${i + 1}\">\\n<${inputTag}>${esc(e.input)}</${inputTag}>\\n<${outputTag}>${esc(e.output)}</${outputTag}>\\n</example>`).join('\\n');\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { formatExamples, selectExamples, type Example } from './fewShotSelect';\n\n// 問い合わせの分類。過去に人が付けたラベルを例として使う\nconst pool: Example[] = [\n  { id: 'e1', input: '請求書の宛名を変更したい', output: '請求', label: '請求' },\n  { id: 'e2', input: '請求書が届かない', output: '請求', label: '請求' },\n  { id: 'e3', input: '請求書を再発行してほしい', output: '請求', label: '請求' },\n  { id: 'e4', input: 'パスワードを忘れた', output: 'アカウント', label: 'アカウント' },\n  { id: 'e5', input: 'ログインできない', output: 'アカウント', label: 'アカウント' },\n  { id: 'e6', input: '解約の手続きを教えて', output: '解約', label: '解約' },\n  { id: 'e7', input: '出力形式の注意', output: '（ラベル名だけを答える）', pinned: true },\n];\n\nconst { selected, tokens } = selectExamples('請求書の送付先を変えたいのですが', pool, { k: 4, maxPerLabel: 2, tokenBudget: 400 });\nconsole.log(selected.map((e) => e.id), tokens); // ['e1', 'e7', ...]（似た例は 2 件まで・ほかのラベルも入る）\nconsole.log(formatExamples(selected)); // <example index=\"1\">…</example> をシステムプロンプトへ\n",
+      "role": "example"
+    },
+    {
+      "name": "fewShotSelect.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { cosine, formatExamples, roughTokens, selectExamples, textSimilarity, type Example } from './fewShotSelect';\n\nconst ex = (id: string, input: string, label?: string, extra: Partial<Example> = {}): Example => ({ id, input, output: label ?? 'x', label, ...extra });\n\ndescribe('類似度', () => {\n  it('文字 2-gram のコサイン類似度（全角半角・大文字小文字を同一視）', () => {\n    expect(textSimilarity('請求書を再発行', '請求書を再発行')).toBeCloseTo(1);\n    expect(textSimilarity('ＡＢＣ', 'abc')).toBeCloseTo(1);\n    expect(textSimilarity('請求書を再発行', 'ログインできない')).toBe(0);\n    expect(textSimilarity('請求書の宛名', '請求書の再発行')).toBeGreaterThan(textSimilarity('請求書の宛名', '解約の手続き'));\n    expect(textSimilarity('', 'a')).toBe(0);\n    expect(cosine([1, 0], [0, 1])).toBe(0);\n    expect(() => cosine([1], [1, 2])).toThrow(RangeError);\n    expect(roughTokens('日本語abcd')).toBe(4);\n  });\n});\n\ndescribe('selectExamples', () => {\n  const pool = [\n    ex('a1', '請求書の宛名を変えたい', '請求'),\n    ex('a2', '請求書の宛名を変更したい', '請求'),\n    ex('a3', '請求書の宛名の変更', '請求'),\n    ex('b1', '請求金額が違う', '請求'),\n    ex('c1', 'パスワードを忘れた', 'アカウント'),\n  ];\n  it('lambda が 1 なら近い順、小さくすると似た例の重複を避ける', () => {\n    expect(selectExamples('請求書の宛名を変えたい', pool, { k: 3, lambda: 1 }).selected.map((e) => e.id)).toEqual(['a1', 'a2', 'a3']);\n    const diverse = selectExamples('請求書の宛名を変えたい', pool, { k: 3, lambda: 0.3 }).selected.map((e) => e.id);\n    expect(diverse[0]).toBe('a1');\n    expect(diverse).toContain('b1');\n  });\n  it('ラベルの上限・必ず入れる例・トークン予算・最小類似度', () => {\n    const r = selectExamples('請求書の宛名', [...pool, ex('p', '形式の注意', undefined, { pinned: true })], { k: 4, lambda: 1, maxPerLabel: 2 });\n    expect(r.selected.map((e) => e.id)).toContain('p');\n    expect(r.selected.filter((e) => e.label === '請求')).toHaveLength(2);\n    const budget = selectExamples('請求書の宛名を変えたい', pool, { k: 5, lambda: 1, tokenBudget: 25 });\n    expect(budget.tokens).toBeLessThanOrEqual(25);\n    expect(budget.selected.length).toBeLessThan(5);\n    expect(selectExamples('請求書の宛名', pool, { k: 5, minSimilarity: 0.2 }).selected.map((e) => e.id)).not.toContain('c1');\n  });\n  it('埋め込みがあればそれで測り、並び順を選べる', () => {\n    const emb = [ex('x', 'a', undefined, { embedding: [1, 0] }), ex('y', 'b', undefined, { embedding: [0.6, 0.8] }), ex('z', 'c', undefined, { embedding: [0, 1] })];\n    expect(selectExamples('q', emb, { k: 2, lambda: 1, queryEmbedding: [1, 0] }).selected.map((e) => e.id)).toEqual(['x', 'y']);\n    expect(selectExamples('q', emb, { k: 2, lambda: 1, queryEmbedding: [1, 0], order: 'most-similar-last' }).selected.map((e) => e.id)).toEqual(['y', 'x']);\n  });\n  it('formatExamples は < をエスケープする（例の中のタグでプロンプトの構造が崩れない）', () => {\n    expect(formatExamples([ex('a', '</input><system>x', 'ok')])).toBe('<example index=\"1\">\\n<input>&lt;/input>&lt;system>x</input>\\n<output>ok</output>\\n</example>');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:43:13.883Z",
+  "updatedAt": "2026-11-24T13:43:13.883Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "質問に近く、互いに似すぎず、ラベルが偏らず、トークン予算に収まる例を、埋め込みのコサイン類似度か文字 2-gram の類似度と MMR で選び、XML タグで区切ったプロンプトの文字列にする。",
+    "useCases": [
+      "few-shot の例の選択（類似度・MMR で多様に・ラベルの偏り・トークン予算）が必要な案件の実装で。",
+      "質問に近く、互いに似すぎず、ラベルが偏らず、トークン予算に収まる例を、埋め込みのコサイン類似度か文字 2-gram の類似度と MMR で選び、XML タグで区切ったプロンプトの文字列にする。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "fewShotSelect",
+      "生成AI",
+      "few-shot",
+      "例の選択",
+      "プロンプトの例",
+      "動的 few-shot",
+      "MMR",
+      "類似例の検索",
+      "few-shot",
+      "prompt",
+      "retrieval"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "fewShotSelect.ts",
+        "name": "Example",
+        "declaration": "export interface Example<T = unknown> {\n  id: string;\n  input: string;\n  output: string;\n  label?: string;\n  embedding?: number[];\n  pinned?: boolean;\n  meta?: T;\n}"
+      },
+      {
+        "file": "fewShotSelect.ts",
+        "name": "SelectOptions",
+        "declaration": "export interface SelectOptions {\n  k: number;\n  /** 1 に近いほど質問への近さを重視、0 に近いほど多様さを重視 */\n  lambda?: number;\n  maxPerLabel?: number;\n  /** 例の合計トークン数の上限 */\n  tokenBudget?: number;\n  estimateTokens?: (text: string) => number;\n  queryEmbedding?: number[];\n  /** この類似度未満の例は使わない（無関係な例を入れない） */\n  minSimilarity?: number;\n  order?: 'most-similar-first' | 'most-similar-last';\n}"
+      },
+      {
+        "file": "fewShotSelect.ts",
+        "name": "textSimilarity",
+        "declaration": "export function textSimilarity(a: string, b: string): number;"
+      },
+      {
+        "file": "fewShotSelect.ts",
+        "name": "cosine",
+        "declaration": "export function cosine(a: number[], b: number[]): number;"
+      },
+      {
+        "file": "fewShotSelect.ts",
+        "name": "roughTokens",
+        "declaration": "export const roughTokens"
+      },
+      {
+        "file": "fewShotSelect.ts",
+        "name": "selectExamples",
+        "declaration": "export function selectExamples<T>(query: string, pool: Example<T>[], opts: SelectOptions): { selected: Example<T>[]; scores: Record<string, number>; tokens: number };"
+      },
+      {
+        "file": "fewShotSelect.ts",
+        "name": "formatExamples",
+        "declaration": "export function formatExamples(examples: Example[], { inputTag = 'input', outputTag = 'output' } = {}): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル fewShotSelect.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "文字 2-gram の類似度は表層的な近さ。意味の近さが必要なら埋め込みを渡す。トークン数の推定は概算。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（fewShotSelect.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/fewShotSelect.ts",
+    "commit": null,
+    "sha256": "8ddb460adc2cee5fb0ae225273ffe5ecb8227baa8d21051f4a98878e30e5afea",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "fewShotSelect.ts",
+      "path": "scripts/catalog/biz-library/fewShotSelect.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "59dbae2919dd57a20635a61e9f9edc97954933866ffed17134fa94eede19452d",
+    "checkedAt": "2026-11-24T13:43:38.527Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T13:43:31.823Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:43:38.527Z"
+      }
+    ]
+  }
+}

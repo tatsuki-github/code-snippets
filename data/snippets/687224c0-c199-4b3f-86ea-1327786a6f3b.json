@@ -1,0 +1,155 @@
+{
+  "schemaVersion": 2,
+  "id": "687224c0-c199-4b3f-86ea-1327786a6f3b",
+  "title": "LLM の「ほぼ JSON」の修復とストリーミング途中の JSON の読み取り",
+  "description": "コードフェンス・前後の説明文・末尾のカンマ・シングルクォート・引用符の無いキー・コメント・True/None・閉じ忘れを直して JSON にし、直した内容を返す。生成途中の JSON から確定した部分だけを取り出して逐次表示に使える。\n前提・注意: 構造化出力（output_config.format・strict のツール）が使えるならそちらを優先する。修復は推測を含むので、取り出した値はスキーマで検証する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "json",
+    "llm-output",
+    "streaming",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "llmJson.ts",
+      "language": "typescript",
+      "code": "/**\n * LLM が返した「ほぼ JSON」の修復と、ストリーミング途中の JSON の読み取り\n *\n * - repairJson: コードフェンス（```json）・前後の説明文・末尾のカンマ・シングルクォート・クォートの無いキー・\n *   // や /* *\\/ のコメント・True/False/None・NaN/Infinity・閉じ忘れの括弧と文字列を直して JSON.parse できる形にする。\n *   直した内容を fixes で返す（直しすぎに気付けるように）。直せなければ例外\n * - parsePartialJson: 生成途中の JSON（ストリーミングのツール引数・構造化出力）から、その時点で確定している部分だけを取り出す。\n *   途中の文字列は「途中まで」を入れるか捨てるかを選べる。画面に少しずつ表示する用途向け\n * - 構造化出力（output_config.format / strict ツール）が使えるならそちらを優先し、これは古いモデル・他社 API・途中経過の表示に使う\n */\n\nexport class JsonRepairError extends Error {\n  constructor(message: string, readonly input: string) {\n    super(message);\n    this.name = 'JsonRepairError';\n  }\n}\n\n/** 文章の中から JSON らしい部分（最初の { か [ から）を取り出す。コードフェンスを優先 */\nexport function extractJsonCandidate(text: string): string {\n  const fence = /```(?:json|JSON|javascript|js)?\\s*\\n([\\s\\S]*?)(?:\\n```|$)/.exec(text);\n  if (fence) return fence[1]!.trim();\n  const start = text.search(/[{[]/);\n  if (start < 0) return text.trim();\n  // 対応する閉じ括弧で終わらせる（文字列の中の括弧は数えない）。最後まで閉じなければ末尾まで\n  let depth = 0;\n  let inStr: string | null = null;\n  for (let i = start; i < text.length; i++) {\n    const c = text[i]!;\n    if (inStr) {\n      if (c === '\\\\') i++;\n      else if (c === inStr) inStr = null;\n      continue;\n    }\n    if (c === '\"' || c === \"'\") inStr = c;\n    else if (c === '{' || c === '[') depth++;\n    else if (c === '}' || c === ']') {\n      depth--;\n      if (depth === 0) return text.slice(start, i + 1);\n    }\n  }\n  return text.slice(start).trim();\n}\n\n/**\n * 1 文字ずつ読みながら正しい JSON を書き出す。文字列の中は触らず、外側だけを直す。\n * close: true なら最後に開いたままの文字列・括弧を閉じる\n */\nfunction rewrite(src: string, fixes: Set<string>, close: boolean): string {\n  let out = '';\n  const stack: ('{' | '[')[] = [];\n  let i = 0;\n  const n = src.length;\n  const lastSignificant = () => {\n    let j = out.length - 1;\n    while (j >= 0 && /\\s/.test(out[j]!)) j--;\n    return j >= 0 ? out[j]! : '';\n  };\n  const dropTrailingComma = () => {\n    let j = out.length - 1;\n    while (j >= 0 && /\\s/.test(out[j]!)) j--;\n    if (out[j] === ',') {\n      out = out.slice(0, j) + out.slice(j + 1);\n      fixes.add('末尾のカンマを削除');\n    }\n  };\n  while (i < n) {\n    const c = src[i]!;\n    // 値の後にカンマが抜けている（\"a\" \"b\" / } { / 1 2）ところを補う。数字・語は空白を挟んだときだけ\n    if (stack.length && /[\"'{[0-9A-Za-z_$-]/.test(c)) {\n      const prev = lastSignificant();\n      if ('\"}]'.includes(prev) || (/[0-9el]/.test(prev) && /\\s$/.test(out))) {\n        // 次がキー（… : ）でも値でも、前の値との間にはカンマが要る\n        out += ',';\n        fixes.add('抜けていたカンマを補った');\n      }\n    }\n    // コメント\n    if (c === '/' && src[i + 1] === '/') {\n      while (i < n && src[i] !== '\\n') i++;\n      fixes.add('コメントを削除');\n      continue;\n    }\n    if (c === '/' && src[i + 1] === '*') {\n      const end = src.indexOf('*/', i + 2);\n      i = end < 0 ? n : end + 2;\n      fixes.add('コメントを削除');\n      continue;\n    }\n    // 文字列（' も \" として書き直す）\n    if (c === '\"' || c === \"'\") {\n      if (c === \"'\") fixes.add('シングルクォートを二重引用符に');\n      let s = '\"';\n      i++;\n      let closed = false;\n      while (i < n) {\n        const d = src[i]!;\n        if (d === '\\\\') {\n          const e = src[i + 1];\n          if (e === undefined) break;\n          // \\' は JSON に無いので ' にする\n          s += e === \"'\" ? \"'\" : d + e;\n          i += 2;\n          continue;\n        }\n        if (d === c) {\n          closed = true;\n          i++;\n          break;\n        }\n        if (d === '\"') s += '\\\\\"';\n        else if (d === '\\n') {\n          s += '\\\\n';\n          fixes.add('文字列内の改行をエスケープ');\n        } else if (d === '\\t') s += '\\\\t';\n        else s += d;\n        i++;\n      }\n      if (!closed) {\n        if (!close) return out + s; // 途中まで（呼び出し側で扱う）\n        fixes.add('閉じていない文字列を閉じた');\n        // 末尾が途中のエスケープ（\\u12 など）なら削る\n        s = s.replace(/\\\\u[0-9a-fA-F]{0,3}$|\\\\$/, '');\n      }\n      out += `${s}\"`;\n      continue;\n    }\n    if (c === '{' || c === '[') {\n      stack.push(c);\n      out += c;\n      i++;\n      continue;\n    }\n    if (c === '}' || c === ']') {\n      const want = c === '}' ? '{' : '[';\n      if (stack[stack.length - 1] !== want) {\n        i++; // 対応しない閉じ括弧は捨てる\n        fixes.add('対応しない閉じ括弧を削除');\n        continue;\n      }\n      dropTrailingComma();\n      stack.pop();\n      out += c;\n      i++;\n      continue;\n    }\n    // クォートの無いキーや、True / None などの語\n    if (/[A-Za-z_$À-￿]/.test(c)) {\n      let j = i;\n      while (j < n && /[A-Za-z0-9_$À-￿-]/.test(src[j]!)) j++;\n      const word = src.slice(i, j);\n      let k = j;\n      while (k < n && /\\s/.test(src[k]!)) k++;\n      const isKey = stack[stack.length - 1] === '{' && src[k] === ':' && /[{,]/.test(lastSignificant());\n      if (isKey) {\n        out += JSON.stringify(word);\n        fixes.add('キーを引用符で囲んだ');\n      } else {\n        const map: Record<string, string> = { True: 'true', False: 'false', None: 'null', NaN: 'null', Infinity: 'null', undefined: 'null', nil: 'null' };\n        if (word in map) {\n          out += map[word];\n          fixes.add(`${word} を ${map[word]} に`);\n        } else if (word === 'true' || word === 'false' || word === 'null') out += word;\n        else throw new JsonRepairError(`値として読めない語があります: ${word}`, src);\n      }\n      i = j;\n      continue;\n    }\n    if (c === '-' && src.startsWith('-Infinity', i)) {\n      out += 'null';\n      fixes.add('-Infinity を null に');\n      i += 9;\n      continue;\n    }\n    out += c;\n    i++;\n  }\n  if (close) {\n    // 末尾がキーだけ・コロンだけ・カンマで終わっている場合は落とす\n    out = out.replace(/,\\s*$/, '');\n    if (/:\\s*$/.test(out)) {\n      out = out.replace(/,?\\s*\"(?:[^\"\\\\]|\\\\.)*\"\\s*:\\s*$/, '');\n      fixes.add('値の無いキーを削除');\n    }\n    // 値の無いキーだけで終わっている（{\"a\": 1, \"b\"）\n    if (stack[stack.length - 1] === '{') out = out.replace(/([{,])\\s*\"(?:[^\"\\\\]|\\\\.)*\"\\s*$/, '$1');\n    while (stack.length) {\n      out = out.replace(/,\\s*$/, '');\n      out += stack.pop() === '{' ? '}' : ']';\n      fixes.add('閉じていない括弧を閉じた');\n    }\n  }\n  return out;\n}\n\nexport function repairJson<T = unknown>(text: string): { value: T; fixes: string[] } {\n  const candidate = extractJsonCandidate(text);\n  try {\n    return { value: JSON.parse(candidate) as T, fixes: candidate === text.trim() ? [] : ['前後の文章・コードフェンスを除いた'] };\n  } catch {\n    // 直す\n  }\n  const fixes = new Set<string>();\n  if (candidate !== text.trim()) fixes.add('前後の文章・コードフェンスを除いた');\n  const fixed = rewrite(candidate, fixes, true);\n  try {\n    return { value: JSON.parse(fixed) as T, fixes: [...fixes] };\n  } catch (e) {\n    throw new JsonRepairError(`JSON に直せませんでした: ${(e as Error).message}`, text);\n  }\n}\n\n/**\n * 生成途中の JSON から、確定した部分を取り出す。\n * partialStrings: true なら途中の文字列も途中まで入れる（表示用）。false なら途中の文字列のキーは入れない\n */\nexport function parsePartialJson<T = unknown>(text: string, { partialStrings = true }: { partialStrings?: boolean } = {}): T | undefined {\n  const src = extractJsonCandidate(text);\n  if (!src.trim()) return undefined;\n  const fixes = new Set<string>();\n  // 途中の数値・語（tr, fals, 12., 1e）は確定していないので、読む前に落とす\n  const trimmed = src.replace(/(?<=[:[,]\\s*)(-?\\d*\\.|-|-?\\d+[eE][+-]?|t|tr|tru|f|fa|fal|fals|n|nu|nul)$/, '');\n  let body = rewrite(trimmed, fixes, false);\n  // 途中の文字列で終わっている\n  const openStr = /\"(?:[^\"\\\\]|\\\\.)*$/.exec(body);\n  const inString = (body.match(/(?<!\\\\)(?:\\\\\\\\)*\"/g)?.length ?? 0) % 2 === 1;\n  if (inString && openStr) {\n    if (partialStrings) body = body.replace(/\\\\u[0-9a-fA-F]{0,3}$|\\\\$/, '') + '\"';\n    else body = body.slice(0, openStr.index);\n  }\n  try {\n    return rewriteClose(body) as T;\n  } catch {\n    return undefined;\n  }\n}\n\nfunction rewriteClose(body: string): unknown {\n  const fixes = new Set<string>();\n  return JSON.parse(rewrite(body, fixes, true));\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { parsePartialJson, repairJson } from './llmJson';\n\n// 構造化出力の無い古いモデル・他社 API が返した、ほぼ JSON の回答\nconst reply = `はい、抽出しました。\n\\`\\`\\`json\n{\n  // 請求書から読み取った値\n  vendor: '山田商店',\n  total: 12000,\n  paid: True,\n  items: [{\"name\": \"A4 用紙\", \"qty\": 2,},],\n}\n\\`\\`\\``;\nconst { value, fixes } = repairJson<{ vendor: string; total: number }>(reply);\nconsole.log(value.vendor, value.total); // 山田商店 12000\nconsole.log(fixes); // ['前後の文章・コードフェンスを除いた', 'コメントを削除', 'キーを引用符で囲んだ', ...]\n\n// ストリーミングで届くツール引数を、途中から画面に出す\nlet buffer = '';\nfor (const chunk of ['{\"title\": \"週次レポ', 'ート\", \"sections\": [{\"h\": \"売上\"', ', \"body\": \"前週比 +3', '%\"}]}']) {\n  buffer += chunk;\n  console.log(parsePartialJson(buffer));\n}\n// { title: '週次レポ' } → { title: '週次レポート', sections: [{ h: '売上' }] } → ...\n",
+      "role": "example"
+    },
+    {
+      "name": "llmJson.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { extractJsonCandidate, JsonRepairError, parsePartialJson, repairJson } from './llmJson';\n\ndescribe('repairJson', () => {\n  it('正しい JSON はそのまま（修正なし）', () => {\n    expect(repairJson('{\"a\":[1,2,{\"b\":\"c\"}]}')).toEqual({ value: { a: [1, 2, { b: 'c' }] }, fixes: [] });\n  });\n  it('LLM によくある崩れを直す', () => {\n    const cases: [string, unknown][] = [\n      ['```json\\n{\"a\": 1}\\n```', { a: 1 }],\n      ['結果は次のとおりです: {\"a\": 1} 以上です。', { a: 1 }],\n      ['{\"a\": 1, \"b\": [1, 2,],}', { a: 1, b: [1, 2] }],\n      [\"{'a': 'it\\\\'s', 'b': \\\"say \\\\\\\"hi\\\\\\\"\\\"}\", { a: \"it's\", b: 'say \"hi\"' }],\n      ['{name: \"x\", _id2: 3, $ref: \"r\"}', { name: 'x', _id2: 3, $ref: 'r' }],\n      ['{\"a\": True, \"b\": False, \"c\": None, \"d\": NaN, \"e\": -Infinity}', { a: true, b: false, c: null, d: null, e: null }],\n      ['{\"a\": 1 // comment\\n, /* block */ \"b\": 2}', { a: 1, b: 2 }],\n      ['{\"text\": \"1 行目\\n2 行目\"}', { text: '1 行目\\n2 行目' }],\n      ['{\"a\": {\"b\": [1, 2', { a: { b: [1, 2] } }],\n      ['{\"a\": \"途中で切れ', { a: '途中で切れ' }],\n      ['{\"a\": 1, \"b\":', { a: 1 }],\n      ['[{\"a\": 1} {\"a\": 2}]', [{ a: 1 }, { a: 2 }]],\n      ['{\"a\": 1}}', { a: 1 }],\n      ['{\"url\": \"http://x.jp/a//b\", \"s\": \"a /* not comment */\"}', { url: 'http://x.jp/a//b', s: 'a /* not comment */' }],\n      ['{\"キー\": \"値\"}', { キー: '値' }],\n    ];\n    for (const [input, expected] of cases) expect(repairJson(input).value, input).toEqual(expected);\n  });\n  it('直した内容を記録し、直せないものは例外', () => {\n    expect(repairJson(\"{a: 'x',}\").fixes).toEqual(expect.arrayContaining(['キーを引用符で囲んだ', 'シングルクォートを二重引用符に', '末尾のカンマを削除']));\n    expect(() => repairJson('{\"a\": maybe}')).toThrow(JsonRepairError);\n    expect(() => repairJson('ただの文章です')).toThrow(JsonRepairError);\n  });\n  it('extractJsonCandidate は文字列の中の括弧を数えない', () => {\n    expect(extractJsonCandidate('前置き {\"a\": \"}\"} 後ろ')).toBe('{\"a\": \"}\"}');\n  });\n});\n\ndescribe('parsePartialJson', () => {\n  const doc = '{\"title\": \"週次レポート\", \"n\": 12.5, \"ok\": true, \"tags\": [\"a\", \"b\"], \"sec\": [{\"h\": \"売上\", \"v\": null}]}';\n  it('どこで切れても例外にならず、最後まで来れば完全な値になる', () => {\n    let prev: unknown;\n    for (let i = 1; i <= doc.length; i++) {\n      const v = parsePartialJson(doc.slice(0, i));\n      expect(v === undefined || typeof v === 'object').toBe(true);\n      prev = v ?? prev;\n    }\n    expect(prev).toEqual(JSON.parse(doc));\n  });\n  it('途中の文字列は途中まで（または捨てる）、途中の数値・語は入れない', () => {\n    expect(parsePartialJson('{\"title\": \"週次レポ')).toEqual({ title: '週次レポ' });\n    expect(parsePartialJson('{\"title\": \"週次レポ', { partialStrings: false })).toEqual({});\n    expect(parsePartialJson('{\"a\": 1, \"b\": 12.')).toEqual({ a: 1 });\n    expect(parsePartialJson('{\"a\": tr')).toEqual({});\n    expect(parsePartialJson('{\"a\": [1, 2')).toEqual({ a: [1, 2] });\n    expect(parsePartialJson('{\"a\": \"x\\\\')).toEqual({ a: 'x' });\n    expect(parsePartialJson('{\"a\": \"\\\\u30')).toEqual({ a: '' });\n    expect(parsePartialJson('')).toBeUndefined();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:43:13.883Z",
+  "updatedAt": "2026-11-24T13:43:13.883Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "コードフェンス・前後の説明文・末尾のカンマ・シングルクォート・引用符の無いキー・コメント・True/None・閉じ忘れを直して JSON にし、直した内容を返す。生成途中の JSON から確定した部分だけを取り出して逐次表示に使える。",
+    "useCases": [
+      "LLM の「ほぼ JSON」の修復とストリーミング途中の JSON の読み取りが必要な案件の実装で。",
+      "コードフェンス・前後の説明文・末尾のカンマ・シングルクォート・引用符の無いキー・コメント・True/None・閉じ忘れを直して JSON にし、直した内容を返す。生成途中の JSON から確定した部分だけを取り出して逐次表示に使える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "llmJson",
+      "生成AI",
+      "JSON 修復",
+      "JSON 補正",
+      "壊れた JSON",
+      "LLM 出力のパース",
+      "部分 JSON",
+      "ストリーミング JSON",
+      "partial json",
+      "json",
+      "llm-output",
+      "streaming"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "llmJson.ts",
+        "name": "JsonRepairError",
+        "declaration": "export class JsonRepairError"
+      },
+      {
+        "file": "llmJson.ts",
+        "name": "extractJsonCandidate",
+        "declaration": "export function extractJsonCandidate(text: string): string;"
+      },
+      {
+        "file": "llmJson.ts",
+        "name": "repairJson",
+        "declaration": "export function repairJson<T = unknown>(text: string): { value: T; fixes: string[] };"
+      },
+      {
+        "file": "llmJson.ts",
+        "name": "parsePartialJson",
+        "declaration": "export function parsePartialJson<T = unknown>(text: string, { partialStrings = true }: { partialStrings?: boolean } = {}): T | undefined;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル llmJson.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "構造化出力（output_config.format・strict のツール）が使えるならそちらを優先する。修復は推測を含むので、取り出した値はスキーマで検証する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（llmJson.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/llmJson.ts",
+    "commit": null,
+    "sha256": "f7bd44fe42b6bb9eedd01be3c6dc2d90b94710863fa9018d7ee1b442b84e8481",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "llmJson.ts",
+      "path": "scripts/catalog/biz-library/llmJson.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "bbc062598185e3d4cbe56d5cfbffc8bc235ed26ba85200f33da5cb6a5013760a",
+    "checkedAt": "2026-11-24T13:43:38.529Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T13:43:31.825Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:43:38.529Z"
+      }
+    ]
+  }
+}

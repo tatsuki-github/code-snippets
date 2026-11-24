@@ -1,0 +1,154 @@
+{
+  "schemaVersion": 2,
+  "id": "f93e8e98-f22b-4c2b-8ccc-6c8ba8b21efc",
+  "title": "LLM が作った SQL の検査（SELECT だけ・危険な関数・許可した表・LIMIT の付与）",
+  "description": "Text-to-SQL で生成された SQL を字句解析し、1 文の SELECT（WITH を含む）だけを通す。書き込みを含む CTE・SELECT INTO・危険な関数・許可していない表を拒否し、外側の LIMIT を付けるか切り詰める。\n前提・注意: 多重防御の 1 段にすぎない。必ず読み取り専用の DB ユーザー・行レベルの権限・ステートメントのタイムアウトと組み合わせる。方言ごとの全構文は解析しない（表関数・LATERAL の一部など）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "text-to-sql",
+    "security",
+    "sql",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "sqlGuard.ts",
+      "language": "typescript",
+      "code": "/**\n * LLM が作った SQL（Text-to-SQL・データ分析エージェント）を実行前に検査する\n *\n * - 1 文だけ・SELECT（または WITH … SELECT）だけを許す。INSERT / UPDATE / DELETE / DROP / ALTER / CREATE / GRANT / COPY /\n *   ATTACH / PRAGMA / SELECT … INTO などの語は、文字列・コメントの外にあれば拒否する（CTE の中の DELETE … RETURNING も）\n * - 危険な関数（pg_sleep・sleep・benchmark・load_file・pg_read_file・lo_import・dblink・xp_cmdshell など）を拒否する\n * - FROM / JOIN の後ろの表名を集め、許可した表（allowedTables）以外を拒否する。CTE の名前は許可に含める\n * - 外側の LIMIT が無ければ付け、maxRows より大きければ切り詰める\n * - 字句解析は文字列（'…' と E'…' と $$…$$）・識別子（\"…\" `…` […]）・コメント（-- と /* *\\/）を区別する\n * - これは多重防御の 1 段。必ず読み取り専用の DB ユーザー・行レベルの権限・ステートメントのタイムアウトと組み合わせる\n */\n\nexport interface SqlGuardOptions {\n  /** 参照してよい表（小文字で比較。schema.table の形も可） */\n  allowedTables?: string[];\n  /** 返す行の上限（LIMIT を付ける・切り詰める） */\n  maxRows?: number;\n  extraForbiddenFunctions?: string[];\n}\n\nexport interface SqlGuardResult {\n  ok: boolean;\n  /** LIMIT を付けた・直した SQL（ok のときだけ） */\n  sql?: string;\n  errors: string[];\n  tables: string[];\n}\n\ntype Tok = { type: 'word' | 'ident' | 'string' | 'number' | 'punct' | 'comment' | 'space'; text: string; start: number };\n\nexport function tokenize(sql: string): Tok[] {\n  const out: Tok[] = [];\n  let i = 0;\n  const n = sql.length;\n  const push = (type: Tok['type'], end: number) => {\n    out.push({ type, text: sql.slice(i, end), start: i });\n    i = end;\n  };\n  while (i < n) {\n    const c = sql[i]!;\n    if (/\\s/.test(c)) {\n      let j = i;\n      while (j < n && /\\s/.test(sql[j]!)) j++;\n      push('space', j);\n    } else if (c === '-' && sql[i + 1] === '-') {\n      const j = sql.indexOf('\\n', i);\n      push('comment', j < 0 ? n : j);\n    } else if (c === '/' && sql[i + 1] === '*') {\n      const j = sql.indexOf('*/', i + 2);\n      if (j < 0) throw new SyntaxError('閉じていないコメントがあります');\n      push('comment', j + 2);\n    } else if (c === \"'\" || ((c === 'E' || c === 'e' || c === 'N' || c === 'n') && sql[i + 1] === \"'\")) {\n      let j = c === \"'\" ? i + 1 : i + 2;\n      for (;;) {\n        if (j >= n) throw new SyntaxError('閉じていない文字列があります');\n        if (sql[j] === '\\\\' && c !== \"'\") j += 2;\n        else if (sql[j] === \"'\" && sql[j + 1] === \"'\") j += 2;\n        else if (sql[j] === \"'\") break;\n        else j++;\n      }\n      push('string', j + 1);\n    } else if (c === '$') {\n      const m = /^\\$([A-Za-z_]\\w*)?\\$/.exec(sql.slice(i));\n      if (m) {\n        const end = sql.indexOf(m[0], i + m[0].length);\n        if (end < 0) throw new SyntaxError('閉じていない $$ 文字列があります');\n        push('string', end + m[0].length);\n      } else push('punct', i + 1);\n    } else if (c === '\"' || c === '`' || c === '[') {\n      const close = c === '[' ? ']' : c;\n      let j = i + 1;\n      while (j < n && !(sql[j] === close && sql[j + 1] !== close)) j += sql[j] === close ? 2 : 1;\n      if (j >= n) throw new SyntaxError('閉じていない識別子があります');\n      push('ident', j + 1);\n    } else if (/[0-9]/.test(c)) {\n      let j = i;\n      while (j < n && /[0-9.eE]/.test(sql[j]!)) j++;\n      push('number', j);\n    } else if (/[A-Za-z_À-￿]/.test(c)) {\n      let j = i;\n      while (j < n && /[A-Za-z0-9_$À-￿]/.test(sql[j]!)) j++;\n      push('word', j);\n    } else push('punct', i + 1);\n  }\n  return out;\n}\n\n// 1 つの SELECT 文の中で書き込み・定義の変更・ファイル出力になりうる語だけ（列名と重なりやすい語は入れない）\nconst FORBIDDEN_WORDS = new Set(['insert', 'update', 'delete', 'merge', 'into', 'drop', 'alter', 'create', 'truncate', 'grant', 'revoke', 'attach', 'detach', 'pragma', 'copy', 'vacuum', 'outfile', 'dumpfile']);\nconst FORBIDDEN_FUNCS = new Set(['pg_sleep', 'sleep', 'benchmark', 'waitfor', 'load_file', 'pg_read_file', 'pg_read_binary_file', 'pg_ls_dir', 'pg_stat_file', 'lo_import', 'lo_export', 'dblink', 'dblink_exec', 'xp_cmdshell', 'sp_executesql', 'openrowset', 'opendatasource', 'utl_http', 'utl_file', 'pg_terminate_backend', 'pg_cancel_backend', 'set_config', 'current_setting', 'readfile', 'writefile', 'load_extension', 'query_to_xml', 'pg_reload_conf', 'version']);\n\n/** WITH [RECURSIVE] a [(cols)] AS [[NOT] MATERIALIZED] (...), b AS (...) SELECT の a, b を集める */\nfunction collectCteNames(code: Tok[]): Set<string> {\n  const names = new Set<string>();\n  if (code[0]?.text.toLowerCase() !== 'with') return names;\n  let k = code[1]?.text.toLowerCase() === 'recursive' ? 2 : 1;\n  const skipParens = () => {\n    let d = 0;\n    for (; k < code.length; k++) {\n      if (code[k]!.text === '(') d++;\n      if (code[k]!.text === ')' && --d === 0) {\n        k++;\n        return;\n      }\n    }\n  };\n  while (k < code.length) {\n    const nameTok = code[k];\n    if (!nameTok || (nameTok.type !== 'word' && nameTok.type !== 'ident')) break;\n    k++;\n    if (code[k]?.text === '(') skipParens();\n    if (code[k]?.text.toLowerCase() !== 'as') break;\n    k++;\n    if (code[k]?.text.toLowerCase() === 'not') k++;\n    if (code[k]?.text.toLowerCase() === 'materialized') k++;\n    if (code[k]?.text !== '(') break;\n    names.add(unquote(nameTok));\n    skipParens();\n    if (code[k]?.text !== ',') break;\n    k++;\n  }\n  return names;\n}\n\nconst unquote = (t: Tok) => (t.type === 'ident' ? t.text.slice(1, -1).replace(/\"\"|``|\\]\\]/g, (m) => m[0]!) : t.text).toLowerCase();\n\nexport function guardSql(sql: string, opts: SqlGuardOptions = {}): SqlGuardResult {\n  const errors: string[] = [];\n  let toks: Tok[];\n  try {\n    toks = tokenize(sql);\n  } catch (e) {\n    return { ok: false, errors: [(e as Error).message], tables: [] };\n  }\n  const code = toks.filter((t) => t.type !== 'space' && t.type !== 'comment');\n  // 末尾の ; は 1 つだけ許す\n  while (code.length && code[code.length - 1]!.text === ';') code.pop();\n  if (code.some((t) => t.text === ';')) errors.push('複数の文は実行できません');\n  const first = code[0];\n  if (!first || first.type !== 'word' || !['select', 'with'].includes(first.text.toLowerCase())) errors.push('SELECT 文だけを実行できます');\n  const funcs = new Set([...FORBIDDEN_FUNCS, ...(opts.extraForbiddenFunctions ?? []).map((f) => f.toLowerCase())]);\n  const cteNames = collectCteNames(code);\n  const tables = new Set<string>();\n  let depth = 0;\n  let lastLimit: { index: number; depth: number } | null = null;\n  for (let i = 0; i < code.length; i++) {\n    const t = code[i]!;\n    const lw = t.type === 'word' ? t.text.toLowerCase() : '';\n    if (t.text === '(') depth++;\n    if (t.text === ')') depth--;\n    if (lw && FORBIDDEN_WORDS.has(lw)) {\n      errors.push(`使えない語があります: ${t.text.toUpperCase()}`);\n    }\n    if ((t.type === 'word' || t.type === 'ident') && code[i + 1]?.text === '(' && funcs.has(unquote(t))) errors.push(`使えない関数があります: ${t.text}`);\n    if (lw === 'from' || lw === 'join') {\n      // FROM a, b / FROM a JOIN b / FROM (subquery) / FROM schema.table AS x / FROM func(...)\n      let k = i + 1;\n      for (;;) {\n        const nt = code[k];\n        if (!nt || nt.text === '(') break;\n        if (nt.type !== 'word' && nt.type !== 'ident') break;\n        if (nt.type === 'word' && ['select', 'lateral', 'only'].includes(nt.text.toLowerCase())) {\n          k++;\n          continue;\n        }\n        let name = unquote(nt);\n        k++;\n        while (code[k]?.text === '.' && code[k + 1] && (code[k + 1]!.type === 'word' || code[k + 1]!.type === 'ident')) {\n          name += `.${unquote(code[k + 1]!)}`;\n          k += 2;\n        }\n        if (code[k]?.text === '(') break; // 表関数（generate_series など）は表として扱わない\n        tables.add(name);\n        // 別名を飛ばす\n        if (code[k]?.text.toLowerCase() === 'as') k++;\n        if (code[k] && (code[k]!.type === 'word' || code[k]!.type === 'ident') && !['where', 'join', 'inner', 'left', 'right', 'full', 'cross', 'on', 'group', 'order', 'limit', 'having', 'union', 'except', 'intersect', 'window', 'natural', 'using', 'offset', 'fetch', 'for'].includes(code[k]!.text.toLowerCase())) k++;\n        if (code[k]?.text === ',' && lw === 'from') {\n          k++;\n          continue;\n        }\n        break;\n      }\n    }\n    if (lw === 'limit') lastLimit = { index: i, depth };\n  }\n  const realTables = [...tables].filter((t) => !cteNames.has(t) && !cteNames.has(t.split('.').pop()!));\n  if (opts.allowedTables) {\n    const allowed = new Set(opts.allowedTables.map((t) => t.toLowerCase()));\n    for (const t of realTables) if (!allowed.has(t) && !allowed.has(t.split('.').pop()!)) errors.push(`許可されていない表です: ${t}`);\n  }\n  if (errors.length) return { ok: false, errors: [...new Set(errors)], tables: realTables };\n\n  // LIMIT を付ける・切り詰める（外側の LIMIT だけを見る）\n  let out = sql.trim().replace(/;\\s*$/, '');\n  const max = opts.maxRows;\n  if (max !== undefined) {\n    const outer = lastLimit && lastLimit.depth === 0 ? lastLimit : null;\n    if (!outer) out = `${out}\\nLIMIT ${max}`;\n    else {\n      const valTok = code[outer.index + 1];\n      if (!valTok || valTok.type !== 'number') return { ok: false, errors: ['LIMIT の値が数値ではありません'], tables: realTables };\n      if (Number(valTok.text) > max) out = out.slice(0, valTok.start) + String(max) + out.slice(valTok.start + valTok.text.length);\n    }\n  }\n  return { ok: true, sql: out, errors: [], tables: realTables };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { guardSql } from './sqlGuard';\n\n// 「先月の取引先別の売上上位は？」に対して LLM が作った SQL\nconst generated = `\nWITH last_month AS (\n  SELECT customer_id, SUM(amount) AS total\n  FROM sales.orders\n  WHERE ordered_at >= date_trunc('month', now()) - interval '1 month'\n    AND ordered_at < date_trunc('month', now())\n  GROUP BY customer_id\n)\nSELECT c.name, l.total\nFROM last_month l JOIN sales.customers c ON c.id = l.customer_id\nORDER BY l.total DESC;`;\n\nconst r = guardSql(generated, { allowedTables: ['sales.orders', 'sales.customers'], maxRows: 1000 });\nconsole.log(r.ok, r.tables); // true ['sales.orders', 'sales.customers']\nconsole.log(r.sql); // 末尾に LIMIT 1000 が付く → 読み取り専用のユーザー・タイムアウト付きで実行する\n\n// 書き換え・時間のかかる関数・許可していない表は実行しない\nconsole.log(guardSql('SELECT * FROM users; DROP TABLE users').errors); // ['複数の文は実行できません', '使えない語があります: DROP']\nconsole.log(guardSql('SELECT pg_sleep(30)').errors); // ['使えない関数があります: pg_sleep']\nconsole.log(guardSql('SELECT * FROM hr.salaries', { allowedTables: ['sales.orders'] }).errors); // ['許可されていない表です: hr.salaries']\n",
+      "role": "example"
+    },
+    {
+      "name": "sqlGuard.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { guardSql, tokenize } from './sqlGuard';\n\nconst ok = (sql: string, opts = {}) => guardSql(sql, opts);\n\ndescribe('guardSql: 拒否する', () => {\n  it('SELECT 以外・複数の文・書き込みを含む CTE・SELECT INTO', () => {\n    for (const [sql, msg] of [\n      ['DELETE FROM t', /SELECT 文だけ/],\n      ['UPDATE t SET a = 1', /SELECT 文だけ/],\n      ['SELECT 1; SELECT 2', /複数の文/],\n      ['SELECT * FROM t; DROP TABLE t;', /DROP/],\n      ['WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d', /DELETE/],\n      ['SELECT * INTO backup FROM t', /INTO/],\n      ['SELECT * FROM t INTO OUTFILE \"/tmp/x\"', /INTO/],\n      ['', /SELECT 文だけ/],\n      ['/* only comment */', /SELECT 文だけ/],\n    ] as const) expect(ok(sql).errors.join(), sql).toMatch(msg);\n  });\n  it('危険な関数（大文字・引用符つき・入れ子でも）', () => {\n    expect(ok('SELECT PG_SLEEP(10)').errors).toEqual(['使えない関数があります: PG_SLEEP']);\n    expect(ok('SELECT * FROM t WHERE a = (SELECT \"pg_read_file\"(\\'/etc/passwd\\'))').ok).toBe(false);\n    expect(ok('SELECT benchmark(1e9, md5(1))').ok).toBe(false);\n    expect(ok('SELECT my_func(1)', { extraForbiddenFunctions: ['MY_FUNC'] }).ok).toBe(false);\n  });\n  it('許可していない表（スキーマ・別名・カンマ区切り・JOIN・サブクエリの中）', () => {\n    const allowed = { allowedTables: ['orders', 'public.customers'] };\n    expect(ok('SELECT * FROM orders o JOIN public.customers c ON c.id = o.cid', allowed).ok).toBe(true);\n    expect(ok('SELECT * FROM orders, secrets', allowed).errors).toEqual(['許可されていない表です: secrets']);\n    expect(ok('SELECT * FROM orders WHERE id IN (SELECT oid FROM \"Payroll\")', allowed).errors).toEqual(['許可されていない表です: payroll']);\n    expect(ok('SELECT * FROM orders LEFT OUTER JOIN admin.users u ON true', allowed).errors).toEqual(['許可されていない表です: admin.users']);\n    expect(ok('SELECT * FROM generate_series(1, 3)', allowed).ok).toBe(true); // 表関数は表ではない\n  });\n});\n\ndescribe('guardSql: 通す', () => {\n  it('文字列・コメント・識別子の中の危険な語は無視する', () => {\n    for (const sql of [\n      \"SELECT 'DROP TABLE x; DELETE' AS msg\",\n      'SELECT 1 -- DELETE FROM t',\n      'SELECT 1 /* ; UPDATE t */',\n      'SELECT \"delete\" FROM t',\n      \"SELECT E'it\\\\'s; DROP' AS s\",\n      'SELECT $tag$ ; INSERT $tag$ AS s',\n      'SELECT comment, call_count, created_at FROM t', // 列名は拒否しない\n    ]) expect(ok(sql).errors, sql).toEqual([]);\n  });\n  it('複数の CTE と WITH RECURSIVE の名前は表として数えない', () => {\n    const sql = 'WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM a WHERE n < 5), b AS MATERIALIZED (SELECT * FROM orders) SELECT * FROM a JOIN b ON true';\n    expect(ok(sql, { allowedTables: ['orders'] })).toMatchObject({ ok: true, tables: ['orders'] });\n  });\n});\n\ndescribe('guardSql: LIMIT', () => {\n  it('外側に LIMIT が無ければ付け、大きすぎれば切り詰め、サブクエリの LIMIT は見ない', () => {\n    expect(ok('SELECT * FROM t;', { maxRows: 100 }).sql).toBe('SELECT * FROM t\\nLIMIT 100');\n    expect(ok('SELECT * FROM t LIMIT 5000', { maxRows: 100 }).sql).toBe('SELECT * FROM t LIMIT 100');\n    expect(ok('SELECT * FROM t LIMIT 10', { maxRows: 100 }).sql).toBe('SELECT * FROM t LIMIT 10');\n    expect(ok('SELECT * FROM (SELECT * FROM t LIMIT 5) x', { maxRows: 100 }).sql).toBe('SELECT * FROM (SELECT * FROM t LIMIT 5) x\\nLIMIT 100');\n    expect(ok('SELECT * FROM t LIMIT ALL', { maxRows: 100 }).ok).toBe(false);\n  });\n});\n\ndescribe('tokenize', () => {\n  it('文字列・識別子・コメントの閉じ忘れはエラー', () => {\n    expect(ok(\"SELECT 'abc\").errors[0]).toMatch(/閉じていない文字列/);\n    expect(ok('SELECT \"abc').errors[0]).toMatch(/閉じていない識別子/);\n    expect(ok('SELECT 1 /* x').errors[0]).toMatch(/閉じていないコメント/);\n    expect(tokenize(\"a 'b''c' [d]\").filter((t) => t.type !== 'space').map((t) => t.type)).toEqual(['word', 'string', 'ident']);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:43:13.883Z",
+  "updatedAt": "2026-11-24T13:43:13.883Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Text-to-SQL で生成された SQL を字句解析し、1 文の SELECT（WITH を含む）だけを通す。書き込みを含む CTE・SELECT INTO・危険な関数・許可していない表を拒否し、外側の LIMIT を付けるか切り詰める。",
+    "useCases": [
+      "LLM が作った SQL の検査（SELECT だけ・危険な関数・許可した表・LIMIT の付与）が必要な案件の実装で。",
+      "Text-to-SQL で生成された SQL を字句解析し、1 文の SELECT（WITH を含む）だけを通す。書き込みを含む CTE・SELECT INTO・危険な関数・許可していない表を拒否し、外側の LIMIT を付けるか切り詰める。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "sqlGuard",
+      "生成AI",
+      "Text-to-SQL",
+      "SQL の検査",
+      "SQL インジェクション対策",
+      "読み取り専用",
+      "LLM の SQL",
+      "データ分析エージェント",
+      "text-to-sql",
+      "security",
+      "sql"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "sqlGuard.ts",
+        "name": "SqlGuardOptions",
+        "declaration": "export interface SqlGuardOptions {\n  /** 参照してよい表（小文字で比較。schema.table の形も可） */\n  allowedTables?: string[];\n  /** 返す行の上限（LIMIT を付ける・切り詰める） */\n  maxRows?: number;\n  extraForbiddenFunctions?: string[];\n}"
+      },
+      {
+        "file": "sqlGuard.ts",
+        "name": "SqlGuardResult",
+        "declaration": "export interface SqlGuardResult {\n  ok: boolean;\n  /** LIMIT を付けた・直した SQL（ok のときだけ） */\n  sql?: string;\n  errors: string[];\n  tables: string[];\n}"
+      },
+      {
+        "file": "sqlGuard.ts",
+        "name": "tokenize",
+        "declaration": "export function tokenize(sql: string): Tok[];"
+      },
+      {
+        "file": "sqlGuard.ts",
+        "name": "guardSql",
+        "declaration": "export function guardSql(sql: string, opts: SqlGuardOptions = {}): SqlGuardResult;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル sqlGuard.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "多重防御の 1 段にすぎない。必ず読み取り専用の DB ユーザー・行レベルの権限・ステートメントのタイムアウトと組み合わせる。方言ごとの全構文は解析しない（表関数・LATERAL の一部など）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（sqlGuard.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/sqlGuard.ts",
+    "commit": null,
+    "sha256": "6af32cd125b720ba68af6d0c689fbcb33cf2aecc26a5880be835ecda909616b7",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "sqlGuard.ts",
+      "path": "scripts/catalog/biz-library/sqlGuard.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "2ae4adccd59b3136b3b6f0d591ea58a22bd72702286b341e8f708ac1a82bed38",
+    "checkedAt": "2026-11-24T13:43:38.531Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T13:43:31.827Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:43:38.531Z"
+      }
+    ]
+  }
+}
