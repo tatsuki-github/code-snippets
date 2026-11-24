@@ -1,0 +1,173 @@
+{
+  "schemaVersion": 2,
+  "id": "2e29c898-4eab-4cde-ab07-d275b7f4852a",
+  "title": "API キーの発行・検証・ローテーション（ハッシュ保存・スコープ）",
+  "description": "接頭辞・環境・チェック付きの API キーを発行し、SHA-256 だけを保存する。定数時間で照合し、失効・期限切れ・スコープ不足を区別する。ローテーションでは古いキーに猶予期限を付ける。\n前提・注意: 平文は発行時の 1 回だけ表示する。最終利用日時の更新・レート制限・発行操作の監査ログは呼び出し側で行う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "認証",
+    "api-key",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "apiKeys.ts",
+      "language": "typescript",
+      "code": "/**\n * API キーの発行・検証・ローテーション（外部連携・B2B の API 用）\n *\n * - 形式: `<接頭辞>_<環境>_<ID 12 文字>_<秘密 32 文字>_<チェック 6 文字>`（例: sk_live_…）。\n *   接頭辞でキーの種類が分かり、GitHub の secret scanning などで漏えいを検出しやすい。チェックで打ち間違いを DB に問い合わせる前に弾く\n * - 保存するのは ID と SHA-256 ハッシュ（と表示用の末尾 4 文字）だけ。平文は発行時に 1 回だけ返す\n * - 検証: ID で引き、ハッシュを定数時間で比較。失効・期限切れ・スコープ不足を区別して返す\n * - ローテーション: 新しいキーを発行し、古いキーには猶予期限（graceMs）を付けて、その間は両方使えるようにする\n * - 秘密は 190 bit 以上の乱数なので、パスワード用の遅いハッシュ（bcrypt 等）ではなく SHA-256 で十分\n */\n\nconst ALPHABET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';\nconst enc = new TextEncoder();\n\nfunction randomString(length: number): string {\n  // 62 文字へ偏りなく割り当てる（248 以上の値は捨てて引き直す）\n  let out = '';\n  while (out.length < length) {\n    for (const b of crypto.getRandomValues(new Uint8Array(length * 2))) {\n      if (b < 248 && out.length < length) out += ALPHABET[b % 62];\n    }\n  }\n  return out;\n}\n\nasync function sha256Hex(s: string): Promise<string> {\n  const d = await crypto.subtle.digest('SHA-256', enc.encode(s));\n  return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, '0')).join('');\n}\n\nfunction checksum(body: string): string {\n  // CRC32 を base62 で 6 文字（打ち間違い検出用。安全性には使わない）\n  let c = ~0;\n  for (const byte of enc.encode(body)) {\n    c ^= byte;\n    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));\n  }\n  let n = (~c >>> 0);\n  let s = '';\n  for (let i = 0; i < 6; i++, n = Math.floor(n / 62)) s = ALPHABET[n % 62] + s;\n  return s;\n}\n\nfunction equalHex(a: string, b: string): boolean {\n  if (a.length !== b.length) return false;\n  let d = 0;\n  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);\n  return d === 0;\n}\n\nexport interface StoredApiKey {\n  id: string;\n  prefix: string;\n  env: 'live' | 'test';\n  hash: string;\n  /** 表示用（\"…a1B2\"） */\n  last4: string;\n  ownerId: string;\n  scopes: string[];\n  createdAt: number;\n  expiresAt?: number;\n  revokedAt?: number;\n  /** ローテーションで置き換えられたとき、この時刻まで使える */\n  graceUntil?: number;\n  lastUsedAt?: number;\n}\n\nexport interface IssueOptions {\n  prefix?: string;\n  env?: 'live' | 'test';\n  ownerId: string;\n  scopes: string[];\n  ttlMs?: number;\n  now?: number;\n}\n\nconst KEY_RE = /^([a-z]{2,8})_(live|test)_([0-9A-Za-z]{12})_([0-9A-Za-z]{32})_([0-9A-Za-z]{6})$/;\n\n/** キーを発行する。plaintext は利用者に一度だけ見せ、record を保存する */\nexport async function issueApiKey({ prefix = 'sk', env = 'live', ownerId, scopes, ttlMs, now = Date.now() }: IssueOptions) {\n  if (!/^[a-z]{2,8}$/.test(prefix)) throw new RangeError('prefix must be 2-8 lowercase letters');\n  const id = randomString(12);\n  const secret = randomString(32);\n  const body = `${prefix}_${env}_${id}_${secret}`;\n  const plaintext = `${body}_${checksum(body)}`;\n  const record: StoredApiKey = { id, prefix, env, hash: await sha256Hex(plaintext), last4: secret.slice(-4), ownerId, scopes: [...new Set(scopes)], createdAt: now, ...(ttlMs ? { expiresAt: now + ttlMs } : {}) };\n  return { plaintext, record };\n}\n\n/** 形式とチェックだけを見る（DB に問い合わせる前の判定） */\nexport function parseApiKey(key: string): { prefix: string; env: 'live' | 'test'; id: string } | null {\n  const m = KEY_RE.exec(key.trim());\n  if (!m) return null;\n  const body = key.trim().slice(0, -7);\n  if (checksum(body) !== m[5]) return null;\n  return { prefix: m[1]!, env: m[2] as 'live' | 'test', id: m[3]! };\n}\n\nexport type VerifyResult =\n  | { ok: true; key: StoredApiKey }\n  | { ok: false; reason: 'malformed' | 'not_found' | 'revoked' | 'expired' | 'insufficient_scope'; status: 401 | 403 };\n\n/**\n * 受け取ったキーを検証する。find は ID でキーを 1 件引く関数（DB）。\n * requiredScopes は全部を満たす必要がある（\"*\" を持つキーはすべて許可）\n */\nexport async function verifyApiKey(key: string | null | undefined, find: (id: string) => Promise<StoredApiKey | null | undefined>, { requiredScopes = [], now = Date.now(), env }: { requiredScopes?: string[]; now?: number; env?: 'live' | 'test' } = {}): Promise<VerifyResult> {\n  const parsed = key ? parseApiKey(key) : null;\n  if (!parsed || (env && parsed.env !== env)) return { ok: false, reason: 'malformed', status: 401 };\n  const stored = await find(parsed.id);\n  // 見つからない場合も同じ程度の計算をして、ID の有無を応答時間から推測しにくくする\n  const hash = await sha256Hex(key!.trim());\n  if (!stored || !equalHex(hash, stored.hash)) return { ok: false, reason: 'not_found', status: 401 };\n  if (stored.revokedAt !== undefined && stored.revokedAt <= now) return { ok: false, reason: 'revoked', status: 401 };\n  if ((stored.expiresAt !== undefined && stored.expiresAt <= now) || (stored.graceUntil !== undefined && stored.graceUntil <= now)) return { ok: false, reason: 'expired', status: 401 };\n  if (!stored.scopes.includes('*') && !requiredScopes.every((s) => stored.scopes.includes(s))) return { ok: false, reason: 'insufficient_scope', status: 403 };\n  return { ok: true, key: stored };\n}\n\n/** ローテーション: 新しいキーを発行し、古いキーに猶予期限を付けた更新後のレコードを返す（両方を保存する） */\nexport async function rotateApiKey(old: StoredApiKey, { graceMs = 7 * 24 * 3600_000, prefix, env, now = Date.now() }: { graceMs?: number; prefix?: string; env?: 'live' | 'test'; now?: number } = {}) {\n  const next = await issueApiKey({ prefix: prefix ?? old.prefix, env: env ?? old.env, ownerId: old.ownerId, scopes: old.scopes, now, ...(old.expiresAt ? { ttlMs: old.expiresAt - old.createdAt } : {}) });\n  const graceUntil = Math.min(now + graceMs, old.graceUntil ?? Infinity, old.expiresAt ?? Infinity);\n  return { ...next, previous: { ...old, graceUntil } };\n}\n\n/** Authorization: Bearer / X-API-Key からキーを取り出す */\nexport function apiKeyFromHeaders(headers: Headers): string | null {\n  const auth = headers.get('authorization');\n  if (auth && /^bearer\\s+/i.test(auth)) return auth.replace(/^bearer\\s+/i, '').trim();\n  return headers.get('x-api-key')?.trim() || null;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { apiKeyFromHeaders, issueApiKey, rotateApiKey, verifyApiKey, type StoredApiKey } from './apiKeys';\n\n// 保存先の代わり（本番は DB。id を主キー、hash を保存する）\nconst db = new Map<string, StoredApiKey>();\n\n// 1) 管理画面で発行。plaintext は画面に 1 回だけ表示し、record を保存する\nconst { plaintext, record } = await issueApiKey({ ownerId: 'org_42', scopes: ['orders:read', 'orders:write'] });\ndb.set(record.id, record);\nconsole.log(plaintext.slice(0, 8), '…', record.last4); // sk_live_ … xxxx\n\n// 2) API の入口で検証する\nconst req = new Request('https://api.example.com/v1/orders', { headers: { authorization: `Bearer ${plaintext}` } });\nconst result = await verifyApiKey(apiKeyFromHeaders(req.headers), async (id) => db.get(id), { requiredScopes: ['orders:read'] });\nconsole.log(result.ok); // true（失敗時は result.status の 401 / 403 で返す）\n\n// 3) ローテーション: 新しいキーを渡し、古いキーは 7 日間だけ使える\nconst rotated = await rotateApiKey(record);\ndb.set(rotated.record.id, rotated.record);\ndb.set(rotated.previous.id, rotated.previous);\n",
+      "role": "example"
+    },
+    {
+      "name": "apiKeys.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { apiKeyFromHeaders, issueApiKey, parseApiKey, rotateApiKey, verifyApiKey, type StoredApiKey } from './apiKeys';\n\nconst store = (...keys: StoredApiKey[]) => {\n  const m = new Map(keys.map((k) => [k.id, k]));\n  return async (id: string) => m.get(id);\n};\n\ndescribe('issueApiKey / parseApiKey', () => {\n  it('接頭辞・環境・チェックつきの形式で、平文は保存しない', async () => {\n    const { plaintext, record } = await issueApiKey({ ownerId: 'o', scopes: ['a', 'a', 'b'], env: 'test', prefix: 'pk', now: 0, ttlMs: 1000 });\n    expect(plaintext).toMatch(/^pk_test_[0-9A-Za-z]{12}_[0-9A-Za-z]{32}_[0-9A-Za-z]{6}$/);\n    expect(JSON.stringify(record)).not.toContain(plaintext.split('_')[3]);\n    expect(record).toMatchObject({ prefix: 'pk', env: 'test', scopes: ['a', 'b'], expiresAt: 1000, last4: plaintext.split('_')[3]!.slice(-4) });\n    expect(record.hash).toMatch(/^[0-9a-f]{64}$/);\n    expect(parseApiKey(plaintext)).toEqual({ prefix: 'pk', env: 'test', id: record.id });\n    await expect(issueApiKey({ ownerId: 'o', scopes: [], prefix: 'SK' })).rejects.toThrow(RangeError);\n  });\n  it('1 文字の打ち間違い・形式違いはチェックで弾く', async () => {\n    const { plaintext } = await issueApiKey({ ownerId: 'o', scopes: [] });\n    const i = 20;\n    const typo = plaintext.slice(0, i) + (plaintext[i] === 'a' ? 'b' : 'a') + plaintext.slice(i + 1);\n    expect(parseApiKey(typo)).toBeNull();\n    expect(parseApiKey('sk_live_short')).toBeNull();\n    expect(parseApiKey(`${plaintext}x`)).toBeNull();\n  });\n  it('ID・秘密の文字の出現に大きな偏りがない', async () => {\n    const counts = new Map<string, number>();\n    for (let i = 0; i < 200; i++) for (const c of (await issueApiKey({ ownerId: 'o', scopes: [] })).plaintext.split('_')[3]!) counts.set(c, (counts.get(c) ?? 0) + 1);\n    expect(counts.size).toBe(62);\n    expect(Math.max(...counts.values()) / Math.min(...counts.values())).toBeLessThan(2);\n  });\n});\n\ndescribe('verifyApiKey', () => {\n  it('正しいキーは通り、別キー・失効・期限切れ・スコープ不足・環境違いを区別する', async () => {\n    const a = await issueApiKey({ ownerId: 'o', scopes: ['orders:read'], now: 0, ttlMs: 1000 });\n    const b = await issueApiKey({ ownerId: 'o', scopes: ['*'], now: 0 });\n    const find = store(a.record, { ...b.record, revokedAt: 500 });\n    expect(await verifyApiKey(a.plaintext, find, { requiredScopes: ['orders:read'], now: 10 })).toMatchObject({ ok: true });\n    expect(await verifyApiKey(a.plaintext, find, { requiredScopes: ['orders:write'], now: 10 })).toMatchObject({ ok: false, reason: 'insufficient_scope', status: 403 });\n    expect(await verifyApiKey(a.plaintext, find, { now: 1000 })).toMatchObject({ reason: 'expired', status: 401 });\n    expect(await verifyApiKey(b.plaintext, find, { now: 10, requiredScopes: ['anything'] })).toMatchObject({ ok: true });\n    expect(await verifyApiKey(b.plaintext, find, { now: 600 })).toMatchObject({ reason: 'revoked' });\n    expect(await verifyApiKey(a.plaintext, find, { now: 10, env: 'test' })).toMatchObject({ reason: 'malformed' });\n    expect(await verifyApiKey(null, find)).toMatchObject({ reason: 'malformed', status: 401 });\n    const other = await issueApiKey({ ownerId: 'x', scopes: [] });\n    expect(await verifyApiKey(other.plaintext, find)).toMatchObject({ reason: 'not_found' });\n    // ID は同じでも秘密が違う（形式とチェックは正しい）キー\n    const forged = await issueApiKey({ ownerId: 'x', scopes: [] });\n    expect(await verifyApiKey(forged.plaintext, async () => ({ ...a.record, id: forged.record.id }))).toMatchObject({ reason: 'not_found' });\n  });\n  it('ローテーション後は猶予期限まで古いキーも使え、期限後は使えない', async () => {\n    const old = await issueApiKey({ ownerId: 'o', scopes: ['r'], now: 0, ttlMs: 10_000, env: 'test' });\n    const r = await rotateApiKey(old.record, { graceMs: 100, now: 50 });\n    expect(r.plaintext.startsWith('sk_test_')).toBe(true); // 環境と接頭辞を引き継ぐ\n    expect(r.previous.graceUntil).toBe(150);\n    expect(r.record.expiresAt).toBe(10_050);\n    expect(r.record.scopes).toEqual(['r']);\n    const find = store(r.record, r.previous);\n    expect(await verifyApiKey(old.plaintext, find, { now: 149 })).toMatchObject({ ok: true });\n    expect(await verifyApiKey(old.plaintext, find, { now: 150 })).toMatchObject({ reason: 'expired' });\n    expect(await verifyApiKey(r.plaintext, find, { now: 150 })).toMatchObject({ ok: true });\n  });\n});\n\ndescribe('apiKeyFromHeaders', () => {\n  it('Bearer と X-API-Key から取り出す', () => {\n    expect(apiKeyFromHeaders(new Headers({ authorization: 'Bearer  abc ' }))).toBe('abc');\n    expect(apiKeyFromHeaders(new Headers({ 'x-api-key': 'k' }))).toBe('k');\n    expect(apiKeyFromHeaders(new Headers({ authorization: 'Basic xyz' }))).toBeNull();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "接頭辞・環境・チェック付きの API キーを発行し、SHA-256 だけを保存する。定数時間で照合し、失効・期限切れ・スコープ不足を区別する。ローテーションでは古いキーに猶予期限を付ける。",
+    "useCases": [
+      "API キーの発行・検証・ローテーション（ハッシュ保存・スコープ）が必要な案件の実装で。",
+      "接頭辞・環境・チェック付きの API キーを発行し、SHA-256 だけを保存する。定数時間で照合し、失効・期限切れ・スコープ不足を区別する。ローテーションでは古いキーに猶予期限を付ける。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "apiKeys",
+      "認証・セキュリティ",
+      "APIキー",
+      "API キー発行",
+      "アクセスキー",
+      "シークレットキー",
+      "キーのローテーション",
+      "スコープ",
+      "Bearer",
+      "認証",
+      "api-key"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "apiKeys.ts",
+        "name": "StoredApiKey",
+        "declaration": "export interface StoredApiKey {\n  id: string;\n  prefix: string;\n  env: 'live' | 'test';\n  hash: string;\n  /** 表示用（\"…a1B2\"） */\n  last4: string;\n  ownerId: string;\n  scopes: string[];\n  createdAt: number;\n  expiresAt?: number;\n  revokedAt?: number;\n  /** ローテーションで置き換えられたとき、この時刻まで使える */\n  graceUntil?: number;\n  lastUsedAt?: number;\n}"
+      },
+      {
+        "file": "apiKeys.ts",
+        "name": "IssueOptions",
+        "declaration": "export interface IssueOptions {\n  prefix?: string;\n  env?: 'live' | 'test';\n  ownerId: string;\n  scopes: string[];\n  ttlMs?: number;\n  now?: number;\n}"
+      },
+      {
+        "file": "apiKeys.ts",
+        "name": "issueApiKey",
+        "declaration": "export async function issueApiKey({ prefix = 'sk', env = 'live', ownerId, scopes, ttlMs, now = Date.now() }: IssueOptions);"
+      },
+      {
+        "file": "apiKeys.ts",
+        "name": "parseApiKey",
+        "declaration": "export function parseApiKey(key: string): { prefix: string; env: 'live' | 'test'; id: string } | null;"
+      },
+      {
+        "file": "apiKeys.ts",
+        "name": "VerifyResult",
+        "declaration": "export type VerifyResult =\n  | { ok: true; key: StoredApiKey }\n  | { ok: false; reason: 'malformed' | 'not_found' | 'revoked' | 'expired' | 'insufficient_scope'; status: 401 | 403 };"
+      },
+      {
+        "file": "apiKeys.ts",
+        "name": "verifyApiKey",
+        "declaration": "export async function verifyApiKey(key: string | null | undefined, find: (id: string) => Promise<StoredApiKey | null | undefined>, { requiredScopes = [], now = Date.now(), env }: { requiredScopes?: string[]; now?: number; env?: 'live' | 'test' } = {}): Promise<VerifyResult>;"
+      },
+      {
+        "file": "apiKeys.ts",
+        "name": "rotateApiKey",
+        "declaration": "export async function rotateApiKey(old: StoredApiKey, { graceMs = 7 * 24 * 3600_000, prefix, env, now = Date.now() }: { graceMs?: number; prefix?: string; env?: 'live' | 'test'; now?: number } = {});"
+      },
+      {
+        "file": "apiKeys.ts",
+        "name": "apiKeyFromHeaders",
+        "declaration": "export function apiKeyFromHeaders(headers: Headers): string | null;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル apiKeys.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "平文は発行時の 1 回だけ表示する。最終利用日時の更新・レート制限・発行操作の監査ログは呼び出し側で行う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（apiKeys.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/apiKeys.ts",
+    "commit": null,
+    "sha256": "b3ac8776fbaba4dbeedcf85b01301ead9727c4bc10897274c60a99aaa954f438",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "apiKeys.ts",
+      "path": "scripts/catalog/biz-library/apiKeys.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "39328f9786c79f3eb3eace5273f1e41ab4d9c4b74fb29cbb6126d82e9a328305",
+    "checkedAt": "2026-11-24T12:44:34.268Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.988Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.268Z"
+      }
+    ]
+  }
+}

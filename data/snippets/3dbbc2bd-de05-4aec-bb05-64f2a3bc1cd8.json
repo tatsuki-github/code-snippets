@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 2,
+  "id": "3dbbc2bd-de05-4aec-bb05-64f2a3bc1cd8",
+  "title": "CSRF 対策（Fetch Metadata・Origin 検査・署名付きトークン）",
+  "description": "Cookie 認証の書き込み API で、Sec-Fetch-Site・Origin / Referer・セッションに結び付けた HMAC トークンの 3 段で、ほかのサイトからのリクエストを拒否する。フォームの _csrf にも対応。\n前提・注意: GET など安全なメソッドで状態を変えないことが前提。Cookie には SameSite=Lax 以上を付ける。秘密鍵は 32 文字以上を環境変数から渡し、トークンはセッションごとに発行する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "セキュリティ",
+    "csrf",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "csrfProtection.ts",
+      "language": "typescript",
+      "code": "/**\n * CSRF（クロスサイトリクエストフォージェリ）対策: Cookie 認証の API で、ほかのサイトから送られた書き込みを拒否する。\n *\n * 3 段で判定する（OWASP CSRF Prevention Cheat Sheet の推奨の組み合わせ）:\n * 1. Fetch Metadata: Sec-Fetch-Site が cross-site なら拒否（same-origin / same-site / none は通す。same-site を拒否する設定も可）\n * 2. Origin（無ければ Referer）が許可したオリジンと一致するか。どちらも無い古いクライアントは requireOrigin で扱いを選ぶ\n * 3. トークン: セッションに結び付けた HMAC トークン（署名付きダブルサブミット）を X-CSRF-Token ヘッダーかフォームの _csrf で受け取る\n * - GET / HEAD / OPTIONS は対象外（安全なメソッドで状態を変えないこと）。比較は定数時間\n */\n\nconst SAFE = new Set(['GET', 'HEAD', 'OPTIONS']);\nconst enc = new TextEncoder();\nconst b64url = (b: ArrayBuffer | Uint8Array) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');\n\nfunction timingSafeEqual(a: string, b: string): boolean {\n  const x = enc.encode(a);\n  const y = enc.encode(b);\n  let diff = x.length ^ y.length;\n  for (let i = 0; i < Math.max(x.length, y.length); i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);\n  return diff === 0;\n}\n\nasync function hmac(secret: string, data: string): Promise<string> {\n  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);\n  return b64url(await crypto.subtle.sign('HMAC', key, enc.encode(data)));\n}\n\n/** セッション ID に結び付いたトークンを作る（乱数.署名）。ページの描画時やログイン直後に発行する */\nexport async function issueCsrfToken(secret: string, sessionId: string): Promise<string> {\n  if (secret.length < 32) throw new RangeError('CSRF secret must be at least 32 characters');\n  const nonce = b64url(crypto.getRandomValues(new Uint8Array(16)));\n  return `${nonce}.${await hmac(secret, `${sessionId.length}:${sessionId}:${nonce}`)}`;\n}\n\nexport async function verifyCsrfToken(secret: string, sessionId: string, token: string | null | undefined): Promise<boolean> {\n  if (!token || token.length > 200) return false;\n  const [nonce, sig, extra] = token.split('.');\n  if (!nonce || !sig || extra !== undefined) return false;\n  return timingSafeEqual(sig, await hmac(secret, `${sessionId.length}:${sessionId}:${nonce}`));\n}\n\nexport type CsrfResult = { ok: true } | { ok: false; reason: 'cross-site' | 'origin-mismatch' | 'origin-missing' | 'token-missing' | 'token-invalid' };\n\nexport interface CsrfOptions {\n  secret: string;\n  /** 許可するオリジン（例: https://app.example.com） */\n  allowedOrigins: string[];\n  /** Origin も Referer も無い書き込みを拒否する（既定 true） */\n  requireOrigin?: boolean;\n  /** Sec-Fetch-Site: same-site（別サブドメイン）も拒否する */\n  rejectSameSite?: boolean;\n  /** トークン検査を省く（SameSite=Strict Cookie と Origin 検査だけで足りる API 用） */\n  skipToken?: boolean;\n  headerName?: string;\n  formField?: string;\n}\n\nconst originOf = (url: string | null) => {\n  if (!url) return null;\n  try {\n    return new URL(url).origin;\n  } catch {\n    return 'invalid';\n  }\n};\n\n/** リクエストを判定する。sessionId は認証済みセッションから渡す（未ログインのフォームは事前セッションの ID） */\nexport async function checkCsrf(req: Request, sessionId: string, opts: CsrfOptions): Promise<CsrfResult> {\n  if (SAFE.has(req.method.toUpperCase())) return { ok: true };\n  const site = req.headers.get('sec-fetch-site');\n  if (site === 'cross-site' || (opts.rejectSameSite && site === 'same-site')) return { ok: false, reason: 'cross-site' };\n\n  const origin = req.headers.get('origin');\n  const source = origin && origin !== 'null' ? origin : originOf(req.headers.get('referer'));\n  if (origin === 'null') return { ok: false, reason: 'origin-mismatch' }; // サンドボックス iframe・file: からの送信\n  if (source) {\n    if (!opts.allowedOrigins.includes(source)) return { ok: false, reason: 'origin-mismatch' };\n  } else if (opts.requireOrigin ?? true) return { ok: false, reason: 'origin-missing' };\n\n  if (opts.skipToken) return { ok: true };\n  let token = req.headers.get(opts.headerName ?? 'x-csrf-token');\n  if (!token && /^application\\/x-www-form-urlencoded\\b/i.test(req.headers.get('content-type') ?? '')) {\n    const form = new URLSearchParams(await req.clone().text());\n    token = form.get(opts.formField ?? '_csrf');\n  }\n  if (!token) return { ok: false, reason: 'token-missing' };\n  return (await verifyCsrfToken(opts.secret, sessionId, token)) ? { ok: true } : { ok: false, reason: 'token-invalid' };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { checkCsrf, issueCsrfToken } from './csrfProtection';\n\nconst secret = 'replace-with-a-32+char-secret-from-env-0123456789';\nconst opts = { secret, allowedOrigins: ['https://app.example.com'] };\nconst sessionId = 'sess_8f2c'; // 認証済みセッションの ID\n\n// 1) 画面を返すときにトークンを発行し、<meta name=\"csrf-token\"> やフォームの hidden に入れる\nconst token = await issueCsrfToken(secret, sessionId);\n\n// 2) 書き込みの API で検査する（フロントは fetch のヘッダー X-CSRF-Token に入れて送る）\nconst req = new Request('https://app.example.com/api/transfer', {\n  method: 'POST',\n  headers: { origin: 'https://app.example.com', 'sec-fetch-site': 'same-origin', 'x-csrf-token': token, 'content-type': 'application/json' },\n  body: JSON.stringify({ amount: 1000 }),\n});\nconsole.log(await checkCsrf(req, sessionId, opts)); // { ok: true }\n\n// ほかのサイトから自動送信されたフォーム\nconst attack = new Request('https://app.example.com/api/transfer', { method: 'POST', headers: { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' } });\nconsole.log(await checkCsrf(attack, sessionId, opts)); // { ok: false, reason: 'cross-site' } → 403 で返す\n",
+      "role": "example"
+    },
+    {
+      "name": "csrfProtection.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { checkCsrf, issueCsrfToken, verifyCsrfToken } from './csrfProtection';\n\nconst secret = 'x'.repeat(40);\nconst opts = { secret, allowedOrigins: ['https://app.test'] };\nconst post = (headers: Record<string, string>, body?: string) => new Request('https://app.test/api', { method: 'POST', headers, body });\n\ndescribe('CSRF トークン', () => {\n  it('同じセッションでだけ検証に通り、改ざん・別セッション・形式違いは拒否', async () => {\n    const t = await issueCsrfToken(secret, 's1');\n    expect(await verifyCsrfToken(secret, 's1', t)).toBe(true);\n    expect(await verifyCsrfToken(secret, 's2', t)).toBe(false);\n    expect(await verifyCsrfToken('y'.repeat(40), 's1', t)).toBe(false);\n    expect(await verifyCsrfToken(secret, 's1', `${t}x`)).toBe(false);\n    expect(await verifyCsrfToken(secret, 's1', `${t}.extra`)).toBe(false);\n    expect(await verifyCsrfToken(secret, 's1', null)).toBe(false);\n    expect(await verifyCsrfToken(secret, 's1', 'a'.repeat(500))).toBe(false);\n    expect(await issueCsrfToken(secret, 's1')).not.toBe(t); // 毎回違う\n    await expect(issueCsrfToken('short', 's1')).rejects.toThrow(RangeError);\n  });\n  it('セッション ID と乱数の境目をずらしても通らない', async () => {\n    const t = await issueCsrfToken(secret, 'ab');\n    const [nonce, sig] = t.split('.');\n    expect(await verifyCsrfToken(secret, 'a', `b:${nonce}.${sig}`)).toBe(false);\n  });\n});\n\ndescribe('checkCsrf', () => {\n  it('安全なメソッドは通し、cross-site・Origin 違い・null Origin は拒否', async () => {\n    expect(await checkCsrf(new Request('https://app.test/'), 's', opts)).toEqual({ ok: true });\n    expect(await checkCsrf(post({ 'sec-fetch-site': 'cross-site', origin: 'https://app.test' }), 's', opts)).toEqual({ ok: false, reason: 'cross-site' });\n    expect(await checkCsrf(post({ origin: 'https://evil.test' }), 's', opts)).toEqual({ ok: false, reason: 'origin-mismatch' });\n    expect(await checkCsrf(post({ origin: 'https://app.test.evil.test' }), 's', opts)).toEqual({ ok: false, reason: 'origin-mismatch' });\n    expect(await checkCsrf(post({ origin: 'null' }), 's', opts)).toEqual({ ok: false, reason: 'origin-mismatch' });\n    expect(await checkCsrf(post({ 'sec-fetch-site': 'same-site', origin: 'https://app.test' }), 's', { ...opts, rejectSameSite: true })).toEqual({ ok: false, reason: 'cross-site' });\n  });\n  it('Origin が無ければ Referer で判定し、どちらも無ければ requireOrigin に従う', async () => {\n    const t = await issueCsrfToken(secret, 's');\n    expect(await checkCsrf(post({ referer: 'https://app.test/page?x=1', 'x-csrf-token': t }), 's', opts)).toEqual({ ok: true });\n    expect(await checkCsrf(post({ referer: 'not a url', 'x-csrf-token': t }), 's', opts)).toEqual({ ok: false, reason: 'origin-mismatch' });\n    expect(await checkCsrf(post({ 'x-csrf-token': t }), 's', opts)).toEqual({ ok: false, reason: 'origin-missing' });\n    expect(await checkCsrf(post({ 'x-csrf-token': t }), 's', { ...opts, requireOrigin: false })).toEqual({ ok: true });\n  });\n  it('トークンはヘッダーかフォームの _csrf から読み、無い・違うは拒否。skipToken なら Origin だけで通す', async () => {\n    const t = await issueCsrfToken(secret, 's');\n    const o = { origin: 'https://app.test' };\n    expect(await checkCsrf(post(o), 's', opts)).toEqual({ ok: false, reason: 'token-missing' });\n    expect(await checkCsrf(post({ ...o, 'x-csrf-token': 'bad.token' }), 's', opts)).toEqual({ ok: false, reason: 'token-invalid' });\n    const form = post({ ...o, 'content-type': 'application/x-www-form-urlencoded' }, `amount=1&_csrf=${encodeURIComponent(t)}`);\n    expect(await checkCsrf(form, 's', opts)).toEqual({ ok: true });\n    expect(await form.text()).toContain('amount=1'); // 本文は後続の処理でも読める\n    expect(await checkCsrf(post(o), 's', { ...opts, skipToken: true })).toEqual({ ok: true });\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Cookie 認証の書き込み API で、Sec-Fetch-Site・Origin / Referer・セッションに結び付けた HMAC トークンの 3 段で、ほかのサイトからのリクエストを拒否する。フォームの _csrf にも対応。",
+    "useCases": [
+      "CSRF 対策（Fetch Metadata・Origin 検査・署名付きトークン）が必要な案件の実装で。",
+      "Cookie 認証の書き込み API で、Sec-Fetch-Site・Origin / Referer・セッションに結び付けた HMAC トークンの 3 段で、ほかのサイトからのリクエストを拒否する。フォームの _csrf にも対応。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "csrfProtection",
+      "認証・セキュリティ",
+      "CSRF",
+      "XSRF",
+      "クロスサイトリクエストフォージェリ",
+      "Sec-Fetch-Site",
+      "Origin 検査",
+      "ダブルサブミット",
+      "セキュリティ",
+      "csrf"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "csrfProtection.ts",
+        "name": "issueCsrfToken",
+        "declaration": "export async function issueCsrfToken(secret: string, sessionId: string): Promise<string>;"
+      },
+      {
+        "file": "csrfProtection.ts",
+        "name": "verifyCsrfToken",
+        "declaration": "export async function verifyCsrfToken(secret: string, sessionId: string, token: string | null | undefined): Promise<boolean>;"
+      },
+      {
+        "file": "csrfProtection.ts",
+        "name": "CsrfResult",
+        "declaration": "export type CsrfResult = { ok: true } | { ok: false; reason: 'cross-site' | 'origin-mismatch' | 'origin-missing' | 'token-missing' | 'token-invalid' };"
+      },
+      {
+        "file": "csrfProtection.ts",
+        "name": "CsrfOptions",
+        "declaration": "export interface CsrfOptions {\n  secret: string;\n  /** 許可するオリジン（例: https://app.example.com） */\n  allowedOrigins: string[];\n  /** Origin も Referer も無い書き込みを拒否する（既定 true） */\n  requireOrigin?: boolean;\n  /** Sec-Fetch-Site: same-site（別サブドメイン）も拒否する */\n  rejectSameSite?: boolean;\n  /** トークン検査を省く（SameSite=Strict Cookie と Origin 検査だけで足りる API 用） */\n  skipToken?: boolean;\n  headerName?: string;\n  formField?: string;\n}"
+      },
+      {
+        "file": "csrfProtection.ts",
+        "name": "checkCsrf",
+        "declaration": "export async function checkCsrf(req: Request, sessionId: string, opts: CsrfOptions): Promise<CsrfResult>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル csrfProtection.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "GET など安全なメソッドで状態を変えないことが前提。Cookie には SameSite=Lax 以上を付ける。秘密鍵は 32 文字以上を環境変数から渡し、トークンはセッションごとに発行する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（csrfProtection.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/csrfProtection.ts",
+    "commit": null,
+    "sha256": "57962ebb0635f05c9378a1bdd1bca2762c4fec40e7c417f9656e6a5060a4705c",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "csrfProtection.ts",
+      "path": "scripts/catalog/biz-library/csrfProtection.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "52ad7b62b9afa9c8735cbca92c9de9db3c345e2eb79ed7f63c4558a7d5ac339b",
+    "checkedAt": "2026-11-24T12:44:34.268Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.989Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.268Z"
+      }
+    ]
+  }
+}

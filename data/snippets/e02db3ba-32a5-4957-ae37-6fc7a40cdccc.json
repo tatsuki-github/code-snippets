@@ -1,0 +1,175 @@
+{
+  "schemaVersion": 2,
+  "id": "e02db3ba-32a5-4957-ae37-6fc7a40cdccc",
+  "title": "SQLite のマイグレーション実行（チェックサム・同時起動対策・関数での移行）",
+  "description": "未適用のマイグレーションを version 順に 1 件ずつトランザクションで適用し、適用済みの SQL の書き換えをチェックサムで検出する。BEGIN IMMEDIATE で二重適用を防ぎ、関数でのデータ移行と事前の計画表示に対応。\n前提・注意: 前進のみ（down は持たない）。失敗時は新しい version で直す。長時間のテーブル書き換えはロックを取り続けるので、大きな表は分割して移行する。\n動作環境: Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "データベース",
+    "migration",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "sqliteMigrations.ts",
+      "language": "typescript",
+      "code": "/**\n * SQLite のマイグレーション実行（node:sqlite・外部ライブラリなし）\n *\n * - マイグレーションは { version, name, up } の配列。version の昇順に、未適用のものだけを 1 件ずつトランザクションで適用する\n * - 適用済みの記録（schema_migrations）に SQL の SHA-256 を残し、適用後に SQL を書き換えたら起動時にエラーで止める（環境ごとに DB がずれるのを防ぐ）\n * - 途中で失敗したらその 1 件を巻き戻し、それ以前の適用は残す。失敗したマイグレーションの version と原因を返す\n * - BEGIN IMMEDIATE で書き込みロックを取るので、同じ DB に複数のプロセスが同時に起動しても二重に適用しない\n * - up に関数を渡すと、SQL では書けないデータ移行（JSON の変換など）もトランザクションの中で実行できる\n * - plan() で「何が適用されるか」を実行せずに確認できる（デプロイ前の確認・CI 用）\n */\n\nimport { createHash } from 'node:crypto';\nimport type { DatabaseSync } from 'node:sqlite';\n\nexport interface Migration {\n  version: number;\n  name: string;\n  /** SQL 文字列（複数文可）か、db を受け取る関数 */\n  up: string | ((db: DatabaseSync) => void);\n}\n\nexport interface MigrationRecord {\n  version: number;\n  name: string;\n  checksum: string;\n  applied_at: string;\n}\n\nexport class MigrationError extends Error {\n  constructor(message: string, readonly version?: number, options?: { cause?: unknown }) {\n    super(message, options);\n    this.name = 'MigrationError';\n  }\n}\n\nconst checksumOf = (m: Migration) => createHash('sha256').update(typeof m.up === 'string' ? m.up.replace(/\\r\\n/g, '\\n').trim() : `fn:${m.up.toString()}`).digest('hex');\n\nfunction validate(migrations: Migration[]) {\n  const seen = new Set<number>();\n  for (const m of migrations) {\n    if (!Number.isInteger(m.version) || m.version < 1) throw new MigrationError(`version は 1 以上の整数: ${m.version}`);\n    if (seen.has(m.version)) throw new MigrationError(`version が重複しています: ${m.version}`, m.version);\n    seen.add(m.version);\n  }\n  return [...migrations].sort((a, b) => a.version - b.version);\n}\n\nconst ensureTable = (db: DatabaseSync, table: string) =>\n  db.exec(`CREATE TABLE IF NOT EXISTS ${table} (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)`);\n\nexport interface MigrateOptions {\n  table?: string;\n  /** 適用済みの SQL が変わっていても止めない（本番では使わない） */\n  allowChanged?: boolean;\n  now?: () => Date;\n}\n\n/** 適用済みと未適用を比べる（DB は変更しない。記録用の表も作らない） */\nexport function planMigrations(db: DatabaseSync, migrations: Migration[], { table = 'schema_migrations', allowChanged = false }: MigrateOptions = {}) {\n  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(table)) throw new MigrationError(`不正な表名: ${table}`);\n  const sorted = validate(migrations);\n  const exists = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table);\n  const applied = exists ? (db.prepare(`SELECT version, name, checksum, applied_at FROM ${table} ORDER BY version`).all() as unknown as MigrationRecord[]) : [];\n  const byVersion = new Map(sorted.map((m) => [m.version, m]));\n  const changed = applied.filter((r) => byVersion.has(r.version) && byVersion.get(r.version)!.up && checksumOf(byVersion.get(r.version)!) !== r.checksum).map((r) => r.version);\n  const unknown = applied.filter((r) => !byVersion.has(r.version)).map((r) => r.version);\n  if (changed.length && !allowChanged) throw new MigrationError(`適用済みのマイグレーションが変更されています: ${changed.join(', ')}`, changed[0]);\n  const appliedSet = new Set(applied.map((r) => r.version));\n  const pending = sorted.filter((m) => !appliedSet.has(m.version));\n  const latest = applied.length ? applied[applied.length - 1]!.version : 0;\n  // 適用済みより古い version が後から追加された（ブランチの合流など）\n  const outOfOrder = pending.filter((m) => m.version < latest).map((m) => m.version);\n  return { applied, pending, changed, unknown, outOfOrder };\n}\n\n/** 未適用のマイグレーションを順に適用する */\nexport function migrate(db: DatabaseSync, migrations: Migration[], opts: MigrateOptions = {}) {\n  const table = opts.table ?? 'schema_migrations';\n  const now = opts.now ?? (() => new Date());\n  planMigrations(db, migrations, opts); // 表名・重複・変更の検査を先に行う\n  ensureTable(db, table);\n  const done: number[] = [];\n  for (;;) {\n    db.exec('BEGIN IMMEDIATE'); // 書き込みロックを取ってから、改めて未適用を読む（同時起動で二重適用しない）\n    let current: Migration | undefined;\n    try {\n      const { pending } = planMigrations(db, migrations, opts);\n      current = pending[0];\n      if (!current) {\n        db.exec('COMMIT');\n        break;\n      }\n      if (typeof current.up === 'string') db.exec(current.up);\n      else current.up(db);\n      db.prepare(`INSERT INTO ${table} (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`).run(current.version, current.name, checksumOf(current), now().toISOString());\n      db.exec('COMMIT');\n      done.push(current.version);\n    } catch (e) {\n      try {\n        db.exec('ROLLBACK');\n      } catch {\n        // すでに巻き戻っている（SQL 側で ROLLBACK された）場合\n      }\n      if (e instanceof MigrationError) throw e;\n      throw new MigrationError(`マイグレーション ${current?.version} (${current?.name}) に失敗しました: ${e instanceof Error ? e.message : String(e)}`, current?.version, { cause: e });\n    }\n  }\n  return { applied: done };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { DatabaseSync } from 'node:sqlite';\nimport { migrate, planMigrations, type Migration } from './sqliteMigrations';\n\n// 一度適用したマイグレーションは書き換えず、変更は新しい version を足す\nconst migrations: Migration[] = [\n  { version: 1, name: 'create_customers', up: `CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE)` },\n  { version: 2, name: 'add_customers_kana', up: `ALTER TABLE customers ADD COLUMN kana TEXT` },\n  {\n    version: 3,\n    name: 'normalize_emails',\n    // SQL で書きにくいデータ移行は関数で（同じトランザクションで実行される）\n    up: (db) => {\n      const rows = db.prepare('SELECT id, email FROM customers WHERE email IS NOT NULL').all() as { id: number; email: string }[];\n      const update = db.prepare('UPDATE customers SET email = ? WHERE id = ?');\n      for (const r of rows) update.run(r.email.trim().toLowerCase(), r.id);\n    },\n  },\n];\n\nconst db = new DatabaseSync(':memory:');\nconsole.log(planMigrations(db, migrations).pending.map((m) => m.name)); // デプロイ前の確認\nconsole.log(migrate(db, migrations)); // { applied: [1, 2, 3] }\nconsole.log(migrate(db, migrations)); // { applied: [] }（2 回目は何もしない）\n",
+      "role": "example"
+    },
+    {
+      "name": "sqliteMigrations.test.ts",
+      "language": "typescript",
+      "code": "import { mkdtempSync, rmSync } from 'node:fs';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nimport { DatabaseSync } from 'node:sqlite';\nimport { describe, expect, it } from 'vitest';\nimport { MigrationError, migrate, planMigrations, type Migration } from './sqliteMigrations';\n\nconst base: Migration[] = [\n  { version: 1, name: 'a', up: 'CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)' },\n  { version: 2, name: 'b', up: \"INSERT INTO t (v) VALUES ('x')\" },\n];\nconst cols = (db: DatabaseSync) => (db.prepare(\"SELECT name FROM pragma_table_info('t')\").all() as { name: string }[]).map((r) => r.name);\n\ndescribe('migrate', () => {\n  it('未適用だけを順に適用し、2 回目は何もしない。plan は DB を変えない', () => {\n    const db = new DatabaseSync(':memory:');\n    expect(planMigrations(db, base).pending.map((m) => m.version)).toEqual([1, 2]);\n    expect(db.prepare(\"SELECT count(*) AS n FROM sqlite_master WHERE name = 'schema_migrations'\").get()).toEqual({ n: 0 });\n    expect(migrate(db, [...base].reverse(), { now: () => new Date('2026-11-24T00:00:00Z') })).toEqual({ applied: [1, 2] });\n    expect(migrate(db, base)).toEqual({ applied: [] });\n    expect(db.prepare('SELECT version, name, applied_at FROM schema_migrations').all()).toEqual([\n      { version: 1, name: 'a', applied_at: '2026-11-24T00:00:00.000Z' },\n      { version: 2, name: 'b', applied_at: '2026-11-24T00:00:00.000Z' },\n    ]);\n  });\n\n  it('失敗した 1 件だけを巻き戻し、それ以前は残す', () => {\n    const db = new DatabaseSync(':memory:');\n    const ms: Migration[] = [...base, { version: 3, name: 'bad', up: 'ALTER TABLE t ADD COLUMN w TEXT; SELECT * FROM missing_table' }];\n    const err = (() => {\n      try {\n        migrate(db, ms);\n      } catch (e) {\n        return e as MigrationError;\n      }\n    })();\n    expect(err).toBeInstanceOf(MigrationError);\n    expect(err!.version).toBe(3);\n    expect(err!.message).toMatch(/マイグレーション 3 \\(bad\\)/);\n    expect(cols(db)).toEqual(['id', 'v']); // ADD COLUMN も巻き戻る\n    expect(planMigrations(db, ms).pending.map((m) => m.version)).toEqual([3]);\n  });\n\n  it('関数のマイグレーションも同じトランザクションで、例外なら巻き戻す', () => {\n    const db = new DatabaseSync(':memory:');\n    migrate(db, base);\n    const fn: Migration = {\n      version: 3,\n      name: 'fn',\n      up: (d) => {\n        d.exec(\"INSERT INTO t (v) VALUES ('y')\");\n        throw new Error('data check failed');\n      },\n    };\n    expect(() => migrate(db, [...base, fn])).toThrow(/data check failed/);\n    expect(db.prepare('SELECT count(*) AS n FROM t').get()).toEqual({ n: 1 });\n  });\n\n  it('適用済みの SQL の変更・version の重複・不正な表名を検出し、古い version の追加と未知の記録を報告する', () => {\n    const db = new DatabaseSync(':memory:');\n    migrate(db, [base[0]!, { version: 3, name: 'c', up: 'SELECT 1' }]);\n    const changed = [{ ...base[0]!, up: 'CREATE TABLE t (id INTEGER PRIMARY KEY)' }];\n    expect(() => migrate(db, changed)).toThrow(/変更されています: 1/);\n    expect(planMigrations(db, changed, { allowChanged: true }).changed).toEqual([1]);\n    expect(planMigrations(db, [base[0]!, { ...base[0]!, up: '  CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)\\r\\n' }].slice(1)).changed).toEqual([]); // 前後の空白・改行の違いは同じ扱い\n    const p = planMigrations(db, base);\n    expect(p.outOfOrder).toEqual([2]);\n    expect(p.unknown).toEqual([3]);\n    expect(() => migrate(db, [base[0]!, base[0]!])).toThrow(/重複/);\n    expect(() => planMigrations(db, base, { table: 'x; DROP TABLE t' })).toThrow(/不正な表名/);\n    expect(() => migrate(db, [{ version: 0, name: 'z', up: '' }])).toThrow(/1 以上/);\n  });\n\n  it('同じファイルに 2 つの接続から適用しても二重に適用しない', () => {\n    const dir = mkdtempSync(join(tmpdir(), 'mig-'));\n    try {\n      const file = join(dir, 'app.db');\n      const a = new DatabaseSync(file);\n      const b = new DatabaseSync(file);\n      expect(migrate(a, base).applied).toEqual([1, 2]);\n      expect(migrate(b, base).applied).toEqual([]);\n      expect(b.prepare('SELECT count(*) AS n FROM t').get()).toEqual({ n: 1 });\n      a.close();\n      b.close();\n    } finally {\n      rmSync(dir, { recursive: true, force: true });\n    }\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "未適用のマイグレーションを version 順に 1 件ずつトランザクションで適用し、適用済みの SQL の書き換えをチェックサムで検出する。BEGIN IMMEDIATE で二重適用を防ぎ、関数でのデータ移行と事前の計画表示に対応。",
+    "useCases": [
+      "SQLite のマイグレーション実行（チェックサム・同時起動対策・関数での移行）が必要な案件の実装で。",
+      "未適用のマイグレーションを version 順に 1 件ずつトランザクションで適用し、適用済みの SQL の書き換えをチェックサムで検出する。BEGIN IMMEDIATE で二重適用を防ぎ、関数でのデータ移行と事前の計画表示に対応。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "sqliteMigrations",
+      "インフラ",
+      "マイグレーション",
+      "スキーマ移行",
+      "DB マイグレーション",
+      "schema_migrations",
+      "node:sqlite",
+      "データ移行",
+      "データベース",
+      "migration"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "crypto",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "sqlite",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。"
+    ],
+    "exports": [
+      {
+        "file": "sqliteMigrations.ts",
+        "name": "Migration",
+        "declaration": "export interface Migration {\n  version: number;\n  name: string;\n  /** SQL 文字列（複数文可）か、db を受け取る関数 */\n  up: string | ((db: DatabaseSync) => void);\n}"
+      },
+      {
+        "file": "sqliteMigrations.ts",
+        "name": "MigrationRecord",
+        "declaration": "export interface MigrationRecord {\n  version: number;\n  name: string;\n  checksum: string;\n  applied_at: string;\n}"
+      },
+      {
+        "file": "sqliteMigrations.ts",
+        "name": "MigrationError",
+        "declaration": "export class MigrationError"
+      },
+      {
+        "file": "sqliteMigrations.ts",
+        "name": "MigrateOptions",
+        "declaration": "export interface MigrateOptions {\n  table?: string;\n  /** 適用済みの SQL が変わっていても止めない（本番では使わない） */\n  allowChanged?: boolean;\n  now?: () => Date;\n}"
+      },
+      {
+        "file": "sqliteMigrations.ts",
+        "name": "planMigrations",
+        "declaration": "export function planMigrations(db: DatabaseSync, migrations: Migration[], { table = 'schema_migrations', allowChanged = false }: MigrateOptions = {});"
+      },
+      {
+        "file": "sqliteMigrations.ts",
+        "name": "migrate",
+        "declaration": "export function migrate(db: DatabaseSync, migrations: Migration[], opts: MigrateOptions = {});"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル sqliteMigrations.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "前進のみ（down は持たない）。失敗時は新しい version で直す。長時間のテーブル書き換えはロックを取り続けるので、大きな表は分割して移行する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（sqliteMigrations.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/sqliteMigrations.ts",
+    "commit": null,
+    "sha256": "b32e3ef20ceb699e635920b3626027049b94f390a309dc169a53f29506c5967c",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "sqliteMigrations.ts",
+      "path": "scripts/catalog/biz-library/sqliteMigrations.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "d54f6115e024c0d0349c09adfd815c13610baaa0c83ee553741e740826e17e5d",
+    "checkedAt": "2026-11-24T12:44:34.271Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.993Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.271Z"
+      }
+    ]
+  }
+}

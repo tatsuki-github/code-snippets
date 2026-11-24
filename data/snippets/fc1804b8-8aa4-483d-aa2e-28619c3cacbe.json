@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 2,
+  "id": "fc1804b8-8aa4-483d-aa2e-28619c3cacbe",
+  "title": "サーバー側セッション管理（ID ローテーション・無操作と絶対期限・一括ログアウト）",
+  "description": "推測できない ID を __Host- Cookie に置き、内容はハッシュをキーにサーバーへ保存する。無操作と絶対期限、ログイン後の ID の作り直し（猶予付き）、他端末の一括ログアウトに対応。\n前提・注意: 既定はメモリ保存。本番では Redis / DB の SessionStore を実装する。__Host- Cookie は HTTPS が必須（ローカル開発では Cookie 名を変える）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "認証",
+    "session",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "sessionManager.ts",
+      "language": "typescript",
+      "code": "/**\n * サーバー側セッションの管理（Cookie には推測できない ID だけを置き、内容はサーバーに保存する）\n *\n * - ID は 256 bit の乱数。保存先のキーには ID の SHA-256 を使う（保存先が漏れても、そのまま Cookie に使えない）\n * - 有効期限は 2 本: 無操作の期限（idleMs）と、ログインからの絶対期限（absoluteMs）。どちらかを過ぎたら無効\n * - ログイン・権限の変更時は rotate で ID を作り直す（セッション固定攻撃の対策）。古い ID は graceMs だけ同じ内容を指し、\n *   同時に飛んでいたリクエストが失敗しないようにする\n * - touch は書き込みを間引く（touchIntervalMs より短い間隔では保存しない）\n * - 利用者単位の一覧と一括ログアウト（パスワード変更時・「ほかの端末からログアウト」）\n * - Cookie は __Host- 接頭辞・Secure・HttpOnly・SameSite=Lax・Path=/ で出す\n */\n\nexport interface SessionData {\n  userId: string;\n  createdAt: number;\n  lastSeenAt: number;\n  /** rotate 後、この時刻までだけ有効（古い ID 用） */\n  replacedUntil?: number;\n  userAgent?: string;\n  data: Record<string, unknown>;\n}\n\nexport interface SessionStore {\n  get(key: string): Promise<SessionData | undefined>;\n  set(key: string, value: SessionData, ttlMs: number): Promise<void>;\n  delete(key: string): Promise<void>;\n  /** 利用者のセッションのキー一覧 */\n  listByUser(userId: string): Promise<string[]>;\n}\n\nexport function memorySessionStore(now: () => number = Date.now): SessionStore {\n  const m = new Map<string, { v: SessionData; exp: number }>();\n  const live = (k: string) => {\n    const e = m.get(k);\n    if (e && e.exp <= now()) m.delete(k);\n    return m.get(k);\n  };\n  return {\n    async get(k) {\n      return live(k)?.v;\n    },\n    async set(k, v, ttl) {\n      m.set(k, { v: structuredClone(v), exp: now() + ttl });\n    },\n    async delete(k) {\n      m.delete(k);\n    },\n    async listByUser(userId) {\n      return [...m.keys()].filter((k) => live(k)?.v.userId === userId);\n    },\n  };\n}\n\nconst b64url = (b: Uint8Array) => btoa(String.fromCharCode(...b)).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');\nasync function keyOf(id: string): Promise<string> {\n  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id));\n  return b64url(new Uint8Array(d));\n}\n\nexport interface SessionOptions {\n  store?: SessionStore;\n  idleMs?: number;\n  absoluteMs?: number;\n  graceMs?: number;\n  touchIntervalMs?: number;\n  cookieName?: string;\n  now?: () => number;\n}\n\nexport function createSessionManager(opts: SessionOptions = {}) {\n  const now = opts.now ?? Date.now;\n  const store = opts.store ?? memorySessionStore(now);\n  const { idleMs = 30 * 60_000, absoluteMs = 12 * 3600_000, graceMs = 30_000, touchIntervalMs = 60_000, cookieName = '__Host-sid' } = opts;\n  const ttl = (s: SessionData) => Math.max(1, Math.min(s.lastSeenAt + idleMs, s.createdAt + absoluteMs, s.replacedUntil ?? Infinity) - now());\n  const valid = (s: SessionData | undefined): s is SessionData => {\n    const t = now();\n    return !!s && t - s.lastSeenAt < idleMs && t - s.createdAt < absoluteMs && (s.replacedUntil === undefined || t < s.replacedUntil);\n  };\n\n  const create = async (userId: string, data: Record<string, unknown> = {}, userAgent?: string, createdAt = now()) => {\n    const id = b64url(crypto.getRandomValues(new Uint8Array(32)));\n    const s: SessionData = { userId, createdAt, lastSeenAt: now(), data, ...(userAgent ? { userAgent: userAgent.slice(0, 200) } : {}) };\n    await store.set(await keyOf(id), s, ttl(s));\n    return { id, session: s };\n  };\n\n  return {\n    cookieName,\n    /** ログイン成功時に作る */\n    create: (userId: string, data?: Record<string, unknown>, userAgent?: string) => create(userId, data, userAgent),\n    /** Cookie の ID からセッションを読む。期限切れなら消して null */\n    async read(id: string | null | undefined): Promise<SessionData | null> {\n      if (!id || !/^[A-Za-z0-9_-]{43}$/.test(id)) return null;\n      const key = await keyOf(id);\n      const s = await store.get(key);\n      if (!valid(s)) {\n        if (s) await store.delete(key);\n        return null;\n      }\n      return s;\n    },\n    /** 操作のたびに呼ぶ。最後の保存から touchIntervalMs 以上たっていれば無操作の期限を延ばす */\n    async touch(id: string, s: SessionData): Promise<void> {\n      if (now() - s.lastSeenAt < touchIntervalMs || s.replacedUntil !== undefined) return;\n      const next = { ...s, lastSeenAt: now() };\n      await store.set(await keyOf(id), next, ttl(next));\n    },\n    /** ID を作り直す（ログイン直後・権限の変更時）。絶対期限は元のログイン時刻のまま */\n    async rotate(id: string, patch: Record<string, unknown> = {}): Promise<{ id: string; session: SessionData } | null> {\n      const key = await keyOf(id);\n      const s = await store.get(key);\n      if (!valid(s)) return null;\n      const fresh = await create(s.userId, { ...s.data, ...patch }, s.userAgent, s.createdAt);\n      const old = { ...s, replacedUntil: now() + graceMs };\n      await store.set(key, old, ttl(old));\n      return fresh;\n    },\n    async destroy(id: string): Promise<void> {\n      await store.delete(await keyOf(id));\n    },\n    /** 利用者のセッションをすべて消す（keepId を渡すと、今の端末だけ残す） */\n    async destroyAllForUser(userId: string, keepId?: string): Promise<number> {\n      const keep = keepId ? await keyOf(keepId) : null;\n      const keys = (await store.listByUser(userId)).filter((k) => k !== keep);\n      await Promise.all(keys.map((k) => store.delete(k)));\n      return keys.length;\n    },\n    /** Set-Cookie の値 */\n    cookie(id: string, session: SessionData): string {\n      const maxAge = Math.floor((session.createdAt + absoluteMs - now()) / 1000);\n      return `${cookieName}=${id}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${Math.max(0, maxAge)}`;\n    },\n    clearCookie: () => `${cookieName}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`,\n    /** Cookie ヘッダーから ID を取り出す */\n    idFromCookieHeader(header: string | null): string | null {\n      for (const part of (header ?? '').split(';')) {\n        const [k, ...v] = part.trim().split('=');\n        if (k === cookieName) return v.join('=') || null;\n      }\n      return null;\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createSessionManager } from './sessionManager';\n\n// 無操作 30 分・ログインから最長 12 時間（保存先は本番では Redis / DB の SessionStore 実装に差し替える）\nconst sessions = createSessionManager({ idleMs: 30 * 60_000, absoluteMs: 12 * 3600_000 });\n\n// ログイン成功時\nconst { id, session } = await sessions.create('user_42', { role: 'member' }, 'Mozilla/5.0 ...');\nconst setCookie = sessions.cookie(id, session); // __Host-sid=...; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200\n\n// 各リクエストで\nconst req = new Request('https://app.example.com/api/me', { headers: { cookie: setCookie.split(';')[0]! } });\nconst sid = sessions.idFromCookieHeader(req.headers.get('cookie'));\nconst current = await sessions.read(sid);\nif (current) await sessions.touch(sid!, current);\nconsole.log(current?.userId); // user_42\n\n// 管理者に昇格したら ID を作り直す（新しい Cookie を返す）\nconst rotated = await sessions.rotate(sid!, { role: 'admin' });\nconsole.log(rotated && sessions.cookie(rotated.id, rotated.session));\n\n// パスワードを変えたら、今の端末以外をログアウト\nconsole.log(await sessions.destroyAllForUser('user_42', rotated?.id)); // 1（古い ID の分）\n",
+      "role": "example"
+    },
+    {
+      "name": "sessionManager.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { createSessionManager, memorySessionStore } from './sessionManager';\n\nconst setup = () => {\n  let t = 1_000_000;\n  const clock = { now: () => t, advance: (ms: number) => (t += ms) };\n  const store = memorySessionStore(clock.now);\n  const sm = createSessionManager({ store, now: clock.now, idleMs: 1000, absoluteMs: 5000, graceMs: 100, touchIntervalMs: 200 });\n  return { sm, store, clock };\n};\n\ndescribe('createSessionManager', () => {\n  it('推測できない ID を返し、保存先のキーには ID そのものを使わない', async () => {\n    const { sm, store } = setup();\n    const { id } = await sm.create('u1', { role: 'member' });\n    expect(id).toMatch(/^[A-Za-z0-9_-]{43}$/);\n    expect(await store.get(id)).toBeUndefined();\n    expect((await sm.read(id))?.data).toEqual({ role: 'member' });\n    expect(await sm.read('short')).toBeNull();\n    expect(await sm.read(null)).toBeNull();\n  });\n\n  it('無操作の期限は touch で延び、絶対期限は延びない', async () => {\n    const { sm, clock } = setup();\n    const { id } = await sm.create('u1');\n    for (let i = 0; i < 4; i++) {\n      clock.advance(900);\n      const s = await sm.read(id);\n      expect(s).not.toBeNull();\n      await sm.touch(id, s!);\n    }\n    clock.advance(1500); // 無操作 1500ms > 1000ms\n    expect(await sm.read(id)).toBeNull();\n    const b = await sm.create('u2');\n    for (let i = 0; i < 6; i++) {\n      clock.advance(900);\n      const s = await sm.read(b.id);\n      if (i < 5) {\n        expect(s).not.toBeNull();\n        await sm.touch(b.id, s!);\n      } else expect(s).toBeNull(); // 5400ms > 絶対期限 5000ms\n    }\n  });\n\n  it('touch は間隔より短いと保存しない', async () => {\n    const { sm, clock } = setup();\n    const { id } = await sm.create('u1');\n    clock.advance(100);\n    await sm.touch(id, (await sm.read(id))!);\n    clock.advance(950); // 作成から 1050ms。touch が保存されていれば有効だが、間引かれたので無効\n    expect(await sm.read(id)).toBeNull();\n  });\n\n  it('rotate で新しい ID になり、古い ID は猶予の間だけ読める。作成時刻は引き継ぐ', async () => {\n    const { sm, clock } = setup();\n    const a = await sm.create('u1', { role: 'member' });\n    clock.advance(500);\n    const b = await sm.rotate(a.id, { role: 'admin' });\n    expect(b!.id).not.toBe(a.id);\n    expect(b!.session).toMatchObject({ userId: 'u1', createdAt: a.session.createdAt, data: { role: 'admin' } });\n    expect(await sm.read(a.id)).not.toBeNull();\n    clock.advance(100);\n    expect(await sm.read(a.id)).toBeNull();\n    expect((await sm.read(b!.id))?.data.role).toBe('admin');\n    expect(await sm.rotate('x'.repeat(43))).toBeNull();\n  });\n\n  it('利用者のセッションを今の端末以外まとめて消し、Cookie を __Host- で出す', async () => {\n    const { sm } = setup();\n    const a = await sm.create('u1');\n    const b = await sm.create('u1');\n    const c = await sm.create('u2');\n    expect(await sm.destroyAllForUser('u1', b.id)).toBe(1);\n    expect(await sm.read(a.id)).toBeNull();\n    expect(await sm.read(b.id)).not.toBeNull();\n    expect(await sm.read(c.id)).not.toBeNull();\n    await sm.destroy(b.id);\n    expect(await sm.read(b.id)).toBeNull();\n    expect(sm.cookie(c.id, c.session)).toBe(`__Host-sid=${c.id}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=5`);\n    expect(sm.idFromCookieHeader(`theme=dark; __Host-sid=${c.id}; x=1`)).toBe(c.id);\n    expect(sm.idFromCookieHeader('a=b')).toBeNull();\n    expect(sm.clearCookie()).toContain('Max-Age=0');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "推測できない ID を __Host- Cookie に置き、内容はハッシュをキーにサーバーへ保存する。無操作と絶対期限、ログイン後の ID の作り直し（猶予付き）、他端末の一括ログアウトに対応。",
+    "useCases": [
+      "サーバー側セッション管理（ID ローテーション・無操作と絶対期限・一括ログアウト）が必要な案件の実装で。",
+      "推測できない ID を __Host- Cookie に置き、内容はハッシュをキーにサーバーへ保存する。無操作と絶対期限、ログイン後の ID の作り直し（猶予付き）、他端末の一括ログアウトに対応。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "sessionManager",
+      "認証・セキュリティ",
+      "セッション",
+      "セッション管理",
+      "セッション固定攻撃",
+      "Cookie",
+      "ログアウト",
+      "他の端末からログアウト",
+      "認証",
+      "session"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "sessionManager.ts",
+        "name": "SessionData",
+        "declaration": "export interface SessionData {\n  userId: string;\n  createdAt: number;\n  lastSeenAt: number;\n  /** rotate 後、この時刻までだけ有効（古い ID 用） */\n  replacedUntil?: number;\n  userAgent?: string;\n  data: Record<string, unknown>;\n}"
+      },
+      {
+        "file": "sessionManager.ts",
+        "name": "SessionStore",
+        "declaration": "export interface SessionStore {\n  get(key: string): Promise<SessionData | undefined>;\n  set(key: string, value: SessionData, ttlMs: number): Promise<void>;\n  delete(key: string): Promise<void>;\n  /** 利用者のセッションのキー一覧 */\n  listByUser(userId: string): Promise<string[]>;\n}"
+      },
+      {
+        "file": "sessionManager.ts",
+        "name": "memorySessionStore",
+        "declaration": "export function memorySessionStore(now: () => number = Date.now): SessionStore;"
+      },
+      {
+        "file": "sessionManager.ts",
+        "name": "SessionOptions",
+        "declaration": "export interface SessionOptions {\n  store?: SessionStore;\n  idleMs?: number;\n  absoluteMs?: number;\n  graceMs?: number;\n  touchIntervalMs?: number;\n  cookieName?: string;\n  now?: () => number;\n}"
+      },
+      {
+        "file": "sessionManager.ts",
+        "name": "createSessionManager",
+        "declaration": "export function createSessionManager(opts: SessionOptions = {});"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル sessionManager.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "既定はメモリ保存。本番では Redis / DB の SessionStore を実装する。__Host- Cookie は HTTPS が必須（ローカル開発では Cookie 名を変える）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（sessionManager.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/sessionManager.ts",
+    "commit": null,
+    "sha256": "df6fdbe9884b59c8d910ee7b122c8d20c8c288ed1055411688b66acae93da835",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "sessionManager.ts",
+      "path": "scripts/catalog/biz-library/sessionManager.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "9130f84c67b987449fad54da590ac36e4c801269b7b2f753505259d8e0d73f61",
+    "checkedAt": "2026-11-24T12:44:34.272Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.995Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.272Z"
+      }
+    ]
+  }
+}

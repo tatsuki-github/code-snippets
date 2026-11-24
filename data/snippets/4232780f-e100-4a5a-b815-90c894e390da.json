@@ -1,0 +1,158 @@
+{
+  "schemaVersion": 2,
+  "id": "4232780f-e100-4a5a-b815-90c894e390da",
+  "title": "ヘルスチェック（liveness / readiness・依存先の並列確認）",
+  "description": "/healthz はプロセスの生存だけ、/readyz は DB などの依存先をタイムアウト付きで並列に確認し、必須の依存が落ちていれば 503、それ以外は degraded の 200 を返す。結果の短時間キャッシュと停止中の 503 に対応。\n前提・注意: liveness に依存先の確認を入れない（再起動ループの原因になる）。確認関数の中で重いクエリを実行しない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "運用",
+    "health-check",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "healthChecks.ts",
+      "language": "typescript",
+      "code": "/**\n * ヘルスチェック（liveness / readiness）: ロードバランサー・Kubernetes・監視から呼ばれる /healthz と /readyz を作る。\n *\n * - liveness: プロセスが応答できるかだけを返す（DB 障害で再起動ループにならないよう、依存先は見ない）\n * - readiness: DB・キャッシュ・外部 API を並列に確認し、critical な依存が 1 つでも落ちていれば 503（振り分けから外す）。\n *   critical でない依存の障害は degraded として 200 のまま返す\n * - 各確認には timeoutMs。結果は cacheMs だけ使い回す（監視の高頻度アクセスで DB に負荷をかけない）。同時の確認は 1 回にまとめる\n * - 停止処理の開始後（markShuttingDown）は readiness を 503 にして、新しいリクエストが来ないようにする\n * - 応答に例外の詳細（接続文字列など）を出さない。detail は確認関数が返した安全な文字列だけ\n */\n\nexport type CheckStatus = 'pass' | 'fail' | 'warn';\n\nexport interface HealthCheck {\n  name: string;\n  /** 落ちていたら readiness を 503 にする依存か（既定 true） */\n  critical?: boolean;\n  timeoutMs?: number;\n  /** 例外かタイムアウトで fail。{ status: 'warn', detail } を返すと警告（遅い・残り容量が少ない など） */\n  check: (signal: AbortSignal) => Promise<void | { status?: CheckStatus; detail?: string }>;\n}\n\nexport interface CheckResult {\n  name: string;\n  status: CheckStatus;\n  critical: boolean;\n  durationMs: number;\n  detail?: string;\n}\n\nexport interface ReadinessReport {\n  status: 'ok' | 'degraded' | 'unavailable';\n  httpStatus: 200 | 503;\n  checkedAt: string;\n  checks: CheckResult[];\n}\n\nexport function createHealth(checks: HealthCheck[], { cacheMs = 2000, defaultTimeoutMs = 2000, now = Date.now, version }: { cacheMs?: number; defaultTimeoutMs?: number; now?: () => number; version?: string } = {}) {\n  const names = new Set<string>();\n  for (const c of checks) {\n    if (names.has(c.name)) throw new Error(`duplicate health check: ${c.name}`);\n    names.add(c.name);\n  }\n  let shuttingDown = false;\n  let cached: { at: number; report: ReadinessReport } | null = null;\n  let running: Promise<ReadinessReport> | null = null;\n\n  const runOne = async (c: HealthCheck): Promise<CheckResult> => {\n    const started = now();\n    const timeout = c.timeoutMs ?? defaultTimeoutMs;\n    const ctrl = new AbortController();\n    let timer: ReturnType<typeof setTimeout> | undefined;\n    const critical = c.critical ?? true;\n    try {\n      const out = await Promise.race([\n        Promise.resolve().then(() => c.check(ctrl.signal)),\n        new Promise<never>((_, reject) => (timer = setTimeout(() => {\n          ctrl.abort();\n          reject(new Error(`timeout after ${timeout}ms`));\n        }, timeout))),\n      ]);\n      const status = out && out.status ? out.status : 'pass';\n      return { name: c.name, status, critical, durationMs: now() - started, ...(out && out.detail ? { detail: out.detail } : {}) };\n    } catch (e) {\n      const timedOut = e instanceof Error && e.message.startsWith('timeout after');\n      return { name: c.name, status: 'fail', critical, durationMs: now() - started, detail: timedOut ? (e as Error).message : 'check failed' };\n    } finally {\n      clearTimeout(timer);\n    }\n  };\n\n  const evaluate = async (): Promise<ReadinessReport> => {\n    const results = await Promise.all(checks.map(runOne));\n    const criticalDown = results.some((r) => r.critical && r.status === 'fail');\n    const degraded = results.some((r) => r.status !== 'pass');\n    return {\n      status: shuttingDown || criticalDown ? 'unavailable' : degraded ? 'degraded' : 'ok',\n      httpStatus: shuttingDown || criticalDown ? 503 : 200,\n      checkedAt: new Date(now()).toISOString(),\n      checks: results,\n    };\n  };\n\n  return {\n    /** /healthz: プロセスが動いていれば 200（依存先は見ない） */\n    liveness: () => ({ status: 'ok' as const, httpStatus: 200 as const, ...(version ? { version } : {}) }),\n    /** /readyz: 依存先を確認する（cacheMs の間は前回の結果） */\n    async readiness(): Promise<ReadinessReport> {\n      if (shuttingDown) return { status: 'unavailable', httpStatus: 503, checkedAt: new Date(now()).toISOString(), checks: cached?.report.checks ?? [] };\n      if (cached && now() - cached.at < cacheMs) return cached.report;\n      if (!running)\n        running = evaluate()\n          .then((report) => {\n            cached = { at: now(), report };\n            return report;\n          })\n          .finally(() => (running = null));\n      return running;\n    },\n    markShuttingDown() {\n      shuttingDown = true;\n    },\n    /** fetch ハンドラー用: /healthz と /readyz に応答する（それ以外は null） */\n    async handle(req: Request): Promise<Response | null> {\n      const path = new URL(req.url).pathname;\n      const headers = { 'content-type': 'application/json', 'cache-control': 'no-store' };\n      if (path === '/healthz' || path === '/livez') return new Response(JSON.stringify(this.liveness()), { status: 200, headers });\n      if (path === '/readyz') {\n        const r = await this.readiness();\n        return new Response(JSON.stringify(r), { status: r.httpStatus, headers });\n      }\n      return null;\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createHealth } from './healthChecks';\n\n// DB は必須、検索エンジンは落ちていても一部機能だけ止めて動かす\nconst health = createHealth(\n  [\n    { name: 'postgres', check: async () => void (await Promise.resolve('SELECT 1 の代わり')) },\n    {\n      name: 'search',\n      critical: false,\n      timeoutMs: 500,\n      check: async (signal) => {\n        const res = await fetch('http://search.internal:9200/_cluster/health', { signal }).catch(() => null);\n        if (!res?.ok) throw new Error('search unavailable');\n        const body = (await res.json()) as { status: string };\n        return body.status === 'green' ? undefined : { status: 'warn', detail: `cluster ${body.status}` };\n      },\n    },\n  ],\n  { version: '2026.11.24' },\n);\n\n// fetch ハンドラーの先頭に置く\nexport async function fetchHandler(req: Request): Promise<Response> {\n  return (await health.handle(req)) ?? new Response('app');\n}\n\n// SIGTERM を受けたら readiness を 503 にし、振り分けから外れるのを待ってから停止する\nprocess.once('SIGTERM', () => {\n  health.markShuttingDown();\n  setTimeout(() => process.exit(0), 10_000);\n});\n\nconsole.log((await health.readiness()).status); // 検索が落ちていれば degraded（200）、DB が落ちていれば unavailable（503）\n",
+      "role": "example"
+    },
+    {
+      "name": "healthChecks.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it, vi } from 'vitest';\nimport { createHealth } from './healthChecks';\n\ndescribe('createHealth', () => {\n  it('critical の障害は 503、そうでない障害・警告は degraded の 200。例外の中身は出さない', async () => {\n    const h = createHealth([\n      { name: 'db', check: async () => {} },\n      { name: 'search', critical: false, check: async () => { throw new Error('connect ECONNREFUSED postgres://admin:secret@db'); } },\n      { name: 'disk', critical: false, check: async () => ({ status: 'warn', detail: '残り 8%' }) },\n    ]);\n    const r = await h.readiness();\n    expect(r).toMatchObject({ status: 'degraded', httpStatus: 200 });\n    expect(r.checks.map((c) => [c.name, c.status, c.detail])).toEqual([['db', 'pass', undefined], ['search', 'fail', 'check failed'], ['disk', 'warn', '残り 8%']]);\n    expect(JSON.stringify(r)).not.toContain('secret');\n    const down = createHealth([{ name: 'db', check: async () => { throw new Error('x'); } }]);\n    expect(await down.readiness()).toMatchObject({ status: 'unavailable', httpStatus: 503 });\n  });\n\n  it('タイムアウトした確認は fail にし、signal で止められる', async () => {\n    vi.useFakeTimers();\n    try {\n      let aborted = false;\n      const h = createHealth([{ name: 'slow', timeoutMs: 100, check: (signal) => new Promise((r) => signal.addEventListener('abort', () => { aborted = true; r(); })) }]);\n      const p = h.readiness();\n      await vi.advanceTimersByTimeAsync(150);\n      const r = await p;\n      expect(r.checks[0]).toMatchObject({ status: 'fail', detail: 'timeout after 100ms' });\n      expect(aborted).toBe(true);\n    } finally {\n      vi.useRealTimers();\n    }\n  });\n\n  it('結果を cacheMs の間使い回し、同時の確認は 1 回にまとめる', async () => {\n    let t = 0;\n    const check = vi.fn(async () => {});\n    const h = createHealth([{ name: 'db', check }], { cacheMs: 1000, now: () => t });\n    await Promise.all([h.readiness(), h.readiness(), h.readiness()]);\n    expect(check).toHaveBeenCalledTimes(1);\n    t = 999;\n    await h.readiness();\n    expect(check).toHaveBeenCalledTimes(1);\n    t = 1000;\n    await h.readiness();\n    expect(check).toHaveBeenCalledTimes(2);\n  });\n\n  it('停止中は readiness を 503 にし、liveness は 200 のまま。handle は /healthz・/readyz だけに応答', async () => {\n    const h = createHealth([{ name: 'db', check: async () => {} }], { version: '1.2.3' });\n    expect((await h.handle(new Request('http://x/readyz')))!.status).toBe(200);\n    h.markShuttingDown();\n    const ready = (await h.handle(new Request('http://x/readyz')))!;\n    expect(ready.status).toBe(503);\n    expect((await ready.json()).status).toBe('unavailable');\n    const live = (await h.handle(new Request('http://x/healthz')))!;\n    expect(live.status).toBe(200);\n    expect(await live.json()).toEqual({ status: 'ok', httpStatus: 200, version: '1.2.3' });\n    expect(live.headers.get('cache-control')).toBe('no-store');\n    expect(await h.handle(new Request('http://x/orders'))).toBeNull();\n    expect(() => createHealth([{ name: 'a', check: async () => {} }, { name: 'a', check: async () => {} }])).toThrow(/duplicate/);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "/healthz はプロセスの生存だけ、/readyz は DB などの依存先をタイムアウト付きで並列に確認し、必須の依存が落ちていれば 503、それ以外は degraded の 200 を返す。結果の短時間キャッシュと停止中の 503 に対応。",
+    "useCases": [
+      "ヘルスチェック（liveness / readiness・依存先の並列確認）が必要な案件の実装で。",
+      "/healthz はプロセスの生存だけ、/readyz は DB などの依存先をタイムアウト付きで並列に確認し、必須の依存が落ちていれば 503、それ以外は degraded の 200 を返す。結果の短時間キャッシュと停止中の 503 に対応。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "healthChecks",
+      "インフラ",
+      "ヘルスチェック",
+      "healthz",
+      "readyz",
+      "liveness",
+      "readiness",
+      "死活監視",
+      "グレースフルシャットダウン",
+      "運用",
+      "health-check"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "healthChecks.ts",
+        "name": "CheckStatus",
+        "declaration": "export type CheckStatus = 'pass' | 'fail' | 'warn';"
+      },
+      {
+        "file": "healthChecks.ts",
+        "name": "HealthCheck",
+        "declaration": "export interface HealthCheck {\n  name: string;\n  /** 落ちていたら readiness を 503 にする依存か（既定 true） */\n  critical?: boolean;\n  timeoutMs?: number;\n  /** 例外かタイムアウトで fail。{ status: 'warn', detail } を返すと警告（遅い・残り容量が少ない など） */\n  check: (signal: AbortSignal) => Promise<void | { status?: CheckStatus; detail?: string }>;\n}"
+      },
+      {
+        "file": "healthChecks.ts",
+        "name": "CheckResult",
+        "declaration": "export interface CheckResult {\n  name: string;\n  status: CheckStatus;\n  critical: boolean;\n  durationMs: number;\n  detail?: string;\n}"
+      },
+      {
+        "file": "healthChecks.ts",
+        "name": "ReadinessReport",
+        "declaration": "export interface ReadinessReport {\n  status: 'ok' | 'degraded' | 'unavailable';\n  httpStatus: 200 | 503;\n  checkedAt: string;\n  checks: CheckResult[];\n}"
+      },
+      {
+        "file": "healthChecks.ts",
+        "name": "createHealth",
+        "declaration": "export function createHealth(checks: HealthCheck[], { cacheMs = 2000, defaultTimeoutMs = 2000, now = Date.now, version }: { cacheMs?: number; defaultTimeoutMs?: number; now?: () => number; version?: string } = {});"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル healthChecks.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "liveness に依存先の確認を入れない（再起動ループの原因になる）。確認関数の中で重いクエリを実行しない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（healthChecks.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/healthChecks.ts",
+    "commit": null,
+    "sha256": "9cf28b4fd8418883c79b07373f0260e643c9fe735ea751f47b932e9dd2862a1e",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "healthChecks.ts",
+      "path": "scripts/catalog/biz-library/healthChecks.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "e767364d1a3a3b310fe6a8964dd592662b50f1056f5ccb9f5af14aa645cedc7d",
+    "checkedAt": "2026-11-24T12:44:34.269Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.990Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.269Z"
+      }
+    ]
+  }
+}

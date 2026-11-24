@@ -1,0 +1,167 @@
+{
+  "schemaVersion": 2,
+  "id": "f8ec8e89-27df-4a6a-9e85-c1ba53bcd14b",
+  "title": "ログイン試行の制限（待ち時間の倍増・ロック・IP 単位）",
+  "description": "アカウント単位では失敗が続くほど待ち時間を倍にし（任意でロック）、IP 単位ではパスワードスプレーを止める。成功で消すのはアカウント単位だけ。保存先は差し替え可能。\n前提・注意: 既定はメモリ保存。複数台では Redis / DB の保存先を実装する。IP はプロキシの後ろでは信頼できる X-Forwarded-For から取る。応答はアカウントの有無が分からない文言にする。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "認証",
+    "brute-force",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "loginThrottle.ts",
+      "language": "typescript",
+      "code": "/**\n * ログイン試行の制限（総当たり・パスワードリスト攻撃への対策）\n *\n * - アカウント単位: 失敗が続くと待ち時間を 1, 2, 4, 8… 秒と倍にし（上限 maxDelayMs）、lockAfter 回でロック（lockMs）。\n *   完全なロックは嫌がらせ（他人のアカウントを使えなくする攻撃）に使われるので、既定はロックせず待ち時間だけ（lockAfter: Infinity）\n * - IP 単位: 短時間に多数のアカウントへ失敗する IP（パスワードスプレー）を、アカウントとは別の上限で止める\n * - 成功したらアカウント単位の失敗を消す（IP 単位は消さない: 攻撃者が自分のアカウントでの成功で数を戻せないように）\n * - 判定の結果は「ログインできません」と同じ文言で返し、アカウントの有無を区別させない（retryAfterMs だけ返す）\n * - 記録の保存先は Store を差し替えられる（既定はメモリ。複数台構成では Redis / DB）\n */\n\nexport interface AttemptRecord {\n  failures: number;\n  /** 最後の失敗の時刻 */\n  lastFailureAt: number;\n  lockedUntil?: number;\n}\n\nexport interface ThrottleStore {\n  get(key: string): Promise<AttemptRecord | undefined> | AttemptRecord | undefined;\n  set(key: string, value: AttemptRecord, ttlMs: number): Promise<void> | void;\n  delete(key: string): Promise<void> | void;\n}\n\nexport function memoryThrottleStore(now: () => number = Date.now, maxKeys = 100_000): ThrottleStore {\n  const m = new Map<string, { v: AttemptRecord; exp: number }>();\n  return {\n    get(k) {\n      const e = m.get(k);\n      if (!e) return undefined;\n      if (e.exp <= now()) {\n        m.delete(k);\n        return undefined;\n      }\n      return e.v;\n    },\n    set(k, v, ttl) {\n      m.delete(k);\n      m.set(k, { v, exp: now() + ttl });\n      while (m.size > maxKeys) m.delete(m.keys().next().value as string);\n    },\n    delete(k) {\n      m.delete(k);\n    },\n  };\n}\n\nexport interface ThrottleOptions {\n  store?: ThrottleStore;\n  /** この回数までは待ち時間なし */\n  freeAttempts?: number;\n  baseDelayMs?: number;\n  maxDelayMs?: number;\n  /** この回数の失敗でロック（既定はロックしない） */\n  lockAfter?: number;\n  lockMs?: number;\n  /** 失敗の記録を忘れるまでの時間（最後の失敗から） */\n  resetAfterMs?: number;\n  /** IP ごとの失敗の上限（ipWindowMs の間） */\n  ipMaxFailures?: number;\n  ipWindowMs?: number;\n  now?: () => number;\n}\n\nexport type ThrottleDecision = { allowed: true } | { allowed: false; retryAfterMs: number; reason: 'account_delay' | 'account_locked' | 'ip_limited' };\n\n/** メールアドレスの表記ゆれ（大文字・前後の空白）で別アカウント扱いにならないようにする */\nexport const normalizeLogin = (login: string) => login.trim().toLowerCase().normalize('NFKC');\n\nexport function createLoginThrottle(opts: ThrottleOptions = {}) {\n  const now = opts.now ?? Date.now;\n  const store = opts.store ?? memoryThrottleStore(now);\n  const { freeAttempts = 3, baseDelayMs = 1000, maxDelayMs = 15 * 60_000, lockAfter = Infinity, lockMs = 30 * 60_000, resetAfterMs = 24 * 3600_000, ipMaxFailures = 100, ipWindowMs = 15 * 60_000 } = opts;\n\n  const delayFor = (failures: number) => (failures <= freeAttempts ? 0 : Math.min(maxDelayMs, baseDelayMs * 2 ** (failures - freeAttempts - 1)));\n  const accountKey = (login: string) => `acct:${normalizeLogin(login)}`;\n  const ipKey = (ip: string) => `ip:${ip}`;\n\n  return {\n    /** パスワードを確認する前に呼ぶ。allowed: false なら確認せずに 429 を返す */\n    async check(login: string, ip: string): Promise<ThrottleDecision> {\n      const t = now();\n      const ipRec = await store.get(ipKey(ip));\n      if (ipRec && ipRec.failures >= ipMaxFailures && t - ipRec.lastFailureAt < ipWindowMs) return { allowed: false, retryAfterMs: ipWindowMs - (t - ipRec.lastFailureAt), reason: 'ip_limited' };\n      const rec = await store.get(accountKey(login));\n      if (!rec) return { allowed: true };\n      if (rec.lockedUntil && rec.lockedUntil > t) return { allowed: false, retryAfterMs: rec.lockedUntil - t, reason: 'account_locked' };\n      const wait = rec.lastFailureAt + delayFor(rec.failures) - t;\n      return wait > 0 ? { allowed: false, retryAfterMs: wait, reason: 'account_delay' } : { allowed: true };\n    },\n    /** パスワードが違ったときに呼ぶ（存在しないアカウントでも呼ぶ） */\n    async fail(login: string, ip: string): Promise<void> {\n      const t = now();\n      const prev = await store.get(accountKey(login));\n      const failures = (prev && t - prev.lastFailureAt < resetAfterMs ? prev.failures : 0) + 1;\n      const rec: AttemptRecord = { failures, lastFailureAt: t, ...(failures >= lockAfter ? { lockedUntil: t + lockMs } : {}) };\n      await store.set(accountKey(login), rec, Math.max(resetAfterMs, lockMs));\n      const prevIp = await store.get(ipKey(ip));\n      const ipFailures = (prevIp && t - prevIp.lastFailureAt < ipWindowMs ? prevIp.failures : 0) + 1;\n      await store.set(ipKey(ip), { failures: ipFailures, lastFailureAt: t }, ipWindowMs);\n    },\n    /** ログインに成功したときに呼ぶ（アカウントの失敗だけ消す） */\n    async succeed(login: string): Promise<void> {\n      await store.delete(accountKey(login));\n    },\n    /** 管理者がロックを解除する */\n    async unlock(login: string): Promise<void> {\n      await store.delete(accountKey(login));\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createLoginThrottle } from './loginThrottle';\n\nconst throttle = createLoginThrottle({ freeAttempts: 3, lockAfter: 10, lockMs: 30 * 60_000 });\n\n// パスワードの照合（実際は passwordHash の verify と DB）\nconst verifyPassword = async (email: string, password: string) => email === 'user@example.com' && password === 'correct horse battery staple';\n\nexport async function login(email: string, password: string, ip: string) {\n  const gate = await throttle.check(email, ip);\n  if (!gate.allowed) {\n    // アカウントの有無やロックの理由は言わず、待ち時間だけ返す\n    return { status: 429, body: { error: 'しばらく時間をおいてから再度お試しください', retryAfterSec: Math.ceil(gate.retryAfterMs / 1000) } };\n  }\n  if (!(await verifyPassword(email, password))) {\n    await throttle.fail(email, ip);\n    return { status: 401, body: { error: 'メールアドレスまたはパスワードが違います' } };\n  }\n  await throttle.succeed(email);\n  return { status: 200, body: { ok: true } };\n}\n\nfor (let i = 0; i < 5; i++) console.log((await login('user@example.com', 'wrong', '203.0.113.7')).status); // 401 401 401 401 429\n",
+      "role": "example"
+    },
+    {
+      "name": "loginThrottle.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { createLoginThrottle, memoryThrottleStore, normalizeLogin } from './loginThrottle';\n\ndescribe('createLoginThrottle', () => {\n  it('無料の回数を過ぎると待ち時間が倍々に増え、上限で止まる', async () => {\n    let t = 0;\n    const th = createLoginThrottle({ freeAttempts: 2, baseDelayMs: 1000, maxDelayMs: 4000, now: () => t });\n    const waits: number[] = [];\n    for (let i = 0; i < 6; i++) {\n      await th.fail('a@x.jp', '1.1.1.1');\n      const d = await th.check('a@x.jp', '1.1.1.1');\n      waits.push(d.allowed ? 0 : d.retryAfterMs);\n      t += 10_000; // 待ち時間より長く空けて次を試す\n    }\n    expect(waits).toEqual([0, 0, 1000, 2000, 4000, 4000]); // 2 回までは待ちなし\n  });\n\n  it('表記ゆれは同じアカウント。成功で消えるが IP の失敗は残る', async () => {\n    let t = 0;\n    const th = createLoginThrottle({ freeAttempts: 1, now: () => t, ipMaxFailures: 3 });\n    await th.fail(' A@X.JP ', 'ip1');\n    await th.fail('a@x.jp', 'ip1');\n    expect(await th.check('a@x.jp', 'ip2')).toMatchObject({ allowed: false, reason: 'account_delay' });\n    await th.succeed('A@x.jp');\n    expect(await th.check('a@x.jp', 'ip2')).toEqual({ allowed: true });\n    await th.fail('b@x.jp', 'ip1'); // ip1 は 3 回目\n    expect(await th.check('c@x.jp', 'ip1')).toMatchObject({ allowed: false, reason: 'ip_limited', retryAfterMs: 15 * 60_000 });\n    expect(normalizeLogin('ＡＢＣ@x.jp')).toBe('abc@x.jp');\n  });\n\n  it('lockAfter 回でロックし、期限か管理者の解除で戻る', async () => {\n    let t = 0;\n    const th = createLoginThrottle({ freeAttempts: 100, lockAfter: 3, lockMs: 60_000, now: () => t });\n    for (let i = 0; i < 3; i++) await th.fail('u', 'ip');\n    expect(await th.check('u', 'ip')).toEqual({ allowed: false, retryAfterMs: 60_000, reason: 'account_locked' });\n    t = 60_000;\n    expect(await th.check('u', 'ip')).toEqual({ allowed: true });\n    await th.fail('u', 'ip'); // 期限後も失敗回数は残っているので、すぐ再ロック\n    expect((await th.check('u', 'ip')).allowed).toBe(false);\n    await th.unlock('u');\n    expect((await th.check('u', 'ip')).allowed).toBe(true);\n  });\n\n  it('resetAfterMs を過ぎた古い失敗は数え直す', async () => {\n    let t = 0;\n    const th = createLoginThrottle({ freeAttempts: 1, resetAfterMs: 1000, now: () => t }); // 2 回目の失敗から待つ\n    await th.fail('u', 'ip');\n    await th.fail('u', 'ip');\n    expect((await th.check('u', 'ip')).allowed).toBe(false);\n    t = 5000;\n    await th.fail('u', 'ip'); // 古い失敗は忘れて 1 回目扱い\n    expect(await th.check('u', 'ip')).toEqual({ allowed: true });\n  });\n\n  it('メモリの保存先は期限と上限件数を守る', () => {\n    let t = 0;\n    const s = memoryThrottleStore(() => t, 2);\n    s.set('a', { failures: 1, lastFailureAt: 0 }, 100);\n    s.set('b', { failures: 1, lastFailureAt: 0 }, 100);\n    s.set('c', { failures: 1, lastFailureAt: 0 }, 100);\n    expect(s.get('a')).toBeUndefined();\n    t = 100;\n    expect(s.get('b')).toBeUndefined();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "アカウント単位では失敗が続くほど待ち時間を倍にし（任意でロック）、IP 単位ではパスワードスプレーを止める。成功で消すのはアカウント単位だけ。保存先は差し替え可能。",
+    "useCases": [
+      "ログイン試行の制限（待ち時間の倍増・ロック・IP 単位）が必要な案件の実装で。",
+      "アカウント単位では失敗が続くほど待ち時間を倍にし（任意でロック）、IP 単位ではパスワードスプレーを止める。成功で消すのはアカウント単位だけ。保存先は差し替え可能。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "loginThrottle",
+      "認証・セキュリティ",
+      "ログイン制限",
+      "アカウントロック",
+      "総当たり対策",
+      "ブルートフォース",
+      "パスワードスプレー",
+      "ログイン試行回数",
+      "認証",
+      "brute-force"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "loginThrottle.ts",
+        "name": "AttemptRecord",
+        "declaration": "export interface AttemptRecord {\n  failures: number;\n  /** 最後の失敗の時刻 */\n  lastFailureAt: number;\n  lockedUntil?: number;\n}"
+      },
+      {
+        "file": "loginThrottle.ts",
+        "name": "ThrottleStore",
+        "declaration": "export interface ThrottleStore {\n  get(key: string): Promise<AttemptRecord | undefined> | AttemptRecord | undefined;\n  set(key: string, value: AttemptRecord, ttlMs: number): Promise<void> | void;\n  delete(key: string): Promise<void> | void;\n}"
+      },
+      {
+        "file": "loginThrottle.ts",
+        "name": "memoryThrottleStore",
+        "declaration": "export function memoryThrottleStore(now: () => number = Date.now, maxKeys = 100_000): ThrottleStore;"
+      },
+      {
+        "file": "loginThrottle.ts",
+        "name": "ThrottleOptions",
+        "declaration": "export interface ThrottleOptions {\n  store?: ThrottleStore;\n  /** この回数までは待ち時間なし */\n  freeAttempts?: number;\n  baseDelayMs?: number;\n  maxDelayMs?: number;\n  /** この回数の失敗でロック（既定はロックしない） */\n  lockAfter?: number;\n  lockMs?: number;\n  /** 失敗の記録を忘れるまでの時間（最後の失敗から） */\n  resetAfterMs?: number;\n  /** IP ごとの失敗の上限（ipWindowMs の間） */\n  ipMaxFailures?: number;\n  ipWindowMs?: number;\n  now?: () => number;\n}"
+      },
+      {
+        "file": "loginThrottle.ts",
+        "name": "ThrottleDecision",
+        "declaration": "export type ThrottleDecision = { allowed: true } | { allowed: false; retryAfterMs: number; reason: 'account_delay' | 'account_locked' | 'ip_limited' };"
+      },
+      {
+        "file": "loginThrottle.ts",
+        "name": "normalizeLogin",
+        "declaration": "export const normalizeLogin"
+      },
+      {
+        "file": "loginThrottle.ts",
+        "name": "createLoginThrottle",
+        "declaration": "export function createLoginThrottle(opts: ThrottleOptions = {});"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル loginThrottle.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "既定はメモリ保存。複数台では Redis / DB の保存先を実装する。IP はプロキシの後ろでは信頼できる X-Forwarded-For から取る。応答はアカウントの有無が分からない文言にする。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（loginThrottle.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/loginThrottle.ts",
+    "commit": null,
+    "sha256": "3c82fe00757aac13a482fe3033f6723f7386efe85212e2170c5f3776380fc674",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "loginThrottle.ts",
+      "path": "scripts/catalog/biz-library/loginThrottle.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "9bc164f8f6436a7abc65bd5e2e59d8aab2eb9a269e3551baa1e0e5a6eeeec28a",
+    "checkedAt": "2026-11-24T12:44:34.272Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.994Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.272Z"
+      }
+    ]
+  }
+}

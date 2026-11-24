@@ -1,0 +1,173 @@
+{
+  "schemaVersion": 2,
+  "id": "f22c84ff-75b2-48ce-8270-58acc9253c30",
+  "title": "API エラー応答の統一（RFC 9457 Problem Details）",
+  "description": "エラー応答を application/problem+json の type / title / status / detail / errors にそろえる。想定外の例外は中身を隠して 500 と traceId だけを返し、429 / 503 には Retry-After を付ける。クライアント側の読み取りも含む。\n前提・注意: 利用者へ見せてよい例外には expose: true と 4xx の status を持たせる約束に従う。detail に個人情報や内部情報を入れない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "エラー応答",
+    "api",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "problemDetails.ts",
+      "language": "typescript",
+      "code": "/**\n * API のエラー応答を RFC 9457（Problem Details for HTTP APIs）の形式にそろえる。\n *\n * - application/problem+json で { type, title, status, detail, instance, ...拡張 } を返す\n * - 入力エラーは errors 配列（JSON Pointer と message）にまとめる。429 / 503 は Retry-After ヘッダーも付ける\n * - 想定外の例外（バグ・DB 障害）は内容を利用者へ出さず「500 Internal Server Error」と traceId だけを返す。\n *   利用者へ見せてよい例外は expose: true と status（4xx）を持たせる（このリポジトリの部品の例外と同じ約束）\n * - type は既定で about:blank（title は HTTP の標準の理由句）。独自の type URI と日本語の title を登録できる\n */\n\nexport interface Problem {\n  type: string;\n  title: string;\n  status: number;\n  detail?: string;\n  instance?: string;\n  [extension: string]: unknown;\n}\n\nexport interface FieldError {\n  /** JSON Pointer（例: /items/0/quantity） */\n  pointer: string;\n  message: string;\n}\n\nconst REASONS: Record<number, string> = {\n  400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 405: 'Method Not Allowed', 406: 'Not Acceptable',\n  409: 'Conflict', 410: 'Gone', 412: 'Precondition Failed', 413: 'Content Too Large', 415: 'Unsupported Media Type', 422: 'Unprocessable Content',\n  428: 'Precondition Required', 429: 'Too Many Requests', 500: 'Internal Server Error', 502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout',\n};\n\n/** 使い回す問題の種類を登録しておく（type URI・title・status） */\nexport function problemType(type: string, title: string, status: number) {\n  return (detail?: string, extensions: Record<string, unknown> = {}): Problem => problem(status, { type, title, detail, ...extensions });\n}\n\nexport function problem(status: number, fields: Partial<Problem> & Record<string, unknown> = {}): Problem {\n  if (!Number.isInteger(status) || status < 400 || status > 599) throw new RangeError('problem status must be 4xx or 5xx');\n  const { type = 'about:blank', title, ...rest } = fields;\n  // about:blank のときは title を HTTP の理由句にする（RFC 9457 4.2.1）\n  return { type, title: type === 'about:blank' ? (REASONS[status] ?? 'Error') : (title ?? REASONS[status] ?? 'Error'), status, ...rest };\n}\n\nexport const validationProblem = (errors: FieldError[], detail = '入力内容に誤りがあります') => problem(422, { detail, errors });\n\ninterface ExposableError {\n  status?: unknown;\n  statusCode?: unknown;\n  expose?: unknown;\n  code?: unknown;\n  message?: unknown;\n  retryAfterMs?: unknown;\n}\n\n/** 例外を Problem に変換する。expose: true の 4xx / 503 だけ内容を出し、ほかは 500 にして中身を隠す */\nexport function toProblem(error: unknown, { traceId, instance }: { traceId?: string; instance?: string } = {}): Problem {\n  const e = (error && typeof error === 'object' ? error : {}) as ExposableError;\n  const status = Number(e.status ?? e.statusCode);\n  const exposable = e.expose === true && Number.isInteger(status) && status >= 400 && status <= 599;\n  const base = exposable\n    ? problem(status, { detail: typeof e.message === 'string' ? e.message : undefined, ...(typeof e.code === 'string' ? { code: e.code } : {}) })\n    : problem(500, { detail: 'サーバーでエラーが発生しました。時間をおいて再度お試しください。' });\n  if (exposable && typeof e.retryAfterMs === 'number') base.retryAfter = Math.max(1, Math.ceil(e.retryAfterMs / 1000));\n  if (instance) base.instance = instance;\n  if (traceId) base.traceId = traceId;\n  return base;\n}\n\n/** Problem を fetch API の Response にする（Cloudflare Workers・Hono・Node の fetch ハンドラーで使える） */\nexport function problemResponse(p: Problem, headers: HeadersInit = {}): Response {\n  const h = new Headers(headers);\n  h.set('content-type', 'application/problem+json; charset=utf-8');\n  h.set('cache-control', 'no-store');\n  if ((p.status === 429 || p.status === 503) && typeof p.retryAfter === 'number') h.set('retry-after', String(p.retryAfter));\n  return new Response(JSON.stringify(p), { status: p.status, headers: h });\n}\n\n/** クライアント側: 応答が problem+json なら読み取る（そうでなければ status から最小の Problem を作る） */\nexport async function readProblem(res: Response): Promise<Problem> {\n  const type = res.headers.get('content-type') ?? '';\n  if (/^application\\/problem\\+json\\b/i.test(type)) {\n    try {\n      const body = (await res.json()) as Partial<Problem>;\n      if (body && typeof body === 'object') return { ...problem(res.status >= 400 ? res.status : 500), ...body, status: res.status };\n    } catch {\n      // 壊れた JSON は下で最小の形にする\n    }\n  }\n  return problem(res.status >= 400 && res.status <= 599 ? res.status : 500);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { problemResponse, problemType, toProblem, validationProblem } from './problemDetails';\n\nconst outOfStock = problemType('https://api.example.com/problems/out-of-stock', '在庫が不足しています', 409);\n\n// fetch ハンドラーの例（Cloudflare Workers / Hono / Node の fetch サーバー）\nexport async function handle(req: Request): Promise<Response> {\n  const traceId = crypto.randomUUID();\n  try {\n    const body = (await req.json()) as { sku?: string; quantity?: number };\n    const errors = [];\n    if (!body.sku) errors.push({ pointer: '/sku', message: '商品コードは必須です' });\n    if (!Number.isInteger(body.quantity) || body.quantity! < 1) errors.push({ pointer: '/quantity', message: '数量は 1 以上の整数で入力してください' });\n    if (errors.length) return problemResponse(validationProblem(errors));\n    if (body.quantity! > 10) return problemResponse(outOfStock(`在庫は 10 個です（注文 ${body.quantity} 個）`, { available: 10 }));\n    return Response.json({ ok: true });\n  } catch (e) {\n    console.error(traceId, e); // 詳細はログにだけ出す\n    return problemResponse(toProblem(e, { traceId, instance: new URL(req.url).pathname }));\n  }\n}\n\nconst res = await handle(new Request('https://api.example.com/orders', { method: 'POST', body: JSON.stringify({ sku: 'A-1', quantity: 0 }) }));\nconsole.log(res.status, res.headers.get('content-type'), await res.json());\n// 422 application/problem+json; charset=utf-8 { type: 'about:blank', title: 'Unprocessable Content', status: 422, detail: ..., errors: [...] }\n",
+      "role": "example"
+    },
+    {
+      "name": "problemDetails.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { problem, problemResponse, problemType, readProblem, toProblem, validationProblem } from './problemDetails';\n\ndescribe('problem', () => {\n  it('about:blank は title を HTTP の理由句にし、独自 type は指定の title を使う', () => {\n    expect(problem(404, { title: '無視される' })).toEqual({ type: 'about:blank', title: 'Not Found', status: 404 });\n    const conflict = problemType('https://x.test/p/dup', '登録済みです', 409);\n    expect(conflict('メールアドレスは使われています', { field: 'email' })).toEqual({ type: 'https://x.test/p/dup', title: '登録済みです', status: 409, detail: 'メールアドレスは使われています', field: 'email' });\n    expect(validationProblem([{ pointer: '/a', message: 'm' }])).toMatchObject({ status: 422, errors: [{ pointer: '/a', message: 'm' }] });\n    expect(() => problem(200)).toThrow(RangeError);\n    expect(() => problem(600)).toThrow(RangeError);\n  });\n});\n\ndescribe('toProblem', () => {\n  it('expose: true の例外だけ内容を出し、それ以外は 500 にして隠す', () => {\n    const exposed = Object.assign(new Error('Idempotency-Key was reused'), { status: 422, expose: true, code: 'idempotency_key_reused' });\n    expect(toProblem(exposed)).toMatchObject({ status: 422, detail: 'Idempotency-Key was reused', code: 'idempotency_key_reused' });\n    const secret = Object.assign(new Error('password authentication failed for user \"admin\"'), { status: 400 }); // expose なし\n    const p = toProblem(secret, { traceId: 't-1', instance: '/orders' });\n    expect(p).toMatchObject({ status: 500, title: 'Internal Server Error', traceId: 't-1', instance: '/orders' });\n    expect(JSON.stringify(p)).not.toContain('password');\n    expect(toProblem('string thrown').status).toBe(500);\n    expect(toProblem(null).status).toBe(500);\n    expect(toProblem({ expose: true, status: 'abc', message: 'x' }).status).toBe(500);\n  });\n\n  it('retryAfterMs は秒に切り上げ、Response の Retry-After に出す', async () => {\n    const busy = Object.assign(new Error('busy'), { status: 503, expose: true, retryAfterMs: 1200 });\n    const res = problemResponse(toProblem(busy));\n    expect(res.status).toBe(503);\n    expect(res.headers.get('retry-after')).toBe('2');\n    expect(res.headers.get('content-type')).toBe('application/problem+json; charset=utf-8');\n    expect(res.headers.get('cache-control')).toBe('no-store');\n    expect(await res.json()).toMatchObject({ status: 503, retryAfter: 2 });\n  });\n});\n\ndescribe('readProblem', () => {\n  it('problem+json を読み、そうでない応答・壊れた JSON は status から作る', async () => {\n    const ok = await readProblem(problemResponse(validationProblem([{ pointer: '/x', message: 'bad' }])));\n    expect(ok.errors).toEqual([{ pointer: '/x', message: 'bad' }]);\n    expect(await readProblem(new Response('<html>', { status: 502, headers: { 'content-type': 'text/html' } }))).toEqual({ type: 'about:blank', title: 'Bad Gateway', status: 502 });\n    expect((await readProblem(new Response('{bad', { status: 400, headers: { 'content-type': 'application/problem+json' } }))).title).toBe('Bad Request');\n    expect((await readProblem(new Response(JSON.stringify({ status: 999, title: 'x' }), { status: 409, headers: { 'content-type': 'application/problem+json' } }))).status).toBe(409);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "エラー応答を application/problem+json の type / title / status / detail / errors にそろえる。想定外の例外は中身を隠して 500 と traceId だけを返し、429 / 503 には Retry-After を付ける。クライアント側の読み取りも含む。",
+    "useCases": [
+      "API エラー応答の統一（RFC 9457 Problem Details）が必要な案件の実装で。",
+      "エラー応答を application/problem+json の type / title / status / detail / errors にそろえる。想定外の例外は中身を隠して 500 と traceId だけを返し、429 / 503 には Retry-After を付ける。クライアント側の読み取りも含む。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "problemDetails",
+      "データ・API",
+      "Problem Details",
+      "RFC 9457",
+      "RFC 7807",
+      "problem+json",
+      "エラーレスポンス",
+      "エラー形式の統一",
+      "422 入力エラー",
+      "エラー応答",
+      "api"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "problemDetails.ts",
+        "name": "Problem",
+        "declaration": "export interface Problem {\n  type: string;\n  title: string;\n  status: number;\n  detail?: string;\n  instance?: string;\n  [extension: string]: unknown;\n}"
+      },
+      {
+        "file": "problemDetails.ts",
+        "name": "FieldError",
+        "declaration": "export interface FieldError {\n  /** JSON Pointer（例: /items/0/quantity） */\n  pointer: string;\n  message: string;\n}"
+      },
+      {
+        "file": "problemDetails.ts",
+        "name": "problemType",
+        "declaration": "export function problemType(type: string, title: string, status: number);"
+      },
+      {
+        "file": "problemDetails.ts",
+        "name": "problem",
+        "declaration": "export function problem(status: number, fields: Partial<Problem> & Record<string, unknown> = {}): Problem;"
+      },
+      {
+        "file": "problemDetails.ts",
+        "name": "validationProblem",
+        "declaration": "export const validationProblem"
+      },
+      {
+        "file": "problemDetails.ts",
+        "name": "toProblem",
+        "declaration": "export function toProblem(error: unknown, { traceId, instance }: { traceId?: string; instance?: string } = {}): Problem;"
+      },
+      {
+        "file": "problemDetails.ts",
+        "name": "problemResponse",
+        "declaration": "export function problemResponse(p: Problem, headers: HeadersInit = {}): Response;"
+      },
+      {
+        "file": "problemDetails.ts",
+        "name": "readProblem",
+        "declaration": "export async function readProblem(res: Response): Promise<Problem>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル problemDetails.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "利用者へ見せてよい例外には expose: true と 4xx の status を持たせる約束に従う。detail に個人情報や内部情報を入れない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（problemDetails.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/problemDetails.ts",
+    "commit": null,
+    "sha256": "a54fcfc243988cb79d0ed926068f8641368ba8acd19c738f12ca281514b38c73",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "problemDetails.ts",
+      "path": "scripts/catalog/biz-library/problemDetails.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "e6f489b65464bc5d6bb53c7cdf144abfb8d45f0f2172b708ca4d6dd36a7ae808",
+    "checkedAt": "2026-11-24T12:44:34.272Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.994Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.272Z"
+      }
+    ]
+  }
+}

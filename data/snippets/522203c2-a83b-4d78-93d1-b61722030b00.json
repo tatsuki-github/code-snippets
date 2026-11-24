@@ -1,0 +1,175 @@
+{
+  "schemaVersion": 2,
+  "id": "522203c2-a83b-4d78-93d1-b61722030b00",
+  "title": "構造化ログ（JSON Lines・リクエスト文脈・秘密情報のマスク）",
+  "description": "1 行 1 JSON のログを出し、AsyncLocalStorage でリクエスト ID などを自動で付ける。password・token などの値を入れ子でも隠し、Error を分解し、循環参照でも落ちない。\n前提・注意: Node.js の AsyncLocalStorage を使う（Cloudflare Workers では nodejs_compat が必要）。大量のログはバッファリングする出力先を渡す。個人情報のマスクはキー名による判定なので、本文中の値までは検出しない。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "ログ",
+    "logging",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "structuredLogger.ts",
+      "language": "typescript",
+      "code": "/**\n * 構造化ログ（JSON Lines）: 1 行 1 JSON で出し、リクエスト ID・利用者 ID などの文脈を自動で付ける。\n *\n * - レベル（debug / info / warn / error）と最小レベル。child() で固定の項目を足したロガーを作る\n * - AsyncLocalStorage でリクエストの文脈（requestId・traceId・userId）を保持し、関数に渡さなくても全ログに付く\n * - password・token・authorization・cookie などのキーは値を \"[REDACTED]\" に置き換える（入れ子・配列も）。キー名は追加できる\n * - Error は name / message / stack / cause に分解。循環参照・BigInt・長すぎる文字列でも落ちない\n * - 出力先は差し替え可能（既定は process.stdout）。CloudWatch・Cloud Logging・Datadog はこの 1 行 JSON をそのまま取り込める\n */\n\nimport { AsyncLocalStorage } from 'node:async_hooks';\n\nexport type Level = 'debug' | 'info' | 'warn' | 'error';\nconst ORDER: Record<Level, number> = { debug: 10, info: 20, warn: 30, error: 40 };\n\nconst DEFAULT_REDACT = ['password', 'passwd', 'secret', 'token', 'accesstoken', 'refreshtoken', 'apikey', 'authorization', 'cookie', 'setcookie', 'creditcard', 'cardnumber', 'cvv', 'mynumber'];\n\nexport interface LoggerOptions {\n  level?: Level;\n  /** 全ログに付ける項目（service 名・バージョンなど） */\n  base?: Record<string, unknown>;\n  /** 値を隠すキー（大文字小文字・-_ を無視して比較）。既定の一覧に追加される */\n  redactKeys?: string[];\n  maxStringLength?: number;\n  write?: (line: string) => void;\n  now?: () => Date;\n}\n\nconst context = new AsyncLocalStorage<Record<string, unknown>>();\n\n/** リクエストの処理全体をこの中で動かすと、中のログすべてに fields が付く */\nexport function withLogContext<T>(fields: Record<string, unknown>, fn: () => T): T {\n  return context.run({ ...(context.getStore() ?? {}), ...fields }, fn);\n}\n\n/** 処理の途中で文脈に項目を足す（認証後に userId を足すなど） */\nexport function addLogContext(fields: Record<string, unknown>): void {\n  const store = context.getStore();\n  if (store) Object.assign(store, fields);\n}\n\nconst normKey = (k: string) => k.toLowerCase().replace(/[-_]/g, '');\n// 一覧に無くても、末尾がこれらのキー（csrfToken・clientSecret・dbPassword など）は隠す\nconst SECRET_SUFFIX = /(token|secret|password|passwd|apikey)$/;\nconst isSecret = (k: string, redact: Set<string>) => {\n  const n = normKey(k);\n  return redact.has(n) || SECRET_SUFFIX.test(n);\n};\n\nexport function sanitize(value: unknown, redact: Set<string>, maxLen = 4000, seen = new WeakSet<object>(), depth = 0): unknown {\n  if (typeof value === 'string') return value.length > maxLen ? `${value.slice(0, maxLen)}…(${value.length - maxLen} more)` : value;\n  if (typeof value === 'bigint') return value.toString();\n  if (typeof value === 'function' || typeof value === 'symbol') return undefined;\n  if (value === null || typeof value !== 'object') return value;\n  if (seen.has(value)) return '[Circular]';\n  if (depth > 8) return '[Depth]';\n  seen.add(value);\n  if (value instanceof Date) return value.toISOString();\n  if (value instanceof Error) {\n    const out: Record<string, unknown> = { name: value.name, message: value.message, stack: value.stack?.split('\\n').slice(0, 15).join('\\n') };\n    for (const [k, v] of Object.entries(value)) out[k] = isSecret(k, redact) ? '[REDACTED]' : sanitize(v, redact, maxLen, seen, depth + 1);\n    if (value.cause !== undefined) out.cause = sanitize(value.cause, redact, maxLen, seen, depth + 1);\n    return out;\n  }\n  if (Array.isArray(value)) return value.slice(0, 100).map((v) => sanitize(v, redact, maxLen, seen, depth + 1));\n  if (value instanceof Map) return sanitize(Object.fromEntries(value), redact, maxLen, seen, depth + 1);\n  const out: Record<string, unknown> = {};\n  for (const [k, v] of Object.entries(value)) out[k] = isSecret(k, redact) ? '[REDACTED]' : sanitize(v, redact, maxLen, seen, depth + 1);\n  return out;\n}\n\nexport interface Logger {\n  debug(msg: string, fields?: Record<string, unknown>): void;\n  info(msg: string, fields?: Record<string, unknown>): void;\n  warn(msg: string, fields?: Record<string, unknown>): void;\n  error(msg: string, fields?: Record<string, unknown> | Error): void;\n  child(fields: Record<string, unknown>): Logger;\n  isEnabled(level: Level): boolean;\n}\n\nexport function createLogger(opts: LoggerOptions = {}): Logger {\n  const min = ORDER[opts.level ?? 'info'];\n  const redact = new Set([...DEFAULT_REDACT, ...(opts.redactKeys ?? [])].map(normKey));\n  const write = opts.write ?? ((line: string) => void process.stdout.write(`${line}\\n`));\n  const now = opts.now ?? (() => new Date());\n  const make = (bound: Record<string, unknown>): Logger => {\n    const log = (level: Level, msg: string, fields?: Record<string, unknown> | Error) => {\n      if (ORDER[level] < min) return;\n      const extra = fields instanceof Error ? { err: fields } : fields;\n      // 予約項目（time・level・msg）は後から上書きされないよう最後に置く\n      const entry = { ...opts.base, ...context.getStore(), ...bound, ...extra, time: now().toISOString(), level, msg };\n      let line: string;\n      try {\n        line = JSON.stringify(sanitize(entry, redact, opts.maxStringLength));\n      } catch {\n        line = JSON.stringify({ time: entry.time, level, msg, logError: 'failed to serialize fields' });\n      }\n      write(line);\n    };\n    return {\n      debug: (m, f) => log('debug', m, f),\n      info: (m, f) => log('info', m, f),\n      warn: (m, f) => log('warn', m, f),\n      error: (m, f) => log('error', m, f),\n      child: (f) => make({ ...bound, ...f }),\n      isEnabled: (level) => ORDER[level] >= min,\n    };\n  };\n  return make({});\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { addLogContext, createLogger, withLogContext } from './structuredLogger';\n\nconst logger = createLogger({ level: process.env.LOG_LEVEL === 'debug' ? 'debug' : 'info', base: { service: 'billing-api', version: '1.4.0' } });\nconst db = logger.child({ component: 'db' });\n\nasync function handle(req: Request) {\n  // リクエストごとに文脈を作る。中で呼ぶ関数は logger を受け取らなくても requestId 付きで出せる\n  return withLogContext({ requestId: req.headers.get('x-request-id') ?? crypto.randomUUID(), path: new URL(req.url).pathname }, async () => {\n    addLogContext({ userId: 'user_42' }); // 認証の後で足す\n    db.debug('query', { sql: 'SELECT * FROM invoices WHERE id = ?' });\n    logger.info('invoice created', { invoiceId: 'INV-0042', amount: 12000, card: { cardNumber: '4242424242424242' } });\n    try {\n      throw new Error('mail server timeout', { cause: new Error('ETIMEDOUT') });\n    } catch (e) {\n      logger.error('failed to send invoice mail', e as Error);\n    }\n  });\n}\n\nawait handle(new Request('https://api.example.com/invoices', { headers: { 'x-request-id': 'req-1' } }));\n// {\"service\":\"billing-api\",\"version\":\"1.4.0\",\"requestId\":\"req-1\",\"path\":\"/invoices\",\"userId\":\"user_42\",\"invoiceId\":\"INV-0042\",\"amount\":12000,\"card\":{\"cardNumber\":\"[REDACTED]\"},\"time\":\"…\",\"level\":\"info\",\"msg\":\"invoice created\"}\n",
+      "role": "example"
+    },
+    {
+      "name": "structuredLogger.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { addLogContext, createLogger, sanitize, withLogContext } from './structuredLogger';\n\nconst capture = (opts = {}) => {\n  const lines: Record<string, unknown>[] = [];\n  const logger = createLogger({ write: (l) => lines.push(JSON.parse(l)), now: () => new Date('2026-11-24T00:00:00Z'), ...opts });\n  return { lines, logger };\n};\n\ndescribe('createLogger', () => {\n  it('1 行 1 JSON で、最小レベル未満は出さない。予約項目は上書きされない', () => {\n    const { lines, logger } = capture({ level: 'info', base: { service: 's' } });\n    logger.debug('hidden');\n    logger.info('hello', { orderId: 1, level: 'fake', msg: 'fake' });\n    expect(lines).toEqual([{ service: 's', orderId: 1, time: '2026-11-24T00:00:00.000Z', level: 'info', msg: 'hello' }]);\n    expect(logger.isEnabled('debug')).toBe(false);\n  });\n\n  it('child と非同期の文脈（並行するリクエストで混ざらない）', async () => {\n    const { lines, logger } = capture();\n    const db = logger.child({ component: 'db' });\n    const req = (id: string, wait: number) =>\n      withLogContext({ requestId: id }, async () => {\n        await new Promise((r) => setTimeout(r, wait));\n        addLogContext({ userId: `u-${id}` });\n        db.info('q');\n      });\n    await Promise.all([req('a', 20), req('b', 5)]);\n    expect(lines.map((l) => [l.requestId, l.userId, l.component])).toEqual([['b', 'u-b', 'db'], ['a', 'u-a', 'db']]);\n    logger.info('outside');\n    expect(lines[2]!.requestId).toBeUndefined();\n    addLogContext({ ignored: true }); // 文脈の外では何もしない\n  });\n\n  it('秘密の項目を入れ子・配列・表記ゆれでも隠し、Error を分解する', () => {\n    const { lines, logger } = capture({ redactKeys: ['myCustomSecret'] });\n    logger.info('x', { user: { name: 'n', Password: 'p' }, headers: { Authorization: 'Bearer t', 'set-cookie': 'a' }, list: [{ api_key: 'k' }], my_custom_secret: 'z', csrfToken: 'c', tokenCount: 3 });\n    expect(lines[0]).toMatchObject({ user: { name: 'n', Password: '[REDACTED]' }, headers: { Authorization: '[REDACTED]', 'set-cookie': '[REDACTED]' }, list: [{ api_key: '[REDACTED]' }], my_custom_secret: '[REDACTED]', csrfToken: '[REDACTED]', tokenCount: 3 });\n    const err = Object.assign(new Error('boom', { cause: new Error('root') }), { code: 'E1', token: 'leak' });\n    logger.error('failed', err);\n    expect(lines[1]!.err).toMatchObject({ name: 'Error', message: 'boom', code: 'E1', token: '[REDACTED]', cause: { message: 'root' } });\n    expect(JSON.stringify(lines)).not.toContain('leak');\n  });\n});\n\ndescribe('sanitize', () => {\n  it('循環参照・BigInt・関数・長い文字列・深い入れ子でも落ちない', () => {\n    const a: Record<string, unknown> = { n: 1n, f: () => 1, s: 'x'.repeat(50) };\n    a.self = a;\n    let deep: Record<string, unknown> = {};\n    const root = deep;\n    for (let i = 0; i < 20; i++) deep = deep.next = {};\n    expect(sanitize(a, new Set(), 10)).toEqual({ n: '1', f: undefined, s: 'xxxxxxxxxx…(40 more)', self: '[Circular]' });\n    expect(JSON.stringify(sanitize(root, new Set()))).toContain('[Depth]');\n    expect(sanitize(new Map([['k', 1]]), new Set())).toEqual({ k: 1 });\n    expect(sanitize(new Date('2026-01-01T00:00:00Z'), new Set())).toBe('2026-01-01T00:00:00.000Z');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "1 行 1 JSON のログを出し、AsyncLocalStorage でリクエスト ID などを自動で付ける。password・token などの値を入れ子でも隠し、Error を分解し、循環参照でも落ちない。",
+    "useCases": [
+      "構造化ログ（JSON Lines・リクエスト文脈・秘密情報のマスク）が必要な案件の実装で。",
+      "1 行 1 JSON のログを出し、AsyncLocalStorage でリクエスト ID などを自動で付ける。password・token などの値を入れ子でも隠し、Error を分解し、循環参照でも落ちない。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "structuredLogger",
+      "インフラ",
+      "構造化ログ",
+      "JSONログ",
+      "ロガー",
+      "リクエストID",
+      "ログのマスキング",
+      "AsyncLocalStorage",
+      "logger",
+      "ログ",
+      "logging"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "async_hooks",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "structuredLogger.ts",
+        "name": "Level",
+        "declaration": "export type Level = 'debug' | 'info' | 'warn' | 'error';"
+      },
+      {
+        "file": "structuredLogger.ts",
+        "name": "LoggerOptions",
+        "declaration": "export interface LoggerOptions {\n  level?: Level;\n  /** 全ログに付ける項目（service 名・バージョンなど） */\n  base?: Record<string, unknown>;\n  /** 値を隠すキー（大文字小文字・-_ を無視して比較）。既定の一覧に追加される */\n  redactKeys?: string[];\n  maxStringLength?: number;\n  write?: (line: string) => void;\n  now?: () => Date;\n}"
+      },
+      {
+        "file": "structuredLogger.ts",
+        "name": "withLogContext",
+        "declaration": "export function withLogContext<T>(fields: Record<string, unknown>, fn: () => T): T;"
+      },
+      {
+        "file": "structuredLogger.ts",
+        "name": "addLogContext",
+        "declaration": "export function addLogContext(fields: Record<string, unknown>): void;"
+      },
+      {
+        "file": "structuredLogger.ts",
+        "name": "sanitize",
+        "declaration": "export function sanitize(value: unknown, redact: Set<string>, maxLen = 4000, seen = new WeakSet<object>(), depth = 0): unknown;"
+      },
+      {
+        "file": "structuredLogger.ts",
+        "name": "Logger",
+        "declaration": "export interface Logger {\n  debug(msg: string, fields?: Record<string, unknown>): void;\n  info(msg: string, fields?: Record<string, unknown>): void;\n  warn(msg: string, fields?: Record<string, unknown>): void;\n  error(msg: string, fields?: Record<string, unknown> | Error): void;\n  child(fields: Record<string, unknown>): Logger;\n  isEnabled(level: Level): boolean;\n}"
+      },
+      {
+        "file": "structuredLogger.ts",
+        "name": "createLogger",
+        "declaration": "export function createLogger(opts: LoggerOptions = {}): Logger;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル structuredLogger.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "Node.js の AsyncLocalStorage を使う（Cloudflare Workers では nodejs_compat が必要）。大量のログはバッファリングする出力先を渡す。個人情報のマスクはキー名による判定なので、本文中の値までは検出しない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（structuredLogger.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/structuredLogger.ts",
+    "commit": null,
+    "sha256": "ab202abf009168dfa0134b569e961663da666c5238455e87a49ebfcb244c74f3",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "structuredLogger.ts",
+      "path": "scripts/catalog/biz-library/structuredLogger.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "13a11c7569354d20707fb1f7d705aba7e73038be4dabc91b8ec046aa092284d9",
+    "checkedAt": "2026-11-24T12:44:34.270Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.991Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.270Z"
+      }
+    ]
+  }
+}

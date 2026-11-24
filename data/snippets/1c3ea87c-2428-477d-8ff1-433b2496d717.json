@@ -1,0 +1,168 @@
+{
+  "schemaVersion": 2,
+  "id": "1c3ea87c-2428-477d-8ff1-433b2496d717",
+  "title": "時刻順に並ぶ ID（UUIDv7・ULID・単調増加）",
+  "description": "RFC 9562 の UUIDv7 と ULID を生成し、同じミリ秒内や時計の巻き戻りでも単調増加を保つ。ID から作成時刻を取り出せる。\n前提・注意: ID から作成時刻が推測できるので、作成時刻を秘匿したい公開 ID には使わない。単調増加の保証は同じ生成器（同じプロセス）の中だけ。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "ID生成",
+    "uuid",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "sortableId.ts",
+      "language": "typescript",
+      "code": "/**\n * 時刻順に並ぶ ID（UUIDv7・ULID）: 主キーにすると挿入順に並び、B-tree インデックスの断片化を抑え、ID から作成時刻が分かる。\n *\n * - UUIDv7（RFC 9562）: 先頭 48 bit がミリ秒の Unix 時刻。同じミリ秒内は 12 bit のカウンタ（rand_a）を増やして単調増加にする\n * - ULID: 48 bit の時刻 + 80 bit の乱数を Crockford Base32 の 26 文字で表す。同じミリ秒内は乱数部を +1 して単調増加\n * - 時計が戻った場合（NTP の補正など）も、直前の時刻を使い続けて ID の順序を崩さない\n * - 乱数は crypto.getRandomValues（Web 標準）。decode で作成時刻を取り出せる\n * - 注意: ID から作成時刻が推測できる。作成時刻を秘匿したい公開 ID には使わない\n */\n\nconst hex = (bytes: Uint8Array) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');\n\nexport interface IdGeneratorOptions {\n  now?: () => number;\n  random?: (bytes: Uint8Array) => Uint8Array;\n}\n\nconst defaultRandom = (b: Uint8Array) => crypto.getRandomValues(b);\n\n/** UUIDv7 の生成器。同じ生成器から作った ID は文字列比較で厳密に増加する */\nexport function uuidv7Generator({ now = Date.now, random = defaultRandom }: IdGeneratorOptions = {}) {\n  let lastMs = -1;\n  let counter = 0;\n  return (): string => {\n    let ms = Math.max(now(), lastMs);\n    if (ms === lastMs) {\n      counter++;\n      if (counter > 0xfff) {\n        // 1 ミリ秒に 4096 個を超えたら、時刻を 1 ms 進めたものとして扱う\n        ms = lastMs + 1;\n        counter = 0;\n      }\n    } else counter = random(new Uint8Array(2))[0]! & 0x3f; // 余裕を残すため小さめの乱数から始める\n    lastMs = ms;\n    const b = random(new Uint8Array(16));\n    b[0] = Math.floor(ms / 2 ** 40) & 0xff;\n    b[1] = Math.floor(ms / 2 ** 32) & 0xff;\n    b[2] = (ms >>> 24) & 0xff;\n    b[3] = (ms >>> 16) & 0xff;\n    b[4] = (ms >>> 8) & 0xff;\n    b[5] = ms & 0xff;\n    b[6] = 0x70 | ((counter >> 8) & 0x0f); // version 7\n    b[7] = counter & 0xff;\n    b[8] = 0x80 | (b[8]! & 0x3f); // variant 10\n    const h = hex(b);\n    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;\n  };\n}\n\nconst UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;\n\n/** UUIDv7 から作成時刻（ミリ秒）を取り出す。v7 でなければ null */\nexport function uuidv7Time(id: string): number | null {\n  if (!UUID_RE.test(id)) return null;\n  return parseInt(id.replace(/-/g, '').slice(0, 12), 16);\n}\n\nconst B32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';\n\n/** ULID の生成器。同じミリ秒内は乱数部を +1 して単調増加にする */\nexport function ulidGenerator({ now = Date.now, random = defaultRandom }: IdGeneratorOptions = {}) {\n  let lastMs = -1;\n  let rand: number[] = []; // 80 bit を 5 bit × 16 桁で持つ\n  return (): string => {\n    let ms = Math.max(now(), lastMs);\n    if (ms === lastMs) {\n      let i = 15;\n      while (i >= 0 && rand[i] === 31) rand[i--] = 0;\n      if (i < 0) {\n        // 乱数部があふれたら時刻を 1 ms 進める\n        ms = lastMs + 1;\n        rand = Array.from(random(new Uint8Array(16)), (x) => x & 31);\n      } else rand[i]!++;\n    } else rand = Array.from(random(new Uint8Array(16)), (x) => x & 31);\n    lastMs = ms;\n    if (ms > 2 ** 48 - 1) throw new RangeError('ULID time overflow');\n    let time = '';\n    for (let i = 9, t = ms; i >= 0; i--, t = Math.floor(t / 32)) time = B32[t % 32] + time;\n    return time + rand.map((d) => B32[d]).join('');\n  };\n}\n\n/** ULID から作成時刻（ミリ秒）を取り出す。形式が違えば null（Crockford の I/L/O は 1/1/0 として読む） */\nexport function ulidTime(id: string): number | null {\n  const s = id.toUpperCase().replace(/[IL]/g, '1').replace(/O/g, '0');\n  if (!/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(s)) return null;\n  let t = 0;\n  for (const c of s.slice(0, 10)) t = t * 32 + B32.indexOf(c);\n  return t;\n}\n\n/** 既定の生成器（プロセス内で単調増加） */\nexport const uuidv7 = uuidv7Generator();\nexport const ulid = ulidGenerator();\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { ulid, ulidTime, uuidv7, uuidv7Time } from './sortableId';\n\n// 注文の主キー（DB の uuid 型にそのまま入る）\nconst orderId = uuidv7();\nconsole.log(orderId); // 例: 019b5b2e-6a10-7c3f-9a51-2f0c7d1e8b44\nconsole.log(new Date(uuidv7Time(orderId)!).toISOString()); // 作成時刻\n\n// URL に出す短めの ID（26 文字・大文字英数字）\nconst fileId = ulid();\nconsole.log(fileId, new Date(ulidTime(fileId)!).toISOString());\n\n// 同じミリ秒に大量に作っても、作った順に並ぶ\nconst ids = Array.from({ length: 1000 }, () => uuidv7());\nconsole.log(ids.every((id, i) => i === 0 || ids[i - 1]! < id)); // true\n",
+      "role": "example"
+    },
+    {
+      "name": "sortableId.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { ulidGenerator, ulidTime, uuidv7Generator, uuidv7Time } from './sortableId';\n\nconst fixedRandom = (fill: number) => (b: Uint8Array) => b.fill(fill);\n\ndescribe('uuidv7', () => {\n  it('RFC 9562 の形式（version 7・variant 10）で、時刻を取り出せる', () => {\n    const gen = uuidv7Generator({ now: () => 0x017f22e279b0 });\n    const id = gen();\n    expect(id).toMatch(/^017f22e2-79b0-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);\n    expect(uuidv7Time(id)).toBe(0x017f22e279b0);\n    expect(uuidv7Time('550e8400-e29b-41d4-a716-446655440000')).toBeNull(); // v4\n  });\n\n  it('同じミリ秒・時計の巻き戻り・カウンタのあふれでも厳密に増加する', () => {\n    let t = 1_700_000_000_000;\n    const gen = uuidv7Generator({ now: () => t, random: fixedRandom(0xff) });\n    const ids: string[] = [];\n    for (let i = 0; i < 5000; i++) ids.push(gen()); // 4096 個を超える\n    t -= 10_000; // 時計が戻る\n    for (let i = 0; i < 10; i++) ids.push(gen());\n    for (let i = 1; i < ids.length; i++) expect(ids[i - 1]! < ids[i]!).toBe(true);\n    expect(uuidv7Time(ids[ids.length - 1]!)).toBeGreaterThanOrEqual(1_700_000_000_000);\n    expect(new Set(ids).size).toBe(ids.length);\n  });\n});\n\ndescribe('ulid', () => {\n  it('仕様の例の時刻を符号化し、26 文字の Crockford Base32 になる', () => {\n    const gen = ulidGenerator({ now: () => 1469918176385, random: fixedRandom(0) });\n    const id = gen();\n    expect(id).toBe('01ARYZ6S41' + '0'.repeat(16));\n    expect(ulidTime(id)).toBe(1469918176385);\n    expect(ulidTime(id.toLowerCase().replace(/0/g, 'o'))).toBe(1469918176385); // 小文字・O を 0 と読む\n    expect(ulidTime('8ZZZZZZZZZZZZZZZZZZZZZZZZZ')).toBeNull(); // 48 bit を超える\n    expect(ulidTime('short')).toBeNull();\n  });\n\n  it('同じミリ秒は乱数部を +1、あふれたら時刻を進めて単調増加を保つ', () => {\n    const gen = ulidGenerator({ now: () => 1000, random: fixedRandom(31) }); // 乱数部が最大値から始まる\n    const a = gen();\n    const b = gen();\n    expect(a.slice(10)).toBe('Z'.repeat(16));\n    expect(ulidTime(b)).toBe(1001);\n    expect(a < b).toBe(true);\n    const g2 = ulidGenerator({ now: () => 5, random: fixedRandom(0) });\n    expect(g2().slice(-2)).toBe('00');\n    expect(g2().slice(-2)).toBe('01');\n    expect(() => ulidGenerator({ now: () => 2 ** 48 })()).toThrow(RangeError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "RFC 9562 の UUIDv7 と ULID を生成し、同じミリ秒内や時計の巻き戻りでも単調増加を保つ。ID から作成時刻を取り出せる。",
+    "useCases": [
+      "時刻順に並ぶ ID（UUIDv7・ULID・単調増加）が必要な案件の実装で。",
+      "RFC 9562 の UUIDv7 と ULID を生成し、同じミリ秒内や時計の巻き戻りでも単調増加を保つ。ID から作成時刻を取り出せる。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "sortableId",
+      "データ・API",
+      "UUIDv7",
+      "UUID v7",
+      "ULID",
+      "ソート可能なID",
+      "主キー",
+      "時系列ID",
+      "採番",
+      "ID生成",
+      "uuid"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "sortableId.ts",
+        "name": "IdGeneratorOptions",
+        "declaration": "export interface IdGeneratorOptions {\n  now?: () => number;\n  random?: (bytes: Uint8Array) => Uint8Array;\n}"
+      },
+      {
+        "file": "sortableId.ts",
+        "name": "uuidv7Generator",
+        "declaration": "export function uuidv7Generator({ now = Date.now, random = defaultRandom }: IdGeneratorOptions = {});"
+      },
+      {
+        "file": "sortableId.ts",
+        "name": "uuidv7Time",
+        "declaration": "export function uuidv7Time(id: string): number | null;"
+      },
+      {
+        "file": "sortableId.ts",
+        "name": "ulidGenerator",
+        "declaration": "export function ulidGenerator({ now = Date.now, random = defaultRandom }: IdGeneratorOptions = {});"
+      },
+      {
+        "file": "sortableId.ts",
+        "name": "ulidTime",
+        "declaration": "export function ulidTime(id: string): number | null;"
+      },
+      {
+        "file": "sortableId.ts",
+        "name": "uuidv7",
+        "declaration": "export const uuidv7"
+      },
+      {
+        "file": "sortableId.ts",
+        "name": "ulid",
+        "declaration": "export const ulid"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル sortableId.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "ID から作成時刻が推測できるので、作成時刻を秘匿したい公開 ID には使わない。単調増加の保証は同じ生成器（同じプロセス）の中だけ。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（sortableId.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/sortableId.ts",
+    "commit": null,
+    "sha256": "819af60b9ac6cb549ee14cf810a9ac061628ecad4f066533d23d656022df1496",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "sortableId.ts",
+      "path": "scripts/catalog/biz-library/sortableId.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "933c8d53baa251b1968655551120e20e49107a947ffe8674797bb5a191063a05",
+    "checkedAt": "2026-11-24T12:44:34.267Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.988Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.267Z"
+      }
+    ]
+  }
+}

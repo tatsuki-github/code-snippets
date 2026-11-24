@@ -148,7 +148,7 @@ describe('cross-project reuse',()=>{
  });
  it('states the correct environment in all SQLite catalog entries',async()=>{
   const snippets=(await new CatalogStore().list()).filter(s=>s.files.some(f=>f.role==='implementation'&&f.code.includes('node:sqlite')));
-  expect(snippets).toHaveLength(9);
+  expect(snippets.length).toBeGreaterThanOrEqual(11); // 件数は下限（部品の追加で増える）
   for(const s of snippets){
    expect(s.description).not.toContain('Node.js 20');
    expect(s.reuse.requirements.join()).toContain('Node.js 22.13');

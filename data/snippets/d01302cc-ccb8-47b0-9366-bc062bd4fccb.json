@@ -1,0 +1,155 @@
+{
+  "schemaVersion": 2,
+  "id": "d01302cc-ccb8-47b0-9366-bc062bd4fccb",
+  "title": "トランザクショナル・アウトボックス（業務データとイベントの同時保存・確実な配送）",
+  "description": "業務データの更新と送るべきイベントを同じトランザクションで保存し、リレーが期限付きで借りて送る。指数バックオフの再試行・dead と再投入・同じ集約の順序保証に対応。\n前提・注意: 少なくとも 1 回の配送なので、受け取り側でイベント ID による重複排除が必要。SQLite 用の実装で、PostgreSQL では SELECT ... FOR UPDATE SKIP LOCKED に置き換える。\n動作環境: Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "メッセージング",
+    "outbox",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "transactionalOutbox.ts",
+      "language": "typescript",
+      "code": "/**\n * トランザクショナル・アウトボックス（node:sqlite）: 業務データの更新と「送るべきイベント」を同じトランザクションで保存し、\n * 別の処理（リレー）が確実に外部（メール・Webhook・メッセージキュー）へ届ける。\n *\n * - DB 更新は成功したのにイベント送信だけ失敗した / 送ったのに DB が巻き戻った、というずれを防ぐ\n * - enqueue は呼び出し側のトランザクションの中で呼ぶ（commit されたイベントだけがリレーに見える）\n * - リレーは期限付きで行を借りる（claim）。処理中に落ちても期限が切れれば別のリレーが拾い直す（少なくとも 1 回の配送）\n * - 失敗は指数バックオフ（上限あり・ゆらぎ付き）で再試行し、maxAttempts を超えたら dead にする。dead は redrive で戻せる\n * - 同じ集約（注文 ID など）のイベントは作成順に送る（前のイベントが未送信なら後のイベントを借りない）\n * - 受け取り側の重複排除のため、各イベントの id を冪等キーとして送ること\n */\n\nimport type { DatabaseSync } from 'node:sqlite';\n\nexport interface OutboxEvent<P = unknown> {\n  id: string;\n  topic: string;\n  aggregateId: string | null;\n  payload: P;\n  attempts: number;\n  createdAt: number;\n}\n\nexport interface OutboxOptions {\n  table?: string;\n  /** 借りた行の期限（ms）。この時間内に送り終わらない処理は別のリレーに拾い直される */\n  leaseMs?: number;\n  maxAttempts?: number;\n  baseBackoffMs?: number;\n  maxBackoffMs?: number;\n  now?: () => number;\n  random?: () => number;\n}\n\nexport function createOutbox(db: DatabaseSync, opts: OutboxOptions = {}) {\n  const table = opts.table ?? 'outbox';\n  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(table)) throw new RangeError(`invalid table name: ${table}`);\n  const { leaseMs = 60_000, maxAttempts = 10, baseBackoffMs = 1000, maxBackoffMs = 3600_000 } = opts;\n  const now = opts.now ?? Date.now;\n  const random = opts.random ?? Math.random;\n\n  db.exec(`CREATE TABLE IF NOT EXISTS ${table} (\n    seq INTEGER PRIMARY KEY AUTOINCREMENT,\n    id TEXT NOT NULL UNIQUE,\n    topic TEXT NOT NULL,\n    aggregate_id TEXT,\n    payload TEXT NOT NULL,\n    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'dead')),\n    attempts INTEGER NOT NULL DEFAULT 0,\n    available_at INTEGER NOT NULL,\n    lease_owner TEXT,\n    lease_until INTEGER,\n    last_error TEXT,\n    created_at INTEGER NOT NULL,\n    sent_at INTEGER\n  );\n  CREATE INDEX IF NOT EXISTS ${table}_ready ON ${table} (status, available_at);\n  CREATE INDEX IF NOT EXISTS ${table}_aggregate ON ${table} (aggregate_id, seq) WHERE aggregate_id IS NOT NULL;`);\n\n  const backoff = (attempts: number) => {\n    const exp = Math.min(maxBackoffMs, baseBackoffMs * 2 ** Math.max(0, attempts - 1));\n    return Math.round(exp * (0.5 + random() / 2)); // 50〜100% のゆらぎ（再試行が同時に集中しない）\n  };\n\n  return {\n    /** 業務データの更新と同じトランザクションの中で呼ぶ */\n    enqueue(topic: string, payload: unknown, { id = crypto.randomUUID(), aggregateId = null, delayMs = 0 }: { id?: string; aggregateId?: string | null; delayMs?: number } = {}): string {\n      const t = now();\n      db.prepare(`INSERT INTO ${table} (id, topic, aggregate_id, payload, available_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`).run(id, topic, aggregateId, JSON.stringify(payload), t + delayMs, t);\n      return id;\n    },\n\n    /** 送れる行を最大 limit 件借りる。同じ集約は古い順に 1 件ずつ */\n    claim(owner: string, limit = 50): OutboxEvent[] {\n      const t = now();\n      db.exec('BEGIN IMMEDIATE');\n      try {\n        const rows = db.prepare(`\n          SELECT o.seq, o.id, o.topic, o.aggregate_id, o.payload, o.attempts, o.created_at FROM ${table} o\n          WHERE o.status = 'pending' AND o.available_at <= ? AND (o.lease_until IS NULL OR o.lease_until <= ?)\n            AND (o.aggregate_id IS NULL OR NOT EXISTS (\n              SELECT 1 FROM ${table} p WHERE p.aggregate_id = o.aggregate_id AND p.seq < o.seq AND p.status = 'pending'))\n          ORDER BY o.seq LIMIT ?`).all(t, t, limit) as { seq: number; id: string; topic: string; aggregate_id: string | null; payload: string; attempts: number; created_at: number }[];\n        const lease = db.prepare(`UPDATE ${table} SET lease_owner = ?, lease_until = ? WHERE seq = ?`);\n        for (const r of rows) lease.run(owner, t + leaseMs, r.seq);\n        db.exec('COMMIT');\n        return rows.map((r) => ({ id: r.id, topic: r.topic, aggregateId: r.aggregate_id, payload: JSON.parse(r.payload), attempts: r.attempts, createdAt: r.created_at }));\n      } catch (e) {\n        db.exec('ROLLBACK');\n        throw e;\n      }\n    },\n\n    /** 送信成功。借りた本人で、期限内のときだけ確定する（期限切れなら別のリレーが送り直している可能性がある） */\n    markSent(id: string, owner: string): boolean {\n      const r = db.prepare(`UPDATE ${table} SET status = 'sent', sent_at = ?, lease_owner = NULL, lease_until = NULL WHERE id = ? AND status = 'pending' AND lease_owner = ?`).run(now(), id, owner);\n      return Number(r.changes) === 1;\n    },\n\n    /** 送信失敗。再試行の時刻を決め、上限を超えたら dead にする */\n    markFailed(id: string, owner: string, error: unknown): 'retry' | 'dead' | 'not_owner' {\n      const row = db.prepare(`SELECT attempts FROM ${table} WHERE id = ? AND status = 'pending' AND lease_owner = ?`).get(id, owner) as { attempts: number } | undefined;\n      if (!row) return 'not_owner';\n      const attempts = row.attempts + 1;\n      const message = (error instanceof Error ? error.message : String(error)).slice(0, 1000);\n      const dead = attempts >= maxAttempts;\n      db.prepare(`UPDATE ${table} SET attempts = ?, status = ?, available_at = ?, last_error = ?, lease_owner = NULL, lease_until = NULL WHERE id = ?`).run(attempts, dead ? 'dead' : 'pending', now() + (dead ? 0 : backoff(attempts)), message, id);\n      return dead ? 'dead' : 'retry';\n    },\n\n    /** dead になったイベントを再送の対象に戻す（原因を直した後に運用者が実行） */\n    redrive(ids?: string[]): number {\n      const t = now();\n      if (ids) return ids.reduce((n, id) => n + Number(db.prepare(`UPDATE ${table} SET status = 'pending', attempts = 0, available_at = ? WHERE id = ? AND status = 'dead'`).run(t, id).changes), 0);\n      return Number(db.prepare(`UPDATE ${table} SET status = 'pending', attempts = 0, available_at = ? WHERE status = 'dead'`).run(t).changes);\n    },\n\n    /** 送信済みの古い行を消す */\n    purgeSent(olderThanMs: number): number {\n      return Number(db.prepare(`DELETE FROM ${table} WHERE status = 'sent' AND sent_at < ?`).run(now() - olderThanMs).changes);\n    },\n\n    stats(): Record<'pending' | 'sent' | 'dead', number> {\n      const out = { pending: 0, sent: 0, dead: 0 };\n      for (const r of db.prepare(`SELECT status, count(*) AS n FROM ${table} GROUP BY status`).all() as { status: keyof typeof out; n: number }[]) out[r.status] = r.n;\n      return out;\n    },\n\n    /** 1 回分のリレー処理: 借りて、送って、結果を記録する */\n    async relayOnce(owner: string, send: (event: OutboxEvent) => Promise<void>, limit = 50) {\n      const events = this.claim(owner, limit);\n      const result = { sent: 0, retry: 0, dead: 0 };\n      for (const ev of events) {\n        try {\n          await send(ev);\n          if (this.markSent(ev.id, owner)) result.sent++;\n        } catch (e) {\n          const r = this.markFailed(ev.id, owner, e);\n          if (r !== 'not_owner') result[r]++;\n        }\n      }\n      return result;\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { DatabaseSync } from 'node:sqlite';\nimport { createOutbox } from './transactionalOutbox';\n\nconst db = new DatabaseSync(':memory:');\ndb.exec('CREATE TABLE orders (id TEXT PRIMARY KEY, status TEXT NOT NULL)');\nconst outbox = createOutbox(db, { maxAttempts: 8 });\n\n// 注文の確定と「確定メールを送る」イベントを同じトランザクションで保存する\nfunction confirmOrder(orderId: string) {\n  db.exec('BEGIN');\n  try {\n    db.prepare('INSERT INTO orders (id, status) VALUES (?, ?)').run(orderId, 'confirmed');\n    outbox.enqueue('order.confirmed', { orderId, email: 'buyer@example.com' }, { aggregateId: orderId });\n    db.exec('COMMIT');\n  } catch (e) {\n    db.exec('ROLLBACK'); // 注文もイベントも残らない\n    throw e;\n  }\n}\nconfirmOrder('ord_1001');\n\n// 別のプロセス（または定期実行）でリレーを回す\nconst result = await outbox.relayOnce('relay-1', async (event) => {\n  // 受け取り側が重複を除けるよう、event.id を冪等キーとして送る\n  await fetch('https://hooks.example.com/orders', { method: 'POST', headers: { 'idempotency-key': event.id, 'content-type': 'application/json' }, body: JSON.stringify(event.payload) }).then((r) => {\n    if (!r.ok) throw new Error(`HTTP ${r.status}`);\n  });\n});\nconsole.log(result, outbox.stats()); // 送信先に届かなければ retry（あとで再試行）\n",
+      "role": "example"
+    },
+    {
+      "name": "transactionalOutbox.test.ts",
+      "language": "typescript",
+      "code": "import { DatabaseSync } from 'node:sqlite';\nimport { describe, expect, it } from 'vitest';\nimport { createOutbox } from './transactionalOutbox';\n\nconst setup = (opts = {}) => {\n  let t = 1_000;\n  const db = new DatabaseSync(':memory:');\n  const box = createOutbox(db, { now: () => t, random: () => 1, baseBackoffMs: 100, maxBackoffMs: 1000, leaseMs: 500, ...opts });\n  return { db, box, at: (ms: number) => (t = ms), get t() { return t; } };\n};\n\ndescribe('createOutbox', () => {\n  it('巻き戻したトランザクションのイベントは見えず、commit したものだけ届く', async () => {\n    const { db, box } = setup();\n    db.exec('BEGIN');\n    box.enqueue('a', { n: 1 });\n    db.exec('ROLLBACK');\n    db.exec('BEGIN');\n    box.enqueue('b', { n: 2 }, { id: 'e2' });\n    db.exec('COMMIT');\n    const got: unknown[] = [];\n    expect(await box.relayOnce('r', async (e) => void got.push([e.id, e.topic, e.payload]))).toEqual({ sent: 1, retry: 0, dead: 0 });\n    expect(got).toEqual([['e2', 'b', { n: 2 }]]);\n    expect(box.stats()).toEqual({ pending: 0, sent: 1, dead: 0 });\n    expect(() => box.enqueue('b', {}, { id: 'e2' })).toThrow(); // id は一意\n  });\n\n  it('借りている間は別のリレーに渡さず、期限が切れたら拾い直す。期限切れ後の確定は拒否', () => {\n    const s = setup();\n    s.box.enqueue('a', {}, { id: 'x' });\n    expect(s.box.claim('r1').map((e) => e.id)).toEqual(['x']);\n    expect(s.box.claim('r2')).toEqual([]);\n    s.at(1_500);\n    expect(s.box.claim('r2').map((e) => e.id)).toEqual(['x']);\n    expect(s.box.markSent('x', 'r1')).toBe(false); // r1 は期限切れで、もう持ち主ではない\n    expect(s.box.markSent('x', 'r2')).toBe(true);\n  });\n\n  it('失敗は指数バックオフ（上限あり）で再試行し、上限回数で dead。redrive で戻す', async () => {\n    const s = setup({ maxAttempts: 4 });\n    s.box.enqueue('a', {}, { id: 'x' });\n    const fail = async () => { throw new Error('HTTP 503'); };\n    const waits: number[] = [];\n    for (let i = 0; i < 4; i++) {\n      const r = await s.box.relayOnce('r', fail);\n      const row = s.db.prepare('SELECT available_at, status, last_error FROM outbox').get() as { available_at: number; status: string; last_error: string };\n      waits.push(row.available_at - s.t);\n      if (i < 3) {\n        expect(r).toEqual({ sent: 0, retry: 1, dead: 0 });\n        expect(await s.box.relayOnce('r', fail)).toEqual({ sent: 0, retry: 0, dead: 0 }); // 待ち時間中は借りられない\n        s.at(row.available_at);\n      } else {\n        expect(r.dead).toBe(1);\n        expect(row).toMatchObject({ status: 'dead', last_error: 'HTTP 503' });\n      }\n    }\n    expect(waits.slice(0, 3)).toEqual([100, 200, 400]);\n    expect(s.box.redrive(['nope'])).toBe(0);\n    expect(s.box.redrive()).toBe(1);\n    expect((await s.box.relayOnce('r', async () => {})).sent).toBe(1);\n  });\n\n  it('同じ集約は作成順。前が未送信なら後を借りない', async () => {\n    const s = setup();\n    s.box.enqueue('order.created', {}, { id: 'o1-a', aggregateId: 'o1' });\n    s.box.enqueue('order.paid', {}, { id: 'o1-b', aggregateId: 'o1' });\n    s.box.enqueue('order.created', {}, { id: 'o2-a', aggregateId: 'o2' });\n    s.box.enqueue('misc', {}, { id: 'free' });\n    expect(s.box.claim('r').map((e) => e.id)).toEqual(['o1-a', 'o2-a', 'free']);\n    s.box.markSent('o2-a', 'r');\n    s.box.markSent('free', 'r');\n    s.box.markFailed('o1-a', 'r', new Error('x'));\n    s.at(s.t + 10_000);\n    expect(s.box.claim('r2').map((e) => e.id)).toEqual(['o1-a']); // o1-b は o1-a が終わるまで待つ\n    s.box.markSent('o1-a', 'r2');\n    expect(s.box.claim('r2').map((e) => e.id)).toEqual(['o1-b']);\n    expect(s.box.markFailed('o1-b', 'someone-else', 'e')).toBe('not_owner');\n  });\n\n  it('送信済みの古い行を消す・遅延投入・不正な表名', () => {\n    const s = setup();\n    s.box.enqueue('later', {}, { id: 'd', delayMs: 1000 });\n    expect(s.box.claim('r')).toEqual([]);\n    s.at(s.t + 1000);\n    expect(s.box.claim('r').map((e) => e.id)).toEqual(['d']);\n    s.box.markSent('d', 'r');\n    s.at(s.t + 5000);\n    expect(s.box.purgeSent(10_000)).toBe(0);\n    expect(s.box.purgeSent(1000)).toBe(1);\n    expect(() => createOutbox(new DatabaseSync(':memory:'), { table: 'x y' })).toThrow(RangeError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "業務データの更新と送るべきイベントを同じトランザクションで保存し、リレーが期限付きで借りて送る。指数バックオフの再試行・dead と再投入・同じ集約の順序保証に対応。",
+    "useCases": [
+      "トランザクショナル・アウトボックス（業務データとイベントの同時保存・確実な配送）が必要な案件の実装で。",
+      "業務データの更新と送るべきイベントを同じトランザクションで保存し、リレーが期限付きで借りて送る。指数バックオフの再試行・dead と再投入・同じ集約の順序保証に対応。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "transactionalOutbox",
+      "インフラ",
+      "アウトボックス",
+      "Outbox パターン",
+      "トランザクショナルアウトボックス",
+      "イベント配送",
+      "少なくとも1回",
+      "at-least-once",
+      "デュアルライト",
+      "メッセージング",
+      "outbox"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "sqlite",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 22.13 以上（node:sqlite を使用）。@types/node も node:sqlite の型を含む版を使う。"
+    ],
+    "exports": [
+      {
+        "file": "transactionalOutbox.ts",
+        "name": "OutboxEvent",
+        "declaration": "export interface OutboxEvent<P = unknown> {\n  id: string;\n  topic: string;\n  aggregateId: string | null;\n  payload: P;\n  attempts: number;\n  createdAt: number;\n}"
+      },
+      {
+        "file": "transactionalOutbox.ts",
+        "name": "OutboxOptions",
+        "declaration": "export interface OutboxOptions {\n  table?: string;\n  /** 借りた行の期限（ms）。この時間内に送り終わらない処理は別のリレーに拾い直される */\n  leaseMs?: number;\n  maxAttempts?: number;\n  baseBackoffMs?: number;\n  maxBackoffMs?: number;\n  now?: () => number;\n  random?: () => number;\n}"
+      },
+      {
+        "file": "transactionalOutbox.ts",
+        "name": "createOutbox",
+        "declaration": "export function createOutbox(db: DatabaseSync, opts: OutboxOptions = {});"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル transactionalOutbox.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "少なくとも 1 回の配送なので、受け取り側でイベント ID による重複排除が必要。SQLite 用の実装で、PostgreSQL では SELECT ... FOR UPDATE SKIP LOCKED に置き換える。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（transactionalOutbox.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/transactionalOutbox.ts",
+    "commit": null,
+    "sha256": "1f5ae57045cfaff6e8ee8a3efaf699b00d1109173ee821ee3cbd8cb1c8be2d7a",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "transactionalOutbox.ts",
+      "path": "scripts/catalog/biz-library/transactionalOutbox.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "83e52fb87512941a13656ae3c09879c0acf38123aeda2c2ce924faf38aa33d42",
+    "checkedAt": "2026-11-24T12:44:34.271Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.993Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.271Z"
+      }
+    ]
+  }
+}

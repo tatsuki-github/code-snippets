@@ -1,0 +1,145 @@
+{
+  "schemaVersion": 2,
+  "id": "6f71879e-1690-4557-9590-d46c7573e112",
+  "title": "非同期キャッシュ（single-flight・stale-while-revalidate・LRU）",
+  "description": "同じキーの同時取得を 1 回にまとめ、TTL の間は再利用し、期限後もしばらく古い値を返しながら裏で取り直す。失敗はキャッシュせず、invalidate 中に完了した古い取得は書き戻さない。\n前提・注意: プロセス内のメモリキャッシュ。複数台で一貫させたい値（権限・残高など）には使わず、更新時は各台で invalidate するか TTL を短くする。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "キャッシュ",
+    "cache",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "asyncCache.ts",
+      "language": "typescript",
+      "code": "/**\n * 非同期キャッシュ（single-flight・TTL・stale-while-revalidate・LRU 上限）: マスタ・設定・外部 API の結果を短時間だけ再利用する。\n *\n * - 同じキーの同時の取得は 1 回にまとめる（single-flight。キャッシュが切れた瞬間に DB・API へ同じ問い合わせが殺到しない）\n * - ttlMs の間は新鮮。staleMs の間は古い値をすぐ返しつつ、裏で 1 回だけ取り直す（stale-while-revalidate）\n * - 取得の失敗はキャッシュしない。裏の取り直しが失敗しても古い値を staleMs まで使い続ける（onError で通知）\n * - maxEntries を超えたら最も長く使われていないキーから捨てる（LRU）。invalidate / invalidatePrefix で明示的に消せる\n * - 世代番号で、invalidate 中に完了した古い取得の結果を書き戻さない\n */\n\nexport interface AsyncCacheOptions {\n  ttlMs: number;\n  /** ttl 経過後も古い値を返してよい追加時間（0 で無効） */\n  staleMs?: number;\n  maxEntries?: number;\n  onError?: (key: string, error: unknown) => void;\n  now?: () => number;\n}\n\ninterface Entry<V> {\n  value?: { v: V; at: number };\n  inflight?: Promise<V>;\n  gen: number;\n}\n\nexport function createAsyncCache<V>({ ttlMs, staleMs = 0, maxEntries = 1000, onError, now = Date.now }: AsyncCacheOptions) {\n  const map = new Map<string, Entry<V>>();\n  let generation = 0;\n\n  const touch = (key: string, e: Entry<V>) => {\n    map.delete(key);\n    map.set(key, e);\n    while (map.size > maxEntries) {\n      // 取得中のキーは捨てない（待っている呼び出しがある）\n      const victim = [...map.entries()].find(([, x]) => !x.inflight);\n      if (!victim) break;\n      map.delete(victim[0]);\n    }\n  };\n\n  const load = (key: string, e: Entry<V>, loader: (key: string) => Promise<V>): Promise<V> => {\n    if (e.inflight) return e.inflight;\n    const gen = e.gen;\n    const p = Promise.resolve()\n      .then(() => loader(key))\n      .then(\n        (v) => {\n          if (map.get(key) === e && e.gen === gen) e.value = { v, at: now() };\n          return v;\n        },\n        (err) => {\n          throw err;\n        },\n      )\n      .finally(() => {\n        if (e.inflight === p) e.inflight = undefined;\n        if (!e.value && map.get(key) === e && !e.inflight) map.delete(key); // 失敗して値も無いなら残さない\n      });\n    e.inflight = p;\n    return p;\n  };\n\n  return {\n    /** キャッシュがあれば返し、無ければ loader で取得する */\n    async get(key: string, loader: (key: string) => Promise<V>): Promise<V> {\n      let e = map.get(key);\n      if (!e) {\n        e = { gen: generation };\n        map.set(key, e);\n      }\n      touch(key, e);\n      const age = e.value ? now() - e.value.at : Infinity;\n      if (e.value && age < ttlMs) return e.value.v;\n      if (e.value && age < ttlMs + staleMs) {\n        // 古い値をすぐ返し、裏で取り直す（失敗しても古い値は残す）\n        load(key, e, loader).catch((err) => onError?.(key, err));\n        return e.value.v;\n      }\n      return load(key, e, loader);\n    },\n    /** 値を直接入れる（更新 API の応答をそのまま使うときなど） */\n    set(key: string, value: V) {\n      const e = map.get(key) ?? { gen: generation };\n      e.gen++;\n      e.value = { v: value, at: now() };\n      touch(key, e);\n    },\n    invalidate(key: string) {\n      const e = map.get(key);\n      if (e) e.gen++;\n      map.delete(key);\n    },\n    invalidatePrefix(prefix: string) {\n      for (const [k, e] of [...map]) if (k.startsWith(prefix)) {\n        e.gen++;\n        map.delete(k);\n      }\n    },\n    clear() {\n      generation++;\n      for (const e of map.values()) e.gen++;\n      map.clear();\n    },\n    size: () => map.size,\n    peek: (key: string) => map.get(key)?.value?.v,\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createAsyncCache } from './asyncCache';\n\ntype Product = { id: string; name: string; price: number };\n\n// 商品マスタを 60 秒キャッシュし、その後 5 分は古い値を返しながら裏で取り直す\nconst products = createAsyncCache<Product>({\n  ttlMs: 60_000,\n  staleMs: 300_000,\n  maxEntries: 5_000,\n  onError: (key, e) => console.warn(`[cache] refresh failed: ${key}`, e),\n});\n\nlet dbQueries = 0;\nconst findProduct = async (key: string): Promise<Product> => {\n  dbQueries++;\n  return { id: key.replace('product:', ''), name: 'A4 コピー用紙', price: 550 };\n};\n\n// 同時に 100 件来ても、DB への問い合わせは 1 回\nconst many = await Promise.all(Array.from({ length: 100 }, () => products.get('product:p-1', findProduct)));\nconsole.log(many.length, dbQueries); // 100 1\n\n// 価格を更新したら消す（次の get で取り直す）\nproducts.invalidate('product:p-1');\n",
+      "role": "example"
+    },
+    {
+      "name": "asyncCache.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it, vi } from 'vitest';\nimport { createAsyncCache } from './asyncCache';\n\ndescribe('createAsyncCache', () => {\n  it('同時の取得を 1 回にまとめ、TTL の間は再利用する', async () => {\n    let t = 0;\n    const loader = vi.fn(async (k: string) => `${k}@${t}`);\n    const c = createAsyncCache<string>({ ttlMs: 100, now: () => t });\n    const r = await Promise.all([c.get('a', loader), c.get('a', loader), c.get('a', loader)]);\n    expect(r).toEqual(['a@0', 'a@0', 'a@0']);\n    expect(loader).toHaveBeenCalledTimes(1);\n    t = 99;\n    expect(await c.get('a', loader)).toBe('a@0');\n    t = 100;\n    expect(await c.get('a', loader)).toBe('a@100'); // stale なしなら期限切れで取り直して待つ\n    expect(loader).toHaveBeenCalledTimes(2);\n  });\n\n  it('stale の間は古い値をすぐ返して裏で 1 回だけ取り直し、失敗しても古い値を使い続ける', async () => {\n    let t = 0;\n    let n = 0;\n    let failNext = false;\n    const onError = vi.fn();\n    const loader = async () => {\n      if (failNext) throw new Error('db down');\n      return ++n;\n    };\n    const c = createAsyncCache<number>({ ttlMs: 10, staleMs: 100, now: () => t, onError });\n    expect(await c.get('k', loader)).toBe(1);\n    t = 50;\n    expect(await Promise.all([c.get('k', loader), c.get('k', loader)])).toEqual([1, 1]);\n    await vi.waitFor(() => expect(c.peek('k')).toBe(2));\n    expect(n).toBe(2); // 裏の取り直しは 1 回\n    t = 70;\n    failNext = true;\n    expect(await c.get('k', loader)).toBe(2);\n    await vi.waitFor(() => expect(onError).toHaveBeenCalledWith('k', expect.any(Error)));\n    expect(c.peek('k')).toBe(2);\n    t = 200; // ttl + stale を過ぎたら待って取り直す（失敗はそのまま投げる）\n    await expect(c.get('k', loader)).rejects.toThrow('db down');\n  });\n\n  it('失敗はキャッシュせず、次の get で再試行する', async () => {\n    let calls = 0;\n    const c = createAsyncCache<string>({ ttlMs: 1000 });\n    const flaky = async () => {\n      if (++calls === 1) throw new Error('first');\n      return 'ok';\n    };\n    await expect(c.get('x', flaky)).rejects.toThrow('first');\n    expect(c.size()).toBe(0);\n    expect(await c.get('x', flaky)).toBe('ok');\n  });\n\n  it('取得中に invalidate されたら、古い結果を書き戻さない', async () => {\n    let release: ((v: string) => void) | undefined;\n    const c = createAsyncCache<string>({ ttlMs: 1000 });\n    const p = c.get('u:1', () => new Promise((r) => (release = r)));\n    await vi.waitFor(() => expect(release).toBeTypeOf('function')); // loader は次のマイクロタスクで呼ばれる\n    c.invalidate('u:1');\n    release!('old');\n    expect(await p).toBe('old'); // 待っていた呼び出しには返す\n    expect(c.peek('u:1')).toBeUndefined();\n    c.set('u:2', 'v2');\n    c.set('u:3', 'v3');\n    c.set('x:1', 'x');\n    c.invalidatePrefix('u:');\n    expect([c.peek('u:2'), c.peek('x:1')]).toEqual([undefined, 'x']);\n  });\n\n  it('LRU: 上限を超えたら最も長く使っていないキーを捨てる', async () => {\n    const c = createAsyncCache<number>({ ttlMs: 1000, maxEntries: 2 });\n    await c.get('a', async () => 1);\n    await c.get('b', async () => 2);\n    await c.get('a', async () => 99); // a を使う → b が最も古い\n    await c.get('c', async () => 3);\n    expect([c.peek('a'), c.peek('b'), c.peek('c')]).toEqual([1, undefined, 3]);\n    c.clear();\n    expect(c.size()).toBe(0);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "同じキーの同時取得を 1 回にまとめ、TTL の間は再利用し、期限後もしばらく古い値を返しながら裏で取り直す。失敗はキャッシュせず、invalidate 中に完了した古い取得は書き戻さない。",
+    "useCases": [
+      "非同期キャッシュ（single-flight・stale-while-revalidate・LRU）が必要な案件の実装で。",
+      "同じキーの同時取得を 1 回にまとめ、TTL の間は再利用し、期限後もしばらく古い値を返しながら裏で取り直す。失敗はキャッシュせず、invalidate 中に完了した古い取得は書き戻さない。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "asyncCache",
+      "データ・API",
+      "キャッシュ",
+      "single-flight",
+      "singleflight",
+      "stale-while-revalidate",
+      "SWR",
+      "LRU",
+      "メモ化",
+      "キャッシュの殺到防止",
+      "thundering herd",
+      "キャッシュ",
+      "cache"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "asyncCache.ts",
+        "name": "AsyncCacheOptions",
+        "declaration": "export interface AsyncCacheOptions {\n  ttlMs: number;\n  /** ttl 経過後も古い値を返してよい追加時間（0 で無効） */\n  staleMs?: number;\n  maxEntries?: number;\n  onError?: (key: string, error: unknown) => void;\n  now?: () => number;\n}"
+      },
+      {
+        "file": "asyncCache.ts",
+        "name": "createAsyncCache",
+        "declaration": "export function createAsyncCache<V>({ ttlMs, staleMs = 0, maxEntries = 1000, onError, now = Date.now }: AsyncCacheOptions);"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル asyncCache.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "プロセス内のメモリキャッシュ。複数台で一貫させたい値（権限・残高など）には使わず、更新時は各台で invalidate するか TTL を短くする。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（asyncCache.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/asyncCache.ts",
+    "commit": null,
+    "sha256": "7896418ef0cacdeb9f24bdc75ba43e372a6119f635830f0f3363488af7077151",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "asyncCache.ts",
+      "path": "scripts/catalog/biz-library/asyncCache.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "af48213e700fd0bb1da5a14aa420a706b2a0632e126fc014c1419915e87256a4",
+    "checkedAt": "2026-11-24T12:44:34.270Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.991Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.270Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,153 @@
+{
+  "schemaVersion": 2,
+  "id": "0dd22434-a31b-4ed3-b3f3-e5ad8b244437",
+  "title": "応答の圧縮（Accept-Encoding の交渉・gzip / deflate / br）",
+  "description": "Accept-Encoding の q 値を RFC 9110 どおりに解釈して方式を選び、CompressionStream で圧縮する。小さい本文・圧縮済みの形式・Range・no-transform は圧縮せず、Vary と弱い ETag を付ける。\n前提・注意: br は CompressionStream の標準に無いため、Node.js の zlib などを compressors で渡す。CDN が圧縮する構成ではアプリ側で二重に圧縮しない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "HTTP",
+    "compression",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "contentEncoding.ts",
+      "language": "typescript",
+      "code": "/**\n * 応答の圧縮（Accept-Encoding の交渉と gzip / deflate / br での圧縮）\n *\n * - Accept-Encoding の q 値（\"gzip;q=0.8, br, *;q=0\"）を RFC 9110 どおりに読み、サーバーが使える方式から最も好まれるものを選ぶ。\n *   q=0 は「使わないで」、identity;q=0 と * ;q=0 は「無圧縮も不可」（その場合は 406 を返すべき）\n * - 圧縮しない条件: 小さい本文（minBytes 未満）・画像や ZIP など圧縮済みの形式・Content-Encoding が付いている・HEAD / 204 / 304・\n *   Cache-Control: no-transform。Range 付きのリクエストにも圧縮しない（バイト位置がずれるため）\n * - 圧縮するときは Content-Length を外し、Vary: Accept-Encoding を足す（CDN が別の利用者へ違う形式を返さないように）\n * - 圧縮は Web 標準の CompressionStream（gzip / deflate）。br は Node.js の zlib を使うなら compressors で渡す\n */\n\nexport type Encoding = 'br' | 'gzip' | 'deflate' | 'identity';\n\n/** Accept-Encoding を解釈して、使える方式のうち最も好まれるものを返す。無圧縮も不可なら null */\nexport function negotiateEncoding(header: string | null, supported: Encoding[] = ['br', 'gzip', 'deflate']): Encoding | null {\n  if (header === null || header.trim() === '') return 'identity';\n  const prefs = new Map<string, number>();\n  for (const part of header.split(',')) {\n    const [rawName, ...params] = part.trim().split(';');\n    const name = rawName!.trim().toLowerCase();\n    if (!name) continue;\n    let q = 1;\n    for (const p of params) {\n      const m = /^\\s*q\\s*=\\s*([01](?:\\.\\d{0,3})?)\\s*$/i.exec(p);\n      if (m) q = Math.min(1, Number(m[1]));\n    }\n    prefs.set(name === 'x-gzip' ? 'gzip' : name, q);\n  }\n  const star = prefs.get('*');\n  const qOf = (enc: Encoding) => prefs.get(enc) ?? (star !== undefined ? star : enc === 'identity' ? 1 : 0);\n  let best: Encoding | null = null;\n  let bestQ = 0;\n  // 同じ q なら supported の順（サーバーの好み）を優先\n  for (const enc of supported) {\n    const q = qOf(enc);\n    if (q > bestQ) [best, bestQ] = [enc, q];\n  }\n  // identity は明示（または *）されたときだけ q を比べる。書かれていなければ、使える圧縮方式が無いときの最後の手段\n  const explicitIdentity = prefs.has('identity') ? prefs.get('identity')! : star;\n  if (best) return explicitIdentity !== undefined && explicitIdentity > bestQ ? 'identity' : best;\n  return explicitIdentity === 0 ? null : 'identity';\n}\n\nconst INCOMPRESSIBLE = /^(image\\/(?!svg\\+xml)|video\\/|audio\\/|font\\/woff2?|application\\/(zip|gzip|x-gzip|x-7z|x-rar|pdf|octet-stream|wasm))/i;\n\nexport interface CompressOptions {\n  minBytes?: number;\n  supported?: Encoding[];\n  /** 'br' などを追加する: 入力の ReadableStream を圧縮した ReadableStream にする関数 */\n  compressors?: Partial<Record<Encoding, (body: ReadableStream<Uint8Array>) => ReadableStream<Uint8Array>>>;\n}\n\nconst appendVary = (headers: Headers) => {\n  const vary = headers.get('vary');\n  if (!vary) headers.set('vary', 'Accept-Encoding');\n  else if (!/(^|,)\\s*(accept-encoding|\\*)\\s*(,|$)/i.test(vary)) headers.set('vary', `${vary}, Accept-Encoding`);\n};\n\n/** 応答を必要に応じて圧縮する。圧縮しない場合も、圧縮の可能性がある形式なら Vary を付ける */\nexport function compressResponse(req: Request, res: Response, { minBytes = 1024, supported, compressors = {} }: CompressOptions = {}): Response {\n  const usable = (supported ?? (['br', 'gzip', 'deflate'] as Encoding[])).filter((e) => e === 'gzip' || e === 'deflate' || !!compressors[e]);\n  const type = res.headers.get('content-type') ?? '';\n  const length = res.headers.get('content-length');\n  const skip =\n    !res.body || req.method === 'HEAD' || res.status === 204 || res.status === 304 || res.status === 206 ||\n    res.headers.has('content-encoding') || /no-transform/i.test(res.headers.get('cache-control') ?? '') ||\n    req.headers.has('range') || INCOMPRESSIBLE.test(type) || (length !== null && Number(length) < minBytes);\n  if (skip) return res;\n  const headers = new Headers(res.headers);\n  appendVary(headers);\n  const enc = negotiateEncoding(req.headers.get('accept-encoding'), usable);\n  if (!enc || enc === 'identity') return new Response(res.body, { status: res.status, statusText: res.statusText, headers });\n  const body = compressors[enc] ? compressors[enc]!(res.body!) : res.body!.pipeThrough(new CompressionStream(enc as 'gzip' | 'deflate'));\n  headers.set('content-encoding', enc);\n  headers.delete('content-length');\n  // 強い ETag は圧縮で中身が変わるので弱い ETag にする\n  const etag = headers.get('etag');\n  if (etag && !etag.startsWith('W/')) headers.set('etag', `W/${etag}`);\n  return new Response(body, { status: res.status, statusText: res.statusText, headers });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { compressResponse, negotiateEncoding } from './contentEncoding';\n\nconsole.log(negotiateEncoding('gzip;q=0.8, br')); // 'br'\nconsole.log(negotiateEncoding('gzip;q=0, deflate;q=0')); // 'identity'\nconsole.log(negotiateEncoding('*;q=0')); // null（無圧縮も不可 → 406）\n\n// fetch ハンドラーの最後で圧縮する（Cloudflare Workers・Deno・Node の fetch サーバー）\nexport async function handler(req: Request): Promise<Response> {\n  const rows = Array.from({ length: 500 }, (_, i) => ({ id: i, name: `取引先 ${i}`, status: 'active' }));\n  const res = Response.json(rows);\n  return compressResponse(req, res, { minBytes: 1024 });\n}\n\nconst res = await handler(new Request('https://api.example.com/customers', { headers: { 'accept-encoding': 'gzip, deflate' } }));\nconsole.log(res.headers.get('content-encoding'), res.headers.get('vary')); // gzip Accept-Encoding\n",
+      "role": "example"
+    },
+    {
+      "name": "contentEncoding.test.ts",
+      "language": "typescript",
+      "code": "import { gunzipSync, inflateSync, brotliDecompressSync, constants } from 'node:zlib';\nimport { Readable } from 'node:stream';\nimport { createBrotliCompress } from 'node:zlib';\nimport { describe, expect, it } from 'vitest';\nimport { compressResponse, negotiateEncoding } from './contentEncoding';\n\ndescribe('negotiateEncoding', () => {\n  it('q 値・ワイルドカード・identity の扱い（RFC 9110 12.5.3）', () => {\n    expect(negotiateEncoding(null)).toBe('identity');\n    expect(negotiateEncoding('')).toBe('identity');\n    expect(negotiateEncoding('gzip, deflate, br')).toBe('br'); // 同じ q はサーバーの好みの順\n    expect(negotiateEncoding('gzip;q=1.0, br;q=0.5')).toBe('gzip');\n    expect(negotiateEncoding('GZIP; Q=0.9')).toBe('gzip');\n    expect(negotiateEncoding('x-gzip')).toBe('gzip');\n    expect(negotiateEncoding('compress, zstd')).toBe('identity'); // 使えない方式だけ\n    expect(negotiateEncoding('gzip;q=0')).toBe('identity');\n    expect(negotiateEncoding('*')).toBe('br');\n    expect(negotiateEncoding('*;q=0.5, gzip;q=0')).toBe('br');\n    expect(negotiateEncoding('identity;q=0')).toBe(null); // 圧縮方式の指定が無く、無圧縮も不可\n    expect(negotiateEncoding('gzip, identity;q=0')).toBe('gzip');\n    expect(negotiateEncoding('*;q=0')).toBe(null);\n    expect(negotiateEncoding('br;q=0.4, identity;q=0.5')).toBe('identity');\n    expect(negotiateEncoding('gzip;q=abc')).toBe('gzip'); // 壊れた q は無視（既定 1）\n    expect(negotiateEncoding('br', ['gzip'])).toBe('identity');\n  });\n});\n\nconst big = 'あいうえお,'.repeat(1000);\nconst json = (body: string, init: ResponseInit = {}) => new Response(body, { ...init, headers: { 'content-type': 'application/json', 'content-length': String(new TextEncoder().encode(body).length), ...(init.headers as Record<string, string>) } });\nconst req = (ae = 'gzip', extra: Record<string, string> = {}, method = 'GET') => new Request('https://x.test/', { method, headers: { 'accept-encoding': ae, ...extra } });\nconst bytes = async (r: Response) => Buffer.from(await r.arrayBuffer());\n\ndescribe('compressResponse', () => {\n  it('gzip / deflate で圧縮し、Content-Length を外して Vary と弱い ETag を付ける', async () => {\n    const r = compressResponse(req('gzip'), json(big, { headers: { etag: '\"v1\"', vary: 'Origin' } }));\n    expect(r.headers.get('content-encoding')).toBe('gzip');\n    expect(r.headers.get('content-length')).toBeNull();\n    expect(r.headers.get('vary')).toBe('Origin, Accept-Encoding');\n    expect(r.headers.get('etag')).toBe('W/\"v1\"');\n    const raw = await bytes(r);\n    expect(raw.length).toBeLessThan(big.length / 5);\n    expect(gunzipSync(raw).toString()).toBe(big);\n    const d = compressResponse(req('deflate'), json(big));\n    expect(inflateSync(await bytes(d)).toString()).toBe(big);\n  });\n\n  it('br は compressors で渡したときだけ使う', async () => {\n    const br = (body: ReadableStream<Uint8Array>) => Readable.toWeb(Readable.fromWeb(body as never).pipe(createBrotliCompress({ params: { [constants.BROTLI_PARAM_QUALITY]: 4 } }))) as unknown as ReadableStream<Uint8Array>;\n    expect(compressResponse(req('br, gzip;q=0.5'), json(big)).headers.get('content-encoding')).toBe('gzip');\n    const r = compressResponse(req('br, gzip;q=0.5'), json(big), { compressors: { br } });\n    expect(r.headers.get('content-encoding')).toBe('br');\n    expect(brotliDecompressSync(await bytes(r)).toString()).toBe(big);\n  });\n\n  it('圧縮しない条件では元の応答をそのまま返す', async () => {\n    const same = (r: Request, res: Response) => expect(compressResponse(r, res)).toBe(res);\n    same(req(), json('{\"small\":true}'));\n    same(req(), new Response(big, { headers: { 'content-type': 'image/png' } }));\n    same(req(), new Response(big, { headers: { 'content-type': 'text/plain', 'content-encoding': 'gzip' } }));\n    same(req(), new Response(big, { headers: { 'content-type': 'text/plain', 'cache-control': 'public, no-transform' } }));\n    same(req('gzip', { range: 'bytes=0-10' }), json(big));\n    same(req('gzip', {}, 'HEAD'), json(big));\n    same(req(), new Response(null, { status: 204 }));\n    expect(compressResponse(req(), new Response(big, { headers: { 'content-type': 'image/svg+xml' } })).headers.get('content-encoding')).toBe('gzip');\n  });\n\n  it('identity を選んだときも Vary を付け、本文は変えない', async () => {\n    const r = compressResponse(req('gzip;q=0'), json(big, { headers: { vary: 'accept-encoding' } }));\n    expect(r.headers.get('content-encoding')).toBeNull();\n    expect(r.headers.get('vary')).toBe('accept-encoding');\n    expect(await r.text()).toBe(big);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Accept-Encoding の q 値を RFC 9110 どおりに解釈して方式を選び、CompressionStream で圧縮する。小さい本文・圧縮済みの形式・Range・no-transform は圧縮せず、Vary と弱い ETag を付ける。",
+    "useCases": [
+      "応答の圧縮（Accept-Encoding の交渉・gzip / deflate / br）が必要な案件の実装で。",
+      "Accept-Encoding の q 値を RFC 9110 どおりに解釈して方式を選び、CompressionStream で圧縮する。小さい本文・圧縮済みの形式・Range・no-transform は圧縮せず、Vary と弱い ETag を付ける。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "contentEncoding",
+      "インフラ",
+      "gzip",
+      "圧縮",
+      "Accept-Encoding",
+      "Content-Encoding",
+      "brotli",
+      "レスポンス圧縮",
+      "Vary",
+      "HTTP",
+      "compression"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "contentEncoding.ts",
+        "name": "Encoding",
+        "declaration": "export type Encoding = 'br' | 'gzip' | 'deflate' | 'identity';"
+      },
+      {
+        "file": "contentEncoding.ts",
+        "name": "negotiateEncoding",
+        "declaration": "export function negotiateEncoding(header: string | null, supported: Encoding[] = ['br', 'gzip', 'deflate']): Encoding | null;"
+      },
+      {
+        "file": "contentEncoding.ts",
+        "name": "CompressOptions",
+        "declaration": "export interface CompressOptions {\n  minBytes?: number;\n  supported?: Encoding[];\n  /** 'br' などを追加する: 入力の ReadableStream を圧縮した ReadableStream にする関数 */\n  compressors?: Partial<Record<Encoding, (body: ReadableStream<Uint8Array>) => ReadableStream<Uint8Array>>>;\n}"
+      },
+      {
+        "file": "contentEncoding.ts",
+        "name": "compressResponse",
+        "declaration": "export function compressResponse(req: Request, res: Response, { minBytes = 1024, supported, compressors = {} }: CompressOptions = {}): Response;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル contentEncoding.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "br は CompressionStream の標準に無いため、Node.js の zlib などを compressors で渡す。CDN が圧縮する構成ではアプリ側で二重に圧縮しない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（contentEncoding.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/contentEncoding.ts",
+    "commit": null,
+    "sha256": "22c32be6dc59374a7b97dd1539e1dc415aa5afe2918098eb195b5c7ee9548756",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "contentEncoding.ts",
+      "path": "scripts/catalog/biz-library/contentEncoding.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "1d3326582bd54858d8189ce29f3d2e3ccf9bbb79125bf676203920a4120a920f",
+    "checkedAt": "2026-11-24T12:44:34.265Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.985Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.265Z"
+      }
+    ]
+  }
+}

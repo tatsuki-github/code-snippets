@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 2,
+  "id": "11bd48e0-deb3-46ab-a86c-d2de407fdafd",
+  "title": "サーキットブレーカー（外部 API・DB の障害時に呼び出しを止める）",
+  "description": "直近の失敗率で遮断（open）し、一定時間後に少数だけ試して（half-open）復帰を確かめる。入力エラーは数えず、タイムアウトは失敗に数え、遮断中は Retry-After 付きの 503 例外を投げる。\n前提・注意: 状態はプロセス内のメモリにある。複数台で状態を共有する場合は、各台で独立に遮断する前提で設定値を決める。遮断のしきい値は依存先の SLO と流量に合わせて調整する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "障害対策",
+    "resilience",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "circuitBreaker.ts",
+      "language": "typescript",
+      "code": "/**\n * サーキットブレーカー: 外部 API・DB が落ちている間は呼び出しを止め、時間をおいて少数だけ試して復帰を確かめる。\n *\n * - closed（通常）: 直近 windowMs の呼び出しのうち、件数が minCalls 以上かつ失敗率が failureRate 以上で open にする\n * - open（遮断）: openMs の間は呼び出さずに CircuitOpenError（retryAfterMs 付き）を投げる\n * - half-open（試行）: openMs 経過後、同時に halfOpenMax 件まで試す。successThreshold 回続けて成功で closed、1 回でも失敗で open に戻す\n * - isFailure で「失敗として数える例外」を選べる（4xx の入力エラーで遮断しないため）。timeoutMs を超えた呼び出しは失敗として数える\n * - 時刻は now() で差し替えられる（テスト・複数インスタンスでの共有は呼び出し側で）\n */\n\nexport type CircuitState = 'closed' | 'open' | 'half-open';\n\nexport class CircuitOpenError extends Error {\n  readonly status = 503;\n  readonly code = 'circuit_open';\n  readonly expose = true;\n  constructor(readonly circuit: string, readonly retryAfterMs: number) {\n    super(`${circuit} is temporarily unavailable`);\n    this.name = 'CircuitOpenError';\n  }\n}\n\nexport class CircuitTimeoutError extends Error {\n  constructor(readonly circuit: string, readonly timeoutMs: number) {\n    super(`${circuit} timed out after ${timeoutMs}ms`);\n    this.name = 'CircuitTimeoutError';\n  }\n}\n\nexport interface CircuitOptions {\n  name: string;\n  /** 失敗率を数える期間（ms） */\n  windowMs?: number;\n  /** 判定に必要な最小件数（少数の失敗で遮断しない） */\n  minCalls?: number;\n  /** 0〜1。これ以上の失敗率で遮断 */\n  failureRate?: number;\n  /** 遮断を続ける時間（ms） */\n  openMs?: number;\n  halfOpenMax?: number;\n  successThreshold?: number;\n  timeoutMs?: number;\n  isFailure?: (error: unknown) => boolean;\n  onStateChange?: (from: CircuitState, to: CircuitState, name: string) => void;\n  now?: () => number;\n}\n\nexport function createCircuitBreaker(options: CircuitOptions) {\n  const {\n    name,\n    windowMs = 30_000,\n    minCalls = 10,\n    failureRate = 0.5,\n    openMs = 15_000,\n    halfOpenMax = 1,\n    successThreshold = 2,\n    timeoutMs,\n    isFailure = () => true,\n    onStateChange,\n    now = Date.now,\n  } = options;\n  if (!(failureRate > 0 && failureRate <= 1)) throw new RangeError('failureRate must be in (0, 1]');\n\n  let state: CircuitState = 'closed';\n  let openedAt = 0;\n  let inFlightTrials = 0;\n  let trialSuccesses = 0;\n  let calls: { at: number; failed: boolean }[] = [];\n\n  const move = (to: CircuitState) => {\n    if (to === state) return;\n    const from = state;\n    state = to;\n    if (to === 'open') openedAt = now();\n    if (to !== 'half-open') {\n      inFlightTrials = 0;\n      trialSuccesses = 0;\n    }\n    if (to === 'closed') calls = [];\n    onStateChange?.(from, to, name);\n  };\n\n  const currentState = (): CircuitState => {\n    if (state === 'open' && now() - openedAt >= openMs) move('half-open');\n    return state;\n  };\n\n  const record = (failed: boolean, trial: boolean) => {\n    const t = now();\n    if (trial) {\n      inFlightTrials--;\n      if (state !== 'half-open') return; // 試行中に別の試行の失敗で open に戻っていた\n      if (failed) return move('open');\n      if (++trialSuccesses >= successThreshold) move('closed');\n      return;\n    }\n    if (state !== 'closed') return;\n    calls.push({ at: t, failed });\n    calls = calls.filter((c) => c.at > t - windowMs);\n    const failures = calls.filter((c) => c.failed).length;\n    if (calls.length >= minCalls && failures / calls.length >= failureRate) move('open');\n  };\n\n  const withTimeout = <T>(p: Promise<T>): Promise<T> => {\n    if (!timeoutMs) return p;\n    let timer: ReturnType<typeof setTimeout>;\n    return Promise.race([p, new Promise<T>((_, reject) => (timer = setTimeout(() => reject(new CircuitTimeoutError(name, timeoutMs)), timeoutMs)))]).finally(() => clearTimeout(timer));\n  };\n\n  return {\n    get state() {\n      return currentState();\n    },\n    async run<T>(fn: () => Promise<T>): Promise<T> {\n      const s = currentState();\n      if (s === 'open') throw new CircuitOpenError(name, Math.max(0, openMs - (now() - openedAt)));\n      const trial = s === 'half-open';\n      if (trial) {\n        if (inFlightTrials >= halfOpenMax) throw new CircuitOpenError(name, 0);\n        inFlightTrials++;\n      }\n      try {\n        const result = await withTimeout(Promise.resolve().then(fn));\n        record(false, trial);\n        return result;\n      } catch (e) {\n        // タイムアウトは必ず失敗。それ以外は isFailure の判定（入力エラーは「成功」として数え、遮断の判断に使わない）\n        record(e instanceof CircuitTimeoutError || isFailure(e), trial);\n        throw e;\n      }\n    },\n    /** 運用での手動操作（障害対応で強制的に遮断・復帰） */\n    forceOpen: () => move('open'),\n    reset: () => move('closed'),\n    stats: () => {\n      const t = now();\n      const recent = calls.filter((c) => c.at > t - windowMs);\n      return { state: currentState(), calls: recent.length, failures: recent.filter((c) => c.failed).length };\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { CircuitOpenError, createCircuitBreaker } from './circuitBreaker';\n\n// 決済 API が落ちている間は呼び出さず、すぐ 503 を返す\nconst payments = createCircuitBreaker({\n  name: 'payments-api',\n  minCalls: 5,\n  failureRate: 0.5,\n  openMs: 10_000,\n  timeoutMs: 3_000,\n  // 400 系（入力エラー）は相手の障害ではないので、遮断の判断に数えない\n  isFailure: (e) => !(e instanceof Error && 'status' in e && Number((e as { status: number }).status) < 500),\n  onStateChange: (from, to, name) => console.log(`[circuit] ${name}: ${from} -> ${to}`),\n});\n\nasync function charge(amount: number) {\n  try {\n    return await payments.run(async () => {\n      const res = await fetch('https://payments.example.com/charges', { method: 'POST', body: JSON.stringify({ amount }) });\n      if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });\n      return res.json();\n    });\n  } catch (e) {\n    if (e instanceof CircuitOpenError) return { error: '決済が一時的に利用できません', retryAfterSec: Math.ceil(e.retryAfterMs / 1000) };\n    throw e;\n  }\n}\n\nconsole.log(payments.state); // closed\nvoid charge;\n",
+      "role": "example"
+    },
+    {
+      "name": "circuitBreaker.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it, vi } from 'vitest';\nimport { CircuitOpenError, CircuitTimeoutError, createCircuitBreaker } from './circuitBreaker';\n\nconst fail = () => Promise.reject(new Error('down'));\nconst ok = () => Promise.resolve('ok');\n\ndescribe('createCircuitBreaker', () => {\n  it('最小件数に満たないうちは遮断せず、失敗率がしきい値に達したら open にする', async () => {\n    let t = 0;\n    const cb = createCircuitBreaker({ name: 'x', minCalls: 4, failureRate: 0.5, now: () => t });\n    await expect(cb.run(fail)).rejects.toThrow('down');\n    await expect(cb.run(fail)).rejects.toThrow('down');\n    await cb.run(ok);\n    expect(cb.state).toBe('closed'); // 3 件はまだ判定しない\n    await expect(cb.run(fail)).rejects.toThrow('down'); // 4 件中 3 件失敗\n    expect(cb.state).toBe('open');\n    t = 1000;\n    const err = await cb.run(ok).catch((e) => e);\n    expect(err).toBeInstanceOf(CircuitOpenError);\n    expect(err.retryAfterMs).toBe(14_000);\n  });\n\n  it('期間外の古い失敗は数えない', async () => {\n    let t = 0;\n    const cb = createCircuitBreaker({ name: 'x', minCalls: 2, windowMs: 1000, now: () => t });\n    await cb.run(fail).catch(() => {}); // t=0 の失敗は 1000ms の期間から外れる\n    t = 2000;\n    await cb.run(ok);\n    await cb.run(ok);\n    await cb.run(fail).catch(() => {});\n    expect(cb.stats()).toMatchObject({ state: 'closed', calls: 3, failures: 1 }); // 3 件中 1 件 < 50%\n    await cb.run(fail).catch(() => {});\n    expect(cb.state).toBe('open'); // 4 件中 2 件 = 50% でちょうど遮断\n  });\n\n  it('half-open は同時試行を制限し、連続成功で closed、失敗で open に戻る', async () => {\n    let t = 0;\n    const changes: string[] = [];\n    const cb = createCircuitBreaker({ name: 'x', minCalls: 1, openMs: 100, successThreshold: 2, now: () => t, onStateChange: (a, b) => changes.push(`${a}>${b}`) });\n    await cb.run(fail).catch(() => {});\n    t = 100;\n    expect(cb.state).toBe('half-open');\n    let release!: (v: string) => void;\n    const slow = cb.run(() => new Promise<string>((r) => (release = r)));\n    await expect(cb.run(ok)).rejects.toBeInstanceOf(CircuitOpenError); // 試行は 1 件まで\n    release('ok');\n    await slow;\n    expect(cb.state).toBe('half-open');\n    await cb.run(ok);\n    expect(cb.state).toBe('closed');\n    await cb.run(fail).catch(() => {});\n    t = 300;\n    await cb.run(fail).catch(() => {});\n    expect(cb.state).toBe('open');\n    expect(changes).toEqual(['closed>open', 'open>half-open', 'half-open>closed', 'closed>open', 'open>half-open', 'half-open>open']);\n  });\n\n  it('isFailure で除外した例外は遮断に数えず、タイムアウトは必ず失敗に数える', async () => {\n    vi.useFakeTimers();\n    try {\n      const cb = createCircuitBreaker({ name: 'x', minCalls: 2, timeoutMs: 50, isFailure: (e) => (e as Error).message !== 'bad request' });\n      await cb.run(() => Promise.reject(new Error('bad request'))).catch(() => {});\n      await cb.run(() => Promise.reject(new Error('bad request'))).catch(() => {});\n      expect(cb.stats()).toMatchObject({ state: 'closed', calls: 2, failures: 0 });\n      const p = cb.run(() => new Promise(() => {}));\n      const caught = p.catch((e) => e);\n      await vi.advanceTimersByTimeAsync(60);\n      expect(await caught).toBeInstanceOf(CircuitTimeoutError);\n      expect(cb.stats().failures).toBe(1);\n    } finally {\n      vi.useRealTimers();\n    }\n  });\n\n  it('同期的に例外を投げる関数も失敗として扱い、手動の遮断・復帰ができる', async () => {\n    const cb = createCircuitBreaker({ name: 'x', minCalls: 1 });\n    await expect(cb.run(() => { throw new Error('sync'); })).rejects.toThrow('sync');\n    expect(cb.state).toBe('open');\n    cb.reset();\n    expect(cb.state).toBe('closed');\n    cb.forceOpen();\n    await expect(cb.run(ok)).rejects.toBeInstanceOf(CircuitOpenError);\n    expect(() => createCircuitBreaker({ name: 'x', failureRate: 0 })).toThrow(RangeError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "直近の失敗率で遮断（open）し、一定時間後に少数だけ試して（half-open）復帰を確かめる。入力エラーは数えず、タイムアウトは失敗に数え、遮断中は Retry-After 付きの 503 例外を投げる。",
+    "useCases": [
+      "サーキットブレーカー（外部 API・DB の障害時に呼び出しを止める）が必要な案件の実装で。",
+      "直近の失敗率で遮断（open）し、一定時間後に少数だけ試して（half-open）復帰を確かめる。入力エラーは数えず、タイムアウトは失敗に数え、遮断中は Retry-After 付きの 503 例外を投げる。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "circuitBreaker",
+      "インフラ",
+      "サーキットブレーカー",
+      "circuit breaker",
+      "遮断",
+      "フェイルファスト",
+      "障害の連鎖防止",
+      "half-open",
+      "障害対策",
+      "resilience"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "circuitBreaker.ts",
+        "name": "CircuitState",
+        "declaration": "export type CircuitState = 'closed' | 'open' | 'half-open';"
+      },
+      {
+        "file": "circuitBreaker.ts",
+        "name": "CircuitOpenError",
+        "declaration": "export class CircuitOpenError"
+      },
+      {
+        "file": "circuitBreaker.ts",
+        "name": "CircuitTimeoutError",
+        "declaration": "export class CircuitTimeoutError"
+      },
+      {
+        "file": "circuitBreaker.ts",
+        "name": "CircuitOptions",
+        "declaration": "export interface CircuitOptions {\n  name: string;\n  /** 失敗率を数える期間（ms） */\n  windowMs?: number;\n  /** 判定に必要な最小件数（少数の失敗で遮断しない） */\n  minCalls?: number;\n  /** 0〜1。これ以上の失敗率で遮断 */\n  failureRate?: number;\n  /** 遮断を続ける時間（ms） */\n  openMs?: number;\n  halfOpenMax?: number;\n  successThreshold?: number;\n  timeoutMs?: number;\n  isFailure?: (error: unknown) => boolean;\n  onStateChange?: (from: CircuitState, to: CircuitState, name: string) => void;\n  now?: () => number;\n}"
+      },
+      {
+        "file": "circuitBreaker.ts",
+        "name": "createCircuitBreaker",
+        "declaration": "export function createCircuitBreaker(options: CircuitOptions);"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル circuitBreaker.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "状態はプロセス内のメモリにある。複数台で状態を共有する場合は、各台で独立に遮断する前提で設定値を決める。遮断のしきい値は依存先の SLO と流量に合わせて調整する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（circuitBreaker.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/circuitBreaker.ts",
+    "commit": null,
+    "sha256": "fbaf8f579ea81de30b62091a3449da12d4565af385a069f74b7b623532afa295",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "circuitBreaker.ts",
+      "path": "scripts/catalog/biz-library/circuitBreaker.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "686d9966e8b850dcf32ff65d79da917a83ef1b7f137a55a9d61008cab6dba4bb",
+    "checkedAt": "2026-11-24T12:44:34.266Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.987Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.266Z"
+      }
+    ]
+  }
+}

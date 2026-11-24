@@ -1,0 +1,158 @@
+{
+  "schemaVersion": 2,
+  "id": "439f3d40-85cc-4546-8fae-811f89dc1d40",
+  "title": "同時実行数の制限（バルクヘッド・待ち行列・優先度・テナント別）",
+  "description": "重い処理や外部 API の同時実行を上限内に抑え、あふれた分を優先度順の待ち行列に入れる。満杯は 429、待ちすぎは 503。AbortSignal での取り消しと、テナントごとの上限に対応。\n前提・注意: プロセス内の上限。複数台の合計を制限するにはジョブキューや分散セマフォを使う。実行が始まった処理は AbortSignal を見て自分で止める必要がある。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "障害対策",
+    "concurrency",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "concurrencyLimiter.ts",
+      "language": "typescript",
+      "code": "/**\n * 同時実行数の制限（バルクヘッド）: 外部 API・重い処理・DB 接続の同時実行を上限内に抑え、あふれた分は待たせるか断る。\n *\n * - 同時実行は maxConcurrent まで。超えた分は待ち行列（maxQueue 件まで）に入り、空き次第 FIFO（priority が高い順）で実行\n * - 待ち行列が満杯なら LimiterRejectedError（status 429）。queueTimeoutMs を超えて待ったら LimiterTimeoutError（status 503）\n * - AbortSignal で待機中の要求を取り消せる（実行が始まった処理は呼び出し側で signal を見て止める）\n * - keyed() でテナント・利用者ごとに別の上限を持てる（1 テナントが全体を使い切らないように）\n */\n\nexport class LimiterRejectedError extends Error {\n  readonly status = 429;\n  readonly code = 'too_many_concurrent_requests';\n  readonly expose = true;\n  constructor(readonly limiter: string) {\n    super(`${limiter}: queue is full`);\n    this.name = 'LimiterRejectedError';\n  }\n}\n\nexport class LimiterTimeoutError extends Error {\n  readonly status = 503;\n  readonly code = 'queue_timeout';\n  readonly expose = true;\n  constructor(readonly limiter: string, readonly waitedMs: number) {\n    super(`${limiter}: waited ${waitedMs}ms for a slot`);\n    this.name = 'LimiterTimeoutError';\n  }\n}\n\nexport interface LimiterOptions {\n  name?: string;\n  maxConcurrent: number;\n  maxQueue?: number;\n  queueTimeoutMs?: number;\n}\n\ninterface Waiter {\n  priority: number;\n  seq: number;\n  start: () => void;\n  fail: (e: unknown) => void;\n}\n\nexport function createLimiter({ name = 'limiter', maxConcurrent, maxQueue = Infinity, queueTimeoutMs }: LimiterOptions) {\n  if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) throw new RangeError('maxConcurrent must be a positive integer');\n  let active = 0;\n  let seq = 0;\n  const queue: Waiter[] = [];\n\n  const next = () => {\n    while (active < maxConcurrent && queue.length) {\n      // priority の高い順、同じなら到着順\n      let best = 0;\n      for (let i = 1; i < queue.length; i++) {\n        const a = queue[i]!;\n        const b = queue[best]!;\n        if (a.priority > b.priority || (a.priority === b.priority && a.seq < b.seq)) best = i;\n      }\n      const [w] = queue.splice(best, 1);\n      active++;\n      w!.start();\n    }\n  };\n\n  const acquire = (priority: number, signal?: AbortSignal) =>\n    new Promise<void>((resolve, reject) => {\n      if (signal?.aborted) return reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));\n      if (active < maxConcurrent && queue.length === 0) {\n        active++;\n        return resolve();\n      }\n      if (queue.length >= maxQueue) return reject(new LimiterRejectedError(name));\n      const startedWaiting = Date.now();\n      let timer: ReturnType<typeof setTimeout> | undefined;\n      const cleanup = () => {\n        if (timer) clearTimeout(timer);\n        signal?.removeEventListener('abort', onAbort);\n      };\n      const remove = () => {\n        const i = queue.indexOf(waiter);\n        if (i !== -1) queue.splice(i, 1);\n      };\n      const onAbort = () => {\n        remove();\n        cleanup();\n        reject(signal!.reason ?? new DOMException('Aborted', 'AbortError'));\n      };\n      const waiter: Waiter = {\n        priority,\n        seq: seq++,\n        start: () => {\n          cleanup();\n          resolve();\n        },\n        fail: reject,\n      };\n      queue.push(waiter);\n      signal?.addEventListener('abort', onAbort, { once: true });\n      if (queueTimeoutMs !== undefined)\n        timer = setTimeout(() => {\n          remove();\n          cleanup();\n          reject(new LimiterTimeoutError(name, Date.now() - startedWaiting));\n        }, queueTimeoutMs);\n    });\n\n  const release = () => {\n    active--;\n    next();\n  };\n\n  return {\n    async run<T>(fn: () => Promise<T> | T, opts: { priority?: number; signal?: AbortSignal } = {}): Promise<T> {\n      await acquire(opts.priority ?? 0, opts.signal);\n      try {\n        return await fn();\n      } finally {\n        release();\n      }\n    },\n    stats: () => ({ active, queued: queue.length, maxConcurrent }),\n  };\n}\n\n/** キー（テナント ID など）ごとに別の limiter を持つ。使われなくなったキーは自動で捨てる */\nexport function keyed(options: Omit<LimiterOptions, 'name'> & { name?: string }) {\n  const limiters = new Map<string, { limiter: ReturnType<typeof createLimiter>; users: number }>();\n  return {\n    async run<T>(key: string, fn: () => Promise<T> | T, opts?: { priority?: number; signal?: AbortSignal }): Promise<T> {\n      let entry = limiters.get(key);\n      if (!entry) limiters.set(key, (entry = { limiter: createLimiter({ ...options, name: `${options.name ?? 'limiter'}:${key}` }), users: 0 }));\n      entry.users++;\n      try {\n        return await entry.limiter.run(fn, opts);\n      } finally {\n        if (--entry.users === 0) limiters.delete(key);\n      }\n    },\n    size: () => limiters.size,\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createLimiter, keyed, LimiterRejectedError } from './concurrencyLimiter';\n\n// PDF 生成は重いので同時 2 件まで。待ちは 20 件・10 秒まで\nconst pdf = createLimiter({ name: 'pdf', maxConcurrent: 2, maxQueue: 20, queueTimeoutMs: 10_000 });\nconst render = (id: number) => new Promise<string>((r) => setTimeout(() => r(`invoice-${id}.pdf`), 50));\n\nconst results = await Promise.all([1, 2, 3, 4].map((id) => pdf.run(() => render(id), { priority: id === 4 ? 10 : 0 })));\nconsole.log(results); // 4 件とも完成（同時に動くのは 2 件まで。id=4 は優先して先に実行）\n\n// テナントごとに同時 1 件まで（1 社の一括処理で他社が待たされない）\nconst perTenant = keyed({ maxConcurrent: 1, maxQueue: 0 });\nawait perTenant.run('tenant-a', () => render(10));\ntry {\n  await Promise.all([perTenant.run('tenant-b', () => render(11)), perTenant.run('tenant-b', () => render(12))]);\n} catch (e) {\n  if (e instanceof LimiterRejectedError) console.log(e.status); // 429（2 件目は待てないので断る）\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "concurrencyLimiter.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it, vi } from 'vitest';\nimport { createLimiter, keyed, LimiterRejectedError, LimiterTimeoutError } from './concurrencyLimiter';\n\nconst deferred = () => {\n  let resolve!: () => void;\n  const p = new Promise<void>((r) => (resolve = r));\n  return { p, resolve };\n};\n\ndescribe('createLimiter', () => {\n  it('同時実行数を超えず、空いたら優先度順・到着順に実行する', async () => {\n    const lim = createLimiter({ maxConcurrent: 2 });\n    let running = 0;\n    let peak = 0;\n    const order: string[] = [];\n    const gates = new Map<string, ReturnType<typeof deferred>>();\n    const job = (id: string, priority = 0) =>\n      lim.run(async () => {\n        running++;\n        peak = Math.max(peak, running);\n        order.push(id);\n        const g = deferred();\n        gates.set(id, g);\n        await g.p;\n        running--;\n      }, { priority });\n    const all = [job('a'), job('b'), job('c'), job('d', 5), job('e')];\n    await Promise.resolve();\n    expect(lim.stats()).toEqual({ active: 2, queued: 3, maxConcurrent: 2 });\n    gates.get('a')!.resolve();\n    await vi.waitFor(() => expect(order).toContain('d'));\n    gates.get('b')!.resolve();\n    await vi.waitFor(() => expect(order).toHaveLength(4));\n    for (const id of ['d', 'c']) gates.get(id)!.resolve();\n    await vi.waitFor(() => expect(order).toHaveLength(5));\n    gates.get('e')!.resolve();\n    await Promise.all(all);\n    expect(order).toEqual(['a', 'b', 'd', 'c', 'e']);\n    expect(peak).toBe(2);\n    expect(lim.stats().active).toBe(0);\n  });\n\n  it('待ち行列が満杯なら 429、待ちすぎたら 503。失敗した処理も枠を返す', async () => {\n    vi.useFakeTimers();\n    try {\n      const lim = createLimiter({ name: 'pdf', maxConcurrent: 1, maxQueue: 1, queueTimeoutMs: 100 });\n      const g = deferred();\n      const first = lim.run(() => g.p);\n      const second = lim.run(() => 'x').catch((e) => e);\n      await expect(lim.run(() => 'y')).rejects.toBeInstanceOf(LimiterRejectedError);\n      await vi.advanceTimersByTimeAsync(150);\n      const e = await second;\n      expect(e).toBeInstanceOf(LimiterTimeoutError);\n      expect(e.status).toBe(503);\n      g.resolve();\n      await first;\n      await expect(lim.run(() => Promise.reject(new Error('boom')))).rejects.toThrow('boom');\n      expect(await lim.run(() => 'free')).toBe('free');\n    } finally {\n      vi.useRealTimers();\n    }\n  });\n\n  it('AbortSignal で待機を取り消すと、行列から外れて次へ進む', async () => {\n    const lim = createLimiter({ maxConcurrent: 1 });\n    const g = deferred();\n    const first = lim.run(() => g.p);\n    const ctrl = new AbortController();\n    const waiting = lim.run(() => 'never', { signal: ctrl.signal }).catch((e) => e.name);\n    const third = lim.run(() => 'third');\n    ctrl.abort();\n    expect(await waiting).toBe('AbortError');\n    expect(lim.stats().queued).toBe(1);\n    g.resolve();\n    await first;\n    expect(await third).toBe('third');\n    const done = new AbortController();\n    done.abort();\n    await expect(lim.run(() => 1, { signal: done.signal })).rejects.toBeTruthy();\n    expect(() => createLimiter({ maxConcurrent: 0 })).toThrow(RangeError);\n  });\n});\n\ndescribe('keyed', () => {\n  it('キーごとに上限を持ち、使い終わったキーは捨てる', async () => {\n    const k = keyed({ maxConcurrent: 1, maxQueue: 0 });\n    const g = deferred();\n    const a = k.run('a', () => g.p);\n    expect(await k.run('b', () => 'b')).toBe('b'); // 別キーは待たない\n    await expect(k.run('a', () => 'a2')).rejects.toBeInstanceOf(LimiterRejectedError);\n    expect(k.size()).toBe(1);\n    g.resolve();\n    await a;\n    expect(k.size()).toBe(0);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "重い処理や外部 API の同時実行を上限内に抑え、あふれた分を優先度順の待ち行列に入れる。満杯は 429、待ちすぎは 503。AbortSignal での取り消しと、テナントごとの上限に対応。",
+    "useCases": [
+      "同時実行数の制限（バルクヘッド・待ち行列・優先度・テナント別）が必要な案件の実装で。",
+      "重い処理や外部 API の同時実行を上限内に抑え、あふれた分を優先度順の待ち行列に入れる。満杯は 429、待ちすぎは 503。AbortSignal での取り消しと、テナントごとの上限に対応。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "concurrencyLimiter",
+      "インフラ",
+      "バルクヘッド",
+      "bulkhead",
+      "セマフォ",
+      "同時実行制限",
+      "並列数の上限",
+      "キュー",
+      "優先度",
+      "障害対策",
+      "concurrency"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "concurrencyLimiter.ts",
+        "name": "LimiterRejectedError",
+        "declaration": "export class LimiterRejectedError"
+      },
+      {
+        "file": "concurrencyLimiter.ts",
+        "name": "LimiterTimeoutError",
+        "declaration": "export class LimiterTimeoutError"
+      },
+      {
+        "file": "concurrencyLimiter.ts",
+        "name": "LimiterOptions",
+        "declaration": "export interface LimiterOptions {\n  name?: string;\n  maxConcurrent: number;\n  maxQueue?: number;\n  queueTimeoutMs?: number;\n}"
+      },
+      {
+        "file": "concurrencyLimiter.ts",
+        "name": "createLimiter",
+        "declaration": "export function createLimiter({ name = 'limiter', maxConcurrent, maxQueue = Infinity, queueTimeoutMs }: LimiterOptions);"
+      },
+      {
+        "file": "concurrencyLimiter.ts",
+        "name": "keyed",
+        "declaration": "export function keyed(options: Omit<LimiterOptions, 'name'> & { name?: string });"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル concurrencyLimiter.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "プロセス内の上限。複数台の合計を制限するにはジョブキューや分散セマフォを使う。実行が始まった処理は AbortSignal を見て自分で止める必要がある。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（concurrencyLimiter.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/concurrencyLimiter.ts",
+    "commit": null,
+    "sha256": "733d28daa8a88977a7b4b093c95eaff10cedf05a754c84e674df65f9169801e9",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "concurrencyLimiter.ts",
+      "path": "scripts/catalog/biz-library/concurrencyLimiter.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "8e5a593f9612bdc33b028054b90f6866dec44ff2d0d7cafdc3c1d617b7d67205",
+    "checkedAt": "2026-11-24T12:44:34.269Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.990Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.269Z"
+      }
+    ]
+  }
+}

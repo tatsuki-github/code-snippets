@@ -1,0 +1,193 @@
+{
+  "schemaVersion": 2,
+  "id": "78b51a7e-6c47-4702-a792-cd698fba2dd4",
+  "title": "機能フラグの評価（段階リリース・テナント別公開・緊急停止）",
+  "description": "緊急停止・個別指定・属性ルール・割合配分の順でフラグを評価する。割合はハッシュで固定し、割合を増やしても入っていた人は外れない。定義の検査と評価理由付き。\n前提・注意: フラグ定義の保存・配信（DB・Edge Config など）と管理画面は含まない。割合配分はハッシュによる近似で、統計的な実験設計は別途行う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "機能フラグ",
+    "feature-flag",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "featureFlags.ts",
+      "language": "typescript",
+      "code": "/**\n * 機能フラグの評価（段階リリース・テナント別の先行公開・緊急停止）\n *\n * 評価の順番（最初に当てはまったもので決まる）:\n * 1. enabled: false（緊急停止）→ offVariant\n * 2. 個別指定（overrides: 利用者 ID・テナント ID → variant）\n * 3. ルール（属性の条件をすべて満たしたら、そのルールの variant か割合配分）\n * 4. 既定の割合配分（rollout）→ どれにも入らなければ defaultVariant\n *\n * - 割合配分は「フラグのキー + 利用者のキー」の FNV-1a ハッシュで 0〜9999 に振り分ける。同じ人は常に同じ結果になり、\n *   割合を 10% → 30% に増やしても、すでに入っていた人は外れない\n * - 結果には reason（どの段階で決まったか）を付ける。ログ・問い合わせ対応での確認用\n * - フラグの定義は JSON で保存でき、評価は外部通信なしの純粋関数（Edge でも使える）\n */\n\nexport type Attr = string | number | boolean | string[] | undefined;\nexport interface FlagContext {\n  /** 割合配分に使うキー（通常は利用者 ID） */\n  key: string;\n  tenantId?: string;\n  attributes?: Record<string, Attr>;\n}\n\nexport type Condition =\n  | { attr: string; op: 'eq' | 'neq'; value: string | number | boolean }\n  | { attr: string; op: 'in' | 'notIn'; values: (string | number)[] }\n  | { attr: string; op: 'gte' | 'lte' | 'gt' | 'lt'; value: number }\n  | { attr: string; op: 'semverGte'; value: string }\n  | { attr: string; op: 'contains'; value: string };\n\nexport interface Rollout {\n  /** variant → 割合（%）。合計 100 以下。残りは「当てはまらない」 */\n  [variant: string]: number;\n}\n\nexport interface FlagRule {\n  id: string;\n  when: Condition[];\n  variant?: string;\n  rollout?: Rollout;\n}\n\nexport interface FlagDefinition<V extends string = string> {\n  key: string;\n  enabled: boolean;\n  variants: V[];\n  defaultVariant: V;\n  offVariant: V;\n  overrides?: { users?: Record<string, V>; tenants?: Record<string, V> };\n  rules?: FlagRule[];\n  rollout?: Rollout;\n}\n\nexport type FlagReason = 'disabled' | 'user_override' | 'tenant_override' | `rule:${string}` | 'rollout' | 'default' | 'unknown_flag';\n\n/** 0〜9999 のバケット（FNV-1a 32 bit） */\nexport function bucketOf(flagKey: string, key: string): number {\n  let h = 0x811c9dc5;\n  for (const ch of `${flagKey}:${key}`) {\n    h ^= ch.codePointAt(0)!;\n    h = Math.imul(h, 0x01000193) >>> 0;\n  }\n  return h % 10000;\n}\n\nfunction pick(rollout: Rollout, bucket: number): string | null {\n  let edge = 0;\n  for (const [variant, pct] of Object.entries(rollout)) {\n    edge += Math.round(pct * 100);\n    if (bucket < edge) return variant;\n  }\n  return null;\n}\n\nconst semverParts = (v: string) => v.replace(/^v/, '').split(/[.+-]/).slice(0, 3).map((x) => Number.parseInt(x, 10) || 0);\nconst semverGte = (a: string, b: string) => {\n  const [x, y] = [semverParts(a), semverParts(b)];\n  for (let i = 0; i < 3; i++) if (x[i]! !== y[i]!) return x[i]! > y[i]!;\n  return true;\n};\n\nexport function matches(c: Condition, ctx: FlagContext): boolean {\n  const v = c.attr === 'tenantId' ? ctx.tenantId : c.attr === 'key' ? ctx.key : ctx.attributes?.[c.attr];\n  if (v === undefined) return c.op === 'neq' || c.op === 'notIn'; // 属性が無い人は「〜でない」にだけ当てはまる\n  switch (c.op) {\n    case 'eq':\n      return v === c.value;\n    case 'neq':\n      return v !== c.value;\n    case 'in':\n      return Array.isArray(v) ? v.some((x) => c.values.includes(x)) : c.values.includes(v as string | number);\n    case 'notIn':\n      return Array.isArray(v) ? !v.some((x) => c.values.includes(x)) : !c.values.includes(v as string | number);\n    case 'contains':\n      return Array.isArray(v) ? v.includes(c.value) : String(v).includes(c.value);\n    case 'semverGte':\n      return typeof v === 'string' && semverGte(v, c.value);\n    default:\n      if (typeof v !== 'number') return false;\n      return c.op === 'gte' ? v >= c.value : c.op === 'lte' ? v <= c.value : c.op === 'gt' ? v > c.value : v < c.value;\n  }\n}\n\nexport function evaluateFlag<V extends string>(flag: FlagDefinition<V>, ctx: FlagContext): { variant: V; reason: FlagReason } {\n  const valid = (v: string | undefined | null): v is V => !!v && (flag.variants as string[]).includes(v);\n  if (!flag.enabled) return { variant: flag.offVariant, reason: 'disabled' };\n  const u = flag.overrides?.users?.[ctx.key];\n  if (valid(u)) return { variant: u, reason: 'user_override' };\n  const t = ctx.tenantId ? flag.overrides?.tenants?.[ctx.tenantId] : undefined;\n  if (valid(t)) return { variant: t, reason: 'tenant_override' };\n  const bucket = bucketOf(flag.key, ctx.key);\n  for (const rule of flag.rules ?? []) {\n    if (!rule.when.every((c) => matches(c, ctx))) continue;\n    const v = rule.variant ?? (rule.rollout ? pick(rule.rollout, bucket) : null);\n    if (valid(v)) return { variant: v, reason: `rule:${rule.id}` };\n  }\n  const r = flag.rollout ? pick(flag.rollout, bucket) : null;\n  if (valid(r)) return { variant: r, reason: 'rollout' };\n  return { variant: flag.defaultVariant, reason: 'default' };\n}\n\n/** 定義の誤りを保存前に見つける（存在しない variant・割合の合計超過・重複したルール ID） */\nexport function validateFlag(flag: FlagDefinition): string[] {\n  const errors: string[] = [];\n  const has = (v: string) => flag.variants.includes(v);\n  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(flag.key)) errors.push('key は英小文字・数字・._- の 64 文字以内');\n  if (new Set(flag.variants).size !== flag.variants.length) errors.push('variants が重複しています');\n  for (const [name, v] of [['defaultVariant', flag.defaultVariant], ['offVariant', flag.offVariant]] as const) if (!has(v)) errors.push(`${name} \"${v}\" は variants にありません`);\n  const checkRollout = (r: Rollout | undefined, where: string) => {\n    if (!r) return;\n    const total = Object.values(r).reduce((a, b) => a + b, 0);\n    if (Object.values(r).some((p) => !(p >= 0))) errors.push(`${where}: 割合は 0 以上`);\n    if (total > 100.0001) errors.push(`${where}: 割合の合計が 100 を超えています（${total}）`);\n    for (const v of Object.keys(r)) if (!has(v)) errors.push(`${where}: variant \"${v}\" は variants にありません`);\n  };\n  checkRollout(flag.rollout, 'rollout');\n  const ids = new Set<string>();\n  for (const rule of flag.rules ?? []) {\n    if (ids.has(rule.id)) errors.push(`ルール ID \"${rule.id}\" が重複しています`);\n    ids.add(rule.id);\n    if (rule.variant && !has(rule.variant)) errors.push(`rule:${rule.id}: variant \"${rule.variant}\" は variants にありません`);\n    if (!rule.variant && !rule.rollout) errors.push(`rule:${rule.id}: variant か rollout が必要です`);\n    checkRollout(rule.rollout, `rule:${rule.id}`);\n  }\n  for (const [kind, map] of Object.entries(flag.overrides ?? {})) for (const [k, v] of Object.entries(map ?? {})) if (!has(v)) errors.push(`overrides.${kind}.${k}: variant \"${v}\" は variants にありません`);\n  return errors;\n}\n\n/** 複数フラグをまとめて評価する（画面の初期表示でクライアントへ渡す用）。未定義のフラグは fallback */\nexport function evaluateAll(flags: FlagDefinition[], ctx: FlagContext, keys: string[], fallback = 'off'): Record<string, { variant: string; reason: FlagReason }> {\n  const byKey = new Map(flags.map((f) => [f.key, f]));\n  return Object.fromEntries(keys.map((k) => {\n    const f = byKey.get(k);\n    return [k, f ? evaluateFlag(f, ctx) : { variant: fallback, reason: 'unknown_flag' as const }];\n  }));\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { evaluateFlag, validateFlag, type FlagDefinition } from './featureFlags';\n\n// 新しい請求書画面: 社内テナントは全員、有料プランの iOS 2.3 以上は 20%、それ以外は 5% に公開\nconst newInvoiceUi: FlagDefinition<'on' | 'off'> = {\n  key: 'new-invoice-ui',\n  enabled: true,\n  variants: ['on', 'off'],\n  defaultVariant: 'off',\n  offVariant: 'off',\n  overrides: { tenants: { 'tenant-internal': 'on' }, users: { 'user-vip-complaint': 'off' } },\n  rules: [{ id: 'paid-ios', when: [{ attr: 'plan', op: 'in', values: ['pro', 'enterprise'] }, { attr: 'appVersion', op: 'semverGte', value: '2.3.0' }], rollout: { on: 20 } }],\n  rollout: { on: 5 },\n};\nconsole.log(validateFlag(newInvoiceUi)); // []（保存前に定義の誤りを確認）\n\nconst result = evaluateFlag(newInvoiceUi, { key: 'user-123', tenantId: 'tenant-a', attributes: { plan: 'pro', appVersion: '2.4.1' } });\nconsole.log(result); // { variant: 'on' | 'off', reason: 'rule:paid-ios' など }\n\n// 障害が起きたら enabled: false にするだけで、全員 offVariant に戻る\nconsole.log(evaluateFlag({ ...newInvoiceUi, enabled: false }, { key: 'user-123' })); // { variant: 'off', reason: 'disabled' }\n",
+      "role": "example"
+    },
+    {
+      "name": "featureFlags.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { bucketOf, evaluateAll, evaluateFlag, matches, validateFlag, type FlagDefinition } from './featureFlags';\n\nconst base: FlagDefinition<'on' | 'off' | 'b'> = { key: 'f', enabled: true, variants: ['on', 'off', 'b'], defaultVariant: 'off', offVariant: 'off' };\n\ndescribe('evaluateFlag', () => {\n  it('緊急停止 > 個別指定（利用者 > テナント）> ルール > 割合 > 既定 の順で決まる', () => {\n    const f: typeof base = { ...base, overrides: { users: { u1: 'b' }, tenants: { t1: 'on' } }, rules: [{ id: 'beta', when: [{ attr: 'beta', op: 'eq', value: true }], variant: 'on' }], rollout: { b: 100 } };\n    expect(evaluateFlag({ ...f, enabled: false }, { key: 'u1' })).toEqual({ variant: 'off', reason: 'disabled' });\n    expect(evaluateFlag(f, { key: 'u1', tenantId: 't1' })).toEqual({ variant: 'b', reason: 'user_override' });\n    expect(evaluateFlag(f, { key: 'u2', tenantId: 't1' })).toEqual({ variant: 'on', reason: 'tenant_override' });\n    expect(evaluateFlag(f, { key: 'u2', attributes: { beta: true } })).toEqual({ variant: 'on', reason: 'rule:beta' });\n    expect(evaluateFlag(f, { key: 'u2' })).toEqual({ variant: 'b', reason: 'rollout' });\n    expect(evaluateFlag(base, { key: 'u2' })).toEqual({ variant: 'off', reason: 'default' });\n    // variants に無い値の指定は無視して次の段階へ\n    expect(evaluateFlag({ ...base, overrides: { users: { u: 'zzz' as 'on' } } }, { key: 'u' }).reason).toBe('default');\n  });\n\n  it('割合はほぼ指定どおりに分かれ、割合を増やしても入っていた人は外れない', () => {\n    const users = Array.from({ length: 20000 }, (_, i) => `user-${i}`);\n    const on = (pct: number) => new Set(users.filter((u) => evaluateFlag({ ...base, rollout: { on: pct } }, { key: u }).variant === 'on'));\n    const ten = on(10);\n    const thirty = on(30);\n    expect(ten.size / users.length).toBeGreaterThan(0.09);\n    expect(ten.size / users.length).toBeLessThan(0.11);\n    expect(thirty.size / users.length).toBeGreaterThan(0.28);\n    expect([...ten].every((u) => thirty.has(u))).toBe(true);\n    // フラグが違えば別の人が選ばれる（いつも同じ人だけが実験対象にならない）\n    const other = new Set(users.filter((u) => evaluateFlag({ ...base, key: 'g', rollout: { on: 10 } }, { key: u }).variant === 'on'));\n    expect([...ten].filter((u) => other.has(u)).length / ten.size).toBeLessThan(0.2);\n    expect(bucketOf('f', 'x')).toBe(bucketOf('f', 'x'));\n    expect(evaluateFlag({ ...base, rollout: { on: 0.01 } }, { key: 'nobody' }).variant).toMatch(/on|off/);\n  });\n});\n\ndescribe('matches', () => {\n  const ctx = { key: 'u', tenantId: 't9', attributes: { plan: 'pro', seats: 12, roles: ['admin', 'billing'], version: 'v2.10.0' } };\n  it('演算子と、属性が無いときの扱い', () => {\n    expect(matches({ attr: 'plan', op: 'in', values: ['pro', 'ent'] }, ctx)).toBe(true);\n    expect(matches({ attr: 'roles', op: 'in', values: ['billing'] }, ctx)).toBe(true);\n    expect(matches({ attr: 'roles', op: 'notIn', values: ['owner'] }, ctx)).toBe(true);\n    expect(matches({ attr: 'roles', op: 'contains', value: 'admin' }, ctx)).toBe(true);\n    expect(matches({ attr: 'seats', op: 'gte', value: 12 }, ctx)).toBe(true);\n    expect(matches({ attr: 'seats', op: 'gt', value: 12 }, ctx)).toBe(false);\n    expect(matches({ attr: 'plan', op: 'gte', value: 1 }, ctx)).toBe(false);\n    expect(matches({ attr: 'version', op: 'semverGte', value: '2.9.0' }, ctx)).toBe(true); // 2.10 > 2.9（文字列比較ではない）\n    expect(matches({ attr: 'version', op: 'semverGte', value: '2.10.1' }, ctx)).toBe(false);\n    expect(matches({ attr: 'tenantId', op: 'eq', value: 't9' }, ctx)).toBe(true);\n    expect(matches({ attr: 'country', op: 'eq', value: 'JP' }, ctx)).toBe(false);\n    expect(matches({ attr: 'country', op: 'neq', value: 'JP' }, ctx)).toBe(true);\n  });\n});\n\ndescribe('validateFlag / evaluateAll', () => {\n  it('定義の誤りを列挙する', () => {\n    expect(validateFlag(base)).toEqual([]);\n    const bad = validateFlag({ ...base, key: 'Bad Key', defaultVariant: 'x' as 'on', rollout: { on: 70, b: 40 }, rules: [{ id: 'r', when: [] }, { id: 'r', when: [], variant: 'nope' }], overrides: { users: { u: 'q' } } });\n    expect(bad.join('\\n')).toMatch(/key は/);\n    expect(bad.join('\\n')).toMatch(/defaultVariant \"x\"/);\n    expect(bad.join('\\n')).toMatch(/合計が 100 を超えています（110）/);\n    expect(bad.join('\\n')).toMatch(/rule:r: variant か rollout が必要/);\n    expect(bad.join('\\n')).toMatch(/ルール ID \"r\" が重複/);\n    expect(bad.join('\\n')).toMatch(/overrides.users.u/);\n  });\n  it('まとめて評価し、未定義のフラグは fallback', () => {\n    expect(evaluateAll([{ ...base, rollout: { on: 100 } }], { key: 'u' }, ['f', 'missing'])).toEqual({ f: { variant: 'on', reason: 'rollout' }, missing: { variant: 'off', reason: 'unknown_flag' } });\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T12:44:10.043Z",
+  "updatedAt": "2026-11-24T12:44:10.043Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "緊急停止・個別指定・属性ルール・割合配分の順でフラグを評価する。割合はハッシュで固定し、割合を増やしても入っていた人は外れない。定義の検査と評価理由付き。",
+    "useCases": [
+      "機能フラグの評価（段階リリース・テナント別公開・緊急停止）が必要な案件の実装で。",
+      "緊急停止・個別指定・属性ルール・割合配分の順でフラグを評価する。割合はハッシュで固定し、割合を増やしても入っていた人は外れない。定義の検査と評価理由付き。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "featureFlags",
+      "データ・API",
+      "フィーチャーフラグ",
+      "機能フラグ",
+      "段階リリース",
+      "カナリアリリース",
+      "A/Bテスト",
+      "キルスイッチ",
+      "ロールアウト",
+      "機能フラグ",
+      "feature-flag"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "featureFlags.ts",
+        "name": "Attr",
+        "declaration": "export type Attr = string | number | boolean | string[] | undefined;"
+      },
+      {
+        "file": "featureFlags.ts",
+        "name": "FlagContext",
+        "declaration": "export interface FlagContext {\n  /** 割合配分に使うキー（通常は利用者 ID） */\n  key: string;\n  tenantId?: string;\n  attributes?: Record<string, Attr>;\n}"
+      },
+      {
+        "file": "featureFlags.ts",
+        "name": "Condition",
+        "declaration": "export type Condition =\n  | { attr: string; op: 'eq' | 'neq'; value: string | number | boolean }\n  | { attr: string; op: 'in' | 'notIn'; values: (string | number)[] }\n  | { attr: string; op: 'gte' | 'lte' | 'gt' | 'lt'; value: number }\n  | { attr: string; op: 'semverGte'; value: string }\n  | { attr: string; op: 'contains'; value: string };"
+      },
+      {
+        "file": "featureFlags.ts",
+        "name": "Rollout",
+        "declaration": "export interface Rollout {\n  /** variant → 割合（%）。合計 100 以下。残りは「当てはまらない」 */\n  [variant: string]: number;\n}"
+      },
+      {
+        "file": "featureFlags.ts",
+        "name": "FlagRule",
+        "declaration": "export interface FlagRule {\n  id: string;\n  when: Condition[];\n  variant?: string;\n  rollout?: Rollout;\n}"
+      },
+      {
+        "file": "featureFlags.ts",
+        "name": "FlagDefinition",
+        "declaration": "export interface FlagDefinition<V extends string = string> {\n  key: string;\n  enabled: boolean;\n  variants: V[];\n  defaultVariant: V;\n  offVariant: V;\n  overrides?: { users?: Record<string, V>; tenants?: Record<string, V> };\n  rules?: FlagRule[];\n  rollout?: Rollout;\n}"
+      },
+      {
+        "file": "featureFlags.ts",
+        "name": "FlagReason",
+        "declaration": "export type FlagReason = 'disabled' | 'user_override' | 'tenant_override' | `rule:${string}` | 'rollout' | 'default' | 'unknown_flag';"
+      },
+      {
+        "file": "featureFlags.ts",
+        "name": "bucketOf",
+        "declaration": "export function bucketOf(flagKey: string, key: string): number;"
+      },
+      {
+        "file": "featureFlags.ts",
+        "name": "matches",
+        "declaration": "export function matches(c: Condition, ctx: FlagContext): boolean;"
+      },
+      {
+        "file": "featureFlags.ts",
+        "name": "evaluateFlag",
+        "declaration": "export function evaluateFlag<V extends string>(flag: FlagDefinition<V>, ctx: FlagContext): { variant: V; reason: FlagReason };"
+      },
+      {
+        "file": "featureFlags.ts",
+        "name": "validateFlag",
+        "declaration": "export function validateFlag(flag: FlagDefinition): string[];"
+      },
+      {
+        "file": "featureFlags.ts",
+        "name": "evaluateAll",
+        "declaration": "export function evaluateAll(flags: FlagDefinition[], ctx: FlagContext, keys: string[], fallback = 'off'): Record<string, { variant: string; reason: FlagReason }>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル featureFlags.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "フラグ定義の保存・配信（DB・Edge Config など）と管理画面は含まない。割合配分はハッシュによる近似で、統計的な実験設計は別途行う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（featureFlags.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/featureFlags.ts",
+    "commit": null,
+    "sha256": "1b7557c1cb95dd01f336303b8497a454cbe1b280423ea648bb4d0738a3086792",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "featureFlags.ts",
+      "path": "scripts/catalog/biz-library/featureFlags.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "0857f0d9ca39eac1ecf837a08510f3e30f5841a4d00fba5fc4cc2b86bf9265df",
+    "checkedAt": "2026-11-24T12:44:34.270Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-24T12:44:27.992Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T12:44:34.270Z"
+      }
+    ]
+  }
+}
