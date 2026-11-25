@@ -1,13 +1,13 @@
 # QR コード表示（React 部品）
 
 ID: 0505503e-75ac-4f18-98d2-d82a2c7f6719
-Revision: 2
-Fingerprint: d292dffd162b08676ef4d7de008164fb79be1bd99b4260ff5ce619661bed6a88
+Revision: 3
+Fingerprint: 967fd304eaf58ab50c5b4491dfe394b297195a1e3f7dc571c316237b6069f6a6
 
 ## 用途
-文字列から QR コードを SVG で描く。ロゴ重ね・期限切れ表示・SVG 保存に対応（符号化は同梱の qrCode.ts）。
+文字列から QR コードを SVG で描く。ロゴ重ね・期限切れ表示・SVG 保存に対応（符号化は同梱の qrEncode.ts）。
 - QR コード表示（React 部品）が必要な画面を実装するとき。
-- 文字列から QR コードを SVG で描く。ロゴ重ね・期限切れ表示・SVG 保存に対応（符号化は同梱の qrCode.ts）。
+- 文字列から QR コードを SVG で描く。ロゴ重ね・期限切れ表示・SVG 保存に対応（符号化は同梱の qrEncode.ts）。
 
 ## 適さない場面
 - サーバー処理だけで完結させる用途
@@ -22,11 +22,11 @@ Runtime: browser; SSR: client-only
 
 ## 配置する実装
 - QRCode.tsx
-- qrCode.ts
+- qrEncode.ts
 
 ## 導入手順
 1. 対象アプリのAGENTS.md、既存実装、package.json、スタイル方式を確認する。
-2. 実装ファイル QRCode.tsx、qrCode.ts を同じフォルダへ配置し、importパスを調整する。
+2. 実装ファイル QRCode.tsx、qrEncode.ts を同じフォルダへ配置し、importパスを調整する。
 3. Example.tsxを参考に呼び出しを組み込む。使用例自体は実装ファイルへ混ぜない。
 
 ## 使用例
@@ -51,14 +51,14 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/ui-library/QRCode.tsx",
     "commit": null,
-    "sha256": "47e2edf787990de36a03ce2008cc8c7c7f7e455433851c7b3ea5a0667731eaa7",
+    "sha256": "119f39dc2da728c93116fcfb89368b5fb9b824df9f7c9792ab23f40f639d83a0",
     "modified": false
   },
   "provenance": [

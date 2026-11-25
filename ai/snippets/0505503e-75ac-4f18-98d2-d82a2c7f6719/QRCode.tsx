@@ -2,7 +2,7 @@
  * QRCode — 文字列から QR コードを描く React 部品（ライブラリ不要。会員証・受付票・決済案内・URL 共有）
  *
  * 設計参考: Ant Design QRCode, Chakra UI QrCode
- * - 符号化は同梱の qrCode.ts（型番 1〜40・誤り訂正 L/M/Q/H・マスク自動選択）。SVG で描くので拡大しても崩れない
+ * - 符号化は同梱の qrEncode.ts（biz-library の qrCode.ts と同じ内容。QRCode.tsx と大文字小文字だけ違う名前を避けた。型番 1〜40・誤り訂正 L/M/Q/H・マスク自動選択）。SVG で描くので拡大しても崩れない
  * - 中央にロゴを重ねられる（logo）。ロゴで隠れる分を補うため、ロゴ付きは誤り訂正を自動で H にする
  * - status="expired" / "loading" で上に覆いを出し、onRefresh で「再読み込み」ボタン（有効期限付きのログイン QR など）
  * - 入りきらない長さの文字列は例外にせず、枠の中に理由を表示する
@@ -10,7 +10,7 @@
  */
 
 import { ReactNode, useMemo } from "react";
-import { encodeQr, QrError, type EccLevel } from "./qrCode";
+import { encodeQr, QrError, type EccLevel } from "./qrEncode";
 
 interface QRCodeProps {
   value: string;

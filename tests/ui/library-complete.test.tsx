@@ -37,7 +37,7 @@ import { CodeBlock, parseLineRanges } from "../../scripts/catalog/ui-library/Cod
 import { durationFor } from "../../scripts/catalog/ui-library/Marquee";
 import { Watermark, watermarkSvg } from "../../scripts/catalog/ui-library/Watermark";
 import { modulesToPath, QRCode } from "../../scripts/catalog/ui-library/QRCode";
-import { encodeQr } from "../../scripts/catalog/ui-library/qrCode";
+import { encodeQr } from "../../scripts/catalog/ui-library/qrEncode";
 import { BarChart, donutAngles, niceTicks } from "../../scripts/catalog/ui-library/Chart";
 import { addDays, EventCalendar, eventsOn, monthGrid, type CalendarEvent } from "../../scripts/catalog/ui-library/EventCalendar";
 import { gridColumns, Stack } from "../../scripts/catalog/ui-library/Stack";
@@ -667,9 +667,9 @@ describe("Masonry / AspectRatio / Image / CodeBlock / Marquee / Watermark（計�
 });
 
 describe("QRCode", () => {
-  it("同梱の qrCode.ts は biz-library と同じ内容", () => {
+  it("同梱の qrEncode.ts は biz-library の qrCode.ts と同じ内容（大文字小文字だけ違う名前を同じフォルダに置かない）", () => {
     const root = join(__dirname, "../../scripts/catalog");
-    expect(readFileSync(join(root, "ui-library/qrCode.ts"), "utf8")).toBe(readFileSync(join(root, "biz-library/qrCode.ts"), "utf8"));
+    expect(readFileSync(join(root, "ui-library/qrEncode.ts"), "utf8")).toBe(readFileSync(join(root, "biz-library/qrCode.ts"), "utf8"));
   });
   it("描いた path をラスタ化すると jsQR で読み取れる", () => {
     const value = "https://example.com/予約?id=42";

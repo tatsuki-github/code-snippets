@@ -129,7 +129,7 @@ const SPECS: Spec[] = [
   { name: 'ReadMore', title: '続きを読む（文章の折りたたみ）', purpose: '長い文章を行数・高さで切り、溢れているときだけ「続きを読む」で展開する。', ref: 'Mantine Spoiler, Ant Design Typography(ellipsis)', tags: ['display', 'text', 'collapse'], aliases: ['続きを読む', 'もっと見る', 'スポイラー', '省略'] },
   { name: 'Marquee', title: 'マーキー（流れるロゴ・お知らせ）', purpose: 'ロゴやお知らせを途切れなく流し続ける表示。ホバーで停止・停止ボタン・動きを減らす設定に対応。', ref: 'Chakra UI Marquee, Mantine Marquee', tags: ['display', 'marquee', 'animation'], aliases: ['マーキー', 'ティッカー', '流れる文字', 'ロゴ一覧'] },
   { name: 'Watermark', title: '透かし（社外秘・閲覧者名）', purpose: '画面・領域に「社外秘」や閲覧者名・日時を斜めに敷き詰める透かし。SVG で描くので SSR でも出る。', ref: 'Ant Design Watermark', tags: ['display', 'watermark', 'security'], aliases: ['透かし', 'ウォーターマーク', '社外秘'] },
-  { name: 'QRCode', title: 'QR コード表示（React 部品）', purpose: '文字列から QR コードを SVG で描く。ロゴ重ね・期限切れ表示・SVG 保存に対応（符号化は同梱の qrCode.ts）。', ref: 'Ant Design QRCode, Chakra UI QrCode', tags: ['display', 'qrcode'], aliases: ['QRコード', 'QR', '二次元コード'], extra: ['qrCode.ts'] },
+  { name: 'QRCode', title: 'QR コード表示（React 部品）', purpose: '文字列から QR コードを SVG で描く。ロゴ重ね・期限切れ表示・SVG 保存に対応（符号化は同梱の qrEncode.ts）。', ref: 'Ant Design QRCode, Chakra UI QrCode', tags: ['display', 'qrcode'], aliases: ['QRコード', 'QR', '二次元コード'], extra: ['qrEncode.ts'] },
   { name: 'Chart', title: 'グラフ（棒・折れ線・ドーナツ）', purpose: 'ホバー・キーボードで値を表示し、凡例で系列を切り替えられる棒・折れ線・ドーナツグラフ。読み上げ用の表付き。', ref: 'shadcn/ui Chart, Material UI X Charts, Recharts', tags: ['display', 'chart', 'graph'], aliases: ['グラフ', 'チャート', '棒グラフ', '折れ線グラフ', '円グラフ'] },
   { name: 'EventCalendar', title: '予定カレンダー（月表示）', purpose: '予定を月のマス目に並べるスケジュールカレンダー。複数日の予定・「+n 件」・祝日・キーボード移動に対応。', ref: 'Vuetify v-calendar, FullCalendar dayGridMonth, Ant Design Calendar', tags: ['display', 'calendar', 'schedule'], aliases: ['スケジュール', '予定表', 'イベントカレンダー', '月間カレンダー'] },
   { name: 'Stack', title: 'レイアウト基本部品（Stack・Group・SimpleGrid・Container・Center）', purpose: '余白と並びをそろえる縦・横・グリッド・最大幅・中央寄せのレイアウト部品。', ref: 'Chakra UI Stack・SimpleGrid・Container, Mantine Stack・Group', tags: ['layout', 'stack', 'grid'], aliases: ['スタック', 'グリッド', 'コンテナ', 'レイアウト'] },
@@ -159,7 +159,7 @@ for (const s of SPECS) {
   const code = await read(`${s.name}.${ext}`);
   const exampleCode = await read(`${s.name}.example.tsx`);
   const impl = { name: `${s.name}.${ext}`, language: ext === 'ts' ? 'typescript' : 'tsx', code, role: 'implementation' as const };
-  // 拡張子付き（qrCode.ts など）はそのまま、拡張子なしは .tsx として読む
+  // 拡張子付き（qrEncode.ts など）はそのまま、拡張子なしは .tsx として読む
   const extras = await Promise.all((s.extra ?? []).map(async (n) => { const file = /\.tsx?$/.test(n) ? n : `${n}.tsx`; return { name: file, language: file.endsWith('.tsx') ? 'tsx' : 'typescript', code: await read(file), role: 'implementation' as const }; }));
   const example = { name: 'Example.tsx', language: 'tsx', code: exampleCode, role: 'example' as const };
   const analyzed = analyzeFiles([impl, ...extras]);
