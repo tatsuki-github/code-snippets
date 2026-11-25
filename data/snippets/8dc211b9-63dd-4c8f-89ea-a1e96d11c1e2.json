@@ -1,0 +1,164 @@
+{
+  "schemaVersion": 2,
+  "id": "8dc211b9-63dd-4c8f-89ea-a1e96d11c1e2",
+  "title": "非同期の結果を待つ（条件を満たすまで再確認・間隔の延長・最後の失敗理由・起きないことの確認）",
+  "description": "E2E・結合テストで、キューの処理・メールの到着・行の増加などを固定の sleep ではなく条件で待つ。条件関数が値を返せばその値で終わり、タイムアウトには最後の値・例外と確認回数を入れる。一定時間成り立ち続けること（二重送信が起きない）や、値が落ち着くまでも待てる。\n前提・注意: 条件関数の中で副作用のある操作（送信・削除）をしない（何度も呼ばれる）。0 や空文字は「まだ」ではなく成功として扱う（false / null / undefined / 例外だけが「まだ」）。待つ時間の上限は CI の遅さに合わせて決める。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "テスト",
+    "testing",
+    "async",
+    "polling",
+    "e2e",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "waitUntil.ts",
+      "language": "typescript",
+      "code": "// 非同期の結果を待つ（E2E・結合テストで「キューが処理されるまで」「メールが届くまで」「行が増えるまで」）。\n// 固定の sleep の代わりに使うと、速い環境では速く終わり、遅い環境でも落ちにくい。\n// - 条件関数が値を返せば成功（false / undefined / null / 例外は「まだ」）。最後に見た値・例外をタイムアウトのメッセージに入れる\n// - 間隔は徐々に延ばせる（backoff）。時計と sleep を差し替えられるので、偽の時計でも試せる\n// - AbortSignal で外から止められる\n\nexport class WaitTimeoutError extends Error {\n  constructor(\n    message: string,\n    readonly attempts: number,\n    readonly lastValue: unknown,\n    readonly lastError: unknown,\n  ) {\n    super(message);\n  }\n}\n\nexport type WaitOptions = {\n  timeoutMs?: number;\n  intervalMs?: number;\n  /** 毎回の間隔に掛ける倍率（1 で一定） */\n  backoff?: number;\n  maxIntervalMs?: number;\n  /** タイムアウト時のメッセージ（何を待っていたか） */\n  message?: string;\n  signal?: AbortSignal;\n  now?: () => number;\n  sleep?: (ms: number) => Promise<void>;\n};\n\nconst defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));\nconst show = (v: unknown) => {\n  if (v instanceof Error) return `${v.name}: ${v.message}`;\n  try {\n    const s = JSON.stringify(v);\n    return s === undefined ? String(v) : s.length > 200 ? s.slice(0, 197) + '...' : s;\n  } catch {\n    return String(v);\n  }\n};\n\n/** 条件が真の値を返すまで待ち、その値を返す */\nexport async function waitUntil<T>(cond: () => T | Promise<T>, opts: WaitOptions = {}): Promise<NonNullable<Exclude<T, false>>> {\n  const timeout = opts.timeoutMs ?? 5000;\n  const now = opts.now ?? (() => Date.now());\n  const sleep = opts.sleep ?? defaultSleep;\n  let interval = opts.intervalMs ?? 50;\n  const start = now();\n  let attempts = 0;\n  let lastValue: unknown = undefined;\n  let lastError: unknown = undefined;\n  for (;;) {\n    if (opts.signal?.aborted) throw opts.signal.reason ?? new Error('中止された');\n    attempts++;\n    try {\n      const v = await cond();\n      lastError = undefined;\n      if (v !== false && v !== undefined && v !== null) return v as NonNullable<Exclude<T, false>>;\n      lastValue = v;\n    } catch (e) {\n      lastError = e;\n    }\n    const elapsed = now() - start;\n    if (elapsed >= timeout) {\n      const what = opts.message ? `${opts.message} ` : '';\n      const last = lastError !== undefined ? `最後の例外: ${show(lastError)}` : `最後の値: ${show(lastValue)}`;\n      throw new WaitTimeoutError(`${what}${timeout}ms 待っても条件を満たさなかった（${attempts} 回確認）。${last}`, attempts, lastValue, lastError);\n    }\n    await sleep(Math.min(interval, timeout - elapsed));\n    interval = Math.min(opts.maxIntervalMs ?? Infinity, interval * (opts.backoff ?? 1));\n  }\n}\n\n/** 一定時間、条件が成り立ち続けることを確かめる（「二重に送られない」「エラーが出ない」など、起きないことのテスト） */\nexport async function holdsFor(\n  cond: () => boolean | Promise<boolean>,\n  opts: {\n    durationMs?: number;\n    intervalMs?: number;\n    message?: string;\n    now?: () => number;\n    sleep?: (ms: number) => Promise<void>;\n  } = {},\n) {\n  const duration = opts.durationMs ?? 500;\n  const now = opts.now ?? (() => Date.now());\n  const sleep = opts.sleep ?? defaultSleep;\n  const start = now();\n  let checks = 0;\n  for (;;) {\n    checks++;\n    if (!(await cond())) throw new Error(`${opts.message ? opts.message + ' ' : ''}${now() - start}ms 時点で条件が崩れた（${checks} 回目の確認）`);\n    const elapsed = now() - start;\n    if (elapsed >= duration) return checks;\n    await sleep(Math.min(opts.intervalMs ?? 50, duration - elapsed));\n  }\n}\n\n/** 値が変わらなくなるまで待つ（件数の増加が止まる・描画が落ち着く） */\nexport async function waitForStable<T>(\n  read: () => T | Promise<T>,\n  opts: WaitOptions & {\n    stableMs?: number;\n    equals?: (a: T, b: T) => boolean;\n  } = {},\n) {\n  const now = opts.now ?? (() => Date.now());\n  const eq = opts.equals ?? ((a: T, b: T) => JSON.stringify(a) === JSON.stringify(b));\n  let last: T = await read();\n  let since = now();\n  return waitUntil(\n    async () => {\n      const v = await read();\n      if (!eq(v, last)) {\n        last = v;\n        since = now();\n        return false;\n      }\n      return now() - since >= (opts.stableMs ?? 300) ? { value: v } : false;\n    },\n    { ...opts, message: opts.message ?? '値が落ち着くまで' },\n  ).then((r) => r.value);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { holdsFor, waitForStable, waitUntil } from './waitUntil';\n\n// 疑似的な非同期処理（本来はキュー・メール・DB）\nconst outbox: { to: string; subject: string }[] = [];\nsetTimeout(() => outbox.push({ to: 'a@example.com', subject: 'ご注文ありがとうございます' }), 120);\n\n// 1. メールが届くまで待ち、届いたメールを受け取る\nconst mail = await waitUntil(() => outbox.find((m) => m.to === 'a@example.com'), { timeoutMs: 3000, message: '注文確認メール' });\nconsole.log(mail.subject);\n\n// 2. 例外を投げる確認（expect）もそのまま使える。最後の失敗理由がタイムアウトの説明に入る\nawait waitUntil(\n  async () => {\n    if (outbox.length !== 1) throw new Error(`件数 ${outbox.length}`);\n    return true;\n  },\n  { intervalMs: 20, backoff: 1.5, maxIntervalMs: 500 },\n);\n\n// 3. 二重送信が起きないこと（500 ms の間ずっと 1 件のまま）\nawait holdsFor(() => outbox.length === 1, {\n  durationMs: 500,\n  message: '二重送信',\n});\n\n// 4. 一覧の件数が増えなくなるまで\nconsole.log(await waitForStable(() => outbox.length, { stableMs: 200 }));\n",
+      "role": "example"
+    },
+    {
+      "name": "waitUntil.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { holdsFor, waitForStable, waitUntil, WaitTimeoutError } from './waitUntil';\n\n// 偽の時計: sleep した分だけ時刻が進む（実時間を使わない）\nconst fakeTime = () => {\n  let t = 0;\n  const sleeps: number[] = [];\n  return {\n    now: () => t,\n    sleep: async (ms: number) => void (sleeps.push(ms), (t += ms)),\n    sleeps,\n    advance: (ms: number) => (t += ms),\n  };\n};\n\ndescribe('waitUntil', () => {\n  it('真の値が返ったらその値で終わる（false / null / undefined / 例外は待つ）', async () => {\n    const ft = fakeTime();\n    const seq: unknown[] = [false, null, undefined, 'throw', 0, { id: 1 }];\n    let i = 0;\n    const v = await waitUntil(\n      () => {\n        const x = seq[i++];\n        if (x === 'throw') throw new Error('not yet');\n        return x;\n      },\n      { now: ft.now, sleep: ft.sleep, intervalMs: 10 },\n    );\n    expect(v).toBe(0); // 0 は「まだ」ではない（件数 0 を待つ場合に使える）\n    expect(i).toBe(5);\n  });\n  it('タイムアウトには最後の値・例外と回数を入れる', async () => {\n    const ft = fakeTime();\n    const err = await waitUntil(() => false, {\n      now: ft.now,\n      sleep: ft.sleep,\n      timeoutMs: 100,\n      intervalMs: 30,\n      message: 'メール',\n    }).catch((e) => e);\n    expect(err).toBeInstanceOf(WaitTimeoutError);\n    expect(err.message).toBe('メール 100ms 待っても条件を満たさなかった（5 回確認）。最後の値: false');\n    expect(ft.sleeps).toEqual([30, 30, 30, 10]); // 最後はタイムアウトまでの残りだけ待つ\n    const e2 = await waitUntil(\n      () => {\n        throw new TypeError('件数 0');\n      },\n      { now: ft.now, sleep: ft.sleep, timeoutMs: 10 },\n    ).catch((e) => e);\n    expect(e2.message).toContain('最後の例外: TypeError: 件数 0');\n    expect(e2.lastError).toBeInstanceOf(TypeError);\n  });\n  it('backoff で間隔を延ばし、上限で止める', async () => {\n    const ft = fakeTime();\n    await waitUntil(() => false, {\n      now: ft.now,\n      sleep: ft.sleep,\n      timeoutMs: 1000,\n      intervalMs: 10,\n      backoff: 2,\n      maxIntervalMs: 100,\n    }).catch(() => {});\n    expect(ft.sleeps.slice(0, 6)).toEqual([10, 20, 40, 80, 100, 100]);\n  });\n  it('AbortSignal で止める', async () => {\n    const ac = new AbortController();\n    const ft = fakeTime();\n    let n = 0;\n    const p = waitUntil(\n      () => {\n        if (++n === 3) ac.abort(new Error('テスト終了'));\n        return false;\n      },\n      { now: ft.now, sleep: ft.sleep, signal: ac.signal },\n    );\n    await expect(p).rejects.toThrow('テスト終了');\n    expect(n).toBe(3);\n  });\n  it('本物のタイマーでも動く', async () => {\n    let ready = false;\n    setTimeout(() => (ready = true), 30);\n    await expect(waitUntil(() => ready, { intervalMs: 5, timeoutMs: 2000 })).resolves.toBe(true);\n  });\n});\n\ndescribe('holdsFor / waitForStable', () => {\n  it('holdsFor は期間中ずっと成り立てば確認回数を返し、崩れたら時点つきで投げる', async () => {\n    const ft = fakeTime();\n    expect(\n      await holdsFor(() => true, {\n        now: ft.now,\n        sleep: ft.sleep,\n        durationMs: 100,\n        intervalMs: 25,\n      }),\n    ).toBe(5);\n    const ft2 = fakeTime();\n    let n = 0;\n    await expect(\n      holdsFor(() => ++n < 3, {\n        now: ft2.now,\n        sleep: ft2.sleep,\n        durationMs: 100,\n        intervalMs: 10,\n        message: '二重送信',\n      }),\n    ).rejects.toThrow('二重送信 20ms 時点で条件が崩れた（3 回目の確認）');\n  });\n  it('waitForStable は値が stableMs の間変わらなくなったら返す', async () => {\n    const ft = fakeTime();\n    const values = [1, 2, 3, 3, 3, 3, 3, 3];\n    let i = 0;\n    const v = await waitForStable(() => values[Math.min(i++, values.length - 1)], { now: ft.now, sleep: ft.sleep, intervalMs: 50, stableMs: 100 });\n    expect(v).toBe(3);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-25T14:05:15.310Z",
+  "updatedAt": "2026-11-25T14:05:49.769Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "E2E・結合テストで、キューの処理・メールの到着・行の増加などを固定の sleep ではなく条件で待つ。条件関数が値を返せばその値で終わり、タイムアウトには最後の値・例外と確認回数を入れる。一定時間成り立ち続けること（二重送信が起きない）や、値が落ち着くまでも待てる。",
+    "useCases": [
+      "非同期の結果を待つ（条件を満たすまで再確認・間隔の延長・最後の失敗理由・起きないことの確認）が必要な案件の実装で。",
+      "E2E・結合テストで、キューの処理・メールの到着・行の増加などを固定の sleep ではなく条件で待つ。条件関数が値を返せばその値で終わり、タイムアウトには最後の値・例外と確認回数を入れる。一定時間成り立ち続けること（二重送信が起きない）や、値が落ち着くまでも待てる。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "waitUntil",
+      "データ・API",
+      "待機",
+      "eventually",
+      "waitFor",
+      "ポーリング",
+      "リトライ待ち",
+      "非同期テスト",
+      "flaky 対策",
+      "テスト",
+      "testing",
+      "async",
+      "polling",
+      "e2e"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "waitUntil.ts",
+        "name": "WaitTimeoutError",
+        "declaration": "export class WaitTimeoutError"
+      },
+      {
+        "file": "waitUntil.ts",
+        "name": "WaitOptions",
+        "declaration": "export type WaitOptions = {\n  timeoutMs?: number;\n  intervalMs?: number;\n  /** 毎回の間隔に掛ける倍率（1 で一定） */\n  backoff?: number;\n  maxIntervalMs?: number;\n  /** タイムアウト時のメッセージ（何を待っていたか） */\n  message?: string;\n  signal?: AbortSignal;\n  now?: () => number;\n  sleep?: (ms: number) => Promise<void>;\n};"
+      },
+      {
+        "file": "waitUntil.ts",
+        "name": "waitUntil",
+        "declaration": "export async function waitUntil<T>(cond: () => T | Promise<T>, opts: WaitOptions = {}): Promise<NonNullable<Exclude<T, false>>>;"
+      },
+      {
+        "file": "waitUntil.ts",
+        "name": "holdsFor",
+        "declaration": "export async function holdsFor(\n  cond: () => boolean | Promise<boolean>,\n  opts: {\n    durationMs?: number;\n    intervalMs?: number;\n    message?: string;\n    now?: () => number;\n    sleep?: (ms: number) => Promise<void>;\n  } = {},\n);"
+      },
+      {
+        "file": "waitUntil.ts",
+        "name": "waitForStable",
+        "declaration": "export async function waitForStable<T>(\n  read: () => T | Promise<T>,\n  opts: WaitOptions & {\n    stableMs?: number;\n    equals?: (a: T, b: T) => boolean;\n  } = {},\n);"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル waitUntil.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "条件関数の中で副作用のある操作（送信・削除）をしない（何度も呼ばれる）。0 や空文字は「まだ」ではなく成功として扱う（false / null / undefined / 例外だけが「まだ」）。待つ時間の上限は CI の遅さに合わせて決める。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（waitUntil.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/waitUntil.ts",
+    "commit": null,
+    "sha256": "38510151d63e78fd661bf4f19ec7510ee1eaf826f4d8915231a6f3fb95ee3dcb",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "waitUntil.ts",
+      "path": "scripts/catalog/biz-library/waitUntil.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "e5efa1a9456d5c8121c3f23b0ed1d3c9e8db7afe8020b3896ac77567598a68ee",
+    "checkedAt": "2026-11-25T14:06:20.739Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-25T14:06:12.082Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-25T14:06:20.739Z"
+      }
+    ]
+  }
+}

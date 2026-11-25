@@ -1,0 +1,188 @@
+{
+  "schemaVersion": 2,
+  "id": "19775384-d9b7-48d7-b8e4-acef28add029",
+  "title": "変更した行のカバレッジ（LCOV と git diff の突き合わせ・基準での判定・PR 向けの表）",
+  "description": "LCOV（vitest / jest / c8 / pytest-cov）と git diff -U0 の差分から、プルリクエストで足した・変えた行のうちテストで実行された割合を出し、基準を下回れば CI を失敗させる。実行されていない行の範囲を Markdown の表で示す。\n前提・注意: LCOV の DA 行（行カバレッジ）だけを見る。分岐カバレッジは見ない。LCOV のパスは差分側のパスと末尾一致で対応づけるので、同じ名前のファイルが複数のフォルダにあると取り違える可能性がある（include で絞る）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "テスト",
+    "testing",
+    "coverage",
+    "ci",
+    "lcov",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "diffCoverage.ts",
+      "language": "typescript",
+      "code": "// 変更した行のカバレッジ（diff coverage）。プルリクエストで足した・変えた行のうち、テストで実行された割合を出して判定する。\n// 全体のカバレッジは古いコードに引きずられるので、「新しく書いた行はテストする」を CI で守るのに使う。\n// - LCOV（vitest / jest / c8 / istanbul / pytest-cov の lcov 出力）の DA 行を読む\n// - `git diff -U0 origin/main...HEAD` の unified diff から、変更後の行番号を拾う\n// - 実行対象にならない行（コメント・空行・型だけの行。LCOV に DA が無い行）は数えない\n\nexport type LineHits = Map<number, number>;\nexport type Lcov = Map<string, LineHits>;\n\nexport class CoverageError extends Error {}\n\n/** LCOV を読む。同じファイルが複数回出たら実行回数を足す */\nexport function parseLcov(text: string): Lcov {\n  const out: Lcov = new Map();\n  let cur: LineHits | null = null;\n  for (const raw of text.split(/\\r?\\n/)) {\n    const line = raw.trim();\n    if (line.startsWith('SF:')) {\n      const file = normPath(line.slice(3));\n      cur = out.get(file) ?? new Map();\n      out.set(file, cur);\n    } else if (line.startsWith('DA:')) {\n      if (!cur) throw new CoverageError('LCOV: SF より前に DA がある');\n      const [n, hits] = line.slice(3).split(',');\n      const ln = Number(n),\n        h = Number(hits);\n      if (!Number.isInteger(ln) || !Number.isFinite(h)) throw new CoverageError(`LCOV: 読めない行 \"${line}\"`);\n      cur.set(ln, (cur.get(ln) ?? 0) + h);\n    } else if (line === 'end_of_record') cur = null;\n  }\n  return out;\n}\n\n/** unified diff から、変更後のファイルごとの追加・変更行番号 */\nexport function parseDiff(diff: string): Map<string, Set<number>> {\n  const out = new Map<string, Set<number>>();\n  let file: string | null = null;\n  let newLine = 0;\n  // hunk の残りの行数（\"+++ x\" で始まる追加行をファイルの見出しと取り違えないように数える）\n  let oldLeft = 0,\n    newLeft = 0;\n  for (const line of diff.split(/\\r?\\n/)) {\n    if (oldLeft > 0 || newLeft > 0) {\n      if (line.startsWith('+')) {\n        if (file) {\n          let set = out.get(file);\n          if (!set) out.set(file, (set = new Set()));\n          set.add(newLine);\n        }\n        newLine++;\n        newLeft--;\n      } else if (line.startsWith('-')) oldLeft--;\n      else if (line.startsWith(' ') || line === '') {\n        newLine++;\n        oldLeft--;\n        newLeft--;\n      }\n      continue;\n    }\n    if (line.startsWith('diff --git ')) {\n      file = null;\n    } else if (line.startsWith('+++ ')) {\n      const p = line.slice(4).replace(/\\t.*$/, '');\n      file = p === '/dev/null' ? null : normPath(p.replace(/^b\\//, ''));\n    } else if (line.startsWith('@@')) {\n      const m = /^@@ -\\d+(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@/.exec(line);\n      if (!m) throw new CoverageError(`diff: 読めない hunk \"${line}\"`);\n      oldLeft = m[1] === undefined ? 1 : Number(m[1]);\n      newLine = Number(m[2]);\n      newLeft = m[3] === undefined ? 1 : Number(m[3]);\n    }\n    // hunk の外の '\\ No newline at end of file' などは読み飛ばす\n  }\n  return out;\n}\n\nconst normPath = (p: string) => p.replace(/\\\\/g, '/').replace(/^\\.\\//, '');\n\nexport type FileReport = {\n  file: string;\n  changed: number;\n  covered: number;\n  uncoveredLines: number[];\n  percent: number | null;\n};\nexport type DiffCoverageReport = {\n  files: FileReport[];\n  changed: number;\n  covered: number;\n  percent: number | null;\n  pass: boolean;\n  threshold: number;\n  notInLcov: string[];\n};\n\n/**\n * lcov のパスは絶対パスのことが多いので、diff 側のパス（リポジトリ相対）と末尾一致で対応づける。\n * include / exclude（正規表現）で対象のファイルを絞る（テストファイル自体・生成物を除くなど）。\n */\nexport function diffCoverage(lcov: Lcov, changed: Map<string, Set<number>>, opts: { threshold?: number; include?: RegExp; exclude?: RegExp } = {}): DiffCoverageReport {\n  const threshold = opts.threshold ?? 80;\n  const lcovFiles = [...lcov.keys()];\n  const find = (f: string) => lcov.get(f) ?? lcov.get(lcovFiles.find((k) => k === f || k.endsWith('/' + f)) ?? '');\n  const files: FileReport[] = [];\n  const notInLcov: string[] = [];\n  for (const [file, lines] of [...changed].sort(([a], [b]) => (a < b ? -1 : 1))) {\n    if (opts.include && !opts.include.test(file)) continue;\n    if (opts.exclude?.test(file)) continue;\n    const hits = find(file);\n    if (!hits) {\n      notInLcov.push(file);\n      continue;\n    }\n    const exec = [...lines].filter((l) => hits.has(l)).sort((a, b) => a - b);\n    const uncoveredLines = exec.filter((l) => hits.get(l) === 0);\n    if (!exec.length) continue;\n    files.push({\n      file,\n      changed: exec.length,\n      covered: exec.length - uncoveredLines.length,\n      uncoveredLines,\n      percent: round(((exec.length - uncoveredLines.length) / exec.length) * 100),\n    });\n  }\n  const total = files.reduce((n, f) => n + f.changed, 0);\n  const covered = files.reduce((n, f) => n + f.covered, 0);\n  const percent = total ? round((covered / total) * 100) : null;\n  return {\n    files,\n    changed: total,\n    covered,\n    percent,\n    pass: percent === null || percent >= threshold,\n    threshold,\n    notInLcov,\n  };\n}\n\nconst round = (x: number) => Math.round(x * 10) / 10;\n\n/** 連続した行番号を範囲にまとめる（12-15, 20） */\nexport const ranges = (lines: number[]) => {\n  const out: string[] = [];\n  for (let i = 0; i < lines.length;) {\n    let j = i;\n    while (j + 1 < lines.length && lines[j + 1] === lines[j]! + 1) j++;\n    out.push(i === j ? `${lines[i]}` : `${lines[i]}-${lines[j]}`);\n    i = j + 1;\n  }\n  return out.join(', ');\n};\n\n/** プルリクエストのコメント・CI のログ向けの Markdown */\nexport function formatReport(r: DiffCoverageReport) {\n  const head =\n    r.percent === null\n      ? '変更した行に実行対象の行はありません。'\n      : `変更した行のカバレッジ: **${r.percent}%**（${r.covered} / ${r.changed} 行、基準 ${r.threshold}%）${r.pass ? ' ✅' : ' ❌'}`;\n  const rows = r.files.filter((f) => f.uncoveredLines.length).map((f) => `| ${f.file} | ${f.percent}% | ${ranges(f.uncoveredLines)} |`);\n  const table = rows.length ? ['', '| ファイル | 割合 | 実行されていない行 |', '|---|---|---|', ...rows] : [];\n  const missing = r.notInLcov.length ? ['', `カバレッジの計測対象外: ${r.notInLcov.join(', ')}`] : [];\n  return [head, ...table, ...missing].join('\\n');\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// CI で: npx vitest run --coverage --coverage.reporter=lcov のあと\n//   git diff -U0 origin/main...HEAD > changes.diff\n//   npx tsx scripts/diff-coverage.ts coverage/lcov.info changes.diff\nimport { execFileSync } from 'node:child_process';\nimport { readFileSync } from 'node:fs';\nimport { diffCoverage, formatReport, parseDiff, parseLcov } from './diffCoverage';\n\nconst lcov = parseLcov(readFileSync(process.argv[2] ?? 'coverage/lcov.info', 'utf8'));\nconst diff = process.argv[3]\n  ? readFileSync(process.argv[3], 'utf8')\n  : execFileSync('git', ['diff', '-U0', 'origin/main...HEAD'], {\n      encoding: 'utf8',\n    });\n\nconst report = diffCoverage(lcov, parseDiff(diff), {\n  threshold: 80,\n  include: /^src\\//,\n  exclude: /\\.(test|spec)\\.[jt]sx?$/,\n});\nconsole.log(formatReport(report)); // GitHub Actions なら >> $GITHUB_STEP_SUMMARY へ\nif (!report.pass) process.exit(1);\n",
+      "role": "example"
+    },
+    {
+      "name": "diffCoverage.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { CoverageError, diffCoverage, formatReport, parseDiff, parseLcov, ranges } from './diffCoverage';\n\nconst lcovText = `TN:\nSF:/home/ci/repo/src/price.ts\nDA:1,5\nDA:2,5\nDA:3,0\nDA:4,0\nDA:7,2\nLF:5\nLH:3\nend_of_record\nSF:src\\\\util.ts\nDA:10,0\nend_of_record\nSF:/home/ci/repo/src/price.ts\nDA:3,1\nend_of_record\n`;\n\nconst diffText = `diff --git a/src/price.ts b/src/price.ts\nindex 1111111..2222222 100644\n--- a/src/price.ts\n+++ b/src/price.ts\n@@ -2,0 +3,3 @@ export function price() {\n+  const a = 1;\n+  const b = 2;\n+  // コメント\n@@ -10 +7,1 @@\n-old\n+new\n\\\\ No newline at end of file\ndiff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-x\n+y\ndiff --git a/src/old.ts b/src/old.ts\ndeleted file mode 100644\n--- a/src/old.ts\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-gone\n-gone\ndiff --git a/src/util.ts b/src/util.ts\n--- a/src/util.ts\n+++ b/src/util.ts\n@@ -9,2 +9,3 @@\n ctx\n+added\n ctx\n`;\n\ndescribe('diffCoverage', () => {\n  it('LCOV を読み、同じファイルの記録は足す。パスの \\\\ と ./ をそろえる', () => {\n    const l = parseLcov(lcovText);\n    expect([...l.keys()]).toEqual(['/home/ci/repo/src/price.ts', 'src/util.ts']);\n    expect(l.get('/home/ci/repo/src/price.ts')!.get(3)).toBe(1);\n    expect(() => parseLcov('DA:1,1')).toThrow(CoverageError);\n  });\n  it('diff から変更後の行番号を拾う（削除したファイル・文脈行・改行なしの印を扱う）', () => {\n    const d = parseDiff(diffText);\n    expect(Object.fromEntries([...d].map(([k, v]) => [k, [...v]]))).toEqual({\n      'src/price.ts': [3, 4, 5, 7],\n      'README.md': [1],\n      'src/util.ts': [10],\n    });\n  });\n  it('実行対象の変更行だけを数え、絶対パスの LCOV と末尾一致で対応づける', () => {\n    const r = diffCoverage(parseLcov(lcovText), parseDiff(diffText), {\n      threshold: 50,\n    });\n    expect(r.files).toEqual([\n      {\n        file: 'src/price.ts',\n        changed: 3,\n        covered: 2,\n        uncoveredLines: [4],\n        percent: 66.7,\n      }, // 5 行目（コメント）は DA が無いので数えない\n      {\n        file: 'src/util.ts',\n        changed: 1,\n        covered: 0,\n        uncoveredLines: [10],\n        percent: 0,\n      },\n    ]);\n    expect(r).toMatchObject({\n      changed: 4,\n      covered: 2,\n      percent: 50,\n      pass: true,\n      notInLcov: ['README.md'],\n    });\n    expect(diffCoverage(parseLcov(lcovText), parseDiff(diffText), { threshold: 80 }).pass).toBe(false);\n  });\n  it('include / exclude で絞る。実行対象の行が無ければ合格（null）', () => {\n    const r = diffCoverage(parseLcov(lcovText), parseDiff(diffText), {\n      include: /^src\\//,\n      exclude: /util/,\n    });\n    expect(r.files.map((f) => f.file)).toEqual(['src/price.ts']);\n    expect(r.notInLcov).toEqual([]);\n    const none = diffCoverage(parseLcov(lcovText), parseDiff(diffText), {\n      include: /\\.md$/,\n    });\n    expect(none).toMatchObject({ percent: null, pass: true });\n  });\n  it('ranges と formatReport', () => {\n    expect(ranges([1, 2, 3, 5, 7, 8])).toBe('1-3, 5, 7-8');\n    const md = formatReport(diffCoverage(parseLcov(lcovText), parseDiff(diffText), { threshold: 80 }));\n    expect(md).toContain('**50%**（2 / 4 行、基準 80%） ❌');\n    expect(md).toContain('| src/price.ts | 66.7% | 4 |');\n    expect(md).toContain('計測対象外: README.md');\n  });\n  it('\"+++ \" や \"--- \" で始まる変更行をファイルの見出しと取り違えない', () => {\n    const d = parseDiff('diff --git a/a.md b/a.md\\n--- a/a.md\\n+++ b/a.md\\n@@ -1,2 +1,2 @@\\n--- old rule\\n+++ new rule\\n keep\\n');\n    expect([...d.get('a.md')!]).toEqual([1]);\n    expect(d.size).toBe(1);\n  });\n  it('読めない hunk は止める', () => {\n    expect(() => parseDiff('+++ b/a.ts\\n@@ broken @@')).toThrow(/hunk/);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-25T14:05:15.310Z",
+  "updatedAt": "2026-11-25T14:05:49.769Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "LCOV（vitest / jest / c8 / pytest-cov）と git diff -U0 の差分から、プルリクエストで足した・変えた行のうちテストで実行された割合を出し、基準を下回れば CI を失敗させる。実行されていない行の範囲を Markdown の表で示す。",
+    "useCases": [
+      "変更した行のカバレッジ（LCOV と git diff の突き合わせ・基準での判定・PR 向けの表）が必要な案件の実装で。",
+      "LCOV（vitest / jest / c8 / pytest-cov）と git diff -U0 の差分から、プルリクエストで足した・変えた行のうちテストで実行された割合を出し、基準を下回れば CI を失敗させる。実行されていない行の範囲を Markdown の表で示す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "diffCoverage",
+      "インフラ",
+      "差分カバレッジ",
+      "diff coverage",
+      "変更行カバレッジ",
+      "patch coverage",
+      "カバレッジの基準",
+      "Codecov の代わり",
+      "テスト",
+      "testing",
+      "coverage",
+      "ci",
+      "lcov"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "diffCoverage.ts",
+        "name": "LineHits",
+        "declaration": "export type LineHits = Map<number, number>;"
+      },
+      {
+        "file": "diffCoverage.ts",
+        "name": "Lcov",
+        "declaration": "export type Lcov = Map<string, LineHits>;"
+      },
+      {
+        "file": "diffCoverage.ts",
+        "name": "CoverageError",
+        "declaration": "export class CoverageError"
+      },
+      {
+        "file": "diffCoverage.ts",
+        "name": "parseLcov",
+        "declaration": "export function parseLcov(text: string): Lcov;"
+      },
+      {
+        "file": "diffCoverage.ts",
+        "name": "parseDiff",
+        "declaration": "export function parseDiff(diff: string): Map<string, Set<number>>;"
+      },
+      {
+        "file": "diffCoverage.ts",
+        "name": "FileReport",
+        "declaration": "export type FileReport = {\n  file: string;\n  changed: number;\n  covered: number;\n  uncoveredLines: number[];\n  percent: number | null;\n};"
+      },
+      {
+        "file": "diffCoverage.ts",
+        "name": "DiffCoverageReport",
+        "declaration": "export type DiffCoverageReport = {\n  files: FileReport[];\n  changed: number;\n  covered: number;\n  percent: number | null;\n  pass: boolean;\n  threshold: number;\n  notInLcov: string[];\n};"
+      },
+      {
+        "file": "diffCoverage.ts",
+        "name": "diffCoverage",
+        "declaration": "export function diffCoverage(lcov: Lcov, changed: Map<string, Set<number>>, opts: { threshold?: number; include?: RegExp; exclude?: RegExp } = {}): DiffCoverageReport;"
+      },
+      {
+        "file": "diffCoverage.ts",
+        "name": "ranges",
+        "declaration": "export const ranges"
+      },
+      {
+        "file": "diffCoverage.ts",
+        "name": "formatReport",
+        "declaration": "export function formatReport(r: DiffCoverageReport);"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル diffCoverage.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "LCOV の DA 行（行カバレッジ）だけを見る。分岐カバレッジは見ない。LCOV のパスは差分側のパスと末尾一致で対応づけるので、同じ名前のファイルが複数のフォルダにあると取り違える可能性がある（include で絞る）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（diffCoverage.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/diffCoverage.ts",
+    "commit": null,
+    "sha256": "5483924071bb3739c85a858eb03194719abf585e71901b8d695eae7cf063ce34",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "diffCoverage.ts",
+      "path": "scripts/catalog/biz-library/diffCoverage.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "3bcae7ef3a69f6641372ca063f34112d822bce6216aef808e19d494a26793cc7",
+    "checkedAt": "2026-11-25T14:06:20.735Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-25T14:06:12.079Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-25T14:06:20.735Z"
+      }
+    ]
+  }
+}

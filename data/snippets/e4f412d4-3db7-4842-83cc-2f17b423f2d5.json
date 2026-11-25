@@ -1,0 +1,156 @@
+{
+  "schemaVersion": 2,
+  "id": "e4f412d4-3db7-4842-83cc-2f17b423f2d5",
+  "title": "スナップショット用の正規化（UUID・日時・JWT・ポートを名前へ・キーの並べ替え・循環参照）",
+  "description": "毎回変わる UUID / ULID / ISO 日時 / ミリ秒時刻 / JWT / 長い 16 進トークン / localhost のポートを <UUID-1> のような名前へ置き換え、同じ値には同じ名前をつける。キーを並べ替え、Map / Set / Date / bigint / 循環参照も文字にして、安定したスナップショットにする。\n前提・注意: 日付だけ（2026-04-01）や短い ID は置き換えない（maskKeys で指定する）。置き換えの規則は正規表現なので、業務上意味のある 32 桁以上の 16 進文字列も HEX に置き換わる（rules で調整する）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "テスト",
+    "testing",
+    "snapshot",
+    "golden",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "snapshotNormalize.ts",
+      "language": "typescript",
+      "code": "// スナップショット・ゴールデンファイル用に、毎回変わる値を置き換えて安定した文字列にする。\n// - UUID / ULID / ISO 日時 / Unix 時刻（ミリ秒）/ JWT / 長い 16 進トークン / localhost のポートを <UUID-1> のような名前へ\n//   同じ値は同じ名前になるので「同じ ID を指している」関係はスナップショットに残る\n// - キーを並べ替え、Map / Set / Date / undefined / bigint / 循環参照も文字にする\n// - 小数は桁をそろえる（0.1 + 0.2 の揺れを吸収）\n\nexport type Rule = { name: string; pattern: RegExp };\n\nexport const DEFAULT_RULES: Rule[] = [\n  {\n    name: 'JWT',\n    pattern: /\\beyJ[A-Za-z0-9_-]{5,}\\.[A-Za-z0-9_-]{5,}\\.[A-Za-z0-9_-]{5,}\\b/g,\n  },\n  {\n    name: 'UUID',\n    pattern: /\\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\b/gi,\n  },\n  { name: 'ULID', pattern: /\\b[0-7][0-9A-HJKMNP-TV-Z]{25}\\b/g },\n  {\n    name: 'DATE',\n    pattern: /\\b\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,9})?)?(?:Z|[+-]\\d{2}:?\\d{2})?\\b/g,\n  },\n  { name: 'HEX', pattern: /\\b[0-9a-f]{32,}\\b/gi },\n  {\n    name: 'PORT',\n    pattern: /(?<=\\b(?:localhost|127\\.0\\.0\\.1|\\[::1\\]):)\\d{2,5}\\b/g,\n  },\n];\n\nexport type NormalizeOptions = {\n  rules?: Rule[];\n  /** このキーの値は中身に関係なく名前へ置き換える（id・createdAt など） */\n  maskKeys?: (string | RegExp)[];\n  /** 数値のこのキーが 2001〜2100 年のミリ秒時刻なら <TS-n> にする（既定: キー名が At / _at / time / timestamp で終わるもの） */\n  timestampKeys?: RegExp;\n  /** 小数の桁数（既定 10。null で丸めない） */\n  precision?: number | null;\n  /** 取り除くキー */\n  dropKeys?: (string | RegExp)[];\n  indent?: number;\n};\n\nconst keyMatch = (k: string, list: (string | RegExp)[] = []) => list.some((p) => (typeof p === 'string' ? p === k : p.test(k)));\n\nexport function normalizeSnapshot(value: unknown, opts: NormalizeOptions = {}): string {\n  const rules = opts.rules ?? DEFAULT_RULES;\n  const names = new Map<string, Map<string, string>>(); // ルール名 → 元の値 → 置き換え後\n  const nameOf = (rule: string, raw: string) => {\n    let m = names.get(rule);\n    if (!m) names.set(rule, (m = new Map()));\n    let n = m.get(raw);\n    if (!n) m.set(raw, (n = `<${rule}-${m.size + 1}>`));\n    return n;\n  };\n  const scrub = (s: string) => {\n    for (const r of rules) {\n      const re = new RegExp(r.pattern.source, r.pattern.flags.includes('g') ? r.pattern.flags : r.pattern.flags + 'g');\n      s = s.replace(re, (m) => nameOf(r.name, r.name === 'UUID' || r.name === 'HEX' ? m.toLowerCase() : m));\n    }\n    return s;\n  };\n  const tsKeys = opts.timestampKeys ?? /(?:At|_at|[Tt]ime|[Tt]imestamp)$/;\n  const precision = opts.precision === undefined ? 10 : opts.precision;\n  const seen = new WeakSet<object>();\n\n  const walk = (v: unknown, key: string | null): unknown => {\n    if (key !== null && keyMatch(key, opts.maskKeys)) return v === null || v === undefined ? v : nameOf(key.toUpperCase(), stableKey(v));\n    if (typeof v === 'string') return scrub(v);\n    if (typeof v === 'number') {\n      if (!Number.isFinite(v)) return `[${v}]`;\n      if (key !== null && tsKeys.test(key) && Number.isInteger(v) && v >= 978_307_200_000 && v < 4_102_444_800_000) return nameOf('TS', String(v));\n      if (precision !== null && !Number.isInteger(v)) return Number(v.toFixed(precision));\n      return Object.is(v, -0) ? 0 : v;\n    }\n    if (typeof v === 'bigint') return `${v}n`;\n    if (v === undefined) return '[undefined]';\n    if (typeof v === 'function') return `[Function ${v.name || 'anonymous'}]`;\n    if (typeof v === 'symbol') return `[${String(v)}]`;\n    if (v === null || typeof v !== 'object') return v;\n    if (v instanceof Date) return Number.isNaN(v.getTime()) ? '[Invalid Date]' : nameOf('DATE', v.toISOString());\n    if (seen.has(v)) return '[Circular]';\n    seen.add(v);\n    try {\n      if (v instanceof Error) return { '[Error]': v.name, message: scrub(v.message) };\n      if (v instanceof Map)\n        return {\n          '[Map]': [...v.entries()].map(([k, x]) => [walk(k, null), walk(x, typeof k === 'string' ? k : null)]).sort((a, b) => cmp(JSON.stringify(a[0]), JSON.stringify(b[0]))),\n        };\n      if (v instanceof Set)\n        return {\n          '[Set]': [...v].map((x) => walk(x, null)).sort((a, b) => cmp(JSON.stringify(a), JSON.stringify(b))),\n        };\n      if (Array.isArray(v)) return v.map((x) => walk(x, null));\n      if (ArrayBuffer.isView(v)) return `[${v.constructor.name} ${Array.from(v as unknown as ArrayLike<number>).join(',')}]`;\n      const out: Record<string, unknown> = {};\n      for (const k of Object.keys(v).sort(cmp)) {\n        if (keyMatch(k, opts.dropKeys)) continue;\n        out[k] = walk((v as Record<string, unknown>)[k], k);\n      }\n      return out;\n    } finally {\n      seen.delete(v); // 同じオブジェクトを別の場所から参照するのは循環ではない\n    }\n  };\n  if (typeof value === 'string') return scrub(value);\n  return JSON.stringify(walk(value, null), null, opts.indent ?? 2);\n}\n\nconst cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);\nconst stableKey = (v: unknown) => (typeof v === 'object' ? JSON.stringify(v) : String(v));\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { normalizeSnapshot } from './snapshotNormalize';\n\nconst order = {\n  id: '0190f3a8-5c2e-7a11-9b3e-2f6d8c1a4e70',\n  customerId: '6f1c2a90-1b2c-4d3e-8f40-123456789abc',\n  createdAt: new Date(),\n  items: [{ sku: 'A-1', price: 0.1 + 0.2 }],\n  links: {\n    self: 'http://localhost:53117/orders/0190f3a8-5c2e-7a11-9b3e-2f6d8c1a4e70',\n  },\n  token: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJlLXZhbHVl',\n};\n\nconsole.log(normalizeSnapshot(order));\n// {\n//   \"createdAt\": \"<DATE-1>\",\n//   \"customerId\": \"<UUID-1>\",          ← 番号はキーを並べ替えた後に出てきた順\n//   \"id\": \"<UUID-2>\",\n//   \"items\": [{ \"price\": 0.3, \"sku\": \"A-1\" }],\n//   \"links\": { \"self\": \"http://localhost:<PORT-1>/orders/<UUID-2>\" },   ← 同じ ID は同じ名前\n//   \"token\": \"<JWT-1>\"\n// }\n\n// vitest: expect(normalizeSnapshot(res.body)).toMatchSnapshot();\n// 採番される連番などは maskKeys で: normalizeSnapshot(rows, { maskKeys: ['seq', /Id$/] })\n",
+      "role": "example"
+    },
+    {
+      "name": "snapshotNormalize.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { normalizeSnapshot } from './snapshotNormalize';\n\nconst parse = (v: unknown, o?: Parameters<typeof normalizeSnapshot>[1]) => JSON.parse(normalizeSnapshot(v, o));\n\ndescribe('normalizeSnapshot', () => {\n  it('毎回変わる値を名前へ。同じ値は同じ名前（大文字小文字の違う UUID も同じ）', () => {\n    const id = '0190f3a8-5c2e-7a11-9b3e-2f6d8c1a4e70';\n    const out = parse({\n      id,\n      parent: id.toUpperCase(),\n      other: '6f1c2a90-1b2c-4d3e-8f40-123456789abc',\n      url: `http://localhost:53117/x/${id}?t=2026-04-01T09:30:00.123+09:00`,\n      ulid: '01HZY5QK8E3W5N7G2T6R9VXBCD',\n      hash: 'a'.repeat(40),\n      jwt: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJlLXZhbHVl',\n    });\n    expect(out).toEqual({\n      hash: '<HEX-1>',\n      id: '<UUID-1>',\n      jwt: '<JWT-1>',\n      other: '<UUID-2>',\n      parent: '<UUID-1>',\n      ulid: '<ULID-1>',\n      url: 'http://localhost:<PORT-1>/x/<UUID-1>?t=<DATE-1>',\n    });\n  });\n  it('名前の番号は出てきた順なので、値が変わってもスナップショットは同じ', () => {\n    const make = () => ({\n      a: crypto.randomUUID(),\n      at: new Date(),\n      b: crypto.randomUUID(),\n      createdAt: Date.now(),\n    });\n    expect(normalizeSnapshot(make())).toBe(normalizeSnapshot(make()));\n  });\n  it('キーを並べ替え、変わらない値は残す', () => {\n    expect(normalizeSnapshot({ b: 1, a: { d: 'x', c: '2026-04-01' } }, { indent: 0 })).toBe('{\"a\":{\"c\":\"2026-04-01\",\"d\":\"x\"},\"b\":1}');\n  });\n  it('JSON にできない値も文字にする', () => {\n    const self: Record<string, unknown> = { name: 'loop' };\n    self.me = self;\n    const shared = { k: 1 };\n    const out = parse({\n      u: undefined,\n      big: 10n,\n      f: function hello() {},\n      inf: Infinity,\n      nan: NaN,\n      neg0: -0,\n      m: new Map<unknown, unknown>([\n        ['z', 1],\n        ['a', 2],\n      ]),\n      s: new Set([3, 1, 2]),\n      self,\n      twice: [shared, shared],\n      e: new TypeError('bad 6f1c2a90-1b2c-4d3e-8f40-123456789abc'),\n      bad: new Date('x'),\n      bytes: new Uint8Array([1, 2]),\n    });\n    expect(out).toMatchObject({\n      u: '[undefined]',\n      big: '10n',\n      f: '[Function hello]',\n      inf: '[Infinity]',\n      nan: '[NaN]',\n      neg0: 0,\n      m: {\n        '[Map]': [\n          ['a', 2],\n          ['z', 1],\n        ],\n      },\n      s: { '[Set]': [1, 2, 3] },\n      self: { me: '[Circular]', name: 'loop' },\n      twice: [{ k: 1 }, { k: 1 }],\n      e: { '[Error]': 'TypeError', message: 'bad <UUID-1>' },\n      bad: '[Invalid Date]',\n      bytes: '[Uint8Array 1,2]',\n    });\n  });\n  it('小数の揺れをそろえる・時刻らしいキーの数値を名前へ', () => {\n    expect(parse({ p: 0.1 + 0.2, q: 1 / 3 }, { precision: 4 })).toEqual({\n      p: 0.3,\n      q: 0.3333,\n    });\n    expect(parse({ p: 0.1 + 0.2 }, { precision: null }).p).toBe(0.30000000000000004);\n    expect(\n      parse({\n        updatedAt: 1775000000000,\n        count: 1775000000000,\n        created_at: 1775000000000,\n      }),\n    ).toEqual({\n      count: 1775000000000,\n      created_at: '<TS-1>',\n      updatedAt: '<TS-1>',\n    });\n  });\n  it('maskKeys・dropKeys', () => {\n    const rows = [\n      { seq: 101, userId: 7, name: 'a' },\n      { seq: 102, userId: 7, name: 'b', debug: 'x' },\n    ];\n    expect(parse(rows, { maskKeys: ['seq', /Id$/], dropKeys: ['debug'] })).toEqual([\n      { name: 'a', seq: '<SEQ-1>', userId: '<USERID-1>' },\n      { name: 'b', seq: '<SEQ-2>', userId: '<USERID-1>' },\n    ]);\n  });\n  it('文字列をそのまま渡すと置き換えだけ（ログ・HTML のスナップショット向け）', () => {\n    expect(normalizeSnapshot('req 0190f3a8-5c2e-7a11-9b3e-2f6d8c1a4e70 at 2026-04-01T00:00:00Z')).toBe('req <UUID-1> at <DATE-1>');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-25T14:05:15.310Z",
+  "updatedAt": "2026-11-25T14:05:49.769Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "毎回変わる UUID / ULID / ISO 日時 / ミリ秒時刻 / JWT / 長い 16 進トークン / localhost のポートを <UUID-1> のような名前へ置き換え、同じ値には同じ名前をつける。キーを並べ替え、Map / Set / Date / bigint / 循環参照も文字にして、安定したスナップショットにする。",
+    "useCases": [
+      "スナップショット用の正規化（UUID・日時・JWT・ポートを名前へ・キーの並べ替え・循環参照）が必要な案件の実装で。",
+      "毎回変わる UUID / ULID / ISO 日時 / ミリ秒時刻 / JWT / 長い 16 進トークン / localhost のポートを <UUID-1> のような名前へ置き換え、同じ値には同じ名前をつける。キーを並べ替え、Map / Set / Date / bigint / 循環参照も文字にして、安定したスナップショットにする。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "snapshotNormalize",
+      "データ・API",
+      "スナップショットテスト",
+      "toMatchSnapshot",
+      "シリアライザー",
+      "揮発する値のマスク",
+      "ID の置き換え",
+      "安定した出力",
+      "テスト",
+      "testing",
+      "snapshot",
+      "golden"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "snapshotNormalize.ts",
+        "name": "Rule",
+        "declaration": "export type Rule = { name: string; pattern: RegExp };"
+      },
+      {
+        "file": "snapshotNormalize.ts",
+        "name": "DEFAULT_RULES",
+        "declaration": "export const DEFAULT_RULES: Rule[]"
+      },
+      {
+        "file": "snapshotNormalize.ts",
+        "name": "NormalizeOptions",
+        "declaration": "export type NormalizeOptions = {\n  rules?: Rule[];\n  /** このキーの値は中身に関係なく名前へ置き換える（id・createdAt など） */\n  maskKeys?: (string | RegExp)[];\n  /** 数値のこのキーが 2001〜2100 年のミリ秒時刻なら <TS-n> にする（既定: キー名が At / _at / time / timestamp で終わるもの） */\n  timestampKeys?: RegExp;\n  /** 小数の桁数（既定 10。null で丸めない） */\n  precision?: number | null;\n  /** 取り除くキー */\n  dropKeys?: (string | RegExp)[];\n  indent?: number;\n};"
+      },
+      {
+        "file": "snapshotNormalize.ts",
+        "name": "normalizeSnapshot",
+        "declaration": "export function normalizeSnapshot(value: unknown, opts: NormalizeOptions = {}): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル snapshotNormalize.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "日付だけ（2026-04-01）や短い ID は置き換えない（maskKeys で指定する）。置き換えの規則は正規表現なので、業務上意味のある 32 桁以上の 16 進文字列も HEX に置き換わる（rules で調整する）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（snapshotNormalize.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/snapshotNormalize.ts",
+    "commit": null,
+    "sha256": "8cf7efaa9cca962a2d5c58884632d85e484552dad0b6449ba05945d0bf49677c",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "snapshotNormalize.ts",
+      "path": "scripts/catalog/biz-library/snapshotNormalize.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "dedbf1d491c43ae262defdac26bb7d1fa278bff9f9bbe29ec3c3d62cd6d062e5",
+    "checkedAt": "2026-11-25T14:06:20.740Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-25T14:06:12.083Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-25T14:06:20.740Z"
+      }
+    ]
+  }
+}

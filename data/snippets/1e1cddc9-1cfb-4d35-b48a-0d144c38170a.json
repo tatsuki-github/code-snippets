@@ -1,0 +1,154 @@
+{
+  "schemaVersion": 2,
+  "id": "1e1cddc9-1cfb-4d35-b48a-0d144c38170a",
+  "title": "テスト用の fetch（経路ごとの応答・順番に積む・呼び出しの記録・未登録の呼び出しの検出）",
+  "description": "サーバーを立てずに、外部 API を呼ぶコードの成功・失敗・再試行を確かめる。メソッドと URL（/users/:id・正規表現・関数）で応答を決め、同じ経路に複数の応答を順番に積める。呼ばれた内容を記録し、未登録の呼び出しは本物へ出さずに例外にし、使われなかった応答も見つける。\n前提・注意: fetch を引数・依存として受け取るコード向け（globalThis.fetch を差し替える場合はテストの後で戻す）。ストリーミングの応答・Cookie の保持・リダイレクトの追跡は模さない（応答関数で自分で作る）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "テスト",
+    "testing",
+    "mock",
+    "fetch",
+    "http",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "fakeFetch.ts",
+      "language": "typescript",
+      "code": "// テスト用の fetch。サーバーを立てずに、外部 API を呼ぶコードの成功・失敗・再試行を確かめる。\n// - メソッドと URL（/users/:id の形・正規表現・関数）で応答を決める。同じ経路に複数の応答を順番に積める\n// - 呼ばれた内容（メソッド・URL・ヘッダー・本文）を記録し、あとで確認できる\n// - 登録していない URL は例外にして、登録済みの経路の一覧を出す（本物の外部へ出ていかない）\n// - assertDone() で「使われなかった応答」を見つける（呼ぶはずの API を呼んでいない不具合）\n\nexport type Recorded = {\n  method: string;\n  url: URL;\n  headers: Record<string, string>;\n  body: string | null;\n  json<T = unknown>(): T;\n};\ntype Reply =\n  | Response\n  | {\n      status?: number;\n      headers?: Record<string, string>;\n      json?: unknown;\n      body?: string;\n      delayMs?: number;\n    }\n  | ((req: Recorded & { params: Record<string, string> }) => Response | Promise<Response>);\ntype Route = {\n  method: string;\n  match: (u: URL) => Record<string, string> | null;\n  label: string;\n  replies: { reply: Reply | 'network-error'; times: number }[];\n  persist: Reply | 'network-error' | null;\n  hits: number;\n};\n\nexport class FakeFetchError extends Error {}\n\nconst compile = (pattern: string | RegExp | ((u: URL) => boolean), base: string) => {\n  if (typeof pattern === 'function') return (u: URL) => (pattern(u) ? {} : null);\n  if (pattern instanceof RegExp)\n    return (u: URL) => {\n      const m = pattern.exec(u.href) ?? pattern.exec(u.pathname + u.search);\n      return m ? { ...(m.groups ?? {}) } : null;\n    };\n  const target = new URL(pattern, base);\n  const names: string[] = [];\n  const re = new RegExp(\n    '^' +\n      target.pathname\n        .replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')\n        .replace(/:(\\w+)/g, (_, n: string) => (names.push(n), '([^/]+)'))\n        .replace(/\\\\\\*/g, '.*') +\n      '/?$',\n  );\n  const query = [...target.searchParams];\n  return (u: URL) => {\n    if (u.origin !== target.origin) return null;\n    const m = re.exec(u.pathname);\n    if (!m) return null;\n    for (const [k, v] of query) if (u.searchParams.get(k) !== v) return null;\n    return Object.fromEntries(names.map((n, i) => [n, decodeURIComponent(m[i + 1]!)]));\n  };\n};\n\nexport class FakeFetch {\n  readonly calls: Recorded[] = [];\n  #routes: Route[] = [];\n  constructor(private readonly base = 'http://localhost') {}\n\n  /** 応答を登録する。times 回使ったら次の応答へ。persist: true なら使い切っても残る */\n  on(method: string, pattern: string | RegExp | ((u: URL) => boolean), reply: Reply, opts: { times?: number; persist?: boolean } = {}) {\n    const m = method.toUpperCase();\n    const label = `${m} ${pattern instanceof RegExp ? pattern : typeof pattern === 'function' ? '(関数)' : pattern}`;\n    let r = this.#routes.find((x) => x.label === label);\n    if (!r)\n      this.#routes.push(\n        (r = {\n          method: m,\n          match: compile(pattern, this.base),\n          label,\n          replies: [],\n          persist: null,\n          hits: 0,\n        }),\n      );\n    if (opts.persist) r.persist = reply;\n    else r.replies.push({ reply, times: opts.times ?? 1 });\n    return this;\n  }\n  get = (p: string | RegExp, reply: Reply, o?: { times?: number; persist?: boolean }) => this.on('GET', p, reply, o);\n  post = (p: string | RegExp, reply: Reply, o?: { times?: number; persist?: boolean }) => this.on('POST', p, reply, o);\n  /** 接続できない（fetch が TypeError で失敗する）を模す */\n  networkError(method: string, pattern: string | RegExp, opts: { times?: number } = {}) {\n    const m = method.toUpperCase();\n    this.on(m, pattern, new Response(null), opts);\n    const r = this.#routes.find((x) => x.label === `${m} ${pattern}`)!;\n    r.replies[r.replies.length - 1]!.reply = 'network-error';\n    return this;\n  }\n\n  /** fetch と同じ形の関数（globalThis.fetch に差し替えるか、依存として渡す） */\n  readonly fetch = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {\n    const req = input instanceof Request ? input : null;\n    const url = new URL(req ? req.url : String(input), this.base);\n    const method = (init.method ?? req?.method ?? 'GET').toUpperCase();\n    const headers: Record<string, string> = {};\n    new Headers(req?.headers).forEach((v, k) => (headers[k] = v));\n    new Headers(init.headers).forEach((v, k) => (headers[k] = v));\n    const rawBody = init.body ?? (req && req.body ? await req.clone().text() : null);\n    const body =\n      rawBody === null || rawBody === undefined\n        ? null\n        : typeof rawBody === 'string'\n          ? rawBody\n          : rawBody instanceof URLSearchParams\n            ? rawBody.toString()\n            : await new Response(rawBody as BodyInit).text();\n    const rec: Recorded = {\n      method,\n      url,\n      headers,\n      body,\n      json<T>() {\n        if (body === null) throw new FakeFetchError(`${method} ${url.href} に本文が無い`);\n        return JSON.parse(body) as T;\n      },\n    };\n    this.calls.push(rec);\n    if (init.signal?.aborted) throw init.signal.reason ?? new DOMException('Aborted', 'AbortError');\n    for (const r of this.#routes) {\n      if (r.method !== method && r.method !== '*') continue;\n      const params = r.match(url);\n      if (!params) continue;\n      const next = r.replies[0];\n      const reply = next ? next.reply : r.persist;\n      if (!reply) continue; // 使い切った経路は飛ばす（同じ URL の別の経路があれば使う）\n      if (next && --next.times <= 0) r.replies.shift();\n      r.hits++;\n      if (reply === 'network-error') throw new TypeError(`fetch failed（FakeFetch: ${r.label}）`);\n      return this.#respond(reply, { ...rec, params }, init.signal ?? null);\n    }\n    const known = this.#routes.map((r) => `  ${r.label}（残り ${r.replies.reduce((n, x) => n + x.times, 0)}${r.persist ? '・常時' : ''}）`).join('\\n');\n    throw new FakeFetchError(`登録されていない呼び出し: ${method} ${url.href}\\n登録済み:\\n${known || '  なし'}`);\n  };\n\n  async #respond(reply: Reply, req: Recorded & { params: Record<string, string> }, signal: AbortSignal | null): Promise<Response> {\n    if (typeof reply === 'function') return reply(req);\n    if (reply instanceof Response) return reply.clone();\n    if (reply.delayMs) {\n      await new Promise<void>((resolve, reject) => {\n        const t = setTimeout(resolve, reply.delayMs);\n        signal?.addEventListener('abort', () => (clearTimeout(t), reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))), { once: true });\n      });\n    }\n    const headers = new Headers(reply.headers);\n    let body: string | null = reply.body ?? null;\n    if (reply.json !== undefined) {\n      body = JSON.stringify(reply.json);\n      if (!headers.has('content-type')) headers.set('content-type', 'application/json');\n    }\n    const status = reply.status ?? 200;\n    return new Response(status === 204 || status === 304 ? null : body, {\n      status,\n      headers,\n    });\n  }\n\n  /** 条件に合う呼び出し */\n  callsTo(method: string, pathOrRe: string | RegExp) {\n    return this.calls.filter((c) => c.method === method.toUpperCase() && (typeof pathOrRe === 'string' ? c.url.pathname === pathOrRe : pathOrRe.test(c.url.href)));\n  }\n\n  /** 積んだ応答が全部使われたか（persist の経路は 1 回も呼ばれなければ未使用として扱う） */\n  assertDone() {\n    const left = this.#routes.filter((r) => r.replies.length || (r.persist && r.hits === 0));\n    if (left.length) throw new FakeFetchError(`使われなかった応答があります:\\n${left.map((r) => `  ${r.label}`).join('\\n')}`);\n  }\n\n  reset() {\n    this.calls.length = 0;\n    this.#routes = [];\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { FakeFetch } from './fakeFetch';\n\n// テスト対象: fetch を受け取る API クライアント（再試行つき）\nasync function getUser(id: string, fetchFn: typeof fetch = fetch) {\n  for (let i = 0; ; i++) {\n    const res = await fetchFn(`https://api.example.com/users/${id}`, {\n      headers: { authorization: 'Bearer test' },\n    });\n    if (res.status === 503 && i < 2) continue;\n    if (!res.ok) throw new Error(`HTTP ${res.status}`);\n    return (await res.json()) as { id: string; name: string };\n  }\n}\n\nconst ff = new FakeFetch('https://api.example.com');\nff.get('/users/:id', { status: 503 }, { times: 2 }) // 2 回は混んでいる\n  .get('/users/:id', ({ params }) => Response.json({ id: params.id, name: '山田' })); // 3 回目は成功\n\nconsole.log(await getUser('u1', ff.fetch)); // { id: 'u1', name: '山田' }\nconsole.log(ff.callsTo('GET', '/users/u1').length, ff.calls[0]!.headers.authorization); // 3 Bearer test\nff.assertDone(); // 積んだ応答を全部使った\n\n// 登録していない URL は本物へ出ずに例外: 「登録されていない呼び出し: GET https://api.example.com/orders ...」\n",
+      "role": "example"
+    },
+    {
+      "name": "fakeFetch.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { FakeFetch, FakeFetchError } from './fakeFetch';\n\ndescribe('FakeFetch', () => {\n  it('パスの :name を取り出し、積んだ応答を順に返す', async () => {\n    const ff = new FakeFetch('https://api.test');\n    ff.get('/users/:id', { status: 503 }, { times: 2 }).get('/users/:id', ({ params }) => Response.json({ id: params.id }));\n    const st = [];\n    for (let i = 0; i < 3; i++) st.push((await ff.fetch('https://api.test/users/a%20b')).status);\n    expect(st).toEqual([503, 503, 200]);\n    ff.get('/users/:id', ({ params }) => Response.json(params));\n    expect(await (await ff.fetch('/users/a%20b')).json()).toEqual({\n      id: 'a b',\n    });\n    ff.assertDone();\n  });\n  it('json 応答は content-type をつけ、204 は本文なし', async () => {\n    const ff = new FakeFetch();\n    ff.post('/items', { status: 201, json: { ok: true } }).on('DELETE', '/items/1', { status: 204 });\n    const r = await ff.fetch('http://localhost/items', {\n      method: 'post',\n      body: JSON.stringify({ name: 'x' }),\n      headers: { 'Content-Type': 'application/json' },\n    });\n    expect(r.status).toBe(201);\n    expect(r.headers.get('content-type')).toBe('application/json');\n    expect(await r.json()).toEqual({ ok: true });\n    expect(ff.calls[0]!.json()).toEqual({ name: 'x' });\n    expect(ff.calls[0]!.headers['content-type']).toBe('application/json');\n    expect((await ff.fetch('/items/1', { method: 'DELETE' })).status).toBe(204);\n  });\n  it('登録していない呼び出しは本物へ出さず、登録済みの一覧つきで例外', async () => {\n    const ff = new FakeFetch('https://api.test');\n    ff.get('/a', { status: 200 });\n    await expect(ff.fetch('https://api.test/b')).rejects.toThrow(/登録されていない呼び出し: GET https:\\/\\/api.test\\/b[\\s\\S]*GET \\/a（残り 1）/);\n    await expect(ff.fetch('https://other.test/a')).rejects.toThrow(FakeFetchError); // 別の origin\n    await expect(ff.fetch('https://api.test/a', { method: 'POST' })).rejects.toThrow(FakeFetchError); // 別のメソッド\n  });\n  it('使い切った応答は返さない。persist は何度でも', async () => {\n    const ff = new FakeFetch();\n    ff.get('/once', { status: 200 });\n    await ff.fetch('/once');\n    await expect(ff.fetch('/once')).rejects.toThrow(/残り 0/);\n    ff.get('/health', { json: 'ok' }, { persist: true });\n    for (let i = 0; i < 3; i++) expect(await (await ff.fetch('/health')).json()).toBe('ok');\n  });\n  it('クエリ文字列の条件・正規表現の名前つきグループ・Request オブジェクト', async () => {\n    const ff = new FakeFetch('https://api.test');\n    ff.get('/search?q=cat', { json: ['cat'] }).get('/search', { json: [] });\n    expect(await (await ff.fetch('https://api.test/search?page=2&q=cat')).json()).toEqual(['cat']);\n    expect(await (await ff.fetch('https://api.test/search?q=dog')).json()).toEqual([]);\n    ff.on('PUT', /\\/files\\/(?<name>[^/]+)$/, async (req) => Response.json({ name: req.params.name, body: req.body }));\n    const res = await ff.fetch(\n      new Request('https://api.test/files/a.txt', {\n        method: 'PUT',\n        body: 'hello',\n        headers: { 'x-k': '1' },\n      }),\n    );\n    expect(await res.json()).toEqual({ name: 'a.txt', body: 'hello' });\n    expect(ff.callsTo('PUT', /files/)[0]!.headers['x-k']).toBe('1');\n  });\n  it('接続エラー・遅延と中止', async () => {\n    const ff = new FakeFetch();\n    ff.networkError('GET', '/down').get('/down', { status: 200 });\n    await expect(ff.fetch('/down')).rejects.toThrow(TypeError);\n    expect((await ff.fetch('/down')).status).toBe(200);\n    ff.get('/slow', { status: 200, delayMs: 5000 });\n    const ac = new AbortController();\n    const p = ff.fetch('/slow', { signal: ac.signal });\n    ac.abort(new Error('timeout'));\n    await expect(p).rejects.toThrow('timeout');\n  });\n  it('assertDone は使われなかった応答を挙げる。reset で空にする', async () => {\n    const ff = new FakeFetch();\n    ff.get('/a', { status: 200 }).post('/b', { status: 200 }, { times: 2 }).get('/c', { status: 200 }, { persist: true });\n    await ff.fetch('/a');\n    await ff.fetch('/b', { method: 'POST' });\n    expect(() => ff.assertDone()).toThrow(/POST \\/b[\\s\\S]*GET \\/c/);\n    ff.reset();\n    expect(ff.calls).toEqual([]);\n    expect(() => ff.assertDone()).not.toThrow();\n  });\n  it('form の本文（URLSearchParams）も文字列で記録する', async () => {\n    const ff = new FakeFetch();\n    ff.post('/login', { status: 200 });\n    await ff.fetch('/login', {\n      method: 'POST',\n      body: new URLSearchParams({ user: 'a', pass: 'b c' }),\n    });\n    expect(ff.calls[0]!.body).toBe('user=a&pass=b+c');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-25T14:05:15.310Z",
+  "updatedAt": "2026-11-25T14:05:49.769Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "サーバーを立てずに、外部 API を呼ぶコードの成功・失敗・再試行を確かめる。メソッドと URL（/users/:id・正規表現・関数）で応答を決め、同じ経路に複数の応答を順番に積める。呼ばれた内容を記録し、未登録の呼び出しは本物へ出さずに例外にし、使われなかった応答も見つける。",
+    "useCases": [
+      "テスト用の fetch（経路ごとの応答・順番に積む・呼び出しの記録・未登録の呼び出しの検出）が必要な案件の実装で。",
+      "サーバーを立てずに、外部 API を呼ぶコードの成功・失敗・再試行を確かめる。メソッドと URL（/users/:id・正規表現・関数）で応答を決め、同じ経路に複数の応答を順番に積める。呼ばれた内容を記録し、未登録の呼び出しは本物へ出さずに例外にし、使われなかった応答も見つける。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "fakeFetch",
+      "データ・API",
+      "fetch のモック",
+      "HTTP モック",
+      "msw",
+      "nock",
+      "API のスタブ",
+      "外部 API のテスト",
+      "テストダブル",
+      "テスト",
+      "testing",
+      "mock",
+      "fetch",
+      "http"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "fakeFetch.ts",
+        "name": "Recorded",
+        "declaration": "export type Recorded = {\n  method: string;\n  url: URL;\n  headers: Record<string, string>;\n  body: string | null;\n  json<T = unknown>(): T;\n};"
+      },
+      {
+        "file": "fakeFetch.ts",
+        "name": "FakeFetchError",
+        "declaration": "export class FakeFetchError"
+      },
+      {
+        "file": "fakeFetch.ts",
+        "name": "FakeFetch",
+        "declaration": "export class FakeFetch"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル fakeFetch.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "fetch を引数・依存として受け取るコード向け（globalThis.fetch を差し替える場合はテストの後で戻す）。ストリーミングの応答・Cookie の保持・リダイレクトの追跡は模さない（応答関数で自分で作る）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（fakeFetch.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/fakeFetch.ts",
+    "commit": null,
+    "sha256": "c81b3309c3114bc39994e9cb77b04f447b13040fece7edee1aeea07539f3e37f",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "fakeFetch.ts",
+      "path": "scripts/catalog/biz-library/fakeFetch.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "0f1a8e3e914c42381753084882c9c0fbd23fd541db03aa79f84f6b2b85ff139a",
+    "checkedAt": "2026-11-25T14:06:20.736Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-25T14:06:12.080Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-25T14:06:20.736Z"
+      }
+    ]
+  }
+}
