@@ -1,0 +1,98 @@
+# Prometheus のアラートルール（Web アプリと Kubernetes の基本の監視）
+# - SLO のエラー予算の消費速度（マルチウィンドウ・マルチバーンレート）: 1 時間で 2%・6 時間で 5% を使う速さなら呼び出し
+# - 遅延（p95）・ターゲットの停止・Pod の再起動の繰り返し・ジョブの失敗・ディスクの残り・証明書の期限
+# - ラベル severity: page（すぐ対応・電話）/ ticket（営業時間内に対応）。Alertmanager の振り分けに使う
+# - メトリクス名は一般的なもの（http_requests_total / http_request_duration_seconds / kube-state-metrics / node-exporter / blackbox-exporter）。
+#   実際の名前・ラベルに合わせて直す。SLO は 99.9%（30 日のエラー予算 0.1%）を前提にしている
+groups:
+  - name: app-slo
+    rules:
+      # 記録ルール: エラーの割合（5xx / 全体）を窓ごとに
+      - record: job:http_errors:ratio_rate5m
+        expr: sum by (job) (rate(http_requests_total{code=~"5.."}[5m])) / sum by (job) (rate(http_requests_total[5m]))
+      - record: job:http_errors:ratio_rate30m
+        expr: sum by (job) (rate(http_requests_total{code=~"5.."}[30m])) / sum by (job) (rate(http_requests_total[30m]))
+      - record: job:http_errors:ratio_rate1h
+        expr: sum by (job) (rate(http_requests_total{code=~"5.."}[1h])) / sum by (job) (rate(http_requests_total[1h]))
+      - record: job:http_errors:ratio_rate6h
+        expr: sum by (job) (rate(http_requests_total{code=~"5.."}[6h])) / sum by (job) (rate(http_requests_total[6h]))
+
+      - alert: ErrorBudgetBurnFast
+        # 14.4 倍の速さ（1 時間で 30 日分の 2% を消費）。長い窓と短い窓の両方で超えたときだけ（一瞬の山で鳴らさない）
+        expr: job:http_errors:ratio_rate1h > (14.4 * 0.001) and job:http_errors:ratio_rate5m > (14.4 * 0.001)
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.job }} のエラー率が高く、エラー予算を急速に消費しています"
+          description: "直近 1 時間のエラー率 {{ $value | humanizePercentage }}。デプロイ・依存先の障害を確認してください。"
+          runbook_url: https://example.com/runbooks/error-budget-burn
+      - alert: ErrorBudgetBurnSlow
+        # 6 倍の速さ（6 時間で 5% を消費）
+        expr: job:http_errors:ratio_rate6h > (6 * 0.001) and job:http_errors:ratio_rate30m > (6 * 0.001)
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.job }} のエラーが続いています（エラー予算の消費が速い）"
+          runbook_url: https://example.com/runbooks/error-budget-burn
+
+      - alert: HighLatencyP95
+        expr: histogram_quantile(0.95, sum by (job, le) (rate(http_request_duration_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.job }} の p95 応答時間が 1 秒を超えています（{{ $value | humanizeDuration }}）"
+
+      - alert: TargetDown
+        expr: up == 0
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.job }} / {{ $labels.instance }} から 5 分間メトリクスを取得できません"
+
+  - name: kubernetes
+    rules:
+      - alert: PodCrashLooping
+        expr: increase(kube_pod_container_status_restarts_total[30m]) > 3
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.namespace }}/{{ $labels.pod }} が 30 分で 3 回を超えて再起動しています"
+      - alert: DeploymentReplicasMismatch
+        expr: kube_deployment_spec_replicas != kube_deployment_status_replicas_available
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.namespace }}/{{ $labels.deployment }} の稼働台数が指定と合いません"
+      - alert: JobFailed
+        expr: kube_job_status_failed > 0
+        for: 1m
+        labels: { severity: ticket }
+        annotations:
+          summary: "ジョブ {{ $labels.namespace }}/{{ $labels.job_name }} が失敗しました"
+      - alert: ContainerMemoryNearLimit
+        expr: max by (namespace, pod, container) (container_memory_working_set_bytes{container!=""}) / max by (namespace, pod, container) (kube_pod_container_resource_limits{resource="memory"}) > 0.9
+        for: 15m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.namespace }}/{{ $labels.pod }} のメモリが上限の 90% を超えています（OOM の手前）"
+
+  - name: host-and-certs
+    rules:
+      - alert: DiskWillFillIn24h
+        # 直近 6 時間の傾きのまま進むと 24 時間以内に満杯
+        expr: predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}[6h], 24 * 3600) < 0 and node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes < 0.2
+        for: 30m
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.instance }} の {{ $labels.mountpoint }} が 24 時間以内に満杯になる見込みです"
+      - alert: CertificateExpiresSoon
+        expr: (probe_ssl_earliest_cert_expiry - time()) / 86400 < 14
+        for: 1h
+        labels: { severity: ticket }
+        annotations:
+          summary: "{{ $labels.instance }} の証明書の期限まで {{ $value | humanize }} 日です（自動更新を確認）"
+      - alert: CertificateExpiresVerySoon
+        expr: (probe_ssl_earliest_cert_expiry - time()) / 86400 < 3
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.instance }} の証明書があと {{ $value | humanize }} 日で切れます"

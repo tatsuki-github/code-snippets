@@ -25,8 +25,8 @@ const blocks = (f: string, type: string): Record<string, string> => {
 const all = (type: string) => files.flatMap((f) => Object.entries(blocks(f, type)).map(([name, body]) => ({ f, name, body })));
 
 describe('クラウドの Terraform モジュール', () => {
-  it('AWS・Azure・GCP は 8 種類ずつ、Cloudflare は 6、Vercel は 3 種類揃え、全てに使い方（example.md）がある', () => {
-    for (const [c, n] of [['aws', 8], ['azure', 8], ['gcp', 8], ['cloudflare', 6], ['vercel', 3]] as const) expect(files.filter((f) => f.startsWith(`${c}-`)), c).toHaveLength(n);
+  it('AWS は 9（予算アラートを含む）、Azure・GCP は 8 種類ずつ、Cloudflare は 6、Vercel は 3 種類揃え、全てに使い方（example.md）がある', () => {
+    for (const [c, n] of [['aws', 9], ['azure', 8], ['gcp', 8], ['cloudflare', 6], ['vercel', 3]] as const) expect(files.filter((f) => f.startsWith(`${c}-`)), c).toHaveLength(n);
     const md = readdirSync(dir);
     for (const f of files) expect(md, f).toContain(f.replace(/\.tf$/, '.example.md'));
   });

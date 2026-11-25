@@ -1,0 +1,128 @@
+{
+  "schemaVersion": 2,
+  "id": "312e0b2a-3c01-44ce-8e95-622fe8a397c8",
+  "title": "Terraform の state の置き場（S3・ネイティブロック・バージョニング・KMS・TLS 必須）",
+  "description": "state を置く S3 バケットを、バージョニング・KMS 暗号化・公開の遮断・TLS 以外の拒否・削除防止・古い版の削除つきで作る。ロックは S3 のネイティブロック（use_lockfile）で DynamoDB は不要。\n前提・注意: Terraform 1.10 以上。state には秘密が平文で入ることがあるので、読める人を絞る。\n検証: terraform fmt と構造・安全設定を静的テストで確認済み。terraform validate・実際の作成は未確認。\n出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。",
+  "technologies": [
+    "Terraform",
+    "AWS"
+  ],
+  "category": "Config",
+  "tags": [
+    "インフラ",
+    "terraform",
+    "iac",
+    "aws",
+    "state",
+    "authored",
+    "scaffold"
+  ],
+  "files": [
+    {
+      "name": "terraform-state-backend.tf",
+      "language": "hcl",
+      "code": "# Terraform の state を S3 に置くための土台（最初に 1 回だけ、ローカルの state で作る）\n# - バージョニング（壊した state を戻せる）・KMS 暗号化・公開の遮断・TLS 以外の接続を拒否・古い版を 90 日で削除\n# - ロックは S3 のネイティブロック（use_lockfile。Terraform 1.10 以上）。DynamoDB の表は不要\n# - 作ったあと、各環境の backend \"s3\" ブロックからこのバケットを指す（使い方を参照）\n\nterraform {\n  required_version = \">= 1.10\"\n  required_providers {\n    aws = {\n      source  = \"hashicorp/aws\"\n      version = \"~> 6.0\"\n    }\n  }\n}\n\nvariable \"bucket_name\" {\n  description = \"state を置くバケット名（世界で一意。例: example-tfstate-123456789012）\"\n  type        = string\n  validation {\n    condition     = can(regex(\"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$\", var.bucket_name))\n    error_message = \"S3 のバケット名の規則（小文字・数字・ハイフン・ドット、3〜63 文字）に合わせてください。\"\n  }\n}\n\nvariable \"admin_role_arns\" {\n  description = \"state を読み書きできる IAM ロール（CI のロールと管理者）\"\n  type        = list(string)\n}\n\ndata \"aws_caller_identity\" \"current\" {}\n\nresource \"aws_kms_key\" \"state\" {\n  description             = \"Terraform state\"\n  enable_key_rotation     = true\n  deletion_window_in_days = 30\n}\n\nresource \"aws_kms_alias\" \"state\" {\n  name          = \"alias/terraform-state\"\n  target_key_id = aws_kms_key.state.key_id\n}\n\nresource \"aws_s3_bucket\" \"state\" {\n  bucket = var.bucket_name\n  lifecycle {\n    prevent_destroy = true\n  }\n}\n\nresource \"aws_s3_bucket_versioning\" \"state\" {\n  bucket = aws_s3_bucket.state.id\n  versioning_configuration {\n    status = \"Enabled\"\n  }\n}\n\nresource \"aws_s3_bucket_server_side_encryption_configuration\" \"state\" {\n  bucket = aws_s3_bucket.state.id\n  rule {\n    apply_server_side_encryption_by_default {\n      sse_algorithm     = \"aws:kms\"\n      kms_master_key_id = aws_kms_key.state.arn\n    }\n    bucket_key_enabled = true\n  }\n}\n\nresource \"aws_s3_bucket_public_access_block\" \"state\" {\n  bucket                  = aws_s3_bucket.state.id\n  block_public_acls       = true\n  block_public_policy     = true\n  ignore_public_acls      = true\n  restrict_public_buckets = true\n}\n\nresource \"aws_s3_bucket_ownership_controls\" \"state\" {\n  bucket = aws_s3_bucket.state.id\n  rule {\n    object_ownership = \"BucketOwnerEnforced\"\n  }\n}\n\nresource \"aws_s3_bucket_lifecycle_configuration\" \"state\" {\n  bucket = aws_s3_bucket.state.id\n  rule {\n    id     = \"expire-old-versions\"\n    status = \"Enabled\"\n    filter {}\n    noncurrent_version_expiration {\n      noncurrent_days = 90\n    }\n    abort_incomplete_multipart_upload {\n      days_after_initiation = 7\n    }\n  }\n}\n\ndata \"aws_iam_policy_document\" \"state\" {\n  statement {\n    sid     = \"DenyInsecureTransport\"\n    effect  = \"Deny\"\n    actions = [\"s3:*\"]\n    resources = [\n      aws_s3_bucket.state.arn,\n      \"${aws_s3_bucket.state.arn}/*\",\n    ]\n    principals {\n      type        = \"*\"\n      identifiers = [\"*\"]\n    }\n    condition {\n      test     = \"Bool\"\n      variable = \"aws:SecureTransport\"\n      values   = [\"false\"]\n    }\n  }\n  statement {\n    sid     = \"AllowStateAccess\"\n    effect  = \"Allow\"\n    actions = [\"s3:ListBucket\", \"s3:GetObject\", \"s3:PutObject\", \"s3:DeleteObject\"]\n    resources = [\n      aws_s3_bucket.state.arn,\n      \"${aws_s3_bucket.state.arn}/*\",\n    ]\n    principals {\n      type        = \"AWS\"\n      identifiers = var.admin_role_arns\n    }\n  }\n}\n\nresource \"aws_s3_bucket_policy\" \"state\" {\n  bucket = aws_s3_bucket.state.id\n  policy = data.aws_iam_policy_document.state.json\n}\n\noutput \"backend_config\" {\n  description = \"各環境の backend \\\"s3\\\" ブロックに書く値\"\n  value = {\n    bucket       = aws_s3_bucket.state.id\n    region       = aws_s3_bucket.state.region\n    encrypt      = true\n    kms_key_id   = aws_kms_key.state.arn\n    use_lockfile = true\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.md",
+      "language": "markdown",
+      "code": "# terraform-state-backend.tf の使い方\n\n1. 土台を作る（このディレクトリだけはローカルの state。作ったあと state ファイルは安全な場所に保管するか、後で S3 へ移す）\n\n```bash\nterraform init\nterraform apply -var 'bucket_name=example-tfstate-123456789012' \\\n  -var 'admin_role_arns=[\"arn:aws:iam::123456789012:role/github-actions-terraform\",\"arn:aws:iam::123456789012:role/admin\"]'\nterraform output backend_config\n```\n\n2. 各環境（例: `envs/production/backend.tf`）から指す\n\n```hcl\nterraform {\n  backend \"s3\" {\n    bucket       = \"example-tfstate-123456789012\"\n    key          = \"shop/production/terraform.tfstate\"\n    region       = \"ap-northeast-1\"\n    encrypt      = true\n    kms_key_id   = \"arn:aws:kms:ap-northeast-1:123456789012:key/...\"\n    use_lockfile = true\n  }\n}\n```\n\n```bash\nterraform init -migrate-state   # ローカルの state を S3 へ移す\n```\n\n注意:\n\n- 環境ごとに `key` を分ける（同じ key を 2 つの環境で使うと互いに上書きする）\n- state には DB のパスワードなど秘密が平文で入ることがある。読み取れる人を `admin_role_arns` に絞る\n- 壊したときは S3 の以前の版を `aws s3api get-object --version-id ...` で取り出して戻す\n- DynamoDB のロック表を使っている既存の環境は、`use_lockfile = true` を足して両方でロックしてから、表を外す\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:57:26.501Z",
+  "updatedAt": "2026-11-24T13:57:26.501Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "state を置く S3 バケットを、バージョニング・KMS 暗号化・公開の遮断・TLS 以外の拒否・削除防止・古い版の削除つきで作る。ロックは S3 のネイティブロック（use_lockfile）で DynamoDB は不要。",
+    "useCases": [
+      "Terraform の state の置き場（S3・ネイティブロック・バージョニング・KMS・TLS 必須）が必要な案件の立ち上げで。",
+      "state を置く S3 バケットを、バージョニング・KMS 暗号化・公開の遮断・TLS 以外の拒否・削除防止・古い版の削除つきで作る。ロックは S3 のネイティブロック（use_lockfile）で DynamoDB は不要。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え"
+    ],
+    "aliases": [
+      "terraform-state-backend.tf",
+      "インフラ",
+      "Terraform state",
+      "tfstate",
+      "リモートバックエンド",
+      "state のロック",
+      "S3 バックエンド",
+      "terraform",
+      "iac",
+      "aws",
+      "state"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "対象プロジェクトに合わせて配置する。",
+      "対象ツールのバージョンを確認する。"
+    ],
+    "exports": [
+      {
+        "file": "terraform-state-backend.tf",
+        "name": "terraform-state-backend",
+        "declaration": "# terraform-state-backend.tf"
+      }
+    ],
+    "exampleFiles": [
+      "example.md"
+    ],
+    "steps": [
+      "対象プロジェクトの規約・既存の構成を確認する。",
+      "実装ファイル terraform-state-backend.tf を配置する。",
+      "example.md を参考に組み込む。",
+      "前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。"
+    ],
+    "adaptations": [
+      "名前・パス・ポート・バージョンを対象プロジェクトに合わせる。",
+      "ログ・環境変数・認証の方式を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。"
+    ],
+    "limitations": [
+      "Terraform 1.10 以上。state には秘密が平文で入ることがあるので、読める人を絞る。",
+      "terraform fmt と構造・安全設定を静的テストで確認済み。terraform validate・実際の作成は未確認。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド・型検査・テストを実行する。",
+      "example.md の内容を実際に試す。",
+      "本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/scaffold-library/terraform-state-backend.tf",
+    "commit": null,
+    "sha256": "60c33440e0d5066d96aee808960090deb0a382d27710789cdbfcd9d83eea4f7f",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "terraform-state-backend.tf",
+      "path": "scripts/catalog/scaffold-library/terraform-state-backend.tf",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "4abd040c58f762fa19a8e1a4fb68b841153d917ca15d07d09be254b0b4b369f4",
+    "checkedAt": "2026-11-24T13:57:53.820Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:57:53.820Z"
+      }
+    ]
+  }
+}

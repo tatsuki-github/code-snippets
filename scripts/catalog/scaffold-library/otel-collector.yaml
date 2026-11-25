@@ -1,0 +1,95 @@
+# OpenTelemetry Collector: アプリからトレース・メトリクス・ログを受け取り、個人情報を落として監視基盤へ送る
+# - 受信: OTLP（gRPC 4317 / HTTP 4318）。アプリは OTEL_EXPORTER_OTLP_ENDPOINT でここを指す
+# - 処理: メモリの上限（落ちる前に受付を絞る）→ 秘密・個人情報の属性を削除 / ハッシュ化 → 環境名を付与 → まとめて送信
+# - トレースは tail sampling: エラーと遅いもの（1 秒以上）は全部、それ以外は 10% だけ残す
+# - 送信先は OTLP/HTTP（Grafana Cloud・Honeycomb・Datadog・New Relic など多くが対応）。認証ヘッダーは環境変数で渡す
+# - collector-contrib のディストリビューション（otel/opentelemetry-collector-contrib）を前提（tail_sampling は contrib）
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 8
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  # 秘密・個人情報になりうる属性（HTTP ヘッダー・SQL の値・利用者の連絡先）
+  attributes/scrub:
+    actions:
+      - { key: http.request.header.authorization, action: delete }
+      - { key: http.request.header.cookie, action: delete }
+      - { key: http.response.header.set-cookie, action: delete }
+      - { key: db.query.parameter, action: delete }
+      - { key: user.email, action: hash }
+      - { key: enduser.id, action: hash }
+      - { key: client.address, action: hash }
+  # URL のクエリ文字列（トークン・メールアドレスが入りやすい）を消す
+  transform/scrub-url:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - replace_pattern(attributes["url.full"], "\\?.*$", "")
+          - replace_pattern(attributes["url.query"], ".*", "REDACTED")
+  resource:
+    attributes:
+      - { key: deployment.environment.name, value: "${env:DEPLOY_ENV}", action: upsert }
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 50000
+    policies:
+      - name: errors
+        type: status_code
+        status_code: { status_codes: [ERROR] }
+      - name: slow
+        type: latency
+        latency: { threshold_ms: 1000 }
+      - name: sample-rest
+        type: probabilistic
+        probabilistic: { sampling_percentage: 10 }
+  batch:
+    send_batch_size: 8192
+    timeout: 5s
+
+exporters:
+  otlphttp:
+    endpoint: ${env:OTLP_ENDPOINT}
+    headers:
+      authorization: ${env:OTLP_AUTH_HEADER}
+    compression: gzip
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 300s
+    sending_queue:
+      enabled: true
+      queue_size: 5000
+  debug:
+    verbosity: basic
+
+service:
+  extensions: [health_check]
+  telemetry:
+    logs:
+      level: info
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/scrub, transform/scrub-url, resource, tail_sampling, batch]
+      exporters: [otlphttp]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlphttp]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/scrub, resource, batch]
+      exporters: [otlphttp]

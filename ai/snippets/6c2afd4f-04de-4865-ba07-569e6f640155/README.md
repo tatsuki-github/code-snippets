@@ -1,8 +1,8 @@
 # Markdown → HTML（CommonMark + GFM の表・取り消し線・生の HTML は既定でエスケープ・危険な URL を無効化）
 
 ID: 6c2afd4f-04de-4865-ba07-569e6f640155
-Revision: 5
-Fingerprint: b5810d8d927dae50313b239ad1e41fc62262180e3c54dd6674f2340b42d91646
+Revision: 6
+Fingerprint: d9bea51355932df189306a24838280f06c814f48dff0869576375ea6a019e8ea
 
 ## 用途
 Markdown を HTML にする。CommonMark の見出し（ATX・setext）・段落・強調（delimiter run の規則）・コード（スパン・インデント・フェンス・言語）・引用・リスト（密・ゆるい・入れ子・番号の開始）・リンク・画像・参照定義・自動リンク・ハードブレーク・エスケープ・文字参照・区切り線と、GFM の表（配置）・取り消し線に対応する。生の HTML は既定で文字として表示し、javascript: / vbscript: / file: / data: の URL（自動リンク・画像を含む）は無効にし、属性・URL・タイトルはエスケープする。入れ子の深さと入力の大きさに上限があり、悪意のある入力（強調 2 万組・ハードブレーク 5 万・参照定義 5000 など）でも線形に近い時間で終わる。

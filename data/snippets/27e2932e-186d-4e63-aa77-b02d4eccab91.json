@@ -1,0 +1,133 @@
+{
+  "schemaVersion": 2,
+  "id": "27e2932e-186d-4e63-aa77-b02d4eccab91",
+  "title": "k6 の負荷試験（段階的な同時利用者・しきい値・閲覧から注文の流れ）",
+  "description": "一覧 → 詳細 → 注文（冪等キー付き）の流れを、20 → 100 → 200 人の段階で試し、p95 / p99・失敗率・注文 API の遅延のしきい値を外れたら終了コード 1（失敗が多ければ途中で打ち切り）。\n前提・注意: 本番では実行しない。外部へ届く処理はテスト用の宛先にする。実行するマシンの負荷も確認する。\n検証: JavaScript として解析でき、しきい値と設定を静的テストで確認済み。実際の負荷試験は未実施。\n出典: 本リポジトリで作成（scripts/catalog/scaffold-library）。",
+  "technologies": [
+    "k6",
+    "JavaScript"
+  ],
+  "category": "Config",
+  "tags": [
+    "インフラ",
+    "k6",
+    "load-testing",
+    "performance",
+    "authored",
+    "scaffold"
+  ],
+  "files": [
+    {
+      "name": "k6-load-test.js",
+      "language": "javascript",
+      "code": "// k6 の負荷試験: 一覧の閲覧 → 詳細 → 注文（ログイン済み）の流れを、段階的に増やした同時利用者で試す\n// - しきい値（thresholds）を満たさなければ終了コード 1（CI で性能の劣化を止める）\n//   p95 < 500ms・p99 < 1500ms・失敗 < 1%・注文 API の p95 < 800ms\n// - 本番には向けない。ステージング・負荷試験用の環境で、事前に関係者へ連絡してから実行する\n// - 実行: k6 run -e BASE_URL=https://staging.example.com -e TOKEN=... k6-load-test.js\nimport http from 'k6/http';\nimport { check, group, sleep } from 'k6';\nimport { Rate, Trend } from 'k6/metrics';\n\nconst BASE_URL = __ENV.BASE_URL || 'http://localhost:8080';\nconst TOKEN = __ENV.TOKEN || '';\n\nconst orderDuration = new Trend('order_duration', true);\nconst orderFailed = new Rate('order_failed');\n\nexport const options = {\n  scenarios: {\n    browse_and_order: {\n      executor: 'ramping-vus',\n      startVUs: 0,\n      stages: [\n        { duration: '1m', target: 20 }, // 慣らし\n        { duration: '3m', target: 100 }, // 想定のピーク\n        { duration: '2m', target: 200 }, // ピークの 2 倍（どこで崩れるか）\n        { duration: '1m', target: 0 }, // 終わり\n      ],\n      gracefulRampDown: '30s',\n    },\n  },\n  thresholds: {\n    http_req_duration: ['p(95)<500', 'p(99)<1500'],\n    // 失敗が 1% を超えたら（最初の 1 分は様子を見て）試験を打ち切る\n    http_req_failed: [{ threshold: 'rate<0.01', abortOnFail: true, delayAbortEval: '1m' }],\n    order_duration: ['p(95)<800'],\n    order_failed: ['rate<0.01'],\n    checks: ['rate>0.99'],\n  },\n  userAgent: 'k6-load-test',\n};\n\nconst headers = { 'Content-Type': 'application/json', ...(TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {}) };\n\nexport default function () {\n  let productId;\n  group('一覧と詳細', () => {\n    const list = http.get(`${BASE_URL}/api/products?limit=20`, { headers, tags: { name: 'GET /api/products' } });\n    check(list, { '一覧が 200': (r) => r.status === 200 });\n    const items = list.status === 200 ? list.json('items') : [];\n    productId = Array.isArray(items) && items.length ? items[Math.floor(Math.random() * items.length)].id : undefined;\n    if (productId) {\n      const detail = http.get(`${BASE_URL}/api/products/${productId}`, { headers, tags: { name: 'GET /api/products/:id' } });\n      check(detail, { '詳細が 200': (r) => r.status === 200 });\n    }\n  });\n  sleep(1 + Math.random() * 2); // 人の操作の間隔\n\n  // 5 人に 1 人が注文する\n  if (productId && Math.random() < 0.2) {\n    group('注文', () => {\n      const res = http.post(`${BASE_URL}/api/orders`, JSON.stringify({ productId, quantity: 1 }), {\n        headers: { ...headers, 'Idempotency-Key': `${__VU}-${__ITER}` },\n        tags: { name: 'POST /api/orders' },\n      });\n      orderDuration.add(res.timings.duration);\n      const ok = check(res, { '注文が 201': (r) => r.status === 201 });\n      orderFailed.add(!ok);\n    });\n    sleep(1);\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.md",
+      "language": "markdown",
+      "code": "# k6-load-test.js の使い方\n\n```bash\nbrew install k6   # または docker run --rm -i grafana/k6 run - < k6-load-test.js\nk6 run -e BASE_URL=https://staging.example.com -e TOKEN=\"$STAGING_TOKEN\" k6-load-test.js\nk6 run --summary-export=summary.json ...   # 結果を保存して前回と比べる\n```\n\n読み方:\n\n- `http_req_duration` の p95 / p99 と `http_req_failed` を、段階（20 → 100 → 200 人）ごとに見る。どこで急に遅くなるか・エラーが出始めるかが限界の目安\n- 遅いときは、アプリのメトリクス（CPU・DB の接続数・遅いクエリ）を同じ時間帯で見る（prometheus-alerts.yml の監視と合わせる）\n- しきい値を外れると終了コード 1。CI の夜間ジョブで走らせ、性能の劣化を検知する\n\n注意:\n\n- 本番では実行しない。ステージングでも、決済・メールなど外部へ届く処理はテスト用の宛先・モックにする\n- 注文は `Idempotency-Key` を付けている（再試行で二重注文にならない作りかを同時に確かめる）\n- 実行する側のマシンの CPU・帯域が先に限界になることがある。k6 の出力の `dropped_iterations` と実行マシンの負荷も見る\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-24T13:57:26.501Z",
+  "updatedAt": "2026-11-24T13:57:26.501Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "一覧 → 詳細 → 注文（冪等キー付き）の流れを、20 → 100 → 200 人の段階で試し、p95 / p99・失敗率・注文 API の遅延のしきい値を外れたら終了コード 1（失敗が多ければ途中で打ち切り）。",
+    "useCases": [
+      "k6 の負荷試験（段階的な同時利用者・しきい値・閲覧から注文の流れ）が必要な案件の立ち上げで。",
+      "一覧 → 詳細 → 注文（冪等キー付き）の流れを、20 → 100 → 200 人の段階で試し、p95 / p99・失敗率・注文 API の遅延のしきい値を外れたら終了コード 1（失敗が多ければ途中で打ち切り）。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "実績のある公式ライブラリ／マネージドサービスが使える場合の無条件な置き換え"
+    ],
+    "aliases": [
+      "k6-load-test.js",
+      "インフラ",
+      "負荷試験",
+      "性能試験",
+      "k6",
+      "ロードテスト",
+      "ストレステスト",
+      "k6",
+      "load-testing",
+      "performance"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "k6",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "対象プロジェクトに合わせて配置する。",
+      "対象ツールのバージョンを確認する。"
+    ],
+    "exports": [
+      {
+        "file": "k6-load-test.js",
+        "name": "options",
+        "declaration": "export const options"
+      }
+    ],
+    "exampleFiles": [
+      "example.md"
+    ],
+    "steps": [
+      "対象プロジェクトの規約・既存の構成を確認する。",
+      "実装ファイル k6-load-test.js を配置する。",
+      "example.md を参考に組み込む。",
+      "前提・注意に書かれた制約と、実環境での動作（ビルド・起動・権限）を確認する。"
+    ],
+    "adaptations": [
+      "名前・パス・ポート・バージョンを対象プロジェクトに合わせる。",
+      "ログ・環境変数・認証の方式を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の設定（権限の最小化・非 root・HTTPS・入力検証・秘密情報の非埋め込み）を弱めない。"
+    ],
+    "limitations": [
+      "本番では実行しない。外部へ届く処理はテスト用の宛先にする。実行するマシンの負荷も確認する。",
+      "JavaScript として解析でき、しきい値と設定を静的テストで確認済み。実際の負荷試験は未実施。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド・型検査・テストを実行する。",
+      "example.md の内容を実際に試す。",
+      "本番相当の設定値で異常系（不正入力・権限なし・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/scaffold-library/k6-load-test.js",
+    "commit": null,
+    "sha256": "ba96928af2790b6f4986fcc229f2e5872e6f6efea55c62bef00a9ca15a799d1b",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "k6-load-test.js",
+      "path": "scripts/catalog/scaffold-library/k6-load-test.js",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "175cbc73af0a23160a2139bb898fa96dc78da3edcf2ba7c71eeed75ea4aed383",
+    "checkedAt": "2026-11-24T13:57:53.819Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-24T13:57:53.819Z"
+      }
+    ]
+  }
+}

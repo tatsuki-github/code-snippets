@@ -1,4 +1,7 @@
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { markdownToHtml } from './markdown';
 
@@ -13,8 +16,14 @@ if p: sys.path.insert(0,p)
 from markdown_it import MarkdownIt
 md=MarkdownIt('commonmark',{'html':${html ? 'True' : 'False'}})
 ${html ? '' : "md.enable('table').enable('strikethrough')"}
-print(json.dumps([md.render(c) for c in json.load(sys.stdin)]))`;
-  const r = spawnSync('python3', ['-I', '-c', py], { input: JSON.stringify(docs), encoding: 'utf8', maxBuffer: 1 << 29, env: process.env });
+print(json.dumps([md.render(c) for c in json.load(open(sys.argv[1], encoding='utf8'))]))`;
+  // 入力は一時ファイルで渡す（並列実行の負荷が高いと、標準入力の終わりが子プロセスに届かず待ち続けることがあった）
+  const dir = mkdtempSync(join(tmpdir(), 'md-oracle-'));
+  const file = join(dir, 'docs.json');
+  writeFileSync(file, JSON.stringify(docs));
+  const r = spawnSync('python3', ['-I', '-c', py, file], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', maxBuffer: 1 << 29, env: process.env, timeout: 300_000 });
+  rmSync(dir, { recursive: true, force: true });
+  if (r.error) throw r.error;
   if (r.status !== 0) {
     if (/No module named/.test(r.stderr)) return null;
     throw new Error(r.stderr);
