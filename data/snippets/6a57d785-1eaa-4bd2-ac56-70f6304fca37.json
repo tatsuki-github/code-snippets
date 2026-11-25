@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 2,
+  "id": "6a57d785-1eaa-4bd2-ac56-70f6304fca37",
+  "title": "期限つきの署名 URL（パス・メソッド・クエリ・利用者への束縛・鍵の入れ替え）",
+  "description": "ダウンロード・画像の配信・メールのリンクに、パス・メソッド・期限・クエリと任意の束縛（利用者 ID など）を HMAC-SHA256 で署名した URL を発行し、配信側で検証する。束縛した値は URL に載せず、クエリの順番の違いは許すが、追加・書き換えは通さない。鍵 ID つきで鍵を入れ替えられる。\n前提・注意: URL はログ・リファラー・ブラウザの履歴に残るので、期限は短くし、配信時は Cache-Control: private, no-store と Referrer-Policy をつける。S3 / GCS / Azure の署名 URL が使えるならそちらを優先する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "signed-url",
+    "hmac",
+    "download",
+    "expiring-link",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "signedUrl.ts",
+      "language": "typescript",
+      "code": "// 期限つきの署名 URL（ダウンロード・画像の配信・メールのリンク・一時的な共有）。自前のサーバー・Workers のファイル配信向け。\n// - パス・メソッド・期限・任意の束縛（利用者 ID・IP・最大サイズ）を HMAC-SHA256 で署名する。クエリの順番・余分な値の追加では通らない\n// - 鍵 ID つきで、鍵の入れ替え（新しい鍵で発行・古い鍵でも検証）ができる\n// - 比較は定数時間。期限の上限（長すぎる URL を発行させない）を設ける\n// S3 / GCS / Azure の署名 URL が使えるならそちらを使う（本体の配信をストレージに任せられる）。\n\nexport class SignedUrlError extends Error {\n  constructor(\n    readonly code: 'missing' | 'expired' | 'signature' | 'key' | 'binding' | 'too_long',\n    message: string,\n  ) {\n    super(message);\n  }\n}\n\nconst b64url = (b: ArrayBuffer) =>\n  btoa(String.fromCharCode(...new Uint8Array(b)))\n    .replace(/\\+/g, '-')\n    .replace(/\\//g, '_')\n    .replace(/=+$/, '');\n\nasync function hmac(secret: string, data: string) {\n  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);\n  return b64url(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(data)));\n}\n\n/** 長さが違っても時間が変わらない比較 */\nfunction safeEqual(a: string, b: string) {\n  const x = new TextEncoder().encode(a),\n    y = new TextEncoder().encode(b);\n  let d = x.length ^ y.length;\n  for (let i = 0; i < Math.max(x.length, y.length); i++) d |= (x[i % x.length] ?? 0) ^ (y[i % y.length] ?? 0);\n  return d === 0;\n}\n\nexport type Keys = { current: string; secrets: Record<string, string> };\nconst PARAMS = ['exp', 'kid', 'sig', 'b'] as const;\n\n/** 署名する文字列: メソッド・パス・期限・鍵 ID・束縛と、署名用以外のクエリ（並べ替えた形） */\nfunction canonical(method: string, url: URL, exp: string, kid: string, binding: string) {\n  const q = [...url.searchParams].filter(([k]) => !(PARAMS as readonly string[]).includes(k)).sort(([a, av], [b, bv]) => (a < b ? -1 : a > b ? 1 : av < bv ? -1 : av > bv ? 1 : 0));\n  return [method.toUpperCase(), url.pathname, new URLSearchParams(q).toString(), exp, kid, binding].join('\\n');\n}\n\nconst bindingString = (b: Record<string, string | number> | undefined) =>\n  b\n    ? Object.keys(b)\n        .sort()\n        .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(String(b[k]))}`)\n        .join('&')\n    : '';\n\nexport type SignOptions = { expiresInSec: number; method?: string; bind?: Record<string, string | number>; maxExpiresInSec?: number; now?: () => number };\n\nexport async function signUrl(rawUrl: string, keys: Keys, o: SignOptions) {\n  const max = o.maxExpiresInSec ?? 7 * 86_400;\n  if (!(o.expiresInSec > 0) || o.expiresInSec > max) throw new SignedUrlError('too_long', `期限は 1〜${max} 秒`);\n  const secret = keys.secrets[keys.current];\n  if (!secret || secret.length < 32) throw new SignedUrlError('key', '現在の鍵が無いか短い（32 文字以上の乱数にする）');\n  const url = new URL(rawUrl);\n  for (const p of PARAMS) url.searchParams.delete(p);\n  const exp = String(Math.floor((o.now ?? Date.now)() / 1000) + Math.floor(o.expiresInSec));\n  const b = bindingString(o.bind);\n  // 束縛の中身は URL に載せない（利用者 ID などを見せない）。署名にだけ入れ、検証側で同じ値を渡す。載せるのはどの項目を束縛したかだけ\n  const bkeys = o.bind ? Object.keys(o.bind).sort().join(',') : '';\n  const sig = await hmac(secret, canonical(o.method ?? 'GET', url, exp, keys.current, b));\n  url.searchParams.set('exp', exp);\n  url.searchParams.set('kid', keys.current);\n  if (bkeys) url.searchParams.set('b', bkeys);\n  url.searchParams.set('sig', sig);\n  return url.toString();\n}\n\nexport type VerifyOptions = { method?: string; bind?: Record<string, string | number>; now?: () => number; clockSkewSec?: number };\n\n/** 検証。成功すれば期限（秒）を返す。束縛した項目は、検証側でも同じ値を渡す（ログイン中の利用者 ID など） */\nexport async function verifySignedUrl(rawUrl: string, keys: Keys, o: VerifyOptions = {}) {\n  const url = new URL(rawUrl);\n  const exp = url.searchParams.get('exp'),\n    kid = url.searchParams.get('kid'),\n    sig = url.searchParams.get('sig');\n  if (!exp || !kid || !sig) throw new SignedUrlError('missing', '署名の項目が無い');\n  if (url.searchParams.getAll('exp').length > 1 || url.searchParams.getAll('sig').length > 1) throw new SignedUrlError('signature', '署名の項目が重複');\n  if (!/^\\d{1,12}$/.test(exp)) throw new SignedUrlError('signature', 'exp が不正');\n  const secret = Object.prototype.hasOwnProperty.call(keys.secrets, kid) ? keys.secrets[kid] : undefined;\n  if (!secret) throw new SignedUrlError('key', `知らない鍵 ID: ${kid}`);\n  const bkeys = (url.searchParams.get('b') ?? '').split(',').filter(Boolean);\n  const given = Object.keys(o.bind ?? {}).sort();\n  if (bkeys.join(',') !== given.join(',')) throw new SignedUrlError('binding', `束縛の項目が合わない（URL: ${bkeys.join(',') || 'なし'} / 検証: ${given.join(',') || 'なし'}）`);\n  const expect = await hmac(secret, canonical(o.method ?? 'GET', url, exp, kid, bindingString(o.bind)));\n  // 期限より先に署名を確かめる（期限切れの URL の exp を書き換えた場合も「署名が違う」になる）\n  if (!safeEqual(expect, sig)) throw new SignedUrlError('signature', '署名が一致しない（URL の改ざん・別の利用者）');\n  const now = Math.floor((o.now ?? Date.now)() / 1000);\n  if (now > Number(exp) + (o.clockSkewSec ?? 0)) throw new SignedUrlError('expired', '有効期限切れ');\n  return { expiresAt: Number(exp), kid };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { signUrl, SignedUrlError, verifySignedUrl, type Keys } from './signedUrl';\n\n// 鍵は環境変数から（入れ替え時は新しい鍵を current にし、古い鍵は期限の最大値の間だけ残す）\nconst keys: Keys = {\n  current: 'v2',\n  secrets: { v1: process.env.URL_KEY_V1 ?? 'dev-v1-0123456789abcdef0123456789ab', v2: process.env.URL_KEY_V2 ?? 'dev-v2-0123456789abcdef0123456789ab' },\n};\n\n// 発行: 請求書 PDF のダウンロードリンクを 10 分だけ、本人に限って\nconst link = await signUrl('https://app.example.com/files/invoices/INV-001.pdf', keys, { expiresInSec: 600, bind: { userId: 'u-42' } });\nconsole.log(link);\n\n// 配信: GET /files/* のハンドラー\nexport async function serveFile(req: Request, currentUserId: string) {\n  try {\n    await verifySignedUrl(req.url, keys, { method: req.method, bind: { userId: currentUserId } });\n  } catch (e) {\n    const status = e instanceof SignedUrlError && e.code === 'expired' ? 410 : 403;\n    return new Response(status === 410 ? 'リンクの有効期限が切れています' : 'このリンクは使えません', { status });\n  }\n  return new Response('...PDF...', { headers: { 'content-type': 'application/pdf', 'cache-control': 'private, no-store' } });\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "signedUrl.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { signUrl, SignedUrlError, verifySignedUrl } from './signedUrl';\n\nconst keys = { current: 'k2', secrets: { k1: 'old-secret-0123456789abcdef0123456789', k2: 'new-secret-abcdef0123456789abcdef0123' } };\nconst T = 1_780_000_000_000;\nconst now = () => T;\nconst code = async (p: Promise<unknown>) =>\n  p.then(\n    () => 'ok',\n    (e: SignedUrlError) => e.code,\n  );\n\ndescribe('signedUrl', () => {\n  it('署名して検証できる。元のクエリは残る', async () => {\n    const u = await signUrl('https://files.test/d/report.pdf?download=1&lang=ja', keys, { expiresInSec: 600, now });\n    const parsed = new URL(u);\n    expect(parsed.searchParams.get('download')).toBe('1');\n    expect(parsed.searchParams.get('kid')).toBe('k2');\n    expect(await verifySignedUrl(u, keys, { now })).toEqual({ expiresAt: T / 1000 + 600, kid: 'k2' });\n  });\n  it('パス・クエリ・期限の書き換え、クエリの追加、別のメソッドは通らない', async () => {\n    const u = await signUrl('https://files.test/d/report.pdf?download=1', keys, { expiresInSec: 600, now });\n    const edit = (f: (x: URL) => void) => {\n      const x = new URL(u);\n      f(x);\n      return x.toString();\n    };\n    expect(\n      await code(\n        verifySignedUrl(\n          edit((x) => (x.pathname = '/d/salary.pdf')),\n          keys,\n          { now },\n        ),\n      ),\n    ).toBe('signature');\n    expect(\n      await code(\n        verifySignedUrl(\n          edit((x) => x.searchParams.set('download', '0')),\n          keys,\n          { now },\n        ),\n      ),\n    ).toBe('signature');\n    expect(\n      await code(\n        verifySignedUrl(\n          edit((x) => x.searchParams.set('extra', '1')),\n          keys,\n          { now },\n        ),\n      ),\n    ).toBe('signature');\n    expect(\n      await code(\n        verifySignedUrl(\n          edit((x) => x.searchParams.set('exp', String(T / 1000 + 99999))),\n          keys,\n          { now },\n        ),\n      ),\n    ).toBe('signature');\n    expect(\n      await code(\n        verifySignedUrl(\n          edit((x) => x.searchParams.append('sig', 'x')),\n          keys,\n          { now },\n        ),\n      ),\n    ).toBe('signature');\n    expect(await code(verifySignedUrl(u, keys, { now, method: 'DELETE' }))).toBe('signature');\n    expect(\n      await code(\n        verifySignedUrl(\n          edit((x) => x.searchParams.delete('sig')),\n          keys,\n          { now },\n        ),\n      ),\n    ).toBe('missing');\n  });\n  it('クエリの並び順が変わっても通る（署名は並べ替えた形で）', async () => {\n    const u = await signUrl('https://files.test/a?b=2&a=1', keys, { expiresInSec: 60, now });\n    const x = new URL(u);\n    const reordered = new URL(\n      `${x.origin}${x.pathname}?${[...x.searchParams]\n        .reverse()\n        .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)\n        .join('&')}`,\n    );\n    expect(await code(verifySignedUrl(reordered.toString(), keys, { now }))).toBe('ok');\n  });\n  it('期限切れ', async () => {\n    const u = await signUrl('https://files.test/a', keys, { expiresInSec: 60, now });\n    expect(await code(verifySignedUrl(u, keys, { now: () => T + 61_000 }))).toBe('expired');\n    expect(await code(verifySignedUrl(u, keys, { now: () => T + 61_000, clockSkewSec: 5 }))).toBe('ok');\n  });\n  it('鍵の入れ替え: 古い鍵の URL も検証でき、鍵を消せば通らない', async () => {\n    const old = await signUrl('https://files.test/a', { ...keys, current: 'k1' }, { expiresInSec: 60, now });\n    expect(await code(verifySignedUrl(old, keys, { now }))).toBe('ok');\n    expect(await code(verifySignedUrl(old, { current: 'k2', secrets: { k2: keys.secrets.k2 } }, { now }))).toBe('key');\n    const proto = new URL(old);\n    proto.searchParams.set('kid', '__proto__');\n    expect(await code(verifySignedUrl(proto.toString(), keys, { now }))).toBe('key');\n  });\n  it('束縛: 発行した利用者だけが使える。値は URL に載せない', async () => {\n    const u = await signUrl('https://files.test/invoice/123.pdf', keys, { expiresInSec: 300, bind: { userId: 'u-42' }, now });\n    expect(u).not.toContain('u-42');\n    expect(new URL(u).searchParams.get('b')).toBe('userId');\n    expect(await code(verifySignedUrl(u, keys, { now, bind: { userId: 'u-42' } }))).toBe('ok');\n    expect(await code(verifySignedUrl(u, keys, { now, bind: { userId: 'u-99' } }))).toBe('signature');\n    expect(await code(verifySignedUrl(u, keys, { now }))).toBe('binding');\n  });\n  it('長すぎる期限・短い鍵は発行しない', async () => {\n    await expect(signUrl('https://files.test/a', keys, { expiresInSec: 30 * 86_400 })).rejects.toMatchObject({ code: 'too_long' });\n    await expect(signUrl('https://files.test/a', keys, { expiresInSec: 0 })).rejects.toMatchObject({ code: 'too_long' });\n    await expect(signUrl('https://files.test/a', { current: 'x', secrets: { x: 'short' } }, { expiresInSec: 60 })).rejects.toMatchObject({ code: 'key' });\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-25T14:26:16.366Z",
+  "updatedAt": "2026-11-25T14:26:55.920Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "ダウンロード・画像の配信・メールのリンクに、パス・メソッド・期限・クエリと任意の束縛（利用者 ID など）を HMAC-SHA256 で署名した URL を発行し、配信側で検証する。束縛した値は URL に載せず、クエリの順番の違いは許すが、追加・書き換えは通さない。鍵 ID つきで鍵を入れ替えられる。",
+    "useCases": [
+      "期限つきの署名 URL（パス・メソッド・クエリ・利用者への束縛・鍵の入れ替え）が必要な案件の実装で。",
+      "ダウンロード・画像の配信・メールのリンクに、パス・メソッド・期限・クエリと任意の束縛（利用者 ID など）を HMAC-SHA256 で署名した URL を発行し、配信側で検証する。束縛した値は URL に載せず、クエリの順番の違いは許すが、追加・書き換えは通さない。鍵 ID つきで鍵を入れ替えられる。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "signedUrl",
+      "認証・セキュリティ",
+      "署名付き URL",
+      "期限付きリンク",
+      "presigned URL",
+      "ダウンロードリンク",
+      "一時的な共有",
+      "トークン付き URL",
+      "signed-url",
+      "hmac",
+      "download",
+      "expiring-link"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "signedUrl.ts",
+        "name": "SignedUrlError",
+        "declaration": "export class SignedUrlError"
+      },
+      {
+        "file": "signedUrl.ts",
+        "name": "Keys",
+        "declaration": "export type Keys = { current: string; secrets: Record<string, string> };"
+      },
+      {
+        "file": "signedUrl.ts",
+        "name": "SignOptions",
+        "declaration": "export type SignOptions = { expiresInSec: number; method?: string; bind?: Record<string, string | number>; maxExpiresInSec?: number; now?: () => number };"
+      },
+      {
+        "file": "signedUrl.ts",
+        "name": "signUrl",
+        "declaration": "export async function signUrl(rawUrl: string, keys: Keys, o: SignOptions);"
+      },
+      {
+        "file": "signedUrl.ts",
+        "name": "VerifyOptions",
+        "declaration": "export type VerifyOptions = { method?: string; bind?: Record<string, string | number>; now?: () => number; clockSkewSec?: number };"
+      },
+      {
+        "file": "signedUrl.ts",
+        "name": "verifySignedUrl",
+        "declaration": "export async function verifySignedUrl(rawUrl: string, keys: Keys, o: VerifyOptions = {});"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル signedUrl.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "URL はログ・リファラー・ブラウザの履歴に残るので、期限は短くし、配信時は Cache-Control: private, no-store と Referrer-Policy をつける。S3 / GCS / Azure の署名 URL が使えるならそちらを優先する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（signedUrl.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/signedUrl.ts",
+    "commit": null,
+    "sha256": "099328689f37a9b85ca1c17c026b17c1842daa3e441ab01bdbb2586e5d26cbed",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "signedUrl.ts",
+      "path": "scripts/catalog/biz-library/signedUrl.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "770d180c89d4f128dded14430a0b00bf8cf1c1ba25c4aeea56c564a8a70d49ee",
+    "checkedAt": "2026-11-25T14:28:03.526Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-25T14:27:53.937Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-25T14:28:03.526Z"
+      }
+    ]
+  }
+}

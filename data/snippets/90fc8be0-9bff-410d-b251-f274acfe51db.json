@@ -1,0 +1,198 @@
+{
+  "schemaVersion": 2,
+  "id": "90fc8be0-9bff-410d-b251-f274acfe51db",
+  "title": "Content-Security-Policy の組み立てと点検（nonce と strict-dynamic・弱い指定の検出・違反レポートの集計）",
+  "description": "リクエストごとの nonce と strict-dynamic を使う CSP を組み立てて文字列にし、unsafe-inline・unsafe-eval・ワイルドカード・誰でもファイルを置ける CDN の許可など弱い指定を理由つきで挙げる。旧形式と Reporting API の違反レポートを読み、拡張機能による雑音を除いて読み込み先ごとに集計する。\n前提・注意: nonce は 1 リクエストごとに作り直し、キャッシュする HTML に埋めない（CDN でキャッシュするなら hash 方式を検討する）。まず Report-Only で出して違反を確認してから強制する。点検は主な項目だけで、すべての突破手法を判定するものではない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "csp",
+    "xss",
+    "security-headers",
+    "nonce",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "cspPolicy.ts",
+      "language": "typescript",
+      "code": "// Content-Security-Policy の組み立て・点検と、違反レポートの受け取り。\n// - リクエストごとの nonce と 'strict-dynamic' を使う「strict CSP」を既定にする（許可するドメインを並べる方式より破られにくい）\n// - 'unsafe-inline' / 'unsafe-eval' / * / http: / data: のスクリプトなど、弱い指定を点検して理由つきで返す\n// - まず Content-Security-Policy-Report-Only で出し、違反レポートを集めてから強制に切り替える\n// - 違反レポートは旧形式（report-uri / application/csp-report）と Reporting API（report-to / application/reports+json）の両方を読む\n\nexport type Directives = Record<string, string[] | true>;\n\n/** 暗号学的な乱数の nonce（base64。1 リクエストで 1 つ・使い回さない） */\nexport function createNonce(bytes = 16) {\n  const b = crypto.getRandomValues(new Uint8Array(bytes));\n  return btoa(String.fromCharCode(...b));\n}\n\nexport type StrictCspOptions = {\n  nonce: string;\n  /** レポートの送り先（report-uri）と Reporting API のグループ名（report-to） */\n  reportUri?: string;\n  reportTo?: string;\n  /** 追加・上書きしたいディレクティブ */\n  extra?: Directives;\n  /** Trusted Types を求める（DOM XSS 対策。対応ブラウザのみ） */\n  trustedTypes?: boolean;\n  /** 'strict-dynamic' に対応しない古いブラウザ向けに https: と 'unsafe-inline' を後ろに足す（新しいブラウザでは無視される） */\n  legacyFallback?: boolean;\n};\n\nexport function strictCsp(o: StrictCspOptions): Directives {\n  if (!/^[A-Za-z0-9+/_-]{16,}={0,2}$/.test(o.nonce)) throw new Error('nonce は 16 文字以上の base64');\n  const d: Directives = {\n    'default-src': [\"'self'\"],\n    'script-src': [`'nonce-${o.nonce}'`, \"'strict-dynamic'\", ...(o.legacyFallback ? ['https:', \"'unsafe-inline'\"] : [])],\n    'style-src': [\"'self'\", `'nonce-${o.nonce}'`],\n    'img-src': [\"'self'\", 'data:', 'https:'],\n    'font-src': [\"'self'\"],\n    'connect-src': [\"'self'\"],\n    'object-src': [\"'none'\"],\n    'base-uri': [\"'none'\"],\n    'frame-ancestors': [\"'none'\"],\n    'form-action': [\"'self'\"],\n    'upgrade-insecure-requests': true,\n  };\n  if (o.trustedTypes) d['require-trusted-types-for'] = [\"'script'\"];\n  if (o.reportUri) d['report-uri'] = [o.reportUri];\n  if (o.reportTo) d['report-to'] = [o.reportTo];\n  return { ...d, ...(o.extra ?? {}) };\n}\n\nconst TOKEN = /^[A-Za-z0-9!#$%&'*+\\-./:=?@_~;[\\]]+$/;\n\nexport function serializeCsp(d: Directives) {\n  return Object.entries(d)\n    .map(([name, v]) => {\n      if (!/^[a-z-]+$/.test(name)) throw new Error(`ディレクティブ名が不正: ${name}`);\n      if (v === true) return name;\n      for (const s of v) if (!TOKEN.test(s) || s.includes(';') || s.includes(',')) throw new Error(`${name} の値が不正（空白・; ・, を含められない）: ${s}`);\n      return `${name} ${v.join(' ')}`;\n    })\n    .join('; ');\n}\n\nexport function parseCsp(header: string): Directives {\n  const d: Directives = {};\n  for (const part of header.split(';')) {\n    const [name, ...vals] = part.trim().split(/\\s+/);\n    if (!name) continue;\n    const n = name.toLowerCase();\n    if (n in d) continue; // 同じディレクティブの 2 回目以降はブラウザも無視する\n    d[n] = vals.length ? vals : true;\n  }\n  return d;\n}\n\nexport type Finding = { level: 'high' | 'medium' | 'low'; directive: string; message: string };\n\n/** 弱い指定を点検する（CSP Evaluator の主な項目） */\nexport function auditCsp(input: string | Directives): Finding[] {\n  const d = typeof input === 'string' ? parseCsp(input) : input;\n  const out: Finding[] = [];\n  const list = (k: string) => (Array.isArray(d[k]) ? (d[k] as string[]).map((x) => x.toLowerCase()) : null);\n  const script = list('script-src') ?? list('default-src');\n  const scriptName = d['script-src'] ? 'script-src' : 'default-src';\n  if (!script) out.push({ level: 'high', directive: 'script-src', message: 'script-src も default-src も無い（スクリプトの制限が無い）' });\n  else {\n    const strictDynamic = script.includes(\"'strict-dynamic'\");\n    const hasNonceOrHash = script.some((s) => /^'(nonce|sha256|sha384|sha512)-/.test(s));\n    if (script.includes(\"'unsafe-inline'\") && !hasNonceOrHash)\n      out.push({ level: 'high', directive: scriptName, message: \"'unsafe-inline' があり nonce / hash が無い（インラインのスクリプト注入を防げない）\" });\n    if (script.includes(\"'unsafe-eval'\")) out.push({ level: 'medium', directive: scriptName, message: \"'unsafe-eval' がある（eval / new Function を許す）\" });\n    if (!strictDynamic) {\n      for (const s of script) {\n        if (s === '*' || s === 'https:' || s === 'http:' || s === 'data:' || s === 'blob:')\n          out.push({ level: 'high', directive: scriptName, message: `${s} を許している（どこからでもスクリプトを読める）` });\n        else if (/^(https?:\\/\\/)?\\*\\./.test(s))\n          out.push({ level: 'medium', directive: scriptName, message: `ワイルドカードのドメイン ${s}（配下に JSONP や任意のファイルを置けると突破される）` });\n        else if (/(googleapis\\.com|gstatic\\.com|cdnjs\\.cloudflare\\.com|cdn\\.jsdelivr\\.net|unpkg\\.com)/.test(s))\n          out.push({\n            level: 'medium',\n            directive: scriptName,\n            message: `${s} は誰でもファイルを置ける・JSONP があるため、許可リスト方式では突破されやすい（nonce と 'strict-dynamic' を推奨）`,\n          });\n      }\n      if (!hasNonceOrHash) out.push({ level: 'low', directive: scriptName, message: \"nonce / hash と 'strict-dynamic' を使っていない（許可リスト方式）\" });\n    }\n  }\n  const obj = list('object-src') ?? list('default-src');\n  if (!obj || !(obj.length === 1 && obj[0] === \"'none'\")) out.push({ level: 'high', directive: 'object-src', message: \"object-src 'none' が無い（プラグインからの実行を許す）\" });\n  const base = list('base-uri');\n  if (!base || !(base.includes(\"'none'\") || base.includes(\"'self'\")))\n    out.push({ level: 'medium', directive: 'base-uri', message: 'base-uri が無い（<base> の注入で nonce つきの相対スクリプトを差し替えられる）' });\n  if (!d['frame-ancestors']) out.push({ level: 'low', directive: 'frame-ancestors', message: 'frame-ancestors が無い（クリックジャッキング。X-Frame-Options でも可）' });\n  for (const [k, v] of Object.entries(d))\n    if (Array.isArray(v) && v.some((s) => /^'nonce-/.test(s) && s.length < 'nonce-'.length + 2 + 16))\n      out.push({ level: 'medium', directive: k, message: 'nonce が短い（16 文字以上の乱数にする）' });\n  if (!d['report-uri'] && !d['report-to']) out.push({ level: 'low', directive: 'report-uri', message: '違反レポートの送り先が無い（突破や誤検知に気づけない）' });\n  return out;\n}\n\nexport type Violation = {\n  documentUri: string;\n  blockedUri: string;\n  directive: string;\n  sourceFile?: string;\n  line?: number;\n  sample?: string;\n  disposition: 'enforce' | 'report';\n  userAgent?: string;\n};\n\n/** 違反レポートの本文を読む（旧形式・Reporting API の配列のどちらでも） */\nexport function parseViolationReports(body: unknown, userAgent?: string): Violation[] {\n  const items: unknown[] = Array.isArray(body) ? body : [body];\n  const out: Violation[] = [];\n  for (const it of items) {\n    if (!it || typeof it !== 'object') continue;\n    const o = it as Record<string, unknown>;\n    const r = (o['csp-report'] ?? (o.type === 'csp-violation' ? o.body : null)) as Record<string, unknown> | null;\n    if (!r || typeof r !== 'object') continue;\n    const g = (a: string, b: string) => (r[a] ?? r[b]) as string | number | undefined;\n    const directive = String(g('effective-directive', 'effectiveDirective') ?? g('violated-directive', 'violatedDirective') ?? '').split(' ')[0]!;\n    out.push({\n      documentUri: String(g('document-uri', 'documentURL') ?? ''),\n      blockedUri: String(g('blocked-uri', 'blockedURL') ?? ''),\n      directive,\n      sourceFile: g('source-file', 'sourceFile') as string | undefined,\n      line: Number(g('line-number', 'lineNumber')) || undefined,\n      sample: (g('script-sample', 'sample') as string | undefined)?.slice(0, 40),\n      disposition: String(g('disposition', 'disposition') ?? 'enforce') === 'report' ? 'report' : 'enforce',\n      userAgent: (o.user_agent as string | undefined) ?? userAgent,\n    });\n  }\n  return out;\n}\n\n/** ブラウザ拡張・翻訳ツールなど、サイトと関係なく出る違反（集計から外す） */\nexport function isNoise(v: Violation) {\n  return (\n    /^(chrome|moz|safari(-web)?|ms-browser)-extension:/.test(v.blockedUri) ||\n    /^(chrome|moz|safari(-web)?)-extension:/.test(v.sourceFile ?? '') ||\n    v.blockedUri === 'about' ||\n    /^(webkit-masked-url|translate\\.googleapis\\.com)/.test(v.blockedUri)\n  );\n}\n\n/** 違反を「ディレクティブ × 読み込み先の origin」でまとめる（多い順） */\nexport function summarizeViolations(vs: Violation[]) {\n  const m = new Map<string, { directive: string; blocked: string; count: number; pages: Set<string>; sample?: string }>();\n  for (const v of vs) {\n    if (isNoise(v)) continue;\n    let blocked = v.blockedUri;\n    try {\n      if (/^https?:/.test(blocked)) blocked = new URL(blocked).origin;\n    } catch {\n      /* そのまま */\n    }\n    const key = `${v.directive}|${blocked}`;\n    const e = m.get(key) ?? { directive: v.directive, blocked, count: 0, pages: new Set<string>(), sample: v.sample };\n    e.count++;\n    try {\n      e.pages.add(new URL(v.documentUri).pathname);\n    } catch {\n      e.pages.add(v.documentUri);\n    }\n    m.set(key, e);\n  }\n  return [...m.values()].sort((a, b) => b.count - a.count).map((e) => ({ ...e, pages: [...e.pages].slice(0, 5) }));\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { auditCsp, createNonce, parseViolationReports, serializeCsp, strictCsp, summarizeViolations, type Violation } from './cspPolicy';\n\n// 1. リクエストごとに nonce を作り、ヘッダーと HTML の <script nonce> に同じ値を入れる\nexport function renderPage(body: string) {\n  const nonce = createNonce();\n  const csp = serializeCsp(strictCsp({ nonce, reportUri: '/csp-report', extra: { 'connect-src': [\"'self'\", 'https://api.example.com'] } }));\n  const html = `<!doctype html><html><head><script nonce=\"${nonce}\" src=\"/app.js\"></script></head><body>${body}</body></html>`;\n  // 最初の数週間は Report-Only で様子を見る → 問題なければ Content-Security-Policy へ\n  return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy-report-only': csp } });\n}\n\n// 2. 既存サイトのポリシーを点検\nconsole.log(auditCsp(\"default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net\"));\n// high: 'unsafe-inline' があり nonce / hash が無い / medium: cdn.jsdelivr.net は… / high: object-src 'none' が無い / …\n\n// 3. 違反レポートの受け口（POST /csp-report）\nconst stored: Violation[] = [];\nexport async function onReport(req: Request) {\n  if (Number(req.headers.get('content-length') ?? 0) > 64_000) return new Response(null, { status: 413 });\n  stored.push(...parseViolationReports(await req.json().catch(() => null), req.headers.get('user-agent') ?? undefined));\n  return new Response(null, { status: 204 });\n}\n// 定期的に: どの読み込みが止められているか\nconsole.log(summarizeViolations(stored).slice(0, 10));\n",
+      "role": "example"
+    },
+    {
+      "name": "cspPolicy.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { auditCsp, createNonce, isNoise, parseCsp, parseViolationReports, serializeCsp, strictCsp, summarizeViolations } from './cspPolicy';\n\ndescribe('cspPolicy', () => {\n  it('nonce は毎回違う 16 バイト以上の base64', () => {\n    const a = createNonce(),\n      b = createNonce();\n    expect(a).not.toBe(b);\n    expect(a).toMatch(/^[A-Za-z0-9+/]{22}==$/);\n  });\n  it('strict CSP を組み立て、点検で high / medium が出ない', () => {\n    const nonce = createNonce();\n    const h = serializeCsp(strictCsp({ nonce, reportUri: '/csp', reportTo: 'csp', trustedTypes: true }));\n    expect(h).toContain(`script-src 'nonce-${nonce}' 'strict-dynamic'`);\n    expect(h).toContain(\"object-src 'none'; base-uri 'none'; frame-ancestors 'none'\");\n    expect(h).toContain('upgrade-insecure-requests;');\n    expect(h).toContain(\"require-trusted-types-for 'script'\");\n    expect(auditCsp(h)).toEqual([]);\n    expect(auditCsp(serializeCsp(strictCsp({ nonce, legacyFallback: true })))).toEqual([{ level: 'low', directive: 'report-uri', message: expect.any(String) }]);\n  });\n  it('extra で上書き・追加。不正な値は出さない', () => {\n    const d = strictCsp({ nonce: createNonce(), extra: { 'connect-src': [\"'self'\", 'https://api.test'], 'worker-src': [\"'self'\"] } });\n    expect(serializeCsp(d)).toContain(\"connect-src 'self' https://api.test\");\n    expect(() => serializeCsp({ 'script-src': [\"'self'; script-src *\"] })).toThrow(/不正/);\n    expect(() => serializeCsp({ 'script-src': ['a b'] })).toThrow(/不正/);\n    expect(() => serializeCsp({ 'Script Src': [\"'self'\"] })).toThrow(/ディレクティブ名/);\n    expect(() => strictCsp({ nonce: 'short' })).toThrow(/nonce/);\n  });\n  it('parseCsp は大文字小文字をそろえ、重複は最初だけ', () => {\n    expect(parseCsp(\"Script-Src 'self'; script-src *; upgrade-insecure-requests;  \")).toEqual({ 'script-src': [\"'self'\"], 'upgrade-insecure-requests': true });\n  });\n  it('弱い指定を理由つきで挙げる', () => {\n    const f = auditCsp(\"default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https: *.example.com https://cdn.jsdelivr.net\");\n    const msgs = f.map((x) => `${x.level}:${x.directive}:${x.message.slice(0, 14)}`);\n    expect(f.filter((x) => x.level === 'high').map((x) => x.directive)).toEqual(['script-src', 'script-src', 'object-src']);\n    expect(msgs.some((m) => m.includes(\"'unsafe-eval'\"))).toBe(true);\n    expect(f.some((x) => x.message.includes('*.example.com'))).toBe(true);\n    expect(f.some((x) => x.message.includes('cdn.jsdelivr.net'))).toBe(true);\n    expect(f.some((x) => x.directive === 'base-uri')).toBe(true);\n    expect(auditCsp('img-src *')[0]).toMatchObject({ level: 'high', directive: 'script-src' });\n    // nonce があれば 'unsafe-inline' は古いブラウザ向けの保険として無視される\n    expect(\n      auditCsp(\"script-src 'nonce-AAAAAAAAAAAAAAAAAAAAAA==' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; report-uri /r\").filter(\n        (x) => x.level !== 'low',\n      ),\n    ).toEqual([]);\n    expect(auditCsp(\"script-src 'nonce-abc' 'strict-dynamic'; object-src 'none'; base-uri 'self'\").some((x) => x.message.includes('nonce が短い'))).toBe(true);\n  });\n  it('違反レポート: 旧形式と Reporting API', () => {\n    const legacy = {\n      'csp-report': {\n        'document-uri': 'https://shop.test/cart?x=1',\n        'violated-directive': 'script-src-elem',\n        'effective-directive': 'script-src-elem',\n        'blocked-uri': 'https://evil.test/x.js',\n        'line-number': 3,\n        'source-file': 'https://shop.test/cart',\n        'script-sample': 'a'.repeat(100),\n        disposition: 'report',\n      },\n    };\n    const modern = [\n      {\n        type: 'csp-violation',\n        user_agent: 'UA',\n        body: { documentURL: 'https://shop.test/', effectiveDirective: 'img-src', blockedURL: 'https://img.test/a.png', disposition: 'enforce' },\n      },\n      { type: 'deprecation', body: {} },\n    ];\n    const a = parseViolationReports(legacy, 'UA0');\n    expect(a).toEqual([\n      {\n        documentUri: 'https://shop.test/cart?x=1',\n        blockedUri: 'https://evil.test/x.js',\n        directive: 'script-src-elem',\n        sourceFile: 'https://shop.test/cart',\n        line: 3,\n        sample: 'a'.repeat(40),\n        disposition: 'report',\n        userAgent: 'UA0',\n      },\n    ]);\n    const b = parseViolationReports(modern);\n    expect(b).toHaveLength(1);\n    expect(b[0]).toMatchObject({ directive: 'img-src', blockedUri: 'https://img.test/a.png', userAgent: 'UA', disposition: 'enforce' });\n    expect(parseViolationReports(null)).toEqual([]);\n    expect(parseViolationReports('x')).toEqual([]);\n  });\n  it('拡張機能などの違反を外し、origin ごとにまとめる', () => {\n    const v = (blockedUri: string, documentUri = 'https://shop.test/a', directive = 'script-src-elem') => ({ blockedUri, documentUri, directive, disposition: 'enforce' as const });\n    expect(isNoise(v('chrome-extension://abc/x.js'))).toBe(true);\n    expect(isNoise(v('inline'))).toBe(false);\n    const s = summarizeViolations([\n      v('https://evil.test/1.js'),\n      v('https://evil.test/2.js', 'https://shop.test/b'),\n      v('inline'),\n      v('moz-extension://x'),\n      v('https://evil.test/3.js'),\n    ]);\n    expect(s).toEqual([\n      { directive: 'script-src-elem', blocked: 'https://evil.test', count: 3, pages: ['/a', '/b'], sample: undefined },\n      { directive: 'script-src-elem', blocked: 'inline', count: 1, pages: ['/a'], sample: undefined },\n    ]);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-25T14:26:16.366Z",
+  "updatedAt": "2026-11-25T14:26:55.920Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "リクエストごとの nonce と strict-dynamic を使う CSP を組み立てて文字列にし、unsafe-inline・unsafe-eval・ワイルドカード・誰でもファイルを置ける CDN の許可など弱い指定を理由つきで挙げる。旧形式と Reporting API の違反レポートを読み、拡張機能による雑音を除いて読み込み先ごとに集計する。",
+    "useCases": [
+      "Content-Security-Policy の組み立てと点検（nonce と strict-dynamic・弱い指定の検出・違反レポートの集計）が必要な案件の実装で。",
+      "リクエストごとの nonce と strict-dynamic を使う CSP を組み立てて文字列にし、unsafe-inline・unsafe-eval・ワイルドカード・誰でもファイルを置ける CDN の許可など弱い指定を理由つきで挙げる。旧形式と Reporting API の違反レポートを読み、拡張機能による雑音を除いて読み込み先ごとに集計する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "cspPolicy",
+      "認証・セキュリティ",
+      "コンテンツセキュリティポリシー",
+      "CSP ヘッダー",
+      "strict CSP",
+      "CSP Evaluator",
+      "report-uri",
+      "report-to",
+      "Report-Only",
+      "Trusted Types",
+      "csp",
+      "xss",
+      "security-headers",
+      "nonce"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "cspPolicy.ts",
+        "name": "Directives",
+        "declaration": "export type Directives = Record<string, string[] | true>;"
+      },
+      {
+        "file": "cspPolicy.ts",
+        "name": "createNonce",
+        "declaration": "export function createNonce(bytes = 16);"
+      },
+      {
+        "file": "cspPolicy.ts",
+        "name": "StrictCspOptions",
+        "declaration": "export type StrictCspOptions = {\n  nonce: string;\n  /** レポートの送り先（report-uri）と Reporting API のグループ名（report-to） */\n  reportUri?: string;\n  reportTo?: string;\n  /** 追加・上書きしたいディレクティブ */\n  extra?: Directives;\n  /** Trusted Types を求める（DOM XSS 対策。対応ブラウザのみ） */\n  trustedTypes?: boolean;\n  /** 'strict-dynamic' に対応しない古いブラウザ向けに https: と 'unsafe-inline' を後ろに足す（新しいブラウザでは無視される） */\n  legacyFallback?: boolean;\n};"
+      },
+      {
+        "file": "cspPolicy.ts",
+        "name": "strictCsp",
+        "declaration": "export function strictCsp(o: StrictCspOptions): Directives;"
+      },
+      {
+        "file": "cspPolicy.ts",
+        "name": "serializeCsp",
+        "declaration": "export function serializeCsp(d: Directives);"
+      },
+      {
+        "file": "cspPolicy.ts",
+        "name": "parseCsp",
+        "declaration": "export function parseCsp(header: string): Directives;"
+      },
+      {
+        "file": "cspPolicy.ts",
+        "name": "Finding",
+        "declaration": "export type Finding = { level: 'high' | 'medium' | 'low'; directive: string; message: string };"
+      },
+      {
+        "file": "cspPolicy.ts",
+        "name": "auditCsp",
+        "declaration": "export function auditCsp(input: string | Directives): Finding[];"
+      },
+      {
+        "file": "cspPolicy.ts",
+        "name": "Violation",
+        "declaration": "export type Violation = {\n  documentUri: string;\n  blockedUri: string;\n  directive: string;\n  sourceFile?: string;\n  line?: number;\n  sample?: string;\n  disposition: 'enforce' | 'report';\n  userAgent?: string;\n};"
+      },
+      {
+        "file": "cspPolicy.ts",
+        "name": "parseViolationReports",
+        "declaration": "export function parseViolationReports(body: unknown, userAgent?: string): Violation[];"
+      },
+      {
+        "file": "cspPolicy.ts",
+        "name": "isNoise",
+        "declaration": "export function isNoise(v: Violation);"
+      },
+      {
+        "file": "cspPolicy.ts",
+        "name": "summarizeViolations",
+        "declaration": "export function summarizeViolations(vs: Violation[]);"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル cspPolicy.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "nonce は 1 リクエストごとに作り直し、キャッシュする HTML に埋めない（CDN でキャッシュするなら hash 方式を検討する）。まず Report-Only で出して違反を確認してから強制する。点検は主な項目だけで、すべての突破手法を判定するものではない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（cspPolicy.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/cspPolicy.ts",
+    "commit": null,
+    "sha256": "92b02669f3c019ce92b61d4401f54c866d227786deae55835f30f7c2f2e0b823",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "cspPolicy.ts",
+      "path": "scripts/catalog/biz-library/cspPolicy.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "ba1b23e50f904b73f4b07c83b69b2349885c478bcbf3cad0146aabaf12627d70",
+    "checkedAt": "2026-11-25T14:28:03.530Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-25T14:27:53.939Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-25T14:28:03.530Z"
+      }
+    ]
+  }
+}

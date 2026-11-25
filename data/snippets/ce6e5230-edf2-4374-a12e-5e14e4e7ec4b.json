@@ -1,0 +1,205 @@
+{
+  "schemaVersion": 2,
+  "id": "ce6e5230-edf2-4374-a12e-5e14e4e7ec4b",
+  "title": "HTTP Message Signatures（RFC 9421）と Content-Digest（RFC 9530）の署名と検証",
+  "description": "サービス間の API 呼び出し・Webhook で、メソッド・URL・本文のハッシュ・選んだヘッダーに HMAC / Ed25519 / ECDSA / RSA-PSS で署名し、Signature-Input と Signature ヘッダーを作る。受け手は署名に含めるべき項目を自分で決め、created の古さ・期限・nonce の再利用・alg と鍵の一致を確かめる。RFC のテストベクターと一致することを確認済み。\n前提・注意: 構造化フィールドは署名に必要な範囲だけを読む簡易版で、コンポーネントのパラメーター（;sf・;key・;req など）には対応しない。本文の改ざんを防ぐには content-digest を署名に含め、受け手で本文と照合する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "http-signatures",
+    "rfc9421",
+    "webhook",
+    "hmac",
+    "ed25519",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "httpSignature.ts",
+      "language": "typescript",
+      "code": "// HTTP Message Signatures（RFC 9421）と Content-Digest（RFC 9530）。サービス間の API 呼び出し・Webhook の送受信で、\n// メソッド・URL・本文のハッシュ・選んだヘッダーに署名し、改ざん・なりすまし・古い要求の再送を防ぐ。\n// - 対応: hmac-sha256 / ed25519 / ecdsa-p256-sha256 / rsa-pss-sha512 / rsa-v1_5-sha256（Web Crypto）\n// - 派生コンポーネント: @method @target-uri @authority @scheme @request-target @path @query（と通常のヘッダー）\n// - 検証では「署名に含めるべき項目」を受け手が決める（送り手が選んだ項目だけを信じない）。created の古さ・expires・nonce の再利用も確かめる\n// 構造化フィールド（RFC 8941）は署名に必要な範囲だけを読む簡易版。\n\nexport type Alg = 'hmac-sha256' | 'ed25519' | 'ecdsa-p256-sha256' | 'rsa-pss-sha512' | 'rsa-v1_5-sha256';\n\nexport class SignatureError extends Error {}\n\nconst ALG: Record<Alg, { sign: Algorithm | RsaPssParams | EcdsaParams }> = {\n  'hmac-sha256': { sign: { name: 'HMAC' } },\n  ed25519: { sign: { name: 'Ed25519' } },\n  'ecdsa-p256-sha256': { sign: { name: 'ECDSA', hash: 'SHA-256' } as EcdsaParams },\n  'rsa-pss-sha512': { sign: { name: 'RSA-PSS', saltLength: 64 } as RsaPssParams },\n  'rsa-v1_5-sha256': { sign: { name: 'RSASSA-PKCS1-v1_5' } },\n};\n\nconst b64 = (b: ArrayBuffer | Uint8Array) => btoa(String.fromCharCode(...new Uint8Array(b)));\nconst unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));\n\nexport type Message = { method: string; url: string; headers: Headers | Record<string, string> };\n\nconst header = (m: Message, name: string) => {\n  const h = m.headers instanceof Headers ? m.headers.get(name) : (Object.entries(m.headers).find(([k]) => k.toLowerCase() === name)?.[1] ?? null);\n  // 複数の値・前後の空白は RFC 9421 2.1 のとおり「, 」でつなぎ、前後を詰める\n  return h === null\n    ? null\n    : h\n        .split(/\\r?\\n/)\n        .map((x) => x.trim())\n        .join(', ');\n};\n\nfunction componentValue(m: Message, c: string) {\n  const u = new URL(m.url);\n  switch (c) {\n    case '@method':\n      return m.method.toUpperCase();\n    case '@target-uri':\n      return u.href;\n    case '@authority':\n      return u.host.toLowerCase();\n    case '@scheme':\n      return u.protocol.slice(0, -1).toLowerCase();\n    case '@request-target':\n      return u.pathname + u.search;\n    case '@path':\n      return u.pathname;\n    case '@query':\n      return u.search || '?';\n    default: {\n      if (c.startsWith('@')) throw new SignatureError(`未対応の派生コンポーネント: ${c}`);\n      const v = header(m, c);\n      if (v === null) throw new SignatureError(`署名する項目 ${c} がメッセージに無い`);\n      return v;\n    }\n  }\n}\n\nexport type SigParams = { created?: number; expires?: number; keyid?: string; alg?: Alg; nonce?: string; tag?: string };\n\nconst serializeParams = (components: string[], p: SigParams) => {\n  let s = `(${components.map((c) => `\"${c}\"`).join(' ')})`;\n  if (p.created !== undefined) s += `;created=${p.created}`;\n  if (p.expires !== undefined) s += `;expires=${p.expires}`;\n  if (p.keyid !== undefined) s += `;keyid=\"${p.keyid}\"`;\n  if (p.alg !== undefined) s += `;alg=\"${p.alg}\"`;\n  if (p.nonce !== undefined) s += `;nonce=\"${p.nonce}\"`;\n  if (p.tag !== undefined) s += `;tag=\"${p.tag}\"`;\n  return s;\n};\n\n/** 署名の土台（signature base）。RFC 9421 2.5 */\nexport function signatureBase(m: Message, components: string[], paramsValue: string) {\n  const seen = new Set<string>();\n  const lines = components.map((c) => {\n    const name = c.toLowerCase();\n    if (seen.has(name)) throw new SignatureError(`同じ項目が 2 回: ${name}`);\n    seen.add(name);\n    const v = componentValue(m, name);\n    if (/[\\r\\n]/.test(v)) throw new SignatureError(`${name} に改行がある`);\n    return `\"${name}\": ${v}`;\n  });\n  return [...lines, `\"@signature-params\": ${paramsValue}`].join('\\n');\n}\n\nexport type SignOptions = {\n  label?: string;\n  components: string[];\n  key: CryptoKey;\n  alg: Alg;\n  keyid: string;\n  created?: number;\n  expiresInSec?: number;\n  nonce?: string;\n  tag?: string;\n  includeAlg?: boolean;\n};\n\n/** Signature-Input と Signature ヘッダーの値を作る */\nexport async function signMessage(m: Message, o: SignOptions) {\n  const label = o.label ?? 'sig1';\n  if (!/^[a-z*][a-z0-9_.*-]*$/.test(label)) throw new SignatureError('label は小文字の英数字');\n  const created = o.created ?? Math.floor(Date.now() / 1000);\n  const params: SigParams = {\n    created,\n    keyid: o.keyid,\n    ...(o.expiresInSec ? { expires: created + o.expiresInSec } : {}),\n    ...(o.includeAlg === false ? {} : { alg: o.alg }),\n    ...(o.nonce ? { nonce: o.nonce } : {}),\n    ...(o.tag ? { tag: o.tag } : {}),\n  };\n  const pv = serializeParams(\n    o.components.map((c) => c.toLowerCase()),\n    params,\n  );\n  const base = signatureBase(m, o.components, pv);\n  const sig = await crypto.subtle.sign(ALG[o.alg].sign, o.key, new TextEncoder().encode(base));\n  return { 'signature-input': `${label}=${pv}`, signature: `${label}=:${b64(sig)}:` };\n}\n\n/** 構造化フィールドの辞書の簡易パーサー（signature-input / signature 用） */\nexport function parseDictionary(s: string): Map<string, string> {\n  const out = new Map<string, string>();\n  let i = 0;\n  while (i < s.length) {\n    while (s[i] === ' ' || s[i] === ',') i++;\n    const km = /^[a-z*][a-z0-9_.*-]*/.exec(s.slice(i));\n    if (!km) break;\n    const key = km[0];\n    i += key.length;\n    if (s[i] !== '=') throw new SignatureError(`辞書の値が無い: ${key}`);\n    i++;\n    let depth = 0,\n      q = false;\n    const start = i;\n    for (; i < s.length; i++) {\n      const c = s[i];\n      if (q) {\n        if (c === '\\\\') i++;\n        else if (c === '\"') q = false;\n      } else if (c === '\"') q = true;\n      else if (c === '(') depth++;\n      else if (c === ')') depth--;\n      else if (c === ',' && depth === 0) break;\n    }\n    out.set(key, s.slice(start, i).trim());\n  }\n  return out;\n}\n\nfunction parseInput(v: string): { components: string[]; params: SigParams; raw: string } {\n  const m = /^\\(([^)]*)\\)(.*)$/.exec(v);\n  if (!m) throw new SignatureError('Signature-Input の形が不正');\n  const components = [...m[1]!.matchAll(/\"([^\"]+)\"(;[^\\s\"]*)?/g)].map((x) => {\n    if (x[2]) throw new SignatureError(`項目のパラメーターは未対応: ${x[0]}`);\n    return x[1]!;\n  });\n  const params: SigParams = {};\n  for (const p of m[2]!.matchAll(/;([a-z]+)=(\"(?:[^\"\\\\]|\\\\.)*\"|-?\\d+)/g)) {\n    const k = p[1]!,\n      raw = p[2]!;\n    const val = raw.startsWith('\"') ? raw.slice(1, -1) : Number(raw);\n    (params as Record<string, unknown>)[k] = val;\n  }\n  return { components, params, raw: v };\n}\n\nexport type VerifyOptions = {\n  /** keyid → 鍵とアルゴリズム（受け手が決める。メッセージの alg だけを信じない） */\n  resolveKey: (keyid: string) => Promise<{ key: CryptoKey; alg: Alg } | null> | { key: CryptoKey; alg: Alg } | null;\n  /** 署名に必ず含まれているべき項目 */\n  required: string[];\n  label?: string;\n  /** created からの最大経過（秒） */\n  maxAgeSec?: number;\n  clockSkewSec?: number;\n  /** nonce の再利用の確認（未使用なら記録して true） */\n  checkNonce?: (keyid: string, nonce: string) => Promise<boolean> | boolean;\n  requireNonce?: boolean;\n  tag?: string;\n  now?: () => number;\n};\n\nexport async function verifyMessage(m: Message, o: VerifyOptions) {\n  const inputs = parseDictionary(header(m, 'signature-input') ?? '');\n  const sigs = parseDictionary(header(m, 'signature') ?? '');\n  const label = o.label ?? [...inputs.keys()].find((k) => sigs.has(k));\n  if (!label || !inputs.has(label) || !sigs.has(label)) throw new SignatureError('署名が無い');\n  const { components, params, raw } = parseInput(inputs.get(label)!);\n  const lc = components.map((c) => c.toLowerCase());\n  for (const r of o.required) if (!lc.includes(r.toLowerCase())) throw new SignatureError(`署名に ${r} が含まれていない`);\n  if (o.tag !== undefined && params.tag !== o.tag) throw new SignatureError('tag が違う（別の用途の署名）');\n  const now = Math.floor((o.now ?? Date.now)() / 1000);\n  const skew = o.clockSkewSec ?? 30;\n  if (typeof params.created !== 'number') throw new SignatureError('created が無い');\n  if (params.created > now + skew) throw new SignatureError('created が未来');\n  if (now - params.created > (o.maxAgeSec ?? 300) + skew) throw new SignatureError('署名が古い（再送の可能性）');\n  if (typeof params.expires === 'number' && now - skew >= params.expires) throw new SignatureError('署名の有効期限切れ');\n  if (!params.keyid) throw new SignatureError('keyid が無い');\n  const k = await o.resolveKey(params.keyid);\n  if (!k) throw new SignatureError(`知らない keyid: ${params.keyid}`);\n  if (params.alg !== undefined && params.alg !== k.alg) throw new SignatureError(`alg が鍵と合わない: ${params.alg}`);\n  const sm = /^:([A-Za-z0-9+/]*={0,2}):$/.exec(sigs.get(label)!);\n  if (!sm) throw new SignatureError('Signature の形が不正');\n  const base = signatureBase(m, components, raw);\n  const ok = await crypto.subtle.verify(ALG[k.alg].sign, k.key, unb64(sm[1]!), new TextEncoder().encode(base));\n  if (!ok) throw new SignatureError('署名が一致しない');\n  if (o.requireNonce && !params.nonce) throw new SignatureError('nonce が無い');\n  if (params.nonce && o.checkNonce && !(await o.checkNonce(params.keyid, params.nonce))) throw new SignatureError('nonce の再利用（再送）');\n  return { label, keyid: params.keyid, components: lc, created: params.created };\n}\n\n/** Content-Digest（RFC 9530）の値。本文の改ざんを署名で守るには、これを \"content-digest\" として署名に含める */\nexport async function contentDigest(body: string | Uint8Array, alg: 'sha-256' | 'sha-512' = 'sha-256') {\n  const d = await crypto.subtle.digest(alg === 'sha-256' ? 'SHA-256' : 'SHA-512', (typeof body === 'string' ? new TextEncoder().encode(body) : body) as BufferSource);\n  return `${alg}=:${b64(d)}:`;\n}\n\nexport async function verifyContentDigest(headerValue: string | null, body: string | Uint8Array) {\n  if (!headerValue) throw new SignatureError('Content-Digest が無い');\n  const entries = parseDictionary(headerValue);\n  const known = [...entries.keys()].filter((k) => k === 'sha-256' || k === 'sha-512');\n  if (!known.length) throw new SignatureError('対応するハッシュ（sha-256 / sha-512）が無い');\n  for (const alg of known)\n    if ((await contentDigest(body, alg as 'sha-256' | 'sha-512')) !== `${alg}=${entries.get(alg)}`) throw new SignatureError(`本文のハッシュが一致しない（${alg}）`);\n  return true;\n}\n\nexport const importHmacKey = (secret: Uint8Array | string) =>\n  crypto.subtle.importKey('raw', (typeof secret === 'string' ? new TextEncoder().encode(secret) : secret) as BufferSource, { name: 'HMAC', hash: 'SHA-256' }, false, [\n    'sign',\n    'verify',\n  ]);\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { contentDigest, importHmacKey, signMessage, verifyContentDigest, verifyMessage } from './httpSignature';\n\nconst key = await importHmacKey(process.env.PARTNER_SECRET ?? 'dev-only-secret-change-me');\n\n// 送る側: 本文のハッシュを Content-Digest に入れ、メソッド・URL・ハッシュに署名する\nconst body = JSON.stringify({ orderId: 'O-1', amount: 3980 });\nconst url = 'https://partner.example.com/v1/orders';\nconst headers: Record<string, string> = { 'content-type': 'application/json', 'content-digest': await contentDigest(body) };\nObject.assign(\n  headers,\n  await signMessage(\n    { method: 'POST', url, headers },\n    { components: ['@method', '@target-uri', 'content-type', 'content-digest'], key, alg: 'hmac-sha256', keyid: 'shop-1', nonce: crypto.randomUUID(), expiresInSec: 300 },\n  ),\n);\n// await fetch(url, { method: 'POST', headers, body });\n\n// 受ける側（Request を受け取るハンドラー）\nconst usedNonces = new Set<string>(); // 本番は Redis などに TTL つきで\nexport async function handle(req: Request) {\n  const raw = await req.text();\n  try {\n    await verifyMessage(req, {\n      resolveKey: (id) => (id === 'shop-1' ? { key, alg: 'hmac-sha256' } : null),\n      required: ['@method', '@target-uri', 'content-digest'], // 受け手が決める\n      maxAgeSec: 300,\n      requireNonce: true,\n      checkNonce: (k, n) => (usedNonces.has(`${k}:${n}`) ? false : (usedNonces.add(`${k}:${n}`), true)),\n    });\n    await verifyContentDigest(req.headers.get('content-digest'), raw); // 署名したハッシュと本文が合うか\n  } catch {\n    return new Response('invalid signature', { status: 401 });\n  }\n  return Response.json({ ok: true, order: JSON.parse(raw) });\n}\nconsole.log(headers['signature-input']);\n",
+      "role": "example"
+    },
+    {
+      "name": "httpSignature.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { contentDigest, importHmacKey, parseDictionary, signatureBase, signMessage, SignatureError, verifyContentDigest, verifyMessage, type Message } from './httpSignature';\n\n// RFC 9421 付録 B.2 のテスト用リクエスト\nconst rfcReq = (): Message => ({\n  method: 'POST',\n  url: 'https://example.com/foo?param=Value&Pet=dog',\n  headers: {\n    Host: 'example.com',\n    Date: 'Tue, 20 Apr 2021 02:07:55 GMT',\n    'Content-Type': 'application/json',\n    'Content-Digest': 'sha-512=:WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==:',\n    'Content-Length': '18',\n  },\n});\nconst RFC_SECRET = Uint8Array.from(atob('uzvJfB4u3N0Jy4T7NZ75MDVcr8zSTInedJtkgcu46YW4XByzNJjxBdtjUkdJPBtbmHhIDi6pcl8jsasjlTMtDQ=='), (c) => c.charCodeAt(0));\nconst T = 1618884473;\n\ndescribe('RFC 9421 / 9530 のテストベクター', () => {\n  it('B.2.5 HMAC-SHA256 の署名が一致する', async () => {\n    const key = await importHmacKey(RFC_SECRET);\n    const s = await signMessage(rfcReq(), {\n      label: 'sig-b25',\n      components: ['date', '@authority', 'content-type'],\n      key,\n      alg: 'hmac-sha256',\n      keyid: 'test-shared-secret',\n      created: T,\n      includeAlg: false,\n    });\n    expect(s['signature-input']).toBe('sig-b25=(\"date\" \"@authority\" \"content-type\");created=1618884473;keyid=\"test-shared-secret\"');\n    expect(s.signature).toBe('sig-b25=:pxcQw6G3AjtMBQjwo8XzkZf/bws5LelbaMk5rGIGtE8=:');\n  });\n  it('署名の土台の形（2.5）', () => {\n    expect(signatureBase(rfcReq(), ['@method', '@authority', '@path', '@query', 'content-digest'], '(\"@method\")')).toBe(\n      [\n        '\"@method\": POST',\n        '\"@authority\": example.com',\n        '\"@path\": /foo',\n        '\"@query\": ?param=Value&Pet=dog',\n        '\"content-digest\": sha-512=:WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==:',\n        '\"@signature-params\": (\"@method\")',\n      ].join('\\n'),\n    );\n  });\n  it('Content-Digest（RFC 9530 の例）', async () => {\n    expect(await contentDigest('{\"hello\": \"world\"}')).toBe('sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:');\n    expect(await contentDigest('{\"hello\": \"world\"}', 'sha-512')).toBe('sha-512=:WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==:');\n    await expect(verifyContentDigest('sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:, md5=:x:', '{\"hello\": \"world\"}')).resolves.toBe(true);\n    await expect(verifyContentDigest('sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:', '{\"hello\": \"World\"}')).rejects.toThrow(/一致しない/);\n    await expect(verifyContentDigest('md5=:x:', 'a')).rejects.toThrow(/対応するハッシュ/);\n    await expect(verifyContentDigest(null, 'a')).rejects.toThrow(SignatureError);\n  });\n});\n\ndescribe('署名と検証', () => {\n  const now = () => T * 1000 + 10_000;\n  const setup = async () => {\n    const kp = (await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])) as CryptoKeyPair;\n    const body = JSON.stringify({ amount: 1000 });\n    const msg: Message = { method: 'POST', url: 'https://api.test/payments?x=1', headers: { 'content-type': 'application/json', 'content-digest': await contentDigest(body) } };\n    const sig = await signMessage(msg, {\n      components: ['@method', '@target-uri', 'content-type', 'content-digest'],\n      key: kp.privateKey,\n      alg: 'ed25519',\n      keyid: 'partner-1',\n      created: T,\n      nonce: 'n1',\n      expiresInSec: 60,\n    });\n    const signed: Message = { ...msg, headers: { ...msg.headers, ...sig } };\n    const resolveKey = (id: string) => (id === 'partner-1' ? { key: kp.publicKey, alg: 'ed25519' as const } : null);\n    return { signed, resolveKey, body, kp };\n  };\n  const required = ['@method', '@target-uri', 'content-digest'];\n\n  it('Ed25519 で署名し、受け手の条件で検証する', async () => {\n    const { signed, resolveKey, body } = await setup();\n    const r = await verifyMessage(signed, { resolveKey, required, now });\n    expect(r).toEqual({ label: 'sig1', keyid: 'partner-1', components: ['@method', '@target-uri', 'content-type', 'content-digest'], created: T });\n    await expect(verifyContentDigest((signed.headers as Record<string, string>)['content-digest']!, body)).resolves.toBe(true);\n  });\n  it('URL・メソッド・署名した項目を変えると失敗', async () => {\n    const { signed, resolveKey } = await setup();\n    await expect(verifyMessage({ ...signed, url: 'https://api.test/payments?x=2' }, { resolveKey, required, now })).rejects.toThrow('署名が一致しない');\n    await expect(verifyMessage({ ...signed, method: 'PUT' }, { resolveKey, required, now })).rejects.toThrow('署名が一致しない');\n    await expect(\n      verifyMessage({ ...signed, headers: { ...signed.headers, 'content-digest': await contentDigest('{\"amount\":9999}') } }, { resolveKey, required, now }),\n    ).rejects.toThrow('署名が一致しない');\n  });\n  it('必須の項目が署名に入っていなければ拒否（送り手が選んだ項目だけを信じない）', async () => {\n    const { signed, resolveKey } = await setup();\n    await expect(verifyMessage(signed, { resolveKey, required: [...required, 'date'], now })).rejects.toThrow('署名に date が含まれていない');\n  });\n  it('古い・未来・期限切れ・知らない鍵・alg の不一致・nonce の再利用', async () => {\n    const { signed, resolveKey, kp } = await setup();\n    await expect(verifyMessage(signed, { resolveKey, required, now: () => (T + 400) * 1000, maxAgeSec: 3600 })).rejects.toThrow('期限切れ');\n    await expect(verifyMessage(signed, { resolveKey, required, now: () => (T + 4000) * 1000, maxAgeSec: 300 })).rejects.toThrow('古い');\n    await expect(verifyMessage(signed, { resolveKey, required, now: () => (T - 100) * 1000 })).rejects.toThrow('未来');\n    await expect(verifyMessage(signed, { resolveKey: () => null, required, now })).rejects.toThrow('知らない keyid');\n    await expect(verifyMessage(signed, { resolveKey: () => ({ key: kp.publicKey, alg: 'hmac-sha256' }), required, now })).rejects.toThrow('alg が鍵と合わない');\n    const used = new Set<string>();\n    const checkNonce = (k: string, n: string) => (used.has(k + n) ? false : (used.add(k + n), true));\n    await verifyMessage(signed, { resolveKey, required, now, checkNonce });\n    await expect(verifyMessage(signed, { resolveKey, required, now, checkNonce })).rejects.toThrow('再利用');\n  });\n  it('署名が無い・壊れている', async () => {\n    const { signed, resolveKey } = await setup();\n    await expect(verifyMessage({ ...signed, headers: {} }, { resolveKey, required, now })).rejects.toThrow('署名が無い');\n    await expect(verifyMessage({ ...signed, headers: { ...signed.headers, signature: 'sig1=abc' } }, { resolveKey, required, now })).rejects.toThrow('形が不正');\n    await expect(verifyMessage(signed, { resolveKey, required, now, label: 'other' })).rejects.toThrow('署名が無い');\n  });\n  it('ECDSA P-256 / RSA-PSS も往復できる。同じ項目の重複・改行は拒否', async () => {\n    for (const [alg, gen] of [\n      ['ecdsa-p256-sha256', { name: 'ECDSA', namedCurve: 'P-256' }],\n      ['rsa-pss-sha512', { name: 'RSA-PSS', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-512' }],\n    ] as const) {\n      const kp = (await crypto.subtle.generateKey(gen, false, ['sign', 'verify'])) as CryptoKeyPair;\n      const msg: Message = { method: 'GET', url: 'https://api.test/a', headers: {} };\n      const sig = await signMessage(msg, { components: ['@method', '@path', '@authority'], key: kp.privateKey, alg, keyid: 'k', created: T });\n      await expect(verifyMessage({ ...msg, headers: sig }, { resolveKey: () => ({ key: kp.publicKey, alg }), required: ['@path'], now })).resolves.toMatchObject({ keyid: 'k' });\n    }\n    expect(() => signatureBase({ method: 'GET', url: 'https://a.test/', headers: {} }, ['@path', '@PATH'], '()')).toThrow('2 回');\n    expect(() => signatureBase({ method: 'GET', url: 'https://a.test/', headers: {} }, ['x-missing'], '()')).toThrow('無い');\n  });\n  it('辞書の簡易パーサー: 引用符の中の , と ( を区切りにしない', () => {\n    const d = parseDictionary('sig1=(\"@method\" \"x\");keyid=\"a,b(c\";created=1, sig2=:YWJj:');\n    expect([...d.keys()]).toEqual(['sig1', 'sig2']);\n    expect(d.get('sig1')).toBe('(\"@method\" \"x\");keyid=\"a,b(c\";created=1');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-25T14:26:16.366Z",
+  "updatedAt": "2026-11-25T14:26:55.920Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "サービス間の API 呼び出し・Webhook で、メソッド・URL・本文のハッシュ・選んだヘッダーに HMAC / Ed25519 / ECDSA / RSA-PSS で署名し、Signature-Input と Signature ヘッダーを作る。受け手は署名に含めるべき項目を自分で決め、created の古さ・期限・nonce の再利用・alg と鍵の一致を確かめる。RFC のテストベクターと一致することを確認済み。",
+    "useCases": [
+      "HTTP Message Signatures（RFC 9421）と Content-Digest（RFC 9530）の署名と検証が必要な案件の実装で。",
+      "サービス間の API 呼び出し・Webhook で、メソッド・URL・本文のハッシュ・選んだヘッダーに HMAC / Ed25519 / ECDSA / RSA-PSS で署名し、Signature-Input と Signature ヘッダーを作る。受け手は署名に含めるべき項目を自分で決め、created の古さ・期限・nonce の再利用・alg と鍵の一致を確かめる。RFC のテストベクターと一致することを確認済み。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "httpSignature",
+      "認証・セキュリティ",
+      "HTTP 署名",
+      "メッセージ署名",
+      "Signature-Input",
+      "Content-Digest",
+      "リクエスト署名",
+      "改ざん検知",
+      "リプレイ対策",
+      "API 署名",
+      "http-signatures",
+      "rfc9421",
+      "webhook",
+      "hmac",
+      "ed25519"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "httpSignature.ts",
+        "name": "Alg",
+        "declaration": "export type Alg = 'hmac-sha256' | 'ed25519' | 'ecdsa-p256-sha256' | 'rsa-pss-sha512' | 'rsa-v1_5-sha256';"
+      },
+      {
+        "file": "httpSignature.ts",
+        "name": "SignatureError",
+        "declaration": "export class SignatureError"
+      },
+      {
+        "file": "httpSignature.ts",
+        "name": "Message",
+        "declaration": "export type Message = { method: string; url: string; headers: Headers | Record<string, string> };"
+      },
+      {
+        "file": "httpSignature.ts",
+        "name": "SigParams",
+        "declaration": "export type SigParams = { created?: number; expires?: number; keyid?: string; alg?: Alg; nonce?: string; tag?: string };"
+      },
+      {
+        "file": "httpSignature.ts",
+        "name": "signatureBase",
+        "declaration": "export function signatureBase(m: Message, components: string[], paramsValue: string);"
+      },
+      {
+        "file": "httpSignature.ts",
+        "name": "SignOptions",
+        "declaration": "export type SignOptions = {\n  label?: string;\n  components: string[];\n  key: CryptoKey;\n  alg: Alg;\n  keyid: string;\n  created?: number;\n  expiresInSec?: number;\n  nonce?: string;\n  tag?: string;\n  includeAlg?: boolean;\n};"
+      },
+      {
+        "file": "httpSignature.ts",
+        "name": "signMessage",
+        "declaration": "export async function signMessage(m: Message, o: SignOptions);"
+      },
+      {
+        "file": "httpSignature.ts",
+        "name": "parseDictionary",
+        "declaration": "export function parseDictionary(s: string): Map<string, string>;"
+      },
+      {
+        "file": "httpSignature.ts",
+        "name": "VerifyOptions",
+        "declaration": "export type VerifyOptions = {\n  /** keyid → 鍵とアルゴリズム（受け手が決める。メッセージの alg だけを信じない） */\n  resolveKey: (keyid: string) => Promise<{ key: CryptoKey; alg: Alg } | null> | { key: CryptoKey; alg: Alg } | null;\n  /** 署名に必ず含まれているべき項目 */\n  required: string[];\n  label?: string;\n  /** created からの最大経過（秒） */\n  maxAgeSec?: number;\n  clockSkewSec?: number;\n  /** nonce の再利用の確認（未使用なら記録して true） */\n  checkNonce?: (keyid: string, nonce: string) => Promise<boolean> | boolean;\n  requireNonce?: boolean;\n  tag?: string;\n  now?: () => number;\n};"
+      },
+      {
+        "file": "httpSignature.ts",
+        "name": "verifyMessage",
+        "declaration": "export async function verifyMessage(m: Message, o: VerifyOptions);"
+      },
+      {
+        "file": "httpSignature.ts",
+        "name": "contentDigest",
+        "declaration": "export async function contentDigest(body: string | Uint8Array, alg: 'sha-256' | 'sha-512' = 'sha-256');"
+      },
+      {
+        "file": "httpSignature.ts",
+        "name": "verifyContentDigest",
+        "declaration": "export async function verifyContentDigest(headerValue: string | null, body: string | Uint8Array);"
+      },
+      {
+        "file": "httpSignature.ts",
+        "name": "importHmacKey",
+        "declaration": "export const importHmacKey"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル httpSignature.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "構造化フィールドは署名に必要な範囲だけを読む簡易版で、コンポーネントのパラメーター（;sf・;key・;req など）には対応しない。本文の改ざんを防ぐには content-digest を署名に含め、受け手で本文と照合する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（httpSignature.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/httpSignature.ts",
+    "commit": null,
+    "sha256": "84465eab8e23d9b1a610a4e330b9b42fe464af652501342fca3d89be95196a31",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "httpSignature.ts",
+      "path": "scripts/catalog/biz-library/httpSignature.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "f8f3d6837538969fb3f4af7eac131f59aa798e3e00a893271f791bd7329b4ec5",
+    "checkedAt": "2026-11-25T14:28:03.531Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-25T14:27:53.940Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-25T14:28:03.531Z"
+      }
+    ]
+  }
+}

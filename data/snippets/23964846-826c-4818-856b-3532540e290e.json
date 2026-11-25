@@ -1,0 +1,177 @@
+{
+  "schemaVersion": 2,
+  "id": "23964846-826c-4818-856b-3532540e290e",
+  "title": "漏洩したパスワードの照合（Have I Been Pwned・k-匿名性・パディング）と手元で分かる弱さの判定",
+  "description": "パスワードの SHA-1 の先頭 5 文字だけを Pwned Passwords API に送り、返った候補と手元で照合して漏洩済みのものを拒否する（NIST SP 800-63B）。よく使われるパスワード・1337 文字の置き換え・利用者のメールアドレスや名前・繰り返し・連続した文字も判定し、利用者向けの文言を返す。\n前提・注意: API に届かないときに止めるか通すか（failOpen）を決めておく。照合は登録・変更の時だけ行い、ログイン時には平文を外部に出さない作りを保つ。User-Agent は API の利用規約に従って設定する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "password",
+    "hibp",
+    "breach",
+    "nist",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "pwnedPassword.ts",
+      "language": "typescript",
+      "code": "// 漏洩したパスワードの照合（Have I Been Pwned の Pwned Passwords・k-匿名性）。NIST SP 800-63B が求める「既知の漏洩パスワードの拒否」。\n// - パスワードの SHA-1 の先頭 5 文字だけを送り、返ってきた数百件の候補と手元で照合する（パスワードもハッシュ全体も外へ出ない）\n// - Add-Padding で応答の件数をそろえ、通信の大きさから推測されにくくする\n// - API が落ちているときに登録・変更を止めるか通すかは呼び出し側が決める（failOpen）\n// - 利用者の情報（メールアドレス・名前・サービス名）を含むパスワードも拒否できる\n\nexport class PwnedCheckError extends Error {}\n\nasync function sha1Hex(s: string) {\n  const d = new Uint8Array(await crypto.subtle.digest('SHA-1', new TextEncoder().encode(s)));\n  return Array.from(d, (b) => b.toString(16).padStart(2, '0'))\n    .join('')\n    .toUpperCase();\n}\n\nexport type PwnedOptions = {\n  fetch?: typeof fetch;\n  timeoutMs?: number;\n  /** API に届かないとき: true なら「漏洩なし」として通す、false なら例外 */\n  failOpen?: boolean;\n  /** 先頭 5 文字ごとの応答の保持（同じ接頭辞の照会を減らす。Map など） */\n  cache?: Map<string, string>;\n  endpoint?: string;\n  userAgent?: string;\n};\n\nexport type PwnedResult = { pwned: boolean; count: number; checked: boolean };\n\nexport async function checkPwnedPassword(password: string, opts: PwnedOptions = {}): Promise<PwnedResult> {\n  if (!password) return { pwned: false, count: 0, checked: false };\n  const hash = await sha1Hex(password);\n  const prefix = hash.slice(0, 5),\n    suffix = hash.slice(5);\n  let body = opts.cache?.get(prefix);\n  if (body === undefined) {\n    const ac = new AbortController();\n    const timer = setTimeout(() => ac.abort(), opts.timeoutMs ?? 3000);\n    try {\n      const res = await (opts.fetch ?? fetch)(`${opts.endpoint ?? 'https://api.pwnedpasswords.com/range/'}${prefix}`, {\n        headers: { 'Add-Padding': 'true', 'User-Agent': opts.userAgent ?? 'password-check' },\n        signal: ac.signal,\n      });\n      if (!res.ok) throw new PwnedCheckError(`Pwned Passwords API: HTTP ${res.status}`);\n      body = await res.text();\n      opts.cache?.set(prefix, body);\n    } catch (e) {\n      if (opts.failOpen) return { pwned: false, count: 0, checked: false };\n      throw e instanceof PwnedCheckError ? e : new PwnedCheckError(`Pwned Passwords API に届かない: ${(e as Error).message}`);\n    } finally {\n      clearTimeout(timer);\n    }\n  }\n  for (const line of body.split(/\\r?\\n/)) {\n    const [s, c] = line.trim().split(':');\n    if (s?.toUpperCase() === suffix) {\n      const count = Number(c);\n      // パディングの行は件数 0\n      return { pwned: count > 0, count: count > 0 ? count : 0, checked: true };\n    }\n  }\n  return { pwned: false, count: 0, checked: true };\n}\n\n/** よく使われるパスワード（HIBP に届かないときの最低限の手元の照合。必要に応じて増やす） */\nexport const COMMON = new Set(\n  'password password1 password123 passw0rd 123456 1234567 12345678 123456789 1234567890 qwerty qwerty123 qwertyuiop 111111 000000 abc123 iloveyou admin admin123 welcome welcome1 letmein monkey dragon sunshine princess football baseball master shadow superman 1q2w3e4r 1qaz2wsx zaq12wsx asdfghjk asdfasdf p@ssw0rd p@ssword changeme secret test1234 aaaaaaaa abcd1234'.split(\n    ' ',\n  ),\n);\n\nconst norm = (s: string) => s.normalize('NFKC').toLowerCase();\n/** 1337 文字（p@ssw0rd → password）を戻す */\nconst unleet = (s: string) => s.replace(/[@4]/g, 'a').replace(/3/g, 'e').replace(/[1!|]/g, 'i').replace(/0/g, 'o').replace(/[$5]/g, 's').replace(/7/g, 't');\n\nexport type ContextIssue = 'common' | 'contains_user_info' | 'repetitive' | 'sequential' | 'too_short';\n\n/**\n * 漏洩の照合の前に、手元で分かる弱さを調べる。\n * userInputs にはメールアドレス・ユーザー名・氏名・サービス名などを渡す（3 文字以上の部分を含むと拒否）。\n */\nexport function contextIssues(password: string, userInputs: string[] = [], minLength = 8): ContextIssue[] {\n  const p = norm(password);\n  const out: ContextIssue[] = [];\n  if ([...password].length < minLength) out.push('too_short');\n  const stripped = p.replace(/[\\d!@#$%^&*._-]+$/, '');\n  if (COMMON.has(p) || COMMON.has(unleet(p)) || (stripped.length >= 4 && (COMMON.has(stripped) || COMMON.has(unleet(stripped))))) out.push('common');\n  const parts = userInputs.flatMap((u) => norm(u).split(/[@.\\s_+-]+/)).filter((x) => x.length >= 3);\n  if (parts.some((x) => p.includes(x) || unleet(p).includes(x))) out.push('contains_user_info');\n  if (/^(.+?)\\1+$/.test(p) || new Set(p).size <= 2) out.push('repetitive');\n  const codes = [...p].map((c) => c.codePointAt(0)!);\n  let run = 1,\n    best = 1;\n  for (let i = 1; i < codes.length; i++) {\n    run = Math.abs(codes[i]! - codes[i - 1]!) === 1 && (i < 2 || codes[i]! - codes[i - 1]! === codes[i - 1]! - codes[i - 2]!) ? run + 1 : 1;\n    best = Math.max(best, run);\n  }\n  if (codes.length >= 4 && best >= Math.max(4, Math.ceil(codes.length * 0.6))) out.push('sequential');\n  return out;\n}\n\nconst MESSAGES: Record<ContextIssue | 'pwned', string> = {\n  too_short: '短すぎます',\n  common: 'よく使われるパスワードです',\n  contains_user_info: 'メールアドレスや名前を含めないでください',\n  repetitive: '同じ文字や並びの繰り返しです',\n  sequential: '連続した文字（abcd・1234 など）です',\n  pwned: '過去に漏洩したパスワードです。別のものにしてください',\n};\n\n/** 登録・変更時の判定をまとめて行う */\nexport async function assessPassword(password: string, opts: PwnedOptions & { userInputs?: string[]; minLength?: number } = {}) {\n  const issues: (ContextIssue | 'pwned')[] = contextIssues(password, opts.userInputs, opts.minLength);\n  let breach: PwnedResult = { pwned: false, count: 0, checked: false };\n  if (!issues.includes('too_short')) {\n    breach = await checkPwnedPassword(password, opts);\n    if (breach.pwned) issues.push('pwned');\n  }\n  return { ok: issues.length === 0, issues, messages: issues.map((i) => MESSAGES[i]), breach };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { assessPassword } from './pwnedPassword';\n\n// 会員登録・パスワード変更の API で\nexport async function validateNewPassword(password: string, user: { email: string; name: string }) {\n  const r = await assessPassword(password, {\n    userInputs: [user.email, user.name, 'example-shop'], // サービス名も含めない\n    minLength: 10,\n    timeoutMs: 2000,\n    failOpen: true, // HIBP が落ちていても登録は止めない（未確認だったことはログに残す）\n  });\n  if (!r.breach.checked) console.warn('Pwned Passwords を確認できなかった');\n  return r.ok ? { ok: true as const } : { ok: false as const, errors: r.messages };\n}\n\nconsole.log(await validateNewPassword('Password2026!', { email: 'taro@example.com', name: '山田 太郎' }));\n// { ok: false, errors: ['よく使われるパスワードです', '過去に漏洩したパスワードです。別のものにしてください'] }\n",
+      "role": "example"
+    },
+    {
+      "name": "pwnedPassword.test.ts",
+      "language": "typescript",
+      "code": "import { createHash } from 'node:crypto';\nimport { describe, expect, it } from 'vitest';\nimport { assessPassword, checkPwnedPassword, contextIssues, PwnedCheckError } from './pwnedPassword';\n\nconst sha1 = (s: string) => createHash('sha1').update(s).digest('hex').toUpperCase();\n\n// 偽の Pwned Passwords API: 漏洩済みとする一覧から、接頭辞に合う行とパディングを返す\nconst fakeApi = (leaked: Record<string, number>) => {\n  const calls: { url: string; headers: Headers }[] = [];\n  const f = (async (url: string, init?: RequestInit) => {\n    calls.push({ url, headers: new Headers(init?.headers) });\n    const prefix = url.slice(-5);\n    const lines = Object.entries(leaked)\n      .map(([p, n]) => [sha1(p), n] as const)\n      .filter(([h]) => h.startsWith(prefix))\n      .map(([h, n]) => `${h.slice(5)}:${n}`);\n    lines.push('0000000000000000000000000000000000A:0', 'FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:0'); // パディング\n    return new Response(lines.join('\\r\\n'));\n  }) as typeof fetch;\n  return { f, calls };\n};\n\ndescribe('checkPwnedPassword', () => {\n  it('SHA-1 の先頭 5 文字だけを送り、手元で照合する', async () => {\n    const api = fakeApi({ 'P@ssw0rd': 1234, 'correct horse': 3 });\n    const r = await checkPwnedPassword('P@ssw0rd', { fetch: api.f });\n    expect(r).toEqual({ pwned: true, count: 1234, checked: true });\n    expect(api.calls[0]!.url).toBe(`https://api.pwnedpasswords.com/range/${sha1('P@ssw0rd').slice(0, 5)}`);\n    expect(api.calls[0]!.url).not.toContain(sha1('P@ssw0rd').slice(5));\n    expect(api.calls[0]!.headers.get('add-padding')).toBe('true');\n    expect(await checkPwnedPassword('xK9#mQ2$vL7!nB4@', { fetch: api.f })).toEqual({ pwned: false, count: 0, checked: true });\n  });\n  it('パディングの行（件数 0）は漏洩扱いしない', async () => {\n    const f = (async () => new Response(`${sha1('zz').slice(5)}:0`)) as unknown as typeof fetch;\n    expect(await checkPwnedPassword('zz', { fetch: f })).toEqual({ pwned: false, count: 0, checked: true });\n  });\n  it('同じ接頭辞はキャッシュから', async () => {\n    const api = fakeApi({ a: 1 });\n    const cache = new Map<string, string>();\n    await checkPwnedPassword('a', { fetch: api.f, cache });\n    await checkPwnedPassword('a', { fetch: api.f, cache });\n    expect(api.calls).toHaveLength(1);\n  });\n  it('API に届かない: 既定は例外、failOpen なら未確認で通す', async () => {\n    const down = (async () => new Response('x', { status: 503 })) as unknown as typeof fetch;\n    await expect(checkPwnedPassword('a', { fetch: down })).rejects.toThrow(PwnedCheckError);\n    expect(await checkPwnedPassword('a', { fetch: down, failOpen: true })).toEqual({ pwned: false, count: 0, checked: false });\n    const hang = ((_: string, init?: RequestInit) =>\n      new Promise((_r, reject) => init?.signal?.addEventListener('abort', () => reject(new Error('aborted'))))) as unknown as typeof fetch;\n    await expect(checkPwnedPassword('a', { fetch: hang, timeoutMs: 20 })).rejects.toThrow(/届かない/);\n  });\n});\n\ndescribe('contextIssues / assessPassword', () => {\n  it('よく使われるもの（1337 文字・末尾の数字も含めて）', () => {\n    expect(contextIssues('password')).toContain('common');\n    expect(contextIssues('P@ssw0rd')).toContain('common');\n    expect(contextIssues('Password2026!')).toContain('common');\n    expect(contextIssues('ｐａｓｓｗｏｒｄ')).toContain('common'); // 全角\n    expect(contextIssues('Sakura-Mochi-7')).toEqual([]);\n  });\n  it('利用者の情報を含む', () => {\n    expect(contextIssues('taro.yamada2026', ['taro.yamada@example.com'])).toContain('contains_user_info');\n    expect(contextIssues('MyShopnet!!88', ['山田 太郎', 'shopnet'])).toContain('contains_user_info');\n    expect(contextIssues('Blue-Kettle-93', ['taro.yamada@example.com'])).toEqual([]);\n  });\n  it('繰り返し・連続・短い', () => {\n    expect(contextIssues('abcabcabc')).toContain('repetitive');\n    expect(contextIssues('aaaaaaab')).toContain('repetitive');\n    expect(contextIssues('abcdefgh')).toContain('sequential');\n    expect(contextIssues('98765432')).toContain('sequential');\n    expect(contextIssues('ab1')).toContain('too_short');\n    expect(contextIssues('x1y2z3w4')).toEqual([]);\n  });\n  it('assessPassword はまとめて判定し、利用者向けの文言を返す', async () => {\n    const api = fakeApi({ 'Hunter2-Rocks!': 12 });\n    expect(await assessPassword('Hunter2-Rocks!', { fetch: api.f })).toMatchObject({\n      ok: false,\n      issues: ['pwned'],\n      messages: ['過去に漏洩したパスワードです。別のものにしてください'],\n      breach: { count: 12 },\n    });\n    expect((await assessPassword('Blue-Kettle-93', { fetch: api.f })).ok).toBe(true);\n    const r = await assessPassword('short', { fetch: api.f });\n    expect(r.issues).toEqual(['too_short']);\n    expect(api.calls).toHaveLength(2); // 短いものは照会しない\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-25T14:26:16.366Z",
+  "updatedAt": "2026-11-25T14:26:55.920Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "パスワードの SHA-1 の先頭 5 文字だけを Pwned Passwords API に送り、返った候補と手元で照合して漏洩済みのものを拒否する（NIST SP 800-63B）。よく使われるパスワード・1337 文字の置き換え・利用者のメールアドレスや名前・繰り返し・連続した文字も判定し、利用者向けの文言を返す。",
+    "useCases": [
+      "漏洩したパスワードの照合（Have I Been Pwned・k-匿名性・パディング）と手元で分かる弱さの判定が必要な案件の実装で。",
+      "パスワードの SHA-1 の先頭 5 文字だけを Pwned Passwords API に送り、返った候補と手元で照合して漏洩済みのものを拒否する（NIST SP 800-63B）。よく使われるパスワード・1337 文字の置き換え・利用者のメールアドレスや名前・繰り返し・連続した文字も判定し、利用者向けの文言を返す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "pwnedPassword",
+      "認証・セキュリティ",
+      "漏洩パスワード",
+      "Have I Been Pwned",
+      "Pwned Passwords",
+      "パスワードの強度",
+      "パスワードチェック",
+      "k-anonymity",
+      "既知のパスワード",
+      "password",
+      "hibp",
+      "breach",
+      "nist"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "pwnedPassword.ts",
+        "name": "PwnedCheckError",
+        "declaration": "export class PwnedCheckError"
+      },
+      {
+        "file": "pwnedPassword.ts",
+        "name": "PwnedOptions",
+        "declaration": "export type PwnedOptions = {\n  fetch?: typeof fetch;\n  timeoutMs?: number;\n  /** API に届かないとき: true なら「漏洩なし」として通す、false なら例外 */\n  failOpen?: boolean;\n  /** 先頭 5 文字ごとの応答の保持（同じ接頭辞の照会を減らす。Map など） */\n  cache?: Map<string, string>;\n  endpoint?: string;\n  userAgent?: string;\n};"
+      },
+      {
+        "file": "pwnedPassword.ts",
+        "name": "PwnedResult",
+        "declaration": "export type PwnedResult = { pwned: boolean; count: number; checked: boolean };"
+      },
+      {
+        "file": "pwnedPassword.ts",
+        "name": "checkPwnedPassword",
+        "declaration": "export async function checkPwnedPassword(password: string, opts: PwnedOptions = {}): Promise<PwnedResult>;"
+      },
+      {
+        "file": "pwnedPassword.ts",
+        "name": "COMMON",
+        "declaration": "export const COMMON"
+      },
+      {
+        "file": "pwnedPassword.ts",
+        "name": "ContextIssue",
+        "declaration": "export type ContextIssue = 'common' | 'contains_user_info' | 'repetitive' | 'sequential' | 'too_short';"
+      },
+      {
+        "file": "pwnedPassword.ts",
+        "name": "contextIssues",
+        "declaration": "export function contextIssues(password: string, userInputs: string[] = [], minLength = 8): ContextIssue[];"
+      },
+      {
+        "file": "pwnedPassword.ts",
+        "name": "assessPassword",
+        "declaration": "export async function assessPassword(password: string, opts: PwnedOptions & { userInputs?: string[]; minLength?: number } = {});"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル pwnedPassword.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "API に届かないときに止めるか通すか（failOpen）を決めておく。照合は登録・変更の時だけ行い、ログイン時には平文を外部に出さない作りを保つ。User-Agent は API の利用規約に従って設定する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（pwnedPassword.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/pwnedPassword.ts",
+    "commit": null,
+    "sha256": "7a8a718a284b76df3c3817551db4c9aabbb8b379c6b307daa9f0e7d16bb6b76f",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "pwnedPassword.ts",
+      "path": "scripts/catalog/biz-library/pwnedPassword.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "7b8e3d9a6f9650b836cf5de978defb863061213898744f8d036482694d8737b3",
+    "checkedAt": "2026-11-25T14:28:03.519Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-25T14:27:53.933Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-25T14:28:03.519Z"
+      }
+    ]
+  }
+}

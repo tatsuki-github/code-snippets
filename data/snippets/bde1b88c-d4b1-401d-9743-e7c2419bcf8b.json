@@ -1,0 +1,180 @@
+{
+  "schemaVersion": 2,
+  "id": "bde1b88c-d4b1-401d-9743-e7c2419bcf8b",
+  "title": "ログインの危険度の判定（不可能な移動・初めての国や端末・失敗の多さ・匿名化の経路・時間帯）",
+  "description": "直前の成功ログインからの距離と時間で速度を出して不可能な移動を検出し、初めての国・端末、短時間の失敗の多さ、Tor や VPN からの接続、ふだんログインしない時間帯を点数にして、通す・追加の認証を求める・止めるを決める。理由をすべて返し、本人への通知文も作る。\n前提・注意: 位置は GeoIP の推定で、モバイル回線・VPN では大きくずれる（近い距離は判定しない・精度を渡す）。止めた理由を攻撃者に返さない。点数の重みとしきい値は利用者層に合わせて調整する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "login",
+    "anomaly-detection",
+    "impossible-travel",
+    "risk-based-auth",
+    "mfa",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "loginRisk.ts",
+      "language": "typescript",
+      "code": "// ログインの危険度の判定（不可能な移動・初めての端末や国・短時間の失敗の多さ・匿名化の通信経路）。\n// 結果に応じて「そのまま通す / 追加の認証（多要素・メールの確認）を求める / 止めて本人に通知」を決める。\n// - 位置は IP から引いた緯度経度（GeoIP）を渡す。都市単位の誤差があるので、近い距離の移動は判定しない\n// - 直前の成功ログインからの距離と時間で速度を出し、旅客機でも無理な速度なら「不可能な移動」\n// - 判定の理由をすべて返す（監査ログ・本人への通知文・誤検知の調査に使う）\n\nexport type GeoPoint = { lat: number; lon: number; country?: string; accuracyKm?: number };\nexport type LoginEvent = { at: number; ip: string; geo?: GeoPoint | null; deviceId?: string | null; success: boolean; asn?: number; anonymizer?: boolean };\n\nexport type Signal = { code: 'impossible_travel' | 'new_country' | 'new_device' | 'many_failures' | 'anonymizer' | 'unusual_hour' | 'first_login'; score: number; detail: string };\nexport type Decision = 'allow' | 'step_up' | 'block';\n\n/** 2 点間の大円距離（km） */\nexport function haversineKm(a: GeoPoint, b: GeoPoint) {\n  const R = 6371.0088;\n  const rad = (d: number) => (d * Math.PI) / 180;\n  const dLat = rad(b.lat - a.lat),\n    dLon = rad(b.lon - a.lon);\n  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLon / 2) ** 2;\n  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));\n}\n\nexport type RiskOptions = {\n  /** これを超える速度は不可能とみなす（km/h。旅客機の巡航 900 + 余裕） */\n  maxSpeedKmh?: number;\n  /** この距離未満の移動は判定しない（GeoIP の誤差） */\n  minDistanceKm?: number;\n  /** 見る過去の期間（ミリ秒） */\n  historyMs?: number;\n  failureWindowMs?: number;\n  failureThreshold?: number;\n  /** 利用者のタイムゾーンでの、ふだんログインしない時間帯（例: [1, 5] は 1 時台〜4 時台） */\n  quietHours?: [number, number];\n  timeZone?: string;\n  /** score の合計がこれ以上なら step_up / block */\n  stepUpAt?: number;\n  blockAt?: number;\n};\n\nexport function assessLogin(current: LoginEvent, history: LoginEvent[], o: RiskOptions = {}) {\n  const maxSpeed = o.maxSpeedKmh ?? 1000;\n  const minDist = o.minDistanceKm ?? 300;\n  const past = history.filter((h) => h.at < current.at && current.at - h.at <= (o.historyMs ?? 90 * 86_400_000)).sort((a, b) => a.at - b.at);\n  const ok = past.filter((h) => h.success);\n  const signals: Signal[] = [];\n\n  if (!ok.length) signals.push({ code: 'first_login', score: 10, detail: '過去の成功ログインが無い（比べる材料が無い）' });\n\n  const last = [...ok].reverse().find((h) => h.geo);\n  if (last?.geo && current.geo) {\n    const dist = haversineKm(last.geo, current.geo);\n    const slack = (last.geo.accuracyKm ?? 50) + (current.geo.accuracyKm ?? 50);\n    const effective = Math.max(0, dist - slack);\n    const hours = Math.max((current.at - last.at) / 3_600_000, 1 / 60);\n    const speed = effective / hours;\n    if (dist >= minDist && speed > maxSpeed)\n      signals.push({\n        code: 'impossible_travel',\n        score: 60,\n        detail: `${Math.round(dist)} km を ${hours < 1 ? Math.round(hours * 60) + ' 分' : hours.toFixed(1) + ' 時間'}で移動（時速 ${Math.round(speed)} km）。前回 ${last.geo.country ?? '?'} → 今回 ${current.geo.country ?? '?'}`,\n      });\n  }\n  if (current.geo?.country && ok.length && !ok.some((h) => h.geo?.country === current.geo!.country))\n    signals.push({ code: 'new_country', score: 25, detail: `初めての国: ${current.geo.country}` });\n  if (current.deviceId && ok.length && !ok.some((h) => h.deviceId === current.deviceId)) signals.push({ code: 'new_device', score: 20, detail: '初めての端末' });\n  if (!current.deviceId && ok.length) signals.push({ code: 'new_device', score: 15, detail: '端末を識別できない（Cookie が消えた・別のブラウザ）' });\n\n  const window = o.failureWindowMs ?? 3_600_000;\n  const fails = past.filter((h) => !h.success && current.at - h.at <= window).length;\n  if (fails >= (o.failureThreshold ?? 5)) signals.push({ code: 'many_failures', score: 30, detail: `直近 ${Math.round(window / 60_000)} 分に ${fails} 回失敗` });\n  if (current.anonymizer) signals.push({ code: 'anonymizer', score: 20, detail: 'Tor・公開プロキシ・VPN からの接続' });\n\n  if (o.quietHours && ok.length >= 10) {\n    const hourOf = (t: number) => Number(new Intl.DateTimeFormat('en-US', { hour: 'numeric', hourCycle: 'h23', timeZone: o.timeZone ?? 'Asia/Tokyo' }).format(t));\n    const [from, to] = o.quietHours;\n    const inQuiet = (h: number) => (from <= to ? h >= from && h < to : h >= from || h < to);\n    const h = hourOf(current.at);\n    if (inQuiet(h) && ok.filter((x) => inQuiet(hourOf(x.at))).length / ok.length < 0.05)\n      signals.push({ code: 'unusual_hour', score: 10, detail: `ふだんログインしない時間帯（${h} 時台）` });\n  }\n\n  const score = Math.min(\n    100,\n    signals.reduce((n, s) => n + s.score, 0),\n  );\n  const decision: Decision = score >= (o.blockAt ?? 80) ? 'block' : score >= (o.stepUpAt ?? 30) ? 'step_up' : 'allow';\n  return { decision, score, signals };\n}\n\n/** 本人への通知文（「心当たりが無ければパスワードの変更を」） */\nexport function notifyText(r: ReturnType<typeof assessLogin>, when: Date, timeZone = 'Asia/Tokyo') {\n  const t = new Intl.DateTimeFormat('ja-JP', { dateStyle: 'medium', timeStyle: 'short', timeZone }).format(when);\n  const reasons = r.signals.filter((s) => s.code !== 'first_login').map((s) => `・${s.detail}`);\n  return [`${t} に、ふだんと異なる状況でのログインがありました。`, ...reasons, '心当たりが無い場合は、すぐにパスワードを変更し、ログイン中の端末を確認してください。'].join('\\n');\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { assessLogin, notifyText, type LoginEvent } from './loginRisk';\n\n// パスワードが合った直後（セッションを発行する前）に呼ぶ\nconst history: LoginEvent[] = [{ at: Date.parse('2026-04-01T01:00:00Z'), ip: '203.0.113.10', geo: { lat: 35.68, lon: 139.65, country: 'JP' }, deviceId: 'dev-abc', success: true }];\nconst now: LoginEvent = { at: Date.parse('2026-04-01T02:00:00Z'), ip: '198.51.100.7', geo: { lat: 51.51, lon: -0.13, country: 'GB' }, deviceId: 'dev-xyz', success: true };\n\nconst r = assessLogin(now, history, { quietHours: [1, 5], timeZone: 'Asia/Tokyo' });\nconsole.log(\n  r.decision,\n  r.score,\n  r.signals.map((s) => s.code),\n); // block 100 ['impossible_travel', 'new_country', 'new_device']\n\nif (r.decision === 'step_up') {\n  // 多要素認証・メールの確認コードを求める\n} else if (r.decision === 'block') {\n  // ログインさせず、本人に通知（攻撃者に理由は返さない）\n  console.log(notifyText(r, new Date(now.at)));\n}\n// 監査ログには r.signals をそのまま残す\n",
+      "role": "example"
+    },
+    {
+      "name": "loginRisk.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { assessLogin, haversineKm, notifyText, type GeoPoint, type LoginEvent } from './loginRisk';\n\nconst TOKYO = { lat: 35.6762, lon: 139.6503, country: 'JP' };\nconst OSAKA = { lat: 34.6937, lon: 135.5023, country: 'JP' };\nconst YOKOHAMA = { lat: 35.4437, lon: 139.638, country: 'JP' };\nconst LONDON = { lat: 51.5072, lon: -0.1276, country: 'GB' };\nconst SEOUL = { lat: 37.5665, lon: 126.978, country: 'KR' };\nconst H = 3_600_000;\nconst T0 = Date.UTC(2026, 3, 1, 1, 0); // 日本時間 10:00\nconst ok = (at: number, geo: GeoPoint = TOKYO, deviceId = 'd1'): LoginEvent => ({ at, ip: '203.0.113.1', geo, deviceId, success: true });\n\ndescribe('loginRisk', () => {\n  it('距離の計算（東京〜大阪 約 400 km、東京〜ロンドン 約 9,560 km）', () => {\n    expect(Math.round(haversineKm(TOKYO, OSAKA))).toBeGreaterThan(390);\n    expect(Math.round(haversineKm(TOKYO, OSAKA))).toBeLessThan(410);\n    expect(Math.round(haversineKm(TOKYO, LONDON) / 10) * 10).toBe(9560);\n    expect(haversineKm(TOKYO, TOKYO)).toBe(0);\n  });\n  it('ふだんどおりなら allow', () => {\n    const r = assessLogin(ok(T0 + 24 * H), [ok(T0)]);\n    expect(r).toEqual({ decision: 'allow', score: 0, signals: [] });\n  });\n  it('東京から 1 時間後にロンドン: 不可能な移動・初めての国で step_up 以上', () => {\n    const r = assessLogin(ok(T0 + H, LONDON), [ok(T0)]);\n    expect(r.signals.map((s) => s.code)).toEqual(['impossible_travel', 'new_country']);\n    expect(r.decision).toBe('block');\n    expect(r.signals[0]!.detail).toMatch(/9\\d{3} km を 1\\.0 時間で移動.*JP → 今回 GB/);\n  });\n  it('飛行機で行ける時間なら不可能な移動にしない（東京→ロンドン 14 時間後）', () => {\n    const r = assessLogin(ok(T0 + 14 * H, LONDON), [ok(T0)]);\n    expect(r.signals.map((s) => s.code)).toEqual(['new_country']);\n    expect(r.decision).toBe('allow');\n  });\n  it('近い移動は GeoIP の誤差として判定しない（東京→横浜 5 分後）', () => {\n    expect(assessLogin(ok(T0 + 5 * 60_000, YOKOHAMA), [ok(T0)]).signals).toEqual([]);\n  });\n  it('新幹線より速い国内の移動は検出（東京→大阪 10 分後）。誤差の分を差し引く', () => {\n    expect(assessLogin(ok(T0 + 10 * 60_000, OSAKA), [ok(T0)]).signals.map((s) => s.code)).toEqual(['impossible_travel']);\n    // 誤差が大きいと申告された位置なら、その分を差し引いて判定しない\n    expect(assessLogin(ok(T0 + 10 * 60_000, { ...OSAKA, accuracyKm: 400 }), [ok(T0)]).signals).toEqual([]);\n  });\n  it('直前の成功ログインと比べる（失敗したログインの位置は使わない）', () => {\n    const hist = [ok(T0), { ...ok(T0 + H, SEOUL), success: false }];\n    expect(assessLogin(ok(T0 + 2 * H), hist).signals.map((s) => s.code)).toEqual([]);\n  });\n  it('初めての端末・端末不明・多い失敗・匿名化の経路', () => {\n    const fails = Array.from({ length: 6 }, (_, i): LoginEvent => ({ at: T0 + 10 * 60_000 + i * 1000, ip: '198.51.100.9', success: false }));\n    const r = assessLogin({ ...ok(T0 + 20 * 60_000, TOKYO, 'd9'), anonymizer: true }, [ok(T0), ...fails]);\n    expect(r.signals.map((s) => s.code)).toEqual(['new_device', 'many_failures', 'anonymizer']);\n    expect(r).toMatchObject({ score: 70, decision: 'step_up' });\n    expect(assessLogin({ ...ok(T0 + H), deviceId: null }, [ok(T0)]).signals[0]!.code).toBe('new_device');\n  });\n  it('初回のログインは比べる材料が無いことだけを示す', () => {\n    expect(assessLogin(ok(T0, LONDON), [])).toMatchObject({ decision: 'allow', signals: [{ code: 'first_login' }] });\n  });\n  it('ふだんログインしない時間帯（利用者のタイムゾーンで）', () => {\n    const hist = Array.from({ length: 20 }, (_, i) => ok(T0 - i * 24 * H)); // 毎日 10 時\n    const night = Date.UTC(2026, 3, 1, 18, 30); // 日本時間 3:30\n    const r = assessLogin(ok(night), hist, { quietHours: [1, 5] });\n    expect(r.signals.map((s) => s.code)).toEqual(['unusual_hour']);\n    expect(r.signals[0]!.detail).toContain('3 時台');\n    expect(assessLogin(ok(night), hist, { quietHours: [1, 5], timeZone: 'Europe/London' }).signals).toEqual([]);\n  });\n  it('通知文', () => {\n    const r = assessLogin(ok(T0 + H, LONDON), [ok(T0)]);\n    const t = notifyText(r, new Date(T0 + H));\n    expect(t.split('\\n')[0]).toBe('2026/04/01 11:00 に、ふだんと異なる状況でのログインがありました。');\n    expect(t).toContain('・初めての国: GB');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-25T14:26:16.366Z",
+  "updatedAt": "2026-11-25T14:26:55.920Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "直前の成功ログインからの距離と時間で速度を出して不可能な移動を検出し、初めての国・端末、短時間の失敗の多さ、Tor や VPN からの接続、ふだんログインしない時間帯を点数にして、通す・追加の認証を求める・止めるを決める。理由をすべて返し、本人への通知文も作る。",
+    "useCases": [
+      "ログインの危険度の判定（不可能な移動・初めての国や端末・失敗の多さ・匿名化の経路・時間帯）が必要な案件の実装で。",
+      "直前の成功ログインからの距離と時間で速度を出して不可能な移動を検出し、初めての国・端末、短時間の失敗の多さ、Tor や VPN からの接続、ふだんログインしない時間帯を点数にして、通す・追加の認証を求める・止めるを決める。理由をすべて返し、本人への通知文も作る。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "loginRisk",
+      "認証・セキュリティ",
+      "不正ログイン検知",
+      "不可能な移動",
+      "impossible travel",
+      "リスクベース認証",
+      "追加認証",
+      "ステップアップ認証",
+      "異常なログイン",
+      "なりすまし",
+      "login",
+      "anomaly-detection",
+      "impossible-travel",
+      "risk-based-auth",
+      "mfa"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "loginRisk.ts",
+        "name": "GeoPoint",
+        "declaration": "export type GeoPoint = { lat: number; lon: number; country?: string; accuracyKm?: number };"
+      },
+      {
+        "file": "loginRisk.ts",
+        "name": "LoginEvent",
+        "declaration": "export type LoginEvent = { at: number; ip: string; geo?: GeoPoint | null; deviceId?: string | null; success: boolean; asn?: number; anonymizer?: boolean };"
+      },
+      {
+        "file": "loginRisk.ts",
+        "name": "Signal",
+        "declaration": "export type Signal = { code: 'impossible_travel' | 'new_country' | 'new_device' | 'many_failures' | 'anonymizer' | 'unusual_hour' | 'first_login'; score: number; detail: string };"
+      },
+      {
+        "file": "loginRisk.ts",
+        "name": "Decision",
+        "declaration": "export type Decision = 'allow' | 'step_up' | 'block';"
+      },
+      {
+        "file": "loginRisk.ts",
+        "name": "haversineKm",
+        "declaration": "export function haversineKm(a: GeoPoint, b: GeoPoint);"
+      },
+      {
+        "file": "loginRisk.ts",
+        "name": "RiskOptions",
+        "declaration": "export type RiskOptions = {\n  /** これを超える速度は不可能とみなす（km/h。旅客機の巡航 900 + 余裕） */\n  maxSpeedKmh?: number;\n  /** この距離未満の移動は判定しない（GeoIP の誤差） */\n  minDistanceKm?: number;\n  /** 見る過去の期間（ミリ秒） */\n  historyMs?: number;\n  failureWindowMs?: number;\n  failureThreshold?: number;\n  /** 利用者のタイムゾーンでの、ふだんログインしない時間帯（例: [1, 5] は 1 時台〜4 時台） */\n  quietHours?: [number, number];\n  timeZone?: string;\n  /** score の合計がこれ以上なら step_up / block */\n  stepUpAt?: number;\n  blockAt?: number;\n};"
+      },
+      {
+        "file": "loginRisk.ts",
+        "name": "assessLogin",
+        "declaration": "export function assessLogin(current: LoginEvent, history: LoginEvent[], o: RiskOptions = {});"
+      },
+      {
+        "file": "loginRisk.ts",
+        "name": "notifyText",
+        "declaration": "export function notifyText(r: ReturnType<typeof assessLogin>, when: Date, timeZone = 'Asia/Tokyo');"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル loginRisk.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "位置は GeoIP の推定で、モバイル回線・VPN では大きくずれる（近い距離は判定しない・精度を渡す）。止めた理由を攻撃者に返さない。点数の重みとしきい値は利用者層に合わせて調整する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（loginRisk.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/loginRisk.ts",
+    "commit": null,
+    "sha256": "2f391c8c53280d96366c500bad7977292b5bcc17b10b4207ea48b3ccec2b5f0d",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "loginRisk.ts",
+      "path": "scripts/catalog/biz-library/loginRisk.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "2e976c7287bfdb42c1967c15ef0bfc06ec1882de5e7f8fda5eb47bcf5638fbe2",
+    "checkedAt": "2026-11-25T14:28:03.531Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-25T14:27:53.940Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-25T14:28:03.531Z"
+      }
+    ]
+  }
+}

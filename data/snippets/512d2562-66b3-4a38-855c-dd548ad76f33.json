@@ -1,0 +1,186 @@
+{
+  "schemaVersion": 2,
+  "id": "512d2562-66b3-4a38-855c-dd548ad76f33",
+  "title": "公開鍵（JWKS）での JWT の検証（OIDC の ID トークン・RS256 / ES256 / EdDSA・鍵の入れ替え・iss / aud / nonce）",
+  "description": "Entra ID・Auth0・Cognito・Google などの IdP が発行した ID トークン・アクセストークンを、Discovery で得た JWKS の公開鍵で検証する。許可するアルゴリズムを指定させて alg の差し替えを防ぎ、知らない kid なら間隔を空けて JWKS を取り直す。iss / aud / azp / exp / nbf / iat / nonce を時計のずれを許して確かめる。\n前提・注意: 署名を確かめる前の decodeUnverified の中身は信用しない。HS256（共有の秘密）の JWT は別の部品を使う。JWE（暗号化された JWT）・x5c の証明書チェーンの検証には対応しない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "jwt",
+    "jwks",
+    "oidc",
+    "oauth",
+    "id-token",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "jwksVerify.ts",
+      "language": "typescript",
+      "code": "// 公開鍵（JWKS）で JWT を検証する。OIDC の ID トークン・外部 IdP（Entra ID / Auth0 / Cognito / Google）のアクセストークン向け。\n// - RS256 / RS384 / RS512 / PS256 / ES256 / ES384 / EdDSA。許可するアルゴリズムは必ず指定する（alg=none・HS256 への差し替えを防ぐ）\n// - kid で鍵を選ぶ。知らない kid が来たら JWKS を取り直す（鍵のローテーション）。取り直しは間隔を空ける（攻撃者に連打させない）\n// - iss / aud / exp / nbf / iat / nonce / azp を検証し、時計のずれ（既定 60 秒）を許す\n// Web Crypto だけを使う（Node.js 20+ / Workers / Deno / ブラウザ）。\n\nexport type Jwk = JsonWebKey & { kid?: string; alg?: string; use?: string; kty: string };\nexport type JwtHeader = { alg: string; kid?: string; typ?: string; crit?: string[] };\nexport type JwtClaims = { iss?: string; sub?: string; aud?: string | string[]; exp?: number; nbf?: number; iat?: number; nonce?: string; azp?: string; [k: string]: unknown };\n\nexport class JwtError extends Error {\n  constructor(\n    readonly code: 'malformed' | 'alg' | 'kid' | 'signature' | 'expired' | 'not_yet_valid' | 'issuer' | 'audience' | 'nonce' | 'claims' | 'jwks',\n    message: string,\n  ) {\n    super(message);\n  }\n}\n\nconst ALGS: Record<string, { import: RsaHashedImportParams | EcKeyImportParams | Algorithm; verify: Algorithm | RsaPssParams | EcdsaParams; kty: string; crv?: string }> = {\n  RS256: { import: { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, verify: { name: 'RSASSA-PKCS1-v1_5' }, kty: 'RSA' },\n  RS384: { import: { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-384' }, verify: { name: 'RSASSA-PKCS1-v1_5' }, kty: 'RSA' },\n  RS512: { import: { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-512' }, verify: { name: 'RSASSA-PKCS1-v1_5' }, kty: 'RSA' },\n  PS256: { import: { name: 'RSA-PSS', hash: 'SHA-256' }, verify: { name: 'RSA-PSS', saltLength: 32 } as RsaPssParams, kty: 'RSA' },\n  ES256: { import: { name: 'ECDSA', namedCurve: 'P-256' }, verify: { name: 'ECDSA', hash: 'SHA-256' } as EcdsaParams, kty: 'EC', crv: 'P-256' },\n  ES384: { import: { name: 'ECDSA', namedCurve: 'P-384' }, verify: { name: 'ECDSA', hash: 'SHA-384' } as EcdsaParams, kty: 'EC', crv: 'P-384' },\n  EdDSA: { import: { name: 'Ed25519' }, verify: { name: 'Ed25519' }, kty: 'OKP', crv: 'Ed25519' },\n};\n\nconst b64urlBytes = (s: string) => {\n  if (!/^[A-Za-z0-9_-]*$/.test(s)) throw new JwtError('malformed', 'base64url ではない文字がある');\n  const b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4));\n  return Uint8Array.from(b, (c) => c.charCodeAt(0));\n};\nconst b64urlJson = <T>(s: string): T => {\n  try {\n    return JSON.parse(new TextDecoder().decode(b64urlBytes(s))) as T;\n  } catch (e) {\n    throw e instanceof JwtError ? e : new JwtError('malformed', 'JSON として読めない');\n  }\n};\n\n/** 署名を検証せずに中身を見る（ログ・どの IdP 宛てか振り分ける用。信用してはいけない） */\nexport function decodeUnverified(token: string) {\n  const parts = token.split('.');\n  if (parts.length !== 3) throw new JwtError('malformed', 'JWT は 3 つの部分（ヘッダー.本文.署名）');\n  return { header: b64urlJson<JwtHeader>(parts[0]!), claims: b64urlJson<JwtClaims>(parts[1]!), parts };\n}\n\n/** JWKS の取得と鍵の保持。kid が無ければ取り直す（minRefetchMs より短い間隔では取り直さない） */\nexport class JwksCache {\n  #keys: Jwk[] = [];\n  #fetchedAt = -Infinity;\n  #inflight: Promise<void> | null = null;\n  #imported = new Map<string, CryptoKey>();\n  constructor(\n    private readonly source: string | (() => Promise<{ keys: Jwk[] }>),\n    private readonly opts: { maxAgeMs?: number; minRefetchMs?: number; fetch?: typeof fetch; now?: () => number } = {},\n  ) {}\n  #now() {\n    return (this.opts.now ?? Date.now)();\n  }\n  async #load() {\n    this.#inflight ??= (async () => {\n      try {\n        const src = this.source;\n        const body =\n          typeof src === 'function'\n            ? await src()\n            : await (\n                await (this.opts.fetch ?? fetch)(src, { headers: { accept: 'application/json' } }).then((r) => {\n                  if (!r.ok) throw new JwtError('jwks', `JWKS の取得に失敗: HTTP ${r.status}`);\n                  return r;\n                })\n              ).json();\n        if (!body || !Array.isArray((body as { keys?: unknown }).keys)) throw new JwtError('jwks', 'JWKS に keys が無い');\n        this.#keys = (body as { keys: Jwk[] }).keys;\n        this.#imported.clear();\n        this.#fetchedAt = this.#now();\n      } finally {\n        this.#inflight = null;\n      }\n    })();\n    return this.#inflight;\n  }\n  async key(header: JwtHeader): Promise<CryptoKey> {\n    const spec = ALGS[header.alg]!;\n    const age = this.#now() - this.#fetchedAt;\n    if (age > (this.opts.maxAgeMs ?? 3_600_000)) await this.#load();\n    const pick = () =>\n      this.#keys.filter(\n        (k) =>\n          k.kty === spec.kty &&\n          (!spec.crv || k.crv === spec.crv) &&\n          (!k.use || k.use === 'sig') &&\n          (!k.alg || k.alg === header.alg) &&\n          (header.kid === undefined || k.kid === header.kid),\n      );\n    let cands = pick();\n    if (!cands.length && this.#now() - this.#fetchedAt >= (this.opts.minRefetchMs ?? 60_000)) {\n      await this.#load();\n      cands = pick();\n    }\n    if (!cands.length) throw new JwtError('kid', `鍵が見つからない（kid=${header.kid ?? 'なし'}, alg=${header.alg}）`);\n    if (header.kid === undefined && cands.length > 1) throw new JwtError('kid', 'kid の無いトークンに対して候補の鍵が複数ある');\n    const jwk = cands[0]!;\n    const cacheKey = `${header.alg}:${jwk.kid ?? JSON.stringify(jwk)}`;\n    let k = this.#imported.get(cacheKey);\n    if (!k) {\n      const { kid: _k, alg: _a, use: _u, key_ops: _o, ...pub } = jwk as Jwk & { key_ops?: string[] };\n      if ('d' in pub) throw new JwtError('jwks', 'JWKS に秘密鍵（d）が含まれている');\n      k = await crypto.subtle.importKey('jwk', pub as JsonWebKey, spec.import, false, ['verify']);\n      this.#imported.set(cacheKey, k);\n    }\n    return k;\n  }\n}\n\nexport type VerifyOptions = {\n  algorithms: string[];\n  issuer: string | string[];\n  audience: string | string[];\n  /** 時計のずれの許容（秒） */\n  clockToleranceSec?: number;\n  /** ID トークンの nonce（ログイン開始時に保存した値） */\n  nonce?: string;\n  /** iat からの最大経過（秒）。古すぎるトークンを拒む */\n  maxAgeSec?: number;\n  requiredClaims?: string[];\n  /** typ の期待値（アクセストークンなら 'at+jwt' など） */\n  typ?: string;\n  now?: () => number;\n};\n\nexport async function verifyJwt(token: string, keys: JwksCache | CryptoKey, opts: VerifyOptions): Promise<{ header: JwtHeader; claims: JwtClaims }> {\n  const { header, claims, parts } = decodeUnverified(token);\n  if (!opts.algorithms.length) throw new JwtError('alg', '許可するアルゴリズムを指定する');\n  if (!opts.algorithms.includes(header.alg) || !ALGS[header.alg]) throw new JwtError('alg', `許可していないアルゴリズム: ${header.alg}`);\n  if (header.crit?.length) throw new JwtError('malformed', `未対応の crit ヘッダー: ${header.crit.join(',')}`);\n  if (opts.typ && header.typ?.toLowerCase() !== opts.typ.toLowerCase()) throw new JwtError('claims', `typ が違う: ${header.typ}`);\n  const key = keys instanceof JwksCache ? await keys.key(header) : keys;\n  const spec = ALGS[header.alg]!;\n  const ok = await crypto.subtle.verify(spec.verify, key, b64urlBytes(parts[2]!), new TextEncoder().encode(`${parts[0]}.${parts[1]}`));\n  if (!ok) throw new JwtError('signature', '署名が一致しない');\n\n  const now = Math.floor((opts.now ?? Date.now)() / 1000);\n  const skew = opts.clockToleranceSec ?? 60;\n  const num = (k: 'exp' | 'nbf' | 'iat') => {\n    const v = claims[k];\n    if (v !== undefined && (typeof v !== 'number' || !Number.isFinite(v))) throw new JwtError('claims', `${k} が数値ではない`);\n    return v as number | undefined;\n  };\n  const exp = num('exp'),\n    nbf = num('nbf'),\n    iat = num('iat');\n  if (exp === undefined) throw new JwtError('claims', 'exp が無い');\n  if (now - skew >= exp) throw new JwtError('expired', '有効期限切れ');\n  if (nbf !== undefined && now + skew < nbf) throw new JwtError('not_yet_valid', 'まだ有効になっていない（nbf）');\n  if (iat !== undefined && iat > now + skew) throw new JwtError('claims', 'iat が未来');\n  if (opts.maxAgeSec !== undefined && (iat === undefined || now - iat > opts.maxAgeSec + skew)) throw new JwtError('expired', '発行から時間が経ちすぎ（maxAge）');\n  const issuers = ([] as string[]).concat(opts.issuer);\n  if (!claims.iss || !issuers.includes(claims.iss)) throw new JwtError('issuer', `発行者が違う: ${claims.iss}`);\n  const auds = ([] as string[]).concat(claims.aud ?? []);\n  const want = ([] as string[]).concat(opts.audience);\n  if (!auds.some((a) => want.includes(a))) throw new JwtError('audience', `宛先が違う: ${auds.join(',')}`);\n  // OIDC: aud が複数なら azp が自分であること\n  if (auds.length > 1 && claims.azp !== undefined && !want.includes(claims.azp)) throw new JwtError('audience', `azp が違う: ${claims.azp}`);\n  if (opts.nonce !== undefined && claims.nonce !== opts.nonce) throw new JwtError('nonce', 'nonce が一致しない（リプレイの可能性）');\n  for (const c of opts.requiredClaims ?? []) if (claims[c] === undefined) throw new JwtError('claims', `${c} が無い`);\n  return { header, claims };\n}\n\n/** OIDC Discovery から jwks_uri と issuer を得る */\nexport async function discover(issuer: string, fetchFn: typeof fetch = fetch) {\n  const url = issuer.replace(/\\/$/, '') + '/.well-known/openid-configuration';\n  const res = await fetchFn(url);\n  if (!res.ok) throw new JwtError('jwks', `Discovery の取得に失敗: HTTP ${res.status}`);\n  const conf = (await res.json()) as { issuer?: string; jwks_uri?: string };\n  if (conf.issuer !== issuer) throw new JwtError('issuer', `Discovery の issuer が一致しない: ${conf.issuer}`);\n  if (!conf.jwks_uri || !conf.jwks_uri.startsWith('https://')) throw new JwtError('jwks', 'jwks_uri が https ではない');\n  return { issuer: conf.issuer, jwksUri: conf.jwks_uri };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { discover, JwksCache, JwtError, verifyJwt } from './jwksVerify';\n\n// 起動時に 1 回: IdP の設定を読む（Entra ID なら https://login.microsoftonline.com/<tenant>/v2.0）\nconst issuer = 'https://accounts.google.com';\nconst { jwksUri } = await discover(issuer);\nconst jwks = new JwksCache(jwksUri, { maxAgeMs: 6 * 3600_000, minRefetchMs: 60_000 });\n\n// ログインのコールバック: 認可コードと交換した id_token を検証する\nexport async function onCallback(idToken: string, savedNonce: string) {\n  try {\n    const { claims } = await verifyJwt(idToken, jwks, {\n      algorithms: ['RS256'], // IdP が使うものだけ\n      issuer,\n      audience: process.env.GOOGLE_CLIENT_ID!,\n      nonce: savedNonce, // ログイン開始時にセッションへ保存した値\n      requiredClaims: ['sub', 'email'],\n    });\n    return { userId: claims.sub!, email: String(claims.email) };\n  } catch (e) {\n    if (e instanceof JwtError) console.warn('id_token を拒否', e.code, e.message); // 理由はログだけに出し、利用者には一律の文言\n    throw new Error('ログインできませんでした');\n  }\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "jwksVerify.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { decodeUnverified, discover, JwksCache, JwtError, verifyJwt, type Jwk } from './jwksVerify';\n\nconst b64u = (b: Uint8Array | string) => Buffer.from(b).toString('base64url');\nconst enc = (o: unknown) => b64u(JSON.stringify(o));\nconst NOW = 1_780_000_000_000;\nconst now = () => NOW;\nconst sec = Math.floor(NOW / 1000);\n\ntype Alg = 'RS256' | 'ES256' | 'EdDSA' | 'PS256';\nconst params: Record<Alg, [RsaHashedKeyGenParams | EcKeyGenParams | Algorithm, Algorithm | EcdsaParams | RsaPssParams]> = {\n  RS256: [{ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' } as RsaHashedKeyGenParams, { name: 'RSASSA-PKCS1-v1_5' }],\n  PS256: [\n    { name: 'RSA-PSS', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' } as RsaHashedKeyGenParams,\n    { name: 'RSA-PSS', saltLength: 32 } as RsaPssParams,\n  ],\n  ES256: [{ name: 'ECDSA', namedCurve: 'P-256' }, { name: 'ECDSA', hash: 'SHA-256' } as EcdsaParams],\n  EdDSA: [{ name: 'Ed25519' }, { name: 'Ed25519' }],\n};\nasync function keypair(alg: Alg, kid: string) {\n  const kp = (await crypto.subtle.generateKey(params[alg][0], true, ['sign', 'verify'])) as CryptoKeyPair;\n  const jwk = { ...(await crypto.subtle.exportKey('jwk', kp.publicKey)), kid, alg, use: 'sig' } as Jwk;\n  const sign = async (claims: object, header: object = {}) => {\n    const h = enc({ alg, kid, typ: 'JWT', ...header });\n    const p = enc(claims);\n    const s = new Uint8Array(await crypto.subtle.sign(params[alg][1], kp.privateKey, new TextEncoder().encode(`${h}.${p}`)));\n    return `${h}.${p}.${b64u(s)}`;\n  };\n  return { jwk, sign, privateKey: kp.privateKey };\n}\nconst base = { iss: 'https://idp.test', aud: 'app-1', sub: 'u1', iat: sec - 10, exp: sec + 300, nonce: 'n-1' };\nconst opts = { algorithms: ['RS256', 'ES256', 'EdDSA', 'PS256'], issuer: 'https://idp.test', audience: 'app-1', now };\n\ndescribe('verifyJwt + JWKS', () => {\n  it('RS256 / PS256 / ES256 / EdDSA を検証する', async () => {\n    for (const alg of ['RS256', 'PS256', 'ES256', 'EdDSA'] as Alg[]) {\n      const k = await keypair(alg, `k-${alg}`);\n      const cache = new JwksCache(async () => ({ keys: [k.jwk] }), { now });\n      const r = await verifyJwt(await k.sign(base), cache, { ...opts, nonce: 'n-1' });\n      expect(r.claims.sub).toBe('u1');\n    }\n  });\n  it('改ざん・別の鍵の署名は拒否', async () => {\n    const k = await keypair('ES256', 'a');\n    const other = await keypair('ES256', 'a');\n    const cache = new JwksCache(async () => ({ keys: [k.jwk] }), { now });\n    const t = await k.sign(base);\n    const [h, , s] = t.split('.');\n    await expect(verifyJwt(`${h}.${enc({ ...base, sub: 'admin' })}.${s}`, cache, opts)).rejects.toMatchObject({ code: 'signature' });\n    await expect(verifyJwt(await other.sign(base), cache, opts)).rejects.toMatchObject({ code: 'signature' });\n  });\n  it('alg の差し替え（none・HS256・許可していないもの）を拒否', async () => {\n    const k = await keypair('RS256', 'a');\n    const cache = new JwksCache(async () => ({ keys: [k.jwk] }), { now });\n    const none = `${enc({ alg: 'none', kid: 'a' })}.${enc(base)}.`;\n    await expect(verifyJwt(none, cache, opts)).rejects.toMatchObject({ code: 'alg' });\n    const hs = `${enc({ alg: 'HS256', kid: 'a' })}.${enc(base)}.${b64u('x')}`;\n    await expect(verifyJwt(hs, cache, opts)).rejects.toMatchObject({ code: 'alg' });\n    await expect(verifyJwt(await k.sign(base), cache, { ...opts, algorithms: ['ES256'] })).rejects.toMatchObject({ code: 'alg' });\n    await expect(verifyJwt(await k.sign(base), cache, { ...opts, algorithms: [] })).rejects.toMatchObject({ code: 'alg' });\n  });\n  it('kid のローテーション: 知らない kid なら取り直す。間隔内は取り直さない', async () => {\n    const k1 = await keypair('RS256', 'k1');\n    const k2 = await keypair('RS256', 'k2');\n    let current = [k1.jwk];\n    let fetches = 0;\n    let t = NOW;\n    const cache = new JwksCache(async () => (fetches++, { keys: current }), { now: () => t, minRefetchMs: 60_000 });\n    await verifyJwt(await k1.sign(base), cache, opts);\n    current = [k1.jwk, k2.jwk];\n    // 取得直後は取り直さないので k2 は見つからない\n    await expect(verifyJwt(await k2.sign(base), cache, opts)).rejects.toMatchObject({ code: 'kid' });\n    expect(fetches).toBe(1);\n    t += 61_000;\n    await verifyJwt(await k2.sign(base), cache, { ...opts, now: () => t });\n    expect(fetches).toBe(2);\n    // 知らない kid の連打でも取り直しは間隔ごと\n    for (let i = 0; i < 5; i++) await expect(verifyJwt(await k2.sign(base, { kid: 'zzz' }), cache, { ...opts, now: () => t })).rejects.toBeInstanceOf(JwtError);\n    expect(fetches).toBe(2);\n  });\n  it('期限・nbf・iat・maxAge・時計のずれ', async () => {\n    const k = await keypair('EdDSA', 'a');\n    const cache = new JwksCache(async () => ({ keys: [k.jwk] }), { now });\n    const v = async (c: object, o: object = {}) => verifyJwt(await k.sign({ ...base, ...c }), cache, { ...opts, ...o });\n    await expect(v({ exp: sec - 61 })).rejects.toMatchObject({ code: 'expired' });\n    await expect(v({ exp: sec - 30 })).resolves.toBeTruthy(); // 60 秒までのずれは許す\n    await expect(v({ exp: sec - 30 }, { clockToleranceSec: 0 })).rejects.toMatchObject({ code: 'expired' });\n    await expect(v({ nbf: sec + 120 })).rejects.toMatchObject({ code: 'not_yet_valid' });\n    await expect(v({ iat: sec + 120 })).rejects.toMatchObject({ code: 'claims' });\n    await expect(v({ iat: sec - 4000 }, { maxAgeSec: 3600 })).rejects.toMatchObject({ code: 'expired' });\n    await expect(v({ exp: undefined })).rejects.toThrow(/exp が無い/);\n    await expect(v({ exp: '9999999999' })).rejects.toThrow(/数値ではない/);\n  });\n  it('iss / aud / azp / nonce / 必須の項目 / typ', async () => {\n    const k = await keypair('ES256', 'a');\n    const cache = new JwksCache(async () => ({ keys: [k.jwk] }), { now });\n    const v = async (c: object, o: object = {}, h: object = {}) => verifyJwt(await k.sign({ ...base, ...c }, h), cache, { ...opts, ...o });\n    await expect(v({ iss: 'https://evil.test' })).rejects.toMatchObject({ code: 'issuer' });\n    await expect(v({ aud: 'app-2' })).rejects.toMatchObject({ code: 'audience' });\n    await expect(v({ aud: ['app-2', 'app-1'], azp: 'app-2' })).rejects.toMatchObject({ code: 'audience' });\n    await expect(v({ aud: ['app-2', 'app-1'], azp: 'app-1' })).resolves.toBeTruthy();\n    await expect(v({}, { nonce: 'other' })).rejects.toMatchObject({ code: 'nonce' });\n    await expect(v({}, { requiredClaims: ['email'] })).rejects.toThrow(/email が無い/);\n    await expect(v({}, { typ: 'at+jwt' })).rejects.toThrow(/typ/);\n    await expect(v({}, { typ: 'at+jwt' }, { typ: 'at+JWT' })).resolves.toBeTruthy();\n    await expect(v({}, {}, { crit: ['b64'] })).rejects.toThrow(/crit/);\n  });\n  it('kid の無いトークン: 候補が 1 つなら使い、複数なら拒否。秘密鍵の混入も拒否', async () => {\n    const k = await keypair('RS256', 'a');\n    const k2 = await keypair('RS256', 'b');\n    const one = new JwksCache(async () => ({ keys: [{ ...k.jwk, kid: undefined }] }), { now });\n    await expect(verifyJwt(await k.sign(base, { kid: undefined }), one, opts)).resolves.toBeTruthy();\n    const two = new JwksCache(async () => ({ keys: [k.jwk, k2.jwk] }), { now });\n    await expect(verifyJwt(await k.sign(base, { kid: undefined }), two, opts)).rejects.toThrow(/複数/);\n    const priv = (await crypto.subtle.exportKey('jwk', k.privateKey)) as Jwk;\n    const leaked = new JwksCache(async () => ({ keys: [{ ...priv, kid: 'a', alg: 'RS256' }] }), { now });\n    await expect(verifyJwt(await k.sign(base), leaked, opts)).rejects.toThrow(/秘密鍵/);\n  });\n  it('壊れたトークン', async () => {\n    expect(() => decodeUnverified('a.b')).toThrow(JwtError);\n    expect(() => decodeUnverified('a+b.c.d')).toThrow(/base64url/);\n    expect(() => decodeUnverified(`${b64u('not json')}.${enc({})}.x`)).toThrow(/JSON/);\n  });\n  it('URL から JWKS を取る・Discovery の issuer と https を確かめる', async () => {\n    const k = await keypair('RS256', 'a');\n    const fetchFn = (async (url: string) => {\n      if (url === 'https://idp.test/.well-known/openid-configuration') return Response.json({ issuer: 'https://idp.test', jwks_uri: 'https://idp.test/jwks' });\n      if (url === 'https://idp.test/jwks') return Response.json({ keys: [k.jwk] });\n      if (url === 'https://bad.test/.well-known/openid-configuration') return Response.json({ issuer: 'https://evil.test', jwks_uri: 'https://x' });\n      return new Response('no', { status: 500 });\n    }) as typeof fetch;\n    const d = await discover('https://idp.test', fetchFn);\n    const cache = new JwksCache(d.jwksUri, { fetch: fetchFn, now });\n    await expect(verifyJwt(await k.sign(base), cache, opts)).resolves.toBeTruthy();\n    await expect(discover('https://bad.test', fetchFn)).rejects.toMatchObject({ code: 'issuer' });\n    await expect(new JwksCache('https://down.test/jwks', { fetch: fetchFn, now }).key({ alg: 'RS256' })).rejects.toThrow(/HTTP 500/);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-25T14:26:16.366Z",
+  "updatedAt": "2026-11-25T14:26:55.920Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Entra ID・Auth0・Cognito・Google などの IdP が発行した ID トークン・アクセストークンを、Discovery で得た JWKS の公開鍵で検証する。許可するアルゴリズムを指定させて alg の差し替えを防ぎ、知らない kid なら間隔を空けて JWKS を取り直す。iss / aud / azp / exp / nbf / iat / nonce を時計のずれを許して確かめる。",
+    "useCases": [
+      "公開鍵（JWKS）での JWT の検証（OIDC の ID トークン・RS256 / ES256 / EdDSA・鍵の入れ替え・iss / aud / nonce）が必要な案件の実装で。",
+      "Entra ID・Auth0・Cognito・Google などの IdP が発行した ID トークン・アクセストークンを、Discovery で得た JWKS の公開鍵で検証する。許可するアルゴリズムを指定させて alg の差し替えを防ぎ、知らない kid なら間隔を空けて JWKS を取り直す。iss / aud / azp / exp / nbf / iat / nonce を時計のずれを許して確かめる。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "jwksVerify",
+      "認証・セキュリティ",
+      "JWT 検証",
+      "RS256",
+      "ES256",
+      "公開鍵",
+      "OpenID Connect",
+      "IDトークン",
+      "アクセストークンの検証",
+      "kid",
+      "鍵のローテーション",
+      "jwt",
+      "jwks",
+      "oidc",
+      "oauth",
+      "id-token"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "jwksVerify.ts",
+        "name": "Jwk",
+        "declaration": "export type Jwk = JsonWebKey & { kid?: string; alg?: string; use?: string; kty: string };"
+      },
+      {
+        "file": "jwksVerify.ts",
+        "name": "JwtHeader",
+        "declaration": "export type JwtHeader = { alg: string; kid?: string; typ?: string; crit?: string[] };"
+      },
+      {
+        "file": "jwksVerify.ts",
+        "name": "JwtClaims",
+        "declaration": "export type JwtClaims = { iss?: string; sub?: string; aud?: string | string[]; exp?: number; nbf?: number; iat?: number; nonce?: string; azp?: string; [k: string]: unknown };"
+      },
+      {
+        "file": "jwksVerify.ts",
+        "name": "JwtError",
+        "declaration": "export class JwtError"
+      },
+      {
+        "file": "jwksVerify.ts",
+        "name": "decodeUnverified",
+        "declaration": "export function decodeUnverified(token: string);"
+      },
+      {
+        "file": "jwksVerify.ts",
+        "name": "JwksCache",
+        "declaration": "export class JwksCache"
+      },
+      {
+        "file": "jwksVerify.ts",
+        "name": "VerifyOptions",
+        "declaration": "export type VerifyOptions = {\n  algorithms: string[];\n  issuer: string | string[];\n  audience: string | string[];\n  /** 時計のずれの許容（秒） */\n  clockToleranceSec?: number;\n  /** ID トークンの nonce（ログイン開始時に保存した値） */\n  nonce?: string;\n  /** iat からの最大経過（秒）。古すぎるトークンを拒む */\n  maxAgeSec?: number;\n  requiredClaims?: string[];\n  /** typ の期待値（アクセストークンなら 'at+jwt' など） */\n  typ?: string;\n  now?: () => number;\n};"
+      },
+      {
+        "file": "jwksVerify.ts",
+        "name": "verifyJwt",
+        "declaration": "export async function verifyJwt(token: string, keys: JwksCache | CryptoKey, opts: VerifyOptions): Promise<{ header: JwtHeader; claims: JwtClaims }>;"
+      },
+      {
+        "file": "jwksVerify.ts",
+        "name": "discover",
+        "declaration": "export async function discover(issuer: string, fetchFn: typeof fetch = fetch);"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル jwksVerify.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "署名を確かめる前の decodeUnverified の中身は信用しない。HS256（共有の秘密）の JWT は別の部品を使う。JWE（暗号化された JWT）・x5c の証明書チェーンの検証には対応しない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（jwksVerify.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/jwksVerify.ts",
+    "commit": null,
+    "sha256": "3221711de64b7f6921762de3bd617afd44440f834149825ea5e7874b3db9aea8",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "jwksVerify.ts",
+      "path": "scripts/catalog/biz-library/jwksVerify.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "5f35b1786cd6737907581abec791dd839884fd34810b47c98919bb145ae935f3",
+    "checkedAt": "2026-11-25T14:28:03.523Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-25T14:27:53.934Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-25T14:28:03.523Z"
+      }
+    ]
+  }
+}

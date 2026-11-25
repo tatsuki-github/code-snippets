@@ -1,0 +1,172 @@
+{
+  "schemaVersion": 2,
+  "id": "548d139b-c05c-4a0e-9efd-d9f9eac8d530",
+  "title": "正規表現の ReDoS の点検（入れ子の繰り返し・重なる選択肢・並んだ繰り返し）と利用者の入力の安全な扱い",
+  "description": "正規表現を構文解析し、(a+)+ や (a|ab)* のような指数的に遅くなる形と、\\d+\\d+ のように長い入力で遅くなる形を理由つきで挙げる。利用者が登録するパターンは長さ・記法を絞ってから点検してコンパイルし、検索語は記号をエスケープする。照合する入力の長さも制限できる。\n前提・注意: 判定は近似で、すべての遅い形を見つけるものではない（通っても入力の長さの上限は必ず設ける）。Node.js の --enable-experimental-regexp-engine や RE2 が使えるなら、利用者のパターンはそちらで実行するのが確実。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "redos",
+    "regex",
+    "dos",
+    "input-validation",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "regexSafety.ts",
+      "language": "typescript",
+      "code": "// 正規表現の ReDoS（入力によって処理時間が爆発する）の静的な点検と、利用者が入力した検索語・パターンの安全な扱い。\n// JavaScript の正規表現はバックトラックするので、(a+)+ や (a|ab)* のような形に、少し長い「合いそうで合わない」入力を\n// 与えると CPU を何秒も占有する（サーバー全体が止まる）。\n// - 入れ子の繰り返し（(a+)+ / (\\w+\\s?)*）・重なる選択肢の繰り返し（(a|a)* / (\\d|\\w)+）は high（指数的）\n// - 隣り合う重なる繰り返し（\\d+\\d+ / .*.* / \\s*\\s*）は medium（多項式的。長い入力で遅い）\n// - 判定は近似（文字の重なりは代表の文字で調べる）。ここで通っても入力の長さの上限は必ず設ける\n\ntype CharSet = boolean[]; // SAMPLE の各文字に合うか\ntype Node =\n  | { t: 'seq'; items: Node[] }\n  | { t: 'alt'; branches: Node[] }\n  | { t: 'group'; body: Node; look: boolean }\n  | { t: 'char'; set: CharSet }\n  | { t: 'assert' }\n  | { t: 'backref' }\n  | { t: 'quant'; body: Node; min: number; max: number };\n\nconst SAMPLE = [...Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)), ...[0xe9, 0x3042, 0x6f22, 0xa0, 0x2028, 0x416].map((c) => String.fromCharCode(c))];\nconst setOf = (pred: (c: string) => boolean): CharSet => SAMPLE.map(pred);\nconst ANY: CharSet = setOf((c) => c !== '\\n' && c !== '\\r' && c !== String.fromCharCode(0x2028));\nconst union = (a: CharSet, b: CharSet) => a.map((x, i) => x || b[i]!);\nconst overlap = (a: CharSet, b: CharSet) => a.some((x, i) => x && b[i]);\nconst EMPTY: CharSet = SAMPLE.map(() => false);\n\nexport class RegexParseError extends Error {}\n\nconst classEscape = (e: string, flags: string): ((c: string) => boolean) | null => {\n  switch (e) {\n    case 'd':\n      return (c) => /\\d/.test(c);\n    case 'D':\n      return (c) => !/\\d/.test(c);\n    case 'w':\n      return (c) => /\\w/.test(c);\n    case 'W':\n      return (c) => !/\\w/.test(c);\n    case 's':\n      return (c) => /\\s/.test(c);\n    case 'S':\n      return (c) => !/\\s/.test(c);\n  }\n  void flags;\n  return null;\n};\n\nfunction parse(src: string, flags: string): Node {\n  let i = 0;\n  const ci = flags.includes('i');\n  const lit = (ch: string): CharSet => setOf((c) => c === ch || (ci && c.toLowerCase() === ch.toLowerCase()));\n  const parseEscapeChar = (): string => {\n    const e = src[i++];\n    if (e === undefined) throw new RegexParseError('末尾が \\\\');\n    if (e === 'u' && /^[0-9a-fA-F]{4}/.test(src.slice(i))) return String.fromCharCode(parseInt(src.slice(i, (i += 4)), 16));\n    if (e === 'x' && /^[0-9a-fA-F]{2}/.test(src.slice(i))) return String.fromCharCode(parseInt(src.slice(i, (i += 2)), 16));\n    return ({ n: '\\n', r: '\\r', t: '\\t', f: '\\f', v: '\\v', '0': '\\0' } as Record<string, string>)[e] ?? e;\n  };\n  const parseClass = (): Node => {\n    i++; // [\n    const neg = src[i] === '^';\n    if (neg) i++;\n    const preds: ((c: string) => boolean)[] = [];\n    let first = true;\n    while (i < src.length && (src[i] !== ']' || first)) {\n      first = false;\n      let a: string;\n      if (src[i] === '\\\\') {\n        i++;\n        const p = classEscape(src[i]!, flags);\n        if (p) {\n          i++;\n          preds.push(p);\n          continue;\n        }\n        a = parseEscapeChar();\n      } else a = src[i++]!;\n      if (src[i] === '-' && src[i + 1] !== ']' && i + 1 < src.length) {\n        i++;\n        const b = src[i] === '\\\\' ? (i++, parseEscapeChar()) : src[i++]!;\n        const lo = a.charCodeAt(0),\n          hi = b.charCodeAt(0);\n        preds.push((c) => {\n          const x = c.charCodeAt(0);\n          return (\n            (x >= lo && x <= hi) ||\n            (ci && ((c.toLowerCase().charCodeAt(0) >= lo && c.toLowerCase().charCodeAt(0) <= hi) || (c.toUpperCase().charCodeAt(0) >= lo && c.toUpperCase().charCodeAt(0) <= hi)))\n          );\n        });\n      } else preds.push((c) => c === a || (ci && c.toLowerCase() === a.toLowerCase()));\n    }\n    if (src[i] !== ']') throw new RegexParseError('[ が閉じていない');\n    i++;\n    const s = setOf((c) => preds.some((p) => p(c)));\n    return { t: 'char', set: neg ? s.map((x) => !x) : s };\n  };\n  const parseAlt = (): Node => {\n    const branches: Node[] = [parseSeq()];\n    while (src[i] === '|') {\n      i++;\n      branches.push(parseSeq());\n    }\n    return branches.length === 1 ? branches[0]! : { t: 'alt', branches };\n  };\n  const parseSeq = (): Node => {\n    const items: Node[] = [];\n    while (i < src.length && src[i] !== '|' && src[i] !== ')') {\n      let atom: Node;\n      const c = src[i]!;\n      if (c === '(') {\n        i++;\n        let look = false;\n        if (src.startsWith('?:', i)) i += 2;\n        else if (src.startsWith('?=', i) || src.startsWith('?!', i)) ((i += 2), (look = true));\n        else if (src.startsWith('?<=', i) || src.startsWith('?<!', i)) ((i += 3), (look = true));\n        else if (src.startsWith('?<', i)) i = src.indexOf('>', i) + 1;\n        const body = parseAlt();\n        if (src[i] !== ')') throw new RegexParseError('( が閉じていない');\n        i++;\n        atom = { t: 'group', body, look };\n      } else if (c === '[') atom = parseClass();\n      else if (c === '.') (i++, (atom = { t: 'char', set: flags.includes('s') ? SAMPLE.map(() => true) : ANY }));\n      else if (c === '^' || c === '$') (i++, (atom = { t: 'assert' }));\n      else if (c === '\\\\') {\n        i++;\n        const e = src[i]!;\n        const p = classEscape(e, flags);\n        if (p) (i++, (atom = { t: 'char', set: setOf(p) }));\n        else if (e === 'b' || e === 'B') (i++, (atom = { t: 'assert' }));\n        else if (/[1-9]/.test(e) || (e === 'k' && src[i + 1] === '<')) {\n          atom = { t: 'backref' };\n          i = e === 'k' ? src.indexOf('>', i) + 1 : i + /^\\d+/.exec(src.slice(i))![0].length;\n        } else if (e === 'p' || e === 'P') {\n          i = src.indexOf('}', i) + 1;\n          atom = { t: 'char', set: ANY }; // Unicode プロパティは「何でも」とみなす（保守的）\n        } else atom = { t: 'char', set: lit(parseEscapeChar()) };\n      } else if ('*+?'.includes(c)) throw new RegexParseError(`繰り返しの対象が無い: 位置 ${i}`);\n      else (i++, (atom = { t: 'char', set: lit(c) }));\n\n      // 繰り返し\n      const q = /^(?:([*+?])|\\{(\\d+)(?:(,)(\\d*))?\\})\\??/.exec(src.slice(i));\n      if (q) {\n        i += q[0].length;\n        const min = q[1] === '+' ? 1 : q[1] ? 0 : Number(q[2]);\n        const max = q[1] === '?' ? 1 : q[1] ? Infinity : q[3] ? (q[4] ? Number(q[4]) : Infinity) : Number(q[2]);\n        atom = { t: 'quant', body: atom, min, max };\n      }\n      items.push(atom);\n    }\n    return { t: 'seq', items };\n  };\n  const n = parseAlt();\n  if (i < src.length) throw new RegexParseError(`余分な ) : 位置 ${i}`);\n  return n;\n}\n\nconst canBeEmpty = (n: Node): boolean =>\n  n.t === 'seq'\n    ? n.items.every(canBeEmpty)\n    : n.t === 'alt'\n      ? n.branches.some(canBeEmpty)\n      : n.t === 'group'\n        ? n.look || canBeEmpty(n.body)\n        : n.t === 'quant'\n          ? n.min === 0 || canBeEmpty(n.body)\n          : n.t !== 'char';\n/** その部分が消費しうる文字（すべて） */\nconst chars = (n: Node): CharSet =>\n  n.t === 'char'\n    ? n.set\n    : n.t === 'seq'\n      ? n.items.reduce((a, x) => union(a, chars(x)), EMPTY)\n      : n.t === 'alt'\n        ? n.branches.reduce((a, x) => union(a, chars(x)), EMPTY)\n        : n.t === 'group'\n          ? n.look\n            ? EMPTY\n            : chars(n.body)\n          : n.t === 'quant'\n            ? chars(n.body)\n            : n.t === 'backref'\n              ? ANY\n              : EMPTY;\n/** 最初に消費しうる文字 */\nconst firsts = (n: Node): CharSet => {\n  if (n.t === 'char') return n.set;\n  if (n.t === 'seq') {\n    let s = EMPTY;\n    for (const x of n.items) {\n      s = union(s, firsts(x));\n      if (!canBeEmpty(x)) break;\n    }\n    return s;\n  }\n  if (n.t === 'alt') return n.branches.reduce((a, x) => union(a, firsts(x)), EMPTY);\n  if (n.t === 'group') return n.look ? EMPTY : firsts(n.body);\n  if (n.t === 'quant') return firsts(n.body);\n  return n.t === 'backref' ? ANY : EMPTY;\n};\n\n/** 最後に消費しうる文字 */\nconst lasts = (n: Node): CharSet => {\n  if (n.t === 'char') return n.set;\n  if (n.t === 'seq') {\n    let s = EMPTY;\n    for (const x of [...n.items].reverse()) {\n      s = union(s, lasts(x));\n      if (!canBeEmpty(x)) break;\n    }\n    return s;\n  }\n  if (n.t === 'alt') return n.branches.reduce((a, x) => union(a, lasts(x)), EMPTY);\n  if (n.t === 'group') return n.look ? EMPTY : lasts(n.body);\n  if (n.t === 'quant') return lasts(n.body);\n  return n.t === 'backref' ? ANY : EMPTY;\n};\n\nconst LIMIT = 32; // これより大きい上限の繰り返しは「無制限」と同じく扱う\nconst unbounded = (n: Node): n is Extract<Node, { t: 'quant' }> => n.t === 'quant' && n.max > LIMIT && !canBeEmptyOnly(n.body);\nconst canBeEmptyOnly = (n: Node) => chars(n).every((x) => !x);\nconst unwrap = (n: Node): Node => (n.t === 'group' && !n.look ? unwrap(n.body) : n.t === 'seq' && n.items.length === 1 ? unwrap(n.items[0]!) : n);\n\nexport type RegexIssue = { level: 'high' | 'medium'; kind: 'nested-quantifier' | 'overlapping-alternation' | 'adjacent-quantifiers' | 'backreference'; message: string };\n\nexport function analyzeRegex(re: RegExp | string, flags = ''): RegexIssue[] {\n  const src = typeof re === 'string' ? re : re.source;\n  const fl = typeof re === 'string' ? flags : re.flags;\n  const root = parse(src, fl);\n  const issues: RegexIssue[] = [];\n  const add = (x: RegexIssue) => {\n    if (!issues.some((y) => y.kind === x.kind && y.message === x.message)) issues.push(x);\n  };\n\n  const visit = (n: Node, insideUnbounded: boolean) => {\n    if (n.t === 'quant') {\n      const u = unbounded(n);\n      if (u) {\n        const body = unwrap(n.body);\n        // 入れ子: 繰り返しの中に、区切り無しで繰り返せる無制限の繰り返しがある\n        const items = body.t === 'seq' ? body.items : [body];\n        for (const inner of items.map(unwrap)) {\n          if (!unbounded(inner)) continue;\n          const others = items.map(unwrap).filter((x) => x !== inner);\n          const separated = others.some((x) => !canBeEmpty(x) && !overlap(chars(x), chars(inner)));\n          if (!separated)\n            add({ level: 'high', kind: 'nested-quantifier', message: `繰り返しの中に繰り返しがある（${describe(src)}）。(a+)+ のように、合わない入力で指数的に遅くなる` });\n        }\n        // 重なる選択肢の繰り返し\n        const alt = body.t === 'alt' ? body : null;\n        if (alt) {\n          for (let a = 0; a < alt.branches.length; a++)\n            for (let b = a + 1; b < alt.branches.length; b++)\n              if (overlap(firsts(alt.branches[a]!), firsts(alt.branches[b]!)))\n                add({\n                  level: 'high',\n                  kind: 'overlapping-alternation',\n                  message: `繰り返しの中の選択肢が同じ文字で始まりうる（${describe(src)}）。(a|ab)* のように指数的に遅くなる`,\n                });\n        }\n      }\n      visit(n.body, insideUnbounded || u);\n      return;\n    }\n    if (n.t === 'seq') {\n      // 隣り合う重なる無制限の繰り返し（間が空にできるものだけ）\n      const its = n.items;\n      for (let a = 0; a < its.length; a++) {\n        const x = unwrap(its[a]!);\n        if (!unbounded(x)) continue;\n        for (let b = a + 1; b < its.length; b++) {\n          const y = unwrap(its[b]!);\n          // x の最後と y の最初が同じ文字になりうるとき、同じ並びをどちらが受け持つかの分け方が入力の長さに比例して増える\n          if (unbounded(y) && overlap(lasts(x), firsts(y))) {\n            add({\n              level: 'medium',\n              kind: 'adjacent-quantifiers',\n              message: `重なる繰り返しが並んでいる（${describe(src)}）。\\\\d+\\\\d+ や .*.* のように長い入力で多項式的に遅くなる`,\n            });\n            break;\n          }\n          if (!canBeEmpty(its[b]!)) break; // 必ず 1 文字以上を消費する区切りがあれば分け方は増えない\n        }\n      }\n      for (const it of its) visit(it, insideUnbounded);\n      return;\n    }\n    if (n.t === 'alt') return n.branches.forEach((b) => visit(b, insideUnbounded));\n    if (n.t === 'group') return visit(n.body, insideUnbounded);\n    if (n.t === 'backref' && insideUnbounded) add({ level: 'medium', kind: 'backreference', message: '繰り返しの中の後方参照（遅くなりやすい）' });\n  };\n  visit(root, false);\n  return issues;\n}\n\nconst describe = (src: string) => (src.length > 40 ? src.slice(0, 37) + '...' : src);\n\n/** 文字列をそのまま探すための正規表現に（利用者の検索語を new RegExp に入れるとき必ず通す） */\nexport const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\\]\\\\/-]/g, '\\\\$&');\n\nexport class UnsafeRegexError extends Error {\n  constructor(readonly issues: RegexIssue[]) {\n    super(`危険な正規表現: ${issues.map((x) => x.message).join(' / ')}`);\n  }\n}\n\n/**\n * 利用者が入力したパターン（ログの検索・入力欄の検証ルールの設定画面など）を、点検してからコンパイルする。\n * 長さ・使える記法を絞り、medium も拒否するのが既定。照合する文字列の長さにも上限を設けること（maxInput）。\n */\nexport function compileUserRegex(pattern: string, opts: { flags?: string; maxLength?: number; allowMedium?: boolean; allowBackrefs?: boolean; allowLookaround?: boolean } = {}) {\n  if (pattern.length > (opts.maxLength ?? 200))\n    throw new UnsafeRegexError([{ level: 'high', kind: 'nested-quantifier', message: `パターンが長すぎる（${opts.maxLength ?? 200} 文字まで）` }]);\n  const flags = (opts.flags ?? '').replace(/[^imsu]/g, '');\n  if (!opts.allowBackrefs && /\\\\[1-9]|\\\\k</.test(pattern)) throw new UnsafeRegexError([{ level: 'medium', kind: 'backreference', message: '後方参照は使えない' }]);\n  if (!opts.allowLookaround && /\\(\\?<?[=!]/.test(pattern)) throw new UnsafeRegexError([{ level: 'medium', kind: 'backreference', message: '先読み・後読みは使えない' }]);\n  let re: RegExp;\n  try {\n    re = new RegExp(pattern, flags);\n  } catch (e) {\n    throw new RegexParseError(`正規表現として不正: ${(e as Error).message}`);\n  }\n  const issues = analyzeRegex(pattern, flags).filter((x) => x.level === 'high' || !opts.allowMedium);\n  if (issues.length) throw new UnsafeRegexError(issues);\n  return re;\n}\n\n/** 入力の長さを制限して照合する（点検をすり抜けた遅い正規表現の被害を小さくする） */\nexport const testLimited = (re: RegExp, input: string, maxInput = 10_000) => {\n  if (input.length > maxInput) throw new RangeError(`入力が長すぎる（${maxInput} 文字まで）`);\n  re.lastIndex = 0;\n  return re.test(input);\n};\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { analyzeRegex, compileUserRegex, escapeRegExp, testLimited, UnsafeRegexError } from './regexSafety';\n\n// 1. 自分たちのコードの正規表現を点検（CI で既存の入力検証の正規表現を一覧にして通すとよい）\nconsole.log(analyzeRegex(/^([a-zA-Z0-9]+\\.?)+@example\\.com$/));\n// [{ level: 'high', kind: 'nested-quantifier', message: '繰り返しの中に繰り返しがある…' }]\n\n// 2. 管理画面で「入力チェックの正規表現」を登録させる\nexport function saveValidationRule(pattern: string) {\n  try {\n    compileUserRegex(pattern, { maxLength: 100 });\n  } catch (e) {\n    if (e instanceof UnsafeRegexError) return { ok: false, error: '処理が遅くなるおそれのあるパターンです。繰り返しの入れ子を避けてください' };\n    return { ok: false, error: '正規表現として正しくありません' };\n  }\n  return { ok: true };\n}\n\n// 3. 利用者の検索語は記号をエスケープしてから\nconst q = 'C++ (入門)';\nconst re = new RegExp(escapeRegExp(q), 'i');\nconsole.log(testLimited(re, '書籍: C++ (入門) 第 3 版', 5_000)); // true\n",
+      "role": "example"
+    },
+    {
+      "name": "regexSafety.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { analyzeRegex, compileUserRegex, escapeRegExp, RegexParseError, testLimited, UnsafeRegexError } from './regexSafety';\n\nconst kinds = (re: RegExp | string) => analyzeRegex(re).map((x) => `${x.level}:${x.kind}`);\n\ndescribe('analyzeRegex', () => {\n  it.each([\n    [/^(a+)+$/, 'high:nested-quantifier'],\n    [/^(a*)*$/, 'high:nested-quantifier'],\n    [/^(\\w+\\s?)*$/, 'high:nested-quantifier'],\n    [/^([a-zA-Z0-9]+\\.?)+@/, 'high:nested-quantifier'],\n    [/(x+x+)+y/, 'high:nested-quantifier'],\n    [/^(a|a)*$/, 'high:overlapping-alternation'],\n    [/^(a|ab)*$/, 'high:overlapping-alternation'],\n    [/^(\\d|\\w)+$/, 'high:overlapping-alternation'],\n    [/^(?:.|\\s)*x/, 'high:overlapping-alternation'],\n  ])('指数的に遅くなる形: %s', (re, kind) => {\n    expect(kinds(re)).toContain(kind);\n  });\n  it.each([\n    [/^\\d+\\d+$/, 'medium:adjacent-quantifiers'],\n    [/.*.*=x/, 'medium:adjacent-quantifiers'],\n    [/^\\s*[a-z]*\\s*$/, 'medium:adjacent-quantifiers'], // 間の [a-z]* は空にできるので、空白の並びを前後の \\s* で分け合える\n    [/^\\s*\\s*$/, 'medium:adjacent-quantifiers'],\n    [/^\\w+@\\w+\\.\\w+$/, null],\n  ])('並んだ繰り返し: %s', (re, kind) => {\n    if (kind) expect(kinds(re)).toContain(kind);\n    else expect(kinds(re)).toEqual([]);\n  });\n  it.each([\n    /^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}$/i,\n    /^\\d{3}-\\d{4}$/,\n    /^(\\d+-)+\\d+$/, // 区切りの - が数字と重ならないので安全\n    /^(ab)+$/,\n    /^(a{1,3})+$/, // 内側の上限が小さい\n    /^([a-c]+,)*[a-c]+$/,\n    /^(?:https?:\\/\\/)?[\\w.-]+(?:\\/[\\w.-]*)*$/,\n    /^\\p{L}+$/u,\n    /^(?<year>\\d{4})-(?<m>\\d{2})$/,\n    /(?=.*\\d)(?=.*[a-z]).{8,}/,\n  ])('安全な形は指摘しない: %s', (re) => {\n    expect(kinds(re)).toEqual([]);\n  });\n  it('指摘した形は実際に遅い（小さな入力で確かめる）', () => {\n    const slow = /^(a+)+$/;\n    const t0 = performance.now();\n    slow.test('a'.repeat(22) + '!');\n    const slowMs = performance.now() - t0;\n    const t1 = performance.now();\n    /^a+$/.test('a'.repeat(22) + '!');\n    expect(slowMs).toBeGreaterThan((performance.now() - t1) * 20);\n  });\n  it('大文字小文字を区別しない指定でも重なりを見る', () => {\n    expect(kinds(/^(a|A)+$/)).toEqual([]);\n    expect(kinds(/^(a|A)+$/i)).toContain('high:overlapping-alternation');\n  });\n  it('壊れたパターン', () => {\n    expect(() => analyzeRegex('(a')).toThrow(RegexParseError);\n    expect(() => analyzeRegex('[a')).toThrow(RegexParseError);\n    expect(() => analyzeRegex('a)')).toThrow(RegexParseError);\n    expect(() => analyzeRegex('*a')).toThrow(RegexParseError);\n  });\n});\n\ndescribe('compileUserRegex / escapeRegExp / testLimited', () => {\n  it('安全なものはコンパイルし、危険なものは理由つきで拒否', () => {\n    expect(compileUserRegex('^ERR-\\\\d{4}$', { flags: 'ig' }).flags).toBe('i'); // g / y は外す（lastIndex の罠）\n    expect(() => compileUserRegex('(a+)+$')).toThrow(UnsafeRegexError);\n    expect(() => compileUserRegex('\\\\d+\\\\d+')).toThrow(/重なる繰り返し/);\n    expect(compileUserRegex('\\\\d+\\\\d+', { allowMedium: true })).toBeInstanceOf(RegExp);\n    expect(() => compileUserRegex('(a)\\\\1')).toThrow(/後方参照/);\n    expect(() => compileUserRegex('(?=a)a')).toThrow(/先読み/);\n    expect(() => compileUserRegex('a'.repeat(201))).toThrow(/長すぎる/);\n    expect(() => compileUserRegex('[')).toThrow(RegexParseError);\n  });\n  it('escapeRegExp は記号をそのまま探せるようにする', () => {\n    const q = 'a.b*(c)?[d]^$|{1}\\\\/-';\n    expect(new RegExp(escapeRegExp(q)).test(`xx${q}yy`)).toBe(true);\n    expect(new RegExp(`^${escapeRegExp('a.b')}$`).test('axb')).toBe(false);\n    expect(analyzeRegex(escapeRegExp('(a+)+'))).toEqual([]);\n  });\n  it('testLimited は長すぎる入力を照合しない', () => {\n    expect(testLimited(/a/g, 'xa')).toBe(true);\n    expect(testLimited(/a/g, 'xa')).toBe(true); // lastIndex を戻すので 2 回目も true\n    expect(() => testLimited(/a/, 'a'.repeat(11), 10)).toThrow(RangeError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-25T14:26:16.366Z",
+  "updatedAt": "2026-11-25T14:26:55.920Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "正規表現を構文解析し、(a+)+ や (a|ab)* のような指数的に遅くなる形と、\\d+\\d+ のように長い入力で遅くなる形を理由つきで挙げる。利用者が登録するパターンは長さ・記法を絞ってから点検してコンパイルし、検索語は記号をエスケープする。照合する入力の長さも制限できる。",
+    "useCases": [
+      "正規表現の ReDoS の点検（入れ子の繰り返し・重なる選択肢・並んだ繰り返し）と利用者の入力の安全な扱いが必要な案件の実装で。",
+      "正規表現を構文解析し、(a+)+ や (a|ab)* のような指数的に遅くなる形と、\\d+\\d+ のように長い入力で遅くなる形を理由つきで挙げる。利用者が登録するパターンは長さ・記法を絞ってから点検してコンパイルし、検索語は記号をエスケープする。照合する入力の長さも制限できる。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "regexSafety",
+      "認証・セキュリティ",
+      "ReDoS",
+      "正規表現 DoS",
+      "バックトラック",
+      "破滅的バックトラック",
+      "正規表現のエスケープ",
+      "escapeRegExp",
+      "safe-regex",
+      "redos",
+      "regex",
+      "dos",
+      "input-validation"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "regexSafety.ts",
+        "name": "RegexParseError",
+        "declaration": "export class RegexParseError"
+      },
+      {
+        "file": "regexSafety.ts",
+        "name": "RegexIssue",
+        "declaration": "export type RegexIssue = { level: 'high' | 'medium'; kind: 'nested-quantifier' | 'overlapping-alternation' | 'adjacent-quantifiers' | 'backreference'; message: string };"
+      },
+      {
+        "file": "regexSafety.ts",
+        "name": "analyzeRegex",
+        "declaration": "export function analyzeRegex(re: RegExp | string, flags = ''): RegexIssue[];"
+      },
+      {
+        "file": "regexSafety.ts",
+        "name": "escapeRegExp",
+        "declaration": "export const escapeRegExp"
+      },
+      {
+        "file": "regexSafety.ts",
+        "name": "UnsafeRegexError",
+        "declaration": "export class UnsafeRegexError"
+      },
+      {
+        "file": "regexSafety.ts",
+        "name": "compileUserRegex",
+        "declaration": "export function compileUserRegex(pattern: string, opts: { flags?: string; maxLength?: number; allowMedium?: boolean; allowBackrefs?: boolean; allowLookaround?: boolean } = {});"
+      },
+      {
+        "file": "regexSafety.ts",
+        "name": "testLimited",
+        "declaration": "export const testLimited"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル regexSafety.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "判定は近似で、すべての遅い形を見つけるものではない（通っても入力の長さの上限は必ず設ける）。Node.js の --enable-experimental-regexp-engine や RE2 が使えるなら、利用者のパターンはそちらで実行するのが確実。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（regexSafety.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/regexSafety.ts",
+    "commit": null,
+    "sha256": "cfd87bb3216c2044f8d05fdb90bcc9edf08ee70d39e4534f58189a82fb1cc58d",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "regexSafety.ts",
+      "path": "scripts/catalog/biz-library/regexSafety.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "60673aab6ee0e01dddc6a7f079984043588820fcf46b4497ee41d3eef3fd66a2",
+    "checkedAt": "2026-11-25T14:28:03.525Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-25T14:27:53.936Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-25T14:28:03.525Z"
+      }
+    ]
+  }
+}

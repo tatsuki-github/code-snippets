@@ -1,0 +1,185 @@
+{
+  "schemaVersion": 2,
+  "id": "896529f7-4c4f-4371-aa5c-ec48dbbd79f9",
+  "title": "依存関係の脆弱性検査の判定（npm audit / pip-audit・深刻度の基準・期限つきの例外・PR 向けの表）",
+  "description": "npm audit --json と pip-audit -f json の結果を読み、深刻度の基準以上のものがあれば CI を失敗させる。すぐ直せないものは理由と期限つきの例外でだけ認め、期限切れ・書き方の誤り・長すぎる期限はかえって失敗にする。使われなくなった例外も知らせ、プルリクエストに貼れる Markdown の表を作る。\n前提・注意: pip-audit の結果には深刻度が無い（moderate 相当として数える。必要なら OSV で引いて埋める）。到達しないコードかどうかの判定はしない（例外の理由に書く）。npm audit は 0 以外で終わるので CI では || true で続ける。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "dependencies",
+    "vulnerability",
+    "npm-audit",
+    "pip-audit",
+    "ci",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "dependencyAudit.ts",
+      "language": "typescript",
+      "code": "// 依存関係の脆弱性検査（npm audit --json / pip-audit -f json）の結果を、CI で止めるかどうか判定する。\n// - 深刻度の基準（既定 high 以上）で止める。開発用の依存を外すかは呼び出し側で（npm audit --omit=dev）\n// - 例外（すぐ直せない・影響しない）は「理由と期限つき」でだけ認める。期限切れの例外はかえって失敗にする\n// - 使われなくなった例外も知らせる（直ったのに残っている例外は、次の脆弱性を見落とす原因になる）\n// - プルリクエストに貼れる Markdown の表を作る\n\nexport type Severity = 'critical' | 'high' | 'moderate' | 'low' | 'info' | 'unknown';\nconst RANK: Record<Severity, number> = { critical: 5, high: 4, moderate: 3, low: 2, info: 1, unknown: 3 };\n\nexport type Finding = {\n  ecosystem: 'npm' | 'pypi';\n  package: string;\n  version?: string;\n  id: string;\n  aliases: string[];\n  title: string;\n  severity: Severity;\n  url?: string;\n  direct?: boolean;\n  fix?: string;\n  cvss?: number;\n};\n\nexport class AuditParseError extends Error {}\n\n/** npm audit --json（npm 7 以降の auditReportVersion 2） */\nexport function parseNpmAudit(json: unknown): Finding[] {\n  const r = json as { auditReportVersion?: number; vulnerabilities?: Record<string, unknown>; error?: { summary?: string } };\n  if (!r || typeof r !== 'object') throw new AuditParseError('npm audit の出力が JSON ではない');\n  if (r.error) throw new AuditParseError(`npm audit が失敗: ${r.error.summary ?? ''}`);\n  if (r.auditReportVersion !== 2 || !r.vulnerabilities) throw new AuditParseError('npm 7 以降の npm audit --json（auditReportVersion 2）を渡す');\n  const out: Finding[] = [];\n  for (const [pkg, raw] of Object.entries(r.vulnerabilities)) {\n    const v = raw as { isDirect?: boolean; via?: unknown[]; fixAvailable?: boolean | { name: string; version: string; isSemVerMajor?: boolean }; range?: string };\n    const fix =\n      v.fixAvailable === true\n        ? 'npm audit fix'\n        : v.fixAvailable && typeof v.fixAvailable === 'object'\n          ? `${v.fixAvailable.name}@${v.fixAvailable.version}${v.fixAvailable.isSemVerMajor ? '（メジャー更新）' : ''}`\n          : undefined;\n    for (const via of v.via ?? []) {\n      if (typeof via === 'string') continue; // 別の脆弱なパッケージを経由しているだけ（そちらで数える）\n      const a = via as { source?: number; name?: string; title?: string; url?: string; severity?: Severity; cvss?: { score?: number }; range?: string };\n      const ghsa = /GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}/i.exec(a.url ?? '')?.[0];\n      out.push({\n        ecosystem: 'npm',\n        package: a.name ?? pkg,\n        id: ghsa ?? `npm-${a.source ?? '?'}`,\n        aliases: a.source !== undefined ? [`npm-${a.source}`] : [],\n        title: a.title ?? '',\n        severity: (a.severity ?? 'unknown') as Severity,\n        url: a.url,\n        direct: v.isDirect,\n        fix,\n        cvss: a.cvss?.score || undefined,\n        version: a.range,\n      });\n    }\n  }\n  return dedupe(out);\n}\n\n/** pip-audit -f json（深刻度は含まれないので unknown。必要なら OSV で引いて埋める） */\nexport function parsePipAudit(json: unknown): Finding[] {\n  const deps = Array.isArray(json) ? json : (json as { dependencies?: unknown[] })?.dependencies;\n  if (!Array.isArray(deps)) throw new AuditParseError('pip-audit -f json の出力を渡す');\n  const out: Finding[] = [];\n  for (const d of deps as { name: string; version?: string; vulns?: { id: string; fix_versions?: string[]; aliases?: string[]; description?: string }[] }[])\n    for (const v of d.vulns ?? [])\n      out.push({\n        ecosystem: 'pypi',\n        package: d.name,\n        version: d.version,\n        id: v.id,\n        aliases: v.aliases ?? [],\n        title: (v.description ?? '').split('\\n')[0]!.slice(0, 120),\n        severity: 'unknown',\n        fix: v.fix_versions?.length ? `${d.name}>=${v.fix_versions[0]}` : undefined,\n      });\n  return dedupe(out);\n}\n\nconst dedupe = (fs: Finding[]) => {\n  const m = new Map<string, Finding>();\n  for (const f of fs) {\n    const k = `${f.ecosystem}|${f.package}|${f.id}`;\n    const prev = m.get(k);\n    if (!prev || RANK[f.severity] > RANK[prev.severity]) m.set(k, f);\n  }\n  return [...m.values()];\n};\n\nexport type Exception = { id: string; package?: string; reason: string; expires: string; owner?: string };\n\nexport type GateResult = {\n  pass: boolean;\n  blocking: Finding[];\n  allowed: { finding: Finding; exception: Exception }[];\n  belowThreshold: Finding[];\n  expired: Exception[];\n  unused: Exception[];\n  invalid: { exception: Exception; problem: string }[];\n};\n\n/**\n * 判定。today は YYYY-MM-DD（その日まで例外は有効）。\n * 例外は id（GHSA / CVE / PYSEC / npm-数字 のどれでも、aliases も見る）と、任意で package で照合する。\n */\nexport function gate(findings: Finding[], o: { minSeverity?: Severity; exceptions?: Exception[]; today: string; maxExceptionDays?: number }): GateResult {\n  const min = RANK[o.minSeverity ?? 'high'];\n  const res: GateResult = { pass: true, blocking: [], allowed: [], belowThreshold: [], expired: [], unused: [], invalid: [] };\n  const used = new Set<Exception>();\n  const valid: Exception[] = [];\n  for (const e of o.exceptions ?? []) {\n    if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(e.expires) || Number.isNaN(Date.parse(e.expires + 'T00:00:00Z'))) res.invalid.push({ exception: e, problem: '期限が YYYY-MM-DD ではない' });\n    else if (!e.reason || e.reason.trim().length < 10) res.invalid.push({ exception: e, problem: '理由が短すぎる（なぜ直せないか・影響しない理由を書く）' });\n    else if (o.maxExceptionDays && (Date.parse(e.expires) - Date.parse(o.today)) / 86_400_000 > o.maxExceptionDays)\n      res.invalid.push({ exception: e, problem: `期限が ${o.maxExceptionDays} 日より先` });\n    else if (e.expires < o.today) res.expired.push(e);\n    else valid.push(e);\n  }\n  for (const f of findings) {\n    if (RANK[f.severity] < min) {\n      res.belowThreshold.push(f);\n      continue;\n    }\n    const ids = [f.id, ...f.aliases].map((x) => x.toUpperCase());\n    const ex = valid.find((e) => ids.includes(e.id.toUpperCase()) && (!e.package || e.package === f.package));\n    if (ex) {\n      used.add(ex);\n      res.allowed.push({ finding: f, exception: ex });\n    } else res.blocking.push(f);\n  }\n  res.unused = valid.filter((e) => !used.has(e) && !findings.some((f) => [f.id, ...f.aliases].map((x) => x.toUpperCase()).includes(e.id.toUpperCase())));\n  res.blocking.sort((a, b) => RANK[b.severity] - RANK[a.severity] || a.package.localeCompare(b.package));\n  res.pass = res.blocking.length === 0 && res.expired.length === 0 && res.invalid.length === 0;\n  return res;\n}\n\nconst ICON: Record<Severity, string> = { critical: '🟥', high: '🟧', moderate: '🟨', low: '🟦', info: '⬜', unknown: '⬜' };\n\nexport function formatGate(r: GateResult) {\n  const row = (f: Finding) =>\n    `| ${ICON[f.severity]} ${f.severity} | ${f.package}${f.direct === false ? '（間接）' : ''} | ${f.url ? `[${f.id}](${f.url})` : f.id} | ${f.title.replace(/\\|/g, '\\\\|')} | ${f.fix ?? '未提供'} |`;\n  const lines = [r.pass ? '✅ 依存関係の脆弱性: 止める基準のものはありません' : `❌ 依存関係の脆弱性: ${r.blocking.length} 件を直す必要があります`];\n  if (r.blocking.length) lines.push('', '| 深刻度 | パッケージ | ID | 内容 | 直し方 |', '|---|---|---|---|---|', ...r.blocking.map(row));\n  if (r.expired.length) lines.push('', `期限切れの例外（更新するか直す）: ${r.expired.map((e) => `${e.id}（${e.expires}）`).join(', ')}`);\n  if (r.invalid.length) lines.push('', `書き方の誤った例外: ${r.invalid.map((x) => `${x.exception.id}: ${x.problem}`).join(' / ')}`);\n  if (r.allowed.length) lines.push('', `例外として認めたもの: ${r.allowed.map((a) => `${a.finding.id}（${a.exception.expires} まで）`).join(', ')}`);\n  if (r.unused.length) lines.push('', `使われていない例外（消してよい）: ${r.unused.map((e) => e.id).join(', ')}`);\n  if (r.belowThreshold.length) lines.push('', `基準未満: ${r.belowThreshold.length} 件`);\n  return lines.join('\\n');\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// CI で: npm audit --omit=dev --json > audit.json || true   （脆弱性があると npm audit は 0 以外で終わる）\n//        npx tsx scripts/audit-gate.ts audit.json\nimport { appendFileSync, readFileSync } from 'node:fs';\nimport { formatGate, gate, parseNpmAudit, type Exception } from './dependencyAudit';\n\nconst findings = parseNpmAudit(JSON.parse(readFileSync(process.argv[2] ?? 'audit.json', 'utf8')));\n// 例外はリポジトリに置いてレビューを通す（理由・期限・担当者）\nconst exceptions: Exception[] = JSON.parse(readFileSync('security/audit-exceptions.json', 'utf8'));\n\nconst result = gate(findings, { minSeverity: 'high', exceptions, today: new Date().toISOString().slice(0, 10), maxExceptionDays: 90 });\nconst report = formatGate(result);\nconsole.log(report);\nif (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, report + '\\n');\nif (!result.pass) process.exit(1);\n",
+      "role": "example"
+    },
+    {
+      "name": "dependencyAudit.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { AuditParseError, formatGate, gate, parseNpmAudit, parsePipAudit } from './dependencyAudit';\n\n// npm audit --json（npm 10）の形を縮めたもの\nconst npm = {\n  auditReportVersion: 2,\n  vulnerabilities: {\n    lodash: {\n      name: 'lodash',\n      severity: 'critical',\n      isDirect: true,\n      via: [\n        {\n          source: 1096305,\n          name: 'lodash',\n          dependency: 'lodash',\n          title: 'Prototype Pollution in lodash',\n          url: 'https://github.com/advisories/GHSA-p6mc-m468-83gw',\n          severity: 'high',\n          cvss: { score: 7.4 },\n          range: '<4.17.19',\n        },\n        {\n          source: 1094499,\n          name: 'lodash',\n          dependency: 'lodash',\n          title: 'Command Injection in lodash',\n          url: 'https://github.com/advisories/GHSA-35jh-r3h4-6jhm',\n          severity: 'critical',\n          cvss: { score: 7.2 },\n          range: '<4.17.21',\n        },\n      ],\n      fixAvailable: true,\n    },\n    'some-lib': { name: 'some-lib', severity: 'critical', isDirect: true, via: ['lodash'], fixAvailable: { name: 'some-lib', version: '3.0.0', isSemVerMajor: true } },\n    semver: {\n      name: 'semver',\n      severity: 'moderate',\n      isDirect: false,\n      via: [\n        {\n          source: 1101088,\n          name: 'semver',\n          title: 'semver vulnerable to Regular Expression Denial of Service',\n          url: 'https://github.com/advisories/GHSA-c2qf-rxjj-qqgw',\n          severity: 'moderate',\n          cvss: { score: 5.3 },\n          range: '>=7.0.0 <7.5.2',\n        },\n      ],\n      fixAvailable: false,\n    },\n  },\n  metadata: { vulnerabilities: { critical: 2, moderate: 1 } },\n};\nconst pip = {\n  dependencies: [\n    {\n      name: 'jinja2',\n      version: '3.1.2',\n      vulns: [{ id: 'PYSEC-2024-1', fix_versions: ['3.1.3'], aliases: ['CVE-2024-22195', 'GHSA-h5c8-rqwp-cp95'], description: 'XSS in xmlattr filter\\nmore' }],\n    },\n    { name: 'requests', version: '2.32.0', vulns: [] },\n  ],\n};\nconst today = '2026-11-25';\n\ndescribe('dependencyAudit', () => {\n  it('npm audit: 経由しているだけの項目は数えず、助言ごとに 1 件', () => {\n    const f = parseNpmAudit(npm);\n    expect(f.map((x) => [x.package, x.id, x.severity])).toEqual([\n      ['lodash', 'GHSA-p6mc-m468-83gw', 'high'],\n      ['lodash', 'GHSA-35jh-r3h4-6jhm', 'critical'],\n      ['semver', 'GHSA-c2qf-rxjj-qqgw', 'moderate'],\n    ]);\n    expect(f[0]).toMatchObject({ aliases: ['npm-1096305'], fix: 'npm audit fix', cvss: 7.4, direct: true });\n    expect(f[2]).toMatchObject({ direct: false, fix: undefined });\n    expect(() => parseNpmAudit({ auditReportVersion: 1 })).toThrow(AuditParseError);\n    expect(() => parseNpmAudit({ error: { summary: 'ENOLOCK' } })).toThrow(/ENOLOCK/);\n  });\n  it('pip-audit: 深刻度は unknown（moderate 相当で数える）', () => {\n    expect(parsePipAudit(pip)).toEqual([\n      {\n        ecosystem: 'pypi',\n        package: 'jinja2',\n        version: '3.1.2',\n        id: 'PYSEC-2024-1',\n        aliases: ['CVE-2024-22195', 'GHSA-h5c8-rqwp-cp95'],\n        title: 'XSS in xmlattr filter',\n        severity: 'unknown',\n        fix: 'jinja2>=3.1.3',\n      },\n    ]);\n    expect(() => parsePipAudit({})).toThrow(AuditParseError);\n  });\n  it('基準以上を止め、深刻な順に並べる', () => {\n    const r = gate(parseNpmAudit(npm), { today });\n    expect(r.pass).toBe(false);\n    expect(r.blocking.map((f) => f.id)).toEqual(['GHSA-35jh-r3h4-6jhm', 'GHSA-p6mc-m468-83gw']);\n    expect(r.belowThreshold.map((f) => f.package)).toEqual(['semver']);\n    expect(gate(parseNpmAudit(npm), { today, minSeverity: 'moderate' }).blocking).toHaveLength(3);\n  });\n  it('理由と期限つきの例外。別名（CVE）でも当たる。package を指定したら一致が必要', () => {\n    const exceptions = [\n      { id: 'GHSA-35jh-r3h4-6jhm', reason: 'template 関数を使っていないため影響なし。v5 移行で解消', expires: '2026-12-31' },\n      { id: 'npm-1096305', package: 'lodash', reason: '入力は信頼できる管理者だけ。来月の更新で直す', expires: '2026-11-25' },\n      { id: 'CVE-2024-22195', package: 'other', reason: '別のパッケージ向けの例外なので当たらない', expires: '2027-01-01' },\n    ];\n    const r = gate([...parseNpmAudit(npm), ...parsePipAudit(pip)], { today, exceptions, minSeverity: 'moderate' });\n    expect(r.allowed.map((a) => a.finding.id)).toEqual(['GHSA-p6mc-m468-83gw', 'GHSA-35jh-r3h4-6jhm']);\n    // unknown は moderate と同じ順位なので、パッケージ名の順（jinja2 → semver）\n    expect(r.blocking.map((f) => f.id)).toEqual(['PYSEC-2024-1', 'GHSA-c2qf-rxjj-qqgw']);\n    expect(r.unused).toEqual([]); // CVE-2024-22195 の検出はあるので「使われていない」とはしない\n  });\n  it('期限切れ・書き方の誤り・長すぎる期限は失敗。直った脆弱性の例外は「使われていない」', () => {\n    const r = gate([], {\n      today,\n      maxExceptionDays: 90,\n      exceptions: [\n        { id: 'GHSA-aaaa-bbbb-cccc', reason: '古い例外で、もう期限が過ぎている', expires: '2026-11-24' },\n        { id: 'GHSA-dddd-eeee-ffff', reason: 'あとで', expires: '2026-12-01' },\n        { id: 'GHSA-gggg-hhhh-iiii', reason: '一年先まで放置する予定の例外', expires: '2027-11-01' },\n        { id: 'GHSA-jjjj-kkkk-llll', reason: '日付の書き方が違っている例外', expires: '2026/12/01' },\n        { id: 'GHSA-mmmm-nnnn-oooo', reason: '既に直ったので不要になった例外', expires: '2026-12-15' },\n      ],\n    });\n    expect(r.pass).toBe(false);\n    expect(r.expired.map((e) => e.id)).toEqual(['GHSA-aaaa-bbbb-cccc']);\n    expect(r.invalid.map((x) => x.problem)).toEqual([expect.stringContaining('理由が短すぎる'), '期限が 90 日より先', '期限が YYYY-MM-DD ではない']);\n    expect(r.unused.map((e) => e.id)).toEqual(['GHSA-mmmm-nnnn-oooo']);\n  });\n  it('Markdown の報告', () => {\n    const md = formatGate(gate(parseNpmAudit(npm), { today }));\n    expect(md).toContain('❌ 依存関係の脆弱性: 2 件を直す必要があります');\n    expect(md).toContain('| 🟥 critical | lodash | [GHSA-35jh-r3h4-6jhm](https://github.com/advisories/GHSA-35jh-r3h4-6jhm) | Command Injection in lodash | npm audit fix |');\n    expect(md).toContain('基準未満: 1 件');\n    expect(formatGate(gate([], { today }))).toBe('✅ 依存関係の脆弱性: 止める基準のものはありません');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-25T14:26:16.366Z",
+  "updatedAt": "2026-11-25T14:26:55.920Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "npm audit --json と pip-audit -f json の結果を読み、深刻度の基準以上のものがあれば CI を失敗させる。すぐ直せないものは理由と期限つきの例外でだけ認め、期限切れ・書き方の誤り・長すぎる期限はかえって失敗にする。使われなくなった例外も知らせ、プルリクエストに貼れる Markdown の表を作る。",
+    "useCases": [
+      "依存関係の脆弱性検査の判定（npm audit / pip-audit・深刻度の基準・期限つきの例外・PR 向けの表）が必要な案件の実装で。",
+      "npm audit --json と pip-audit -f json の結果を読み、深刻度の基準以上のものがあれば CI を失敗させる。すぐ直せないものは理由と期限つきの例外でだけ認め、期限切れ・書き方の誤り・長すぎる期限はかえって失敗にする。使われなくなった例外も知らせ、プルリクエストに貼れる Markdown の表を作る。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "dependencyAudit",
+      "インフラ",
+      "脆弱性検査",
+      "npm audit",
+      "pip-audit",
+      "依存関係の脆弱性",
+      "SCA",
+      "Dependabot",
+      "例外の期限",
+      "CVE",
+      "dependencies",
+      "vulnerability",
+      "npm-audit",
+      "pip-audit",
+      "ci"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "dependencyAudit.ts",
+        "name": "Severity",
+        "declaration": "export type Severity = 'critical' | 'high' | 'moderate' | 'low' | 'info' | 'unknown';"
+      },
+      {
+        "file": "dependencyAudit.ts",
+        "name": "Finding",
+        "declaration": "export type Finding = {\n  ecosystem: 'npm' | 'pypi';\n  package: string;\n  version?: string;\n  id: string;\n  aliases: string[];\n  title: string;\n  severity: Severity;\n  url?: string;\n  direct?: boolean;\n  fix?: string;\n  cvss?: number;\n};"
+      },
+      {
+        "file": "dependencyAudit.ts",
+        "name": "AuditParseError",
+        "declaration": "export class AuditParseError"
+      },
+      {
+        "file": "dependencyAudit.ts",
+        "name": "parseNpmAudit",
+        "declaration": "export function parseNpmAudit(json: unknown): Finding[];"
+      },
+      {
+        "file": "dependencyAudit.ts",
+        "name": "parsePipAudit",
+        "declaration": "export function parsePipAudit(json: unknown): Finding[];"
+      },
+      {
+        "file": "dependencyAudit.ts",
+        "name": "Exception",
+        "declaration": "export type Exception = { id: string; package?: string; reason: string; expires: string; owner?: string };"
+      },
+      {
+        "file": "dependencyAudit.ts",
+        "name": "GateResult",
+        "declaration": "export type GateResult = {\n  pass: boolean;\n  blocking: Finding[];\n  allowed: { finding: Finding; exception: Exception }[];\n  belowThreshold: Finding[];\n  expired: Exception[];\n  unused: Exception[];\n  invalid: { exception: Exception; problem: string }[];\n};"
+      },
+      {
+        "file": "dependencyAudit.ts",
+        "name": "gate",
+        "declaration": "export function gate(findings: Finding[], o: { minSeverity?: Severity; exceptions?: Exception[]; today: string; maxExceptionDays?: number }): GateResult;"
+      },
+      {
+        "file": "dependencyAudit.ts",
+        "name": "formatGate",
+        "declaration": "export function formatGate(r: GateResult);"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル dependencyAudit.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "pip-audit の結果には深刻度が無い（moderate 相当として数える。必要なら OSV で引いて埋める）。到達しないコードかどうかの判定はしない（例外の理由に書く）。npm audit は 0 以外で終わるので CI では || true で続ける。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（dependencyAudit.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/dependencyAudit.ts",
+    "commit": null,
+    "sha256": "ab02c42e5814ee4195527b049e45cf56ef0d63873cf37e809de36d1793655e0b",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "dependencyAudit.ts",
+      "path": "scripts/catalog/biz-library/dependencyAudit.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "cf42ff798d269faad403d6cf01c7749077eb5f0bea30f5f911fa3e0f717894be",
+    "checkedAt": "2026-11-25T14:28:03.528Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-25T14:27:53.938Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-25T14:28:03.528Z"
+      }
+    ]
+  }
+}

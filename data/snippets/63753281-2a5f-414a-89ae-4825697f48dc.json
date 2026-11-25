@@ -1,0 +1,188 @@
+{
+  "schemaVersion": 2,
+  "id": "63753281-2a5f-414a-89ae-4825697f48dc",
+  "title": "属性ベースのアクセス制御（ABAC・JSON の規則・属性どうしの比較・拒否優先・判定の理由）",
+  "description": "自分の部署の文書・自分の下書き・金額の上限以下の承認・社内ネットワークからだけ、のようにロールだけでは書けない権限を、利用者・対象・操作・環境の属性で書く。規則は JSON で保存でき、読み込み時に形を検査する。拒否の規則が優先し、どれにも当たらなければ拒否。当たった規則と外れた条件を返す。\n前提・注意: 一覧の絞り込みで全件を評価すると遅い（件数が多いなら DB の条件に落とす）。属性の値は信頼できる出どころ（DB・認証済みのトークン）から入れ、リクエストの本文から取らない。IPv6 の cidr には対応しない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "abac",
+    "authorization",
+    "policy",
+    "access-control",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "abacPolicy.ts",
+      "language": "typescript",
+      "code": "// 属性ベースのアクセス制御（ABAC）。ロールだけでは書けない「自分の部署の・下書きの文書だけ編集できる」「営業時間内の社内ネットワークからだけ」を規則で書く。\n// - 規則は JSON で保存できる形（条件は演算子とパス）。コードを eval しない\n// - 拒否の規則が一つでも当たれば拒否（deny-overrides）。どれにも当たらなければ拒否（既定で閉じる）\n// - 判定の理由（当たった規則・外れた条件）を返す。監査ログと「なぜ見られないのか」の調査に使う\n// - 属性のパスは subject.* / resource.* / action / env.* 。値に { ref: 'subject.dept' } と書けば属性どうしを比べられる\n\nexport type Value = string | number | boolean | null | Value[] | { ref: string };\nexport type Cond =\n  | { all: Cond[] }\n  | { any: Cond[] }\n  | { not: Cond }\n  | { attr: string; op: 'eq' | 'ne' | 'lt' | 'lte' | 'gt' | 'gte' | 'in' | 'notIn' | 'contains' | 'exists' | 'startsWith' | 'between' | 'cidr'; value?: Value };\nexport type Rule = { id: string; effect: 'allow' | 'deny'; actions: string[]; resourceType?: string | string[]; when?: Cond; description?: string };\nexport type Policy = { version: 1; rules: Rule[] };\nexport type Request = { subject: Record<string, unknown>; resource: Record<string, unknown> & { type?: string }; action: string; env?: Record<string, unknown> };\nexport type Decision = { allowed: boolean; matched: string | null; reason: string; trace: { rule: string; effect: Rule['effect']; applied: boolean; failed?: string }[] };\n\nexport class PolicyError extends Error {}\n\nconst OPS = new Set(['eq', 'ne', 'lt', 'lte', 'gt', 'gte', 'in', 'notIn', 'contains', 'exists', 'startsWith', 'between', 'cidr']);\n\n/** 保存された規則（JSON）を読み込む前に形を確かめる */\nexport function validatePolicy(p: unknown): Policy {\n  const fail = (m: string) => {\n    throw new PolicyError(m);\n  };\n  if (!p || typeof p !== 'object' || (p as Policy).version !== 1 || !Array.isArray((p as Policy).rules)) fail('version: 1 と rules の配列が必要');\n  const ids = new Set<string>();\n  const checkCond = (c: unknown, where: string, depth: number): void => {\n    if (depth > 20) fail(`${where}: 条件の入れ子が深すぎる`);\n    if (!c || typeof c !== 'object') return fail(`${where}: 条件がオブジェクトではない`);\n    const o = c as Record<string, unknown>;\n    if ('all' in o || 'any' in o) {\n      const list = (o.all ?? o.any) as unknown;\n      if (!Array.isArray(list) || !list.length) fail(`${where}: all / any は空でない配列`);\n      (list as unknown[]).forEach((x, i) => checkCond(x, `${where}[${i}]`, depth + 1));\n    } else if ('not' in o) checkCond(o.not, `${where}.not`, depth + 1);\n    else {\n      if (typeof o.attr !== 'string' || !/^(subject|resource|env)(\\.[A-Za-z0-9_]+)+$|^action$/.test(o.attr)) fail(`${where}: attr は subject.* / resource.* / env.* / action`);\n      if (typeof o.op !== 'string' || !OPS.has(o.op)) fail(`${where}: 知らない演算子 ${String(o.op)}`);\n      if (o.op !== 'exists' && !('value' in o)) fail(`${where}: value が無い`);\n    }\n  };\n  for (const r of (p as Policy).rules) {\n    if (!r.id || ids.has(r.id)) fail(`規則の id が無いか重複: ${r.id}`);\n    ids.add(r.id);\n    if (r.effect !== 'allow' && r.effect !== 'deny') fail(`${r.id}: effect は allow / deny`);\n    if (!Array.isArray(r.actions) || !r.actions.length) fail(`${r.id}: actions が空`);\n    if (r.when) checkCond(r.when, r.id, 0);\n  }\n  return p as Policy;\n}\n\nfunction get(req: Request, path: string): unknown {\n  if (path === 'action') return req.action;\n  const [root, ...rest] = path.split('.');\n  let cur: unknown = root === 'subject' ? req.subject : root === 'resource' ? req.resource : root === 'env' ? (req.env ?? {}) : undefined;\n  for (const k of rest) {\n    if (cur === null || typeof cur !== 'object' || !Object.prototype.hasOwnProperty.call(cur, k)) return undefined;\n    cur = (cur as Record<string, unknown>)[k];\n  }\n  return cur;\n}\n\nconst resolve = (req: Request, v: Value | undefined): unknown =>\n  v && typeof v === 'object' && !Array.isArray(v) && 'ref' in v ? get(req, v.ref) : Array.isArray(v) ? v.map((x) => resolve(req, x)) : v;\n\nconst ipv4 = (s: string) => {\n  const m = /^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$/.exec(s);\n  if (!m) return null;\n  const parts = m.slice(1).map(Number);\n  if (parts.some((p) => p > 255)) return null;\n  return ((parts[0]! << 24) | (parts[1]! << 16) | (parts[2]! << 8) | parts[3]!) >>> 0;\n};\nconst inCidr = (ip: unknown, cidr: unknown) => {\n  if (typeof ip !== 'string' || typeof cidr !== 'string') return false;\n  const [net, bitsS] = cidr.split('/');\n  const a = ipv4(ip),\n    n = ipv4(net ?? ''),\n    bits = Number(bitsS ?? 32);\n  if (a === null || n === null || !(bits >= 0 && bits <= 32)) return false;\n  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;\n  return (a & mask) === (n & mask);\n};\n\nconst cmp = (a: unknown, b: unknown) => (typeof a === 'number' && typeof b === 'number') || (typeof a === 'string' && typeof b === 'string');\n\n/** 条件を評価し、外れた条件の説明を返す（当たれば null） */\nfunction evalCond(c: Cond, req: Request): string | null {\n  if ('all' in c) {\n    for (const x of c.all) {\n      const f = evalCond(x, req);\n      if (f) return f;\n    }\n    return null;\n  }\n  if ('any' in c) {\n    const fs = c.any.map((x) => evalCond(x, req));\n    return fs.some((f) => f === null) ? null : `いずれにも当たらない（${fs.join(' / ')}）`;\n  }\n  if ('not' in c) return evalCond(c.not, req) === null ? 'not の中が当たった' : null;\n  const a = get(req, c.attr);\n  const b = resolve(req, c.value);\n  const show = (v: unknown) => JSON.stringify(v) ?? 'undefined';\n  const ok = (() => {\n    // 属性が無いときは exists 以外すべて外れ（ne / notIn でも当たらない: 情報が無いのに許可しない）\n    if (c.op === 'exists') return a !== undefined && a !== null;\n    if (a === undefined || a === null) return false;\n    switch (c.op) {\n      case 'eq':\n        return a === b;\n      case 'ne':\n        return b !== undefined && a !== b;\n      case 'lt':\n        return cmp(a, b) && (a as number) < (b as number);\n      case 'lte':\n        return cmp(a, b) && (a as number) <= (b as number);\n      case 'gt':\n        return cmp(a, b) && (a as number) > (b as number);\n      case 'gte':\n        return cmp(a, b) && (a as number) >= (b as number);\n      case 'in':\n        return Array.isArray(b) && b.includes(a);\n      case 'notIn':\n        return Array.isArray(b) && !b.includes(a);\n      case 'contains':\n        return Array.isArray(a) ? (Array.isArray(b) ? b.every((x) => a.includes(x)) : a.includes(b)) : typeof a === 'string' && typeof b === 'string' && a.includes(b);\n      case 'startsWith':\n        return typeof a === 'string' && typeof b === 'string' && a.startsWith(b);\n      case 'between':\n        return Array.isArray(b) && b.length === 2 && cmp(a, b[0]) && cmp(a, b[1]) && (a as number) >= (b[0] as number) && (a as number) <= (b[1] as number);\n      case 'cidr':\n        return (Array.isArray(b) ? b : [b]).some((x) => inCidr(a, x));\n    }\n  })();\n  return ok ? null : `${c.attr}=${show(a)} が ${c.op} ${show(b)} を満たさない`;\n}\n\nconst actionMatch = (pattern: string, action: string) => pattern === '*' || pattern === action || (pattern.endsWith(':*') && action.startsWith(pattern.slice(0, -1)));\n\nexport function evaluate(policy: Policy, req: Request): Decision {\n  const trace: Decision['trace'] = [];\n  let allow: Rule | null = null;\n  for (const r of policy.rules) {\n    if (!r.actions.some((p) => actionMatch(p, req.action))) continue;\n    const types = r.resourceType === undefined ? null : ([] as string[]).concat(r.resourceType);\n    if (types && !types.includes(String(req.resource.type))) continue;\n    const failed = r.when ? evalCond(r.when, req) : null;\n    trace.push({ rule: r.id, effect: r.effect, applied: failed === null, ...(failed ? { failed } : {}) });\n    if (failed !== null) continue;\n    if (r.effect === 'deny') return { allowed: false, matched: r.id, reason: `拒否の規則 ${r.id} に当たった${r.description ? `（${r.description}）` : ''}`, trace };\n    allow ??= r;\n  }\n  if (allow) return { allowed: true, matched: allow.id, reason: `許可の規則 ${allow.id} に当たった`, trace };\n  return {\n    allowed: false,\n    matched: null,\n    reason: trace.some((t) => t.effect === 'allow') ? '許可の規則の条件を満たさない' : `操作 ${req.action} に当てはまる規則が無い（既定で拒否）`,\n    trace,\n  };\n}\n\n/** 一覧の絞り込み用: 候補のうち許可されるものだけ（件数が多いなら DB の条件に落とすこと） */\nexport const filterAllowed = <R extends Request['resource']>(policy: Policy, subject: Request['subject'], action: string, resources: R[], env?: Request['env']) =>\n  resources.filter((resource) => evaluate(policy, { subject, resource, action, env }).allowed);\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { evaluate, validatePolicy } from './abacPolicy';\n\n// 規則は DB や設定ファイルに JSON で置き、読み込み時に検査する\nconst policy = validatePolicy({\n  version: 1,\n  rules: [\n    { id: 'deny-retired', effect: 'deny', actions: ['*'], when: { attr: 'subject.status', op: 'eq', value: 'retired' } },\n    { id: 'read-own-dept', effect: 'allow', actions: ['contract:read'], resourceType: 'contract', when: { attr: 'resource.dept', op: 'eq', value: { ref: 'subject.dept' } } },\n    {\n      id: 'legal-review',\n      effect: 'allow',\n      actions: ['contract:approve'],\n      resourceType: 'contract',\n      when: {\n        all: [\n          { attr: 'subject.roles', op: 'contains', value: 'legal' },\n          { attr: 'resource.amount', op: 'lte', value: 10_000_000 },\n          { attr: 'env.ip', op: 'cidr', value: '10.0.0.0/8' },\n        ],\n      },\n    },\n  ],\n});\n\n// API のハンドラーで（subject はログイン中の利用者、resource は DB から読んだ行）\nconst decision = evaluate(policy, {\n  subject: { id: 'u-7', dept: 'legal', roles: ['legal'], status: 'active' },\n  resource: { type: 'contract', id: 'C-100', dept: 'sales', amount: 3_000_000 },\n  action: 'contract:approve',\n  env: { ip: '10.20.0.5' },\n});\nconsole.log(decision.allowed, decision.reason); // true 許可の規則 legal-review に当たった\n// 拒否のときは decision.trace を監査ログへ（利用者には「権限がありません」だけを返す）\n",
+      "role": "example"
+    },
+    {
+      "name": "abacPolicy.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { evaluate, filterAllowed, PolicyError, validatePolicy, type Policy } from './abacPolicy';\n\nconst policy: Policy = validatePolicy({\n  version: 1,\n  rules: [\n    { id: 'deny-suspended', effect: 'deny', actions: ['*'], when: { attr: 'subject.suspended', op: 'eq', value: true }, description: '停止中の利用者' },\n    { id: 'deny-outside-network', effect: 'deny', actions: ['doc:delete', 'doc:export'], when: { not: { attr: 'env.ip', op: 'cidr', value: ['10.0.0.0/8', '192.168.1.0/24'] } } },\n    {\n      id: 'read-same-dept',\n      effect: 'allow',\n      actions: ['doc:read'],\n      resourceType: 'doc',\n      when: {\n        any: [\n          { attr: 'resource.dept', op: 'eq', value: { ref: 'subject.dept' } },\n          { attr: 'resource.visibility', op: 'eq', value: 'public' },\n        ],\n      },\n    },\n    {\n      id: 'edit-own-draft',\n      effect: 'allow',\n      actions: ['doc:update'],\n      resourceType: 'doc',\n      when: {\n        all: [\n          { attr: 'resource.ownerId', op: 'eq', value: { ref: 'subject.id' } },\n          { attr: 'resource.status', op: 'in', value: ['draft', 'rejected'] },\n        ],\n      },\n    },\n    {\n      id: 'manager-all',\n      effect: 'allow',\n      actions: ['doc:*'],\n      resourceType: 'doc',\n      when: {\n        all: [\n          { attr: 'subject.roles', op: 'contains', value: 'manager' },\n          { attr: 'resource.dept', op: 'eq', value: { ref: 'subject.dept' } },\n          { attr: 'env.hour', op: 'between', value: [8, 20] },\n        ],\n      },\n    },\n    {\n      id: 'approve-amount',\n      effect: 'allow',\n      actions: ['expense:approve'],\n      when: {\n        all: [\n          { attr: 'resource.amount', op: 'lte', value: { ref: 'subject.approvalLimit' } },\n          { attr: 'resource.applicantId', op: 'ne', value: { ref: 'subject.id' } },\n        ],\n      },\n    },\n  ],\n});\n\nconst alice = { id: 'u1', dept: 'sales', roles: ['member'] };\nconst bob = { id: 'u2', dept: 'sales', roles: ['manager'] };\nconst doc = (o: object = {}) => ({ type: 'doc', id: 'd1', dept: 'sales', ownerId: 'u1', status: 'draft', visibility: 'internal', ...o });\nconst office = { ip: '10.1.2.3', hour: 10 };\n\ndescribe('abacPolicy', () => {\n  it('属性どうしの比較（自分の部署・自分の下書き）', () => {\n    expect(evaluate(policy, { subject: alice, resource: doc(), action: 'doc:read', env: office })).toMatchObject({ allowed: true, matched: 'read-same-dept' });\n    expect(evaluate(policy, { subject: alice, resource: doc({ dept: 'hr' }), action: 'doc:read' }).allowed).toBe(false);\n    expect(evaluate(policy, { subject: alice, resource: doc({ dept: 'hr', visibility: 'public' }), action: 'doc:read' }).allowed).toBe(true);\n    expect(evaluate(policy, { subject: alice, resource: doc(), action: 'doc:update' }).allowed).toBe(true);\n    const r = evaluate(policy, { subject: alice, resource: doc({ status: 'published' }), action: 'doc:update' });\n    expect(r).toMatchObject({ allowed: false, matched: null, reason: '許可の規則の条件を満たさない' });\n    expect(r.trace.find((t) => t.rule === 'edit-own-draft')!.failed).toBe('resource.status=\"published\" が in [\"draft\",\"rejected\"] を満たさない');\n  });\n  it('拒否が優先（deny-overrides）', () => {\n    const r = evaluate(policy, { subject: { ...bob, suspended: true }, resource: doc(), action: 'doc:read', env: office });\n    expect(r).toMatchObject({ allowed: false, matched: 'deny-suspended', reason: '拒否の規則 deny-suspended に当たった（停止中の利用者）' });\n    expect(evaluate(policy, { subject: bob, resource: doc(), action: 'doc:delete', env: { ip: '203.0.113.5', hour: 10 } })).toMatchObject({\n      allowed: false,\n      matched: 'deny-outside-network',\n    });\n    expect(evaluate(policy, { subject: bob, resource: doc(), action: 'doc:delete', env: office })).toMatchObject({ allowed: true, matched: 'manager-all' });\n  });\n  it('環境の属性（時間帯・ネットワーク）。属性が無いときは許可しない', () => {\n    expect(evaluate(policy, { subject: bob, resource: doc(), action: 'doc:export', env: { ip: '192.168.1.200', hour: 22 } }).allowed).toBe(false);\n    expect(evaluate(policy, { subject: bob, resource: doc(), action: 'doc:export', env: { ip: '192.168.2.1', hour: 10 } }).allowed).toBe(false);\n    // env.ip が無い → cidr は外れ → not で「社外」と判定されて拒否（情報が無いときは安全側）\n    expect(evaluate(policy, { subject: bob, resource: doc(), action: 'doc:delete', env: { hour: 10 } }).matched).toBe('deny-outside-network');\n  });\n  it('金額の上限と、自分の申請は自分で承認できない', () => {\n    const boss = { id: 'm1', approvalLimit: 100_000 };\n    expect(evaluate(policy, { subject: boss, resource: { amount: 50_000, applicantId: 'u1' }, action: 'expense:approve' }).allowed).toBe(true);\n    expect(evaluate(policy, { subject: boss, resource: { amount: 150_000, applicantId: 'u1' }, action: 'expense:approve' }).allowed).toBe(false);\n    expect(evaluate(policy, { subject: boss, resource: { amount: 1000, applicantId: 'm1' }, action: 'expense:approve' }).allowed).toBe(false);\n    // 上限の属性が無い利用者は承認できない（undefined との比較で通さない）\n    expect(evaluate(policy, { subject: { id: 'x' }, resource: { amount: 1, applicantId: 'u1' }, action: 'expense:approve' }).allowed).toBe(false);\n    // 文字と数値は比べない\n    expect(evaluate(policy, { subject: { id: 'x', approvalLimit: '999999' }, resource: { amount: 1, applicantId: 'u1' }, action: 'expense:approve' }).allowed).toBe(false);\n  });\n  it('当てはまる規則が無い操作は既定で拒否', () => {\n    expect(evaluate(policy, { subject: bob, resource: doc(), action: 'user:delete' })).toMatchObject({\n      allowed: false,\n      reason: '操作 user:delete に当てはまる規則が無い（既定で拒否）',\n    });\n  });\n  it('属性のパスで __proto__ などをたどらない', () => {\n    const p = validatePolicy({ version: 1, rules: [{ id: 'r', effect: 'allow', actions: ['x'], when: { attr: 'subject.constructor', op: 'exists' } }] });\n    expect(evaluate(p, { subject: {}, resource: {}, action: 'x' }).allowed).toBe(false);\n  });\n  it('filterAllowed', () => {\n    const docs = [doc({ id: 'a' }), doc({ id: 'b', dept: 'hr' }), doc({ id: 'c', dept: 'hr', visibility: 'public' })];\n    expect(filterAllowed(policy, alice, 'doc:read', docs).map((d) => d.id)).toEqual(['a', 'c']);\n  });\n  it('validatePolicy は壊れた規則を読み込まない', () => {\n    expect(() => validatePolicy({ version: 2, rules: [] })).toThrow(PolicyError);\n    expect(() =>\n      validatePolicy({\n        version: 1,\n        rules: [\n          { id: 'a', effect: 'allow', actions: ['x'] },\n          { id: 'a', effect: 'allow', actions: ['y'] },\n        ],\n      }),\n    ).toThrow(/重複/);\n    expect(() => validatePolicy({ version: 1, rules: [{ id: 'a', effect: 'permit', actions: ['x'] }] })).toThrow(/effect/);\n    expect(() => validatePolicy({ version: 1, rules: [{ id: 'a', effect: 'allow', actions: [] }] })).toThrow(/actions/);\n    expect(() => validatePolicy({ version: 1, rules: [{ id: 'a', effect: 'allow', actions: ['x'], when: { attr: 'user.id', op: 'eq', value: 1 } }] })).toThrow(/attr/);\n    expect(() => validatePolicy({ version: 1, rules: [{ id: 'a', effect: 'allow', actions: ['x'], when: { attr: 'subject.id', op: 'regex', value: '.*' } }] })).toThrow(/演算子/);\n    expect(() => validatePolicy({ version: 1, rules: [{ id: 'a', effect: 'allow', actions: ['x'], when: { all: [] } }] })).toThrow(/空でない/);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-25T14:26:16.366Z",
+  "updatedAt": "2026-11-25T14:26:55.920Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "自分の部署の文書・自分の下書き・金額の上限以下の承認・社内ネットワークからだけ、のようにロールだけでは書けない権限を、利用者・対象・操作・環境の属性で書く。規則は JSON で保存でき、読み込み時に形を検査する。拒否の規則が優先し、どれにも当たらなければ拒否。当たった規則と外れた条件を返す。",
+    "useCases": [
+      "属性ベースのアクセス制御（ABAC・JSON の規則・属性どうしの比較・拒否優先・判定の理由）が必要な案件の実装で。",
+      "自分の部署の文書・自分の下書き・金額の上限以下の承認・社内ネットワークからだけ、のようにロールだけでは書けない権限を、利用者・対象・操作・環境の属性で書く。規則は JSON で保存でき、読み込み時に形を検査する。拒否の規則が優先し、どれにも当たらなければ拒否。当たった規則と外れた条件を返す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "abacPolicy",
+      "認証・セキュリティ",
+      "属性ベースアクセス制御",
+      "ポリシーエンジン",
+      "認可",
+      "権限の規則",
+      "OPA",
+      "Cedar",
+      "deny-overrides",
+      "細かい権限",
+      "abac",
+      "authorization",
+      "policy",
+      "access-control"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "abacPolicy.ts",
+        "name": "Value",
+        "declaration": "export type Value = string | number | boolean | null | Value[] | { ref: string };"
+      },
+      {
+        "file": "abacPolicy.ts",
+        "name": "Cond",
+        "declaration": "export type Cond =\n  | { all: Cond[] }\n  | { any: Cond[] }\n  | { not: Cond }\n  | { attr: string; op: 'eq' | 'ne' | 'lt' | 'lte' | 'gt' | 'gte' | 'in' | 'notIn' | 'contains' | 'exists' | 'startsWith' | 'between' | 'cidr'; value?: Value };"
+      },
+      {
+        "file": "abacPolicy.ts",
+        "name": "Rule",
+        "declaration": "export type Rule = { id: string; effect: 'allow' | 'deny'; actions: string[]; resourceType?: string | string[]; when?: Cond; description?: string };"
+      },
+      {
+        "file": "abacPolicy.ts",
+        "name": "Policy",
+        "declaration": "export type Policy = { version: 1; rules: Rule[] };"
+      },
+      {
+        "file": "abacPolicy.ts",
+        "name": "Request",
+        "declaration": "export type Request = { subject: Record<string, unknown>; resource: Record<string, unknown> & { type?: string }; action: string; env?: Record<string, unknown> };"
+      },
+      {
+        "file": "abacPolicy.ts",
+        "name": "Decision",
+        "declaration": "export type Decision = { allowed: boolean; matched: string | null; reason: string; trace: { rule: string; effect: Rule['effect']; applied: boolean; failed?: string }[] };"
+      },
+      {
+        "file": "abacPolicy.ts",
+        "name": "PolicyError",
+        "declaration": "export class PolicyError"
+      },
+      {
+        "file": "abacPolicy.ts",
+        "name": "validatePolicy",
+        "declaration": "export function validatePolicy(p: unknown): Policy;"
+      },
+      {
+        "file": "abacPolicy.ts",
+        "name": "evaluate",
+        "declaration": "export function evaluate(policy: Policy, req: Request): Decision;"
+      },
+      {
+        "file": "abacPolicy.ts",
+        "name": "filterAllowed",
+        "declaration": "export const filterAllowed"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル abacPolicy.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "一覧の絞り込みで全件を評価すると遅い（件数が多いなら DB の条件に落とす）。属性の値は信頼できる出どころ（DB・認証済みのトークン）から入れ、リクエストの本文から取らない。IPv6 の cidr には対応しない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（abacPolicy.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/abacPolicy.ts",
+    "commit": null,
+    "sha256": "a47e6a1cf91cb8876755987cd55422a1fdbefec75804130edb31b63d420aa1a7",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "abacPolicy.ts",
+      "path": "scripts/catalog/biz-library/abacPolicy.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "75f009f777b79c0090eadcdb32114c8f631aa7aa9db9e8dc54ea4f0d5d1de3fb",
+    "checkedAt": "2026-11-25T14:28:03.526Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-25T14:27:53.936Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-25T14:28:03.526Z"
+      }
+    ]
+  }
+}

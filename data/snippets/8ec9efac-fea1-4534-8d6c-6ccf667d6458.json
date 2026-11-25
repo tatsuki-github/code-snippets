@@ -1,0 +1,176 @@
+{
+  "schemaVersion": 2,
+  "id": "8ec9efac-fea1-4534-8d6c-6ccf667d6458",
+  "title": "多要素認証のリカバリーコード（使い捨て・ハッシュで保存・入力の揺れの吸収・残りの警告）",
+  "description": "認証アプリや端末をなくしたとき用の使い捨てコードを、読み間違えやすい文字を除いた 12 文字（60 ビット）で作り、ソルトつきのハッシュだけを保存する。小文字・空白・ハイフン・O と 0 の揺れを吸収して照合し、使ったコードは二度と使えない。残りが少なければ作り直しを促し、ダウンロード用の文書も作る。\n前提・注意: 試行回数の制限（ログイン試行の制限）を必ずかける。使ったことを本人へ通知する。同時に 2 つの要求で同じコードが使われないよう、保存は revision つきの更新・トランザクションで行う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "mfa",
+    "2fa",
+    "recovery-codes",
+    "backup-codes",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "recoveryCodes.ts",
+      "language": "typescript",
+      "code": "// 多要素認証のリカバリーコード（端末をなくしたとき用の使い捨てコード）。\n// - 1 つ 60 ビット（12 文字・読み間違えやすい文字を除いた 32 文字）。総当たりできない強さなので、遅いハッシュは要らない\n// - 保存するのはソルトつきの SHA-256 だけ（表示は発行時の 1 回だけ。DB が漏れてもコードは分からない）\n// - 入力の揺れ（小文字・空白・ハイフン・O と 0・I / L と 1）を吸収する\n// - 使ったコードは二度と使えない。残りが少なくなったら作り直しを促す。作り直すと古いコードはすべて無効\n// 試行回数の制限（ログイン試行の制限）と、使ったことの本人への通知は呼び出し側で必ず行う。\n\nconst ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; // Crockford Base32（I L O U を除く）\n\nexport type StoredCode = { salt: string; hash: string; usedAt: number | null };\nexport type RecoveryState = { version: 1; createdAt: number; codes: StoredCode[] };\n\nconst hex = (b: ArrayBuffer | Uint8Array) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, '0')).join('');\n\nasync function hashCode(salt: string, normalized: string) {\n  return hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${salt}:${normalized}`)));\n}\n\n/** 入力を正規化する（揃えられないものは null） */\nexport function normalizeCode(input: string): string | null {\n  const s = input.normalize('NFKC').toUpperCase().replace(/[\\s-]/g, '').replace(/O/g, '0').replace(/[IL]/g, '1');\n  return s.length === 12 && [...s].every((c) => ALPHABET.includes(c)) ? s : null;\n}\n\nconst format = (s: string) => `${s.slice(0, 4)}-${s.slice(4, 8)}-${s.slice(8)}`;\n\n/** 新しいコードを作る。plain は画面・ダウンロードで 1 回だけ見せ、state を保存する */\nexport async function generateRecoveryCodes(count = 10, now = Date.now()) {\n  if (!(Number.isInteger(count) && count >= 4 && count <= 20)) throw new Error('コードの数は 4〜20');\n  const plain: string[] = [];\n  const codes: StoredCode[] = [];\n  const seen = new Set<string>();\n  while (plain.length < count) {\n    const bytes = crypto.getRandomValues(new Uint8Array(12));\n    const code = Array.from(bytes, (b) => ALPHABET[b & 31]).join(''); // 256 は 32 の倍数なので偏りなし\n    if (seen.has(code)) continue;\n    seen.add(code);\n    const salt = hex(crypto.getRandomValues(new Uint8Array(16)));\n    plain.push(format(code));\n    codes.push({ salt, hash: await hashCode(salt, code), usedAt: null });\n  }\n  return { plain, state: { version: 1, createdAt: now, codes } as RecoveryState };\n}\n\nfunction safeEqualHex(a: string, b: string) {\n  if (a.length !== b.length) return false;\n  let d = 0;\n  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);\n  return d === 0;\n}\n\nexport type UseResult =\n  { ok: true; state: RecoveryState; remaining: number; lowWarning: boolean } | { ok: false; reason: 'format' | 'no_match' | 'already_used'; state: RecoveryState };\n\n/**\n * コードを使う。成功したら usedAt を記録した新しい state を返す（呼び出し側で保存する。\n * 同時に 2 つの要求が来ても二重に使われないよう、保存は revision つきの更新・トランザクションで）。\n */\nexport async function useRecoveryCode(state: RecoveryState, input: string, now = Date.now(), lowAt = 2): Promise<UseResult> {\n  const n = normalizeCode(input);\n  if (!n) return { ok: false, reason: 'format', state };\n  // すべてのコードと比べる（どれに当たったかで処理時間が変わらないように）\n  let hit = -1;\n  for (let i = 0; i < state.codes.length; i++) {\n    const c = state.codes[i]!;\n    if (safeEqualHex(await hashCode(c.salt, n), c.hash) && hit < 0) hit = i;\n  }\n  if (hit < 0) return { ok: false, reason: 'no_match', state };\n  if (state.codes[hit]!.usedAt !== null) return { ok: false, reason: 'already_used', state };\n  const codes = state.codes.map((c, i) => (i === hit ? { ...c, usedAt: now } : c));\n  const remaining = codes.filter((c) => c.usedAt === null).length;\n  return { ok: true, state: { ...state, codes }, remaining, lowWarning: remaining <= lowAt };\n}\n\nexport const remainingCodes = (s: RecoveryState) => s.codes.filter((c) => c.usedAt === null).length;\n\n/** 利用者がダウンロードする文書（サービス名・発行日・注意書きつき） */\nexport function recoveryCodesText(plain: string[], service: string, issuedAt: Date) {\n  return [\n    `${service} のリカバリーコード（${issuedAt.toISOString().slice(0, 10)} 発行）`,\n    '',\n    ...plain.map((c, i) => `${String(i + 1).padStart(2, ' ')}. ${c}`),\n    '',\n    '・認証アプリや端末を使えないときに、1 つずつ使えます（使ったコードは二度と使えません）',\n    '・パスワードと別の安全な場所に保管してください',\n    '・作り直すと、このコードはすべて使えなくなります',\n  ].join('\\n');\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { generateRecoveryCodes, recoveryCodesText, useRecoveryCode, type RecoveryState } from './recoveryCodes';\n\n// 多要素認証を有効にした直後: コードを 1 回だけ見せ、ハッシュだけを保存する\nconst { plain, state } = await generateRecoveryCodes(10);\nconsole.log(recoveryCodesText(plain, 'Example 業務システム', new Date()));\nconst db = new Map<string, RecoveryState>([['u-42', state]]);\n\n// ログイン画面の「リカバリーコードを使う」（試行回数の制限は別に必ずかける）\nexport async function loginWithRecoveryCode(userId: string, input: string) {\n  const current = db.get(userId);\n  if (!current) return { ok: false, message: 'リカバリーコードが登録されていません' };\n  const r = await useRecoveryCode(current, input);\n  if (!r.ok) return { ok: false, message: r.reason === 'already_used' ? 'このコードは使用済みです' : 'コードが正しくありません' };\n  db.set(userId, r.state); // 本番は revision つきの更新で（同時に使われても 1 回だけ成功させる）\n  // 本人へ「リカバリーコードでログインがありました」と通知する\n  return { ok: true, message: r.lowWarning ? `残りのコードは ${r.remaining} 個です。作り直してください` : 'ログインしました' };\n}\n\nconsole.log(await loginWithRecoveryCode('u-42', plain[0]!.toLowerCase()));\n",
+      "role": "example"
+    },
+    {
+      "name": "recoveryCodes.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { generateRecoveryCodes, normalizeCode, recoveryCodesText, remainingCodes, useRecoveryCode } from './recoveryCodes';\n\ndescribe('recoveryCodes', () => {\n  it('12 文字（4-4-4）・重複なし・読み間違えやすい文字を含まない', async () => {\n    const { plain, state } = await generateRecoveryCodes(10, 1000);\n    expect(plain).toHaveLength(10);\n    expect(new Set(plain).size).toBe(10);\n    for (const c of plain) expect(c).toMatch(/^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/);\n    expect(state).toMatchObject({ version: 1, createdAt: 1000 });\n    // 保存する形にコードそのものは入らない\n    const saved = JSON.stringify(state);\n    for (const c of plain) expect(saved).not.toContain(c.replace(/-/g, ''));\n    expect(new Set(state.codes.map((c) => c.salt)).size).toBe(10);\n  });\n  it('使うと残りが減り、同じコードは二度と使えない', async () => {\n    const { plain, state } = await generateRecoveryCodes(4);\n    const r1 = await useRecoveryCode(state, plain[2]!, 5000);\n    expect(r1).toMatchObject({ ok: true, remaining: 3, lowWarning: false });\n    if (!r1.ok) throw new Error();\n    expect(r1.state.codes[2]!.usedAt).toBe(5000);\n    expect(state.codes[2]!.usedAt).toBeNull(); // 元の state は変えない\n    expect(await useRecoveryCode(r1.state, plain[2]!)).toMatchObject({ ok: false, reason: 'already_used' });\n    const r2 = await useRecoveryCode(r1.state, plain[0]!);\n    expect(r2).toMatchObject({ ok: true, remaining: 2, lowWarning: true });\n  });\n  it('入力の揺れを吸収する（小文字・空白・ハイフン無し・O と 0・I / L と 1・全角）', async () => {\n    const { plain, state } = await generateRecoveryCodes(4);\n    const c = plain[0]!;\n    const variants = [\n      c.toLowerCase(),\n      c.replace(/-/g, ''),\n      c.replace(/-/g, ' '),\n      ` ${c} `,\n      c.replace(/0/g, 'O').replace(/1/g, 'l'),\n      c.replace(/[A-Z0-9]/g, (x) => String.fromCharCode(x.charCodeAt(0) + 0xfee0)),\n    ];\n    for (const v of variants) expect((await useRecoveryCode(state, v)).ok, v).toBe(true);\n  });\n  it('違うコード・形の違う入力', async () => {\n    const { state } = await generateRecoveryCodes(4);\n    expect(await useRecoveryCode(state, 'ABCD-EFGH-JKMN')).toMatchObject({ ok: false, reason: 'no_match' });\n    expect(await useRecoveryCode(state, '123456')).toMatchObject({ ok: false, reason: 'format' });\n    expect(await useRecoveryCode(state, 'ABCD-EFGH-JKMU')).toMatchObject({ ok: false, reason: 'format' }); // U は使わない文字\n    expect(normalizeCode('abcd efgh jkmn')).toBe('ABCDEFGHJKMN');\n  });\n  it('作り直すと古いコードは使えない', async () => {\n    const a = await generateRecoveryCodes(4);\n    const b = await generateRecoveryCodes(4);\n    expect(await useRecoveryCode(b.state, a.plain[0]!)).toMatchObject({ ok: false, reason: 'no_match' });\n    expect(remainingCodes(b.state)).toBe(4);\n  });\n  it('数の範囲・ダウンロード用の文書', async () => {\n    await expect(generateRecoveryCodes(3)).rejects.toThrow();\n    await expect(generateRecoveryCodes(21)).rejects.toThrow();\n    const t = recoveryCodesText(['AAAA-BBBB-CCCC', 'DDDD-EEEE-FFFF'], 'Example', new Date('2026-04-01T00:00:00Z'));\n    expect(t.split('\\n').slice(0, 4)).toEqual(['Example のリカバリーコード（2026-04-01 発行）', '', ' 1. AAAA-BBBB-CCCC', ' 2. DDDD-EEEE-FFFF']);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-25T14:26:16.366Z",
+  "updatedAt": "2026-11-25T14:26:55.920Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "認証アプリや端末をなくしたとき用の使い捨てコードを、読み間違えやすい文字を除いた 12 文字（60 ビット）で作り、ソルトつきのハッシュだけを保存する。小文字・空白・ハイフン・O と 0 の揺れを吸収して照合し、使ったコードは二度と使えない。残りが少なければ作り直しを促し、ダウンロード用の文書も作る。",
+    "useCases": [
+      "多要素認証のリカバリーコード（使い捨て・ハッシュで保存・入力の揺れの吸収・残りの警告）が必要な案件の実装で。",
+      "認証アプリや端末をなくしたとき用の使い捨てコードを、読み間違えやすい文字を除いた 12 文字（60 ビット）で作り、ソルトつきのハッシュだけを保存する。小文字・空白・ハイフン・O と 0 の揺れを吸収して照合し、使ったコードは二度と使えない。残りが少なければ作り直しを促し、ダウンロード用の文書も作る。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "recoveryCodes",
+      "認証・セキュリティ",
+      "リカバリーコード",
+      "バックアップコード",
+      "二要素認証の復旧",
+      "予備のコード",
+      "MFA の復旧",
+      "使い捨てコード",
+      "mfa",
+      "2fa",
+      "recovery-codes",
+      "backup-codes"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "recoveryCodes.ts",
+        "name": "StoredCode",
+        "declaration": "export type StoredCode = { salt: string; hash: string; usedAt: number | null };"
+      },
+      {
+        "file": "recoveryCodes.ts",
+        "name": "RecoveryState",
+        "declaration": "export type RecoveryState = { version: 1; createdAt: number; codes: StoredCode[] };"
+      },
+      {
+        "file": "recoveryCodes.ts",
+        "name": "normalizeCode",
+        "declaration": "export function normalizeCode(input: string): string | null;"
+      },
+      {
+        "file": "recoveryCodes.ts",
+        "name": "generateRecoveryCodes",
+        "declaration": "export async function generateRecoveryCodes(count = 10, now = Date.now());"
+      },
+      {
+        "file": "recoveryCodes.ts",
+        "name": "UseResult",
+        "declaration": "export type UseResult =\n  { ok: true; state: RecoveryState; remaining: number; lowWarning: boolean } | { ok: false; reason: 'format' | 'no_match' | 'already_used'; state: RecoveryState };"
+      },
+      {
+        "file": "recoveryCodes.ts",
+        "name": "useRecoveryCode",
+        "declaration": "export async function useRecoveryCode(state: RecoveryState, input: string, now = Date.now(), lowAt = 2): Promise<UseResult>;"
+      },
+      {
+        "file": "recoveryCodes.ts",
+        "name": "remainingCodes",
+        "declaration": "export const remainingCodes"
+      },
+      {
+        "file": "recoveryCodes.ts",
+        "name": "recoveryCodesText",
+        "declaration": "export function recoveryCodesText(plain: string[], service: string, issuedAt: Date);"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル recoveryCodes.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "試行回数の制限（ログイン試行の制限）を必ずかける。使ったことを本人へ通知する。同時に 2 つの要求で同じコードが使われないよう、保存は revision つきの更新・トランザクションで行う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（recoveryCodes.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/recoveryCodes.ts",
+    "commit": null,
+    "sha256": "eb39cf0796cfd63c73c4ca57551a4ab456db0e853a72164218de7229bfe8c9eb",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "recoveryCodes.ts",
+      "path": "scripts/catalog/biz-library/recoveryCodes.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "753eaa928fd1926aa200e2f6142d409bf8eb3e9eedc72d705139246eb7dafbd7",
+    "checkedAt": "2026-11-25T14:28:03.529Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-25T14:27:53.939Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-25T14:28:03.529Z"
+      }
+    ]
+  }
+}
