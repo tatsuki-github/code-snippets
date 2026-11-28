@@ -1,0 +1,161 @@
+{
+  "schemaVersion": 2,
+  "id": "df59c498-dacb-4999-98e8-ca32e08b34f1",
+  "title": "予約のキャンセル料と返金額（利用日までの日数で段階的な率）と定員つきのキャンセル待ち（繰り上げ・承諾期限）",
+  "description": "利用日の何日前にキャンセルしたかで率が変わる手数料（7 日前まで無料・3 日前 30% など）を暦日で計算し、手数料と返金額を返す。定員つきの参加者管理では、満員なら待ちに入り、キャンセルで先頭から繰り上げ、承諾期限が切れたら次の人へ回す。\n前提・注意: 日数は暦日（時刻は見ない）。返金の実行・決済会社への取り消しは含まない。キャンセル料の率は消費者契約法などの上限に注意し、約款で定める。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "日本向け",
+    "予約",
+    "キャンセル",
+    "宿泊",
+    "イベント",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "cancellationPolicy.ts",
+      "language": "typescript",
+      "code": "/**\n * 予約のキャンセル料と返金額（宿泊・イベント・レッスン・レンタル）と、定員つきのキャンセル待ち（繰り上げ）。\n * 日付は 'YYYY-MM-DD'（日数は暦日で数える）。金額は円の整数。外部ライブラリ不要。\n */\nexport type FeeTier = { fromDaysBefore: number; rate: number }; // 利用日の fromDaysBefore 日前以内（以上）に適用する率\nexport class PolicyError extends Error {}\n\nconst parse = (s: string) => {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(s);\n  if (!m) throw new PolicyError(`日付は YYYY-MM-DD で指定してください: ${s}`);\n  const t = Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!);\n  if (new Date(t).toISOString().slice(0, 10) !== s) throw new PolicyError(`存在しない日付です: ${s}`);\n  return t;\n};\nexport const daysBetween = (from: string, to: string) => Math.round((parse(to) - parse(from)) / 86_400_000);\n\n/**\n * tiers の例: [{fromDaysBefore: 7, rate: 0}, {fromDaysBefore: 3, rate: 0.3}, {fromDaysBefore: 1, rate: 0.5}, {fromDaysBefore: 0, rate: 1}]\n * （7 日前まで無料、3〜6 日前 30%、1〜2 日前 50%、当日と無連絡不参加 100%）。どの段にも当たらない（利用日を過ぎた）場合は最も重い率。\n */\nexport function cancellationFee(amount: number, useDate: string, cancelDate: string, tiers: FeeTier[]) {\n  if (!Number.isInteger(amount) || amount < 0) throw new PolicyError('金額は 0 以上の整数にしてください');\n  if (!tiers.length || tiers.some((t) => !(t.rate >= 0 && t.rate <= 1) || !Number.isInteger(t.fromDaysBefore))) throw new PolicyError('段階の定義が不正です（率は 0〜1、日数は整数）');\n  const daysBefore = daysBetween(cancelDate, useDate);\n  const sorted = [...tiers].sort((a, b) => b.fromDaysBefore - a.fromDaysBefore);\n  const tier = sorted.find((t) => daysBefore >= t.fromDaysBefore);\n  const rate = tier ? tier.rate : Math.max(...tiers.map((t) => t.rate));\n  const fee = Math.floor(amount * rate);\n  return { daysBefore, rate, fee, refund: amount - fee };\n}\n\nexport type WaitlistEvent = { type: 'confirmed' | 'waitlisted' | 'promoted' | 'offer_expired'; id: string };\n/** 定員つきの参加者管理。満員ならキャンセル待ちに入り、キャンセルが出たら先頭から繰り上げる（承諾の期限つきにもできる） */\nexport class Waitlist {\n  readonly confirmed = new Set<string>();\n  private queue: string[] = [];\n  private offers = new Map<string, number>(); // 繰り上げ済みで承諾待ちの id → 期限\n  constructor(readonly capacity: number, private readonly offerMs = 0) {\n    if (!Number.isInteger(capacity) || capacity < 1) throw new PolicyError('定員は 1 以上の整数にしてください');\n  }\n  private slotsTaken() { return this.confirmed.size + this.offers.size; }\n  join(id: string, now = 0): WaitlistEvent {\n    if (this.confirmed.has(id) || this.offers.has(id) || this.queue.includes(id)) throw new PolicyError(`すでに登録されています: ${id}`);\n    if (this.slotsTaken() < this.capacity && !this.queue.length) {\n      this.confirmed.add(id);\n      return { type: 'confirmed', id };\n    }\n    this.queue.push(id);\n    return { type: 'waitlisted', id };\n  }\n  position(id: string): number | null {\n    const i = this.queue.indexOf(id);\n    return i < 0 ? null : i + 1;\n  }\n  /** 確定者・承諾待ち・待ちのどれのキャンセルでも受け付け、空いた枠を待ちの先頭へ回す */\n  cancel(id: string, now = 0): WaitlistEvent[] {\n    const wasQueued = this.queue.indexOf(id);\n    if (wasQueued >= 0) this.queue.splice(wasQueued, 1);\n    else if (!this.confirmed.delete(id) && !this.offers.delete(id)) throw new PolicyError(`登録がありません: ${id}`);\n    return this.fill(now);\n  }\n  /** 繰り上げ後、承諾（確定）する */\n  accept(id: string): void {\n    if (!this.offers.delete(id)) throw new PolicyError(`承諾待ちではありません: ${id}`);\n    this.confirmed.add(id);\n  }\n  /** 承諾の期限が切れた人を外し、次の人へ繰り上げる */\n  expire(now: number): WaitlistEvent[] {\n    const out: WaitlistEvent[] = [];\n    for (const [id, until] of [...this.offers]) if (until <= now) { this.offers.delete(id); out.push({ type: 'offer_expired', id }); }\n    return [...out, ...this.fill(now)];\n  }\n  private fill(now: number): WaitlistEvent[] {\n    const out: WaitlistEvent[] = [];\n    while (this.slotsTaken() < this.capacity && this.queue.length) {\n      const id = this.queue.shift()!;\n      if (this.offerMs > 0) this.offers.set(id, now + this.offerMs);\n      else this.confirmed.add(id);\n      out.push({ type: 'promoted', id });\n    }\n    return out;\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { Waitlist, cancellationFee } from './cancellationPolicy';\n\nconst tiers = [{ fromDaysBefore: 7, rate: 0 }, { fromDaysBefore: 3, rate: 0.3 }, { fromDaysBefore: 1, rate: 0.5 }, { fromDaysBefore: 0, rate: 1 }];\nconsole.log(cancellationFee(20000, '2026-05-10', '2026-05-06', tiers)); // 4 日前: 30% → 手数料 6,000、返金 14,000\n\nconst w = new Waitlist(2, 24 * 3600_000); // 定員 2、繰り上げ後 24 時間で承諾\nw.join('a'); w.join('b'); w.join('c'); // c はキャンセル待ち 1 番\nconsole.log(w.cancel('a', 0)); // c が繰り上げ（承諾待ち）\n",
+      "role": "example"
+    },
+    {
+      "name": "cancellationPolicy.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { PolicyError, Waitlist, cancellationFee, daysBetween } from './cancellationPolicy';\n\nconst tiers = [{ fromDaysBefore: 7, rate: 0 }, { fromDaysBefore: 3, rate: 0.3 }, { fromDaysBefore: 1, rate: 0.5 }, { fromDaysBefore: 0, rate: 1 }];\n\ndescribe('cancellationFee', () => {\n  it('段階: 7 日前は無料、4 日前は 30%、2 日前は 50%、当日は 100%', () => {\n    expect(cancellationFee(20000, '2026-05-10', '2026-05-03', tiers)).toMatchObject({ daysBefore: 7, rate: 0, fee: 0, refund: 20000 });\n    expect(cancellationFee(20000, '2026-05-10', '2026-05-06', tiers)).toMatchObject({ daysBefore: 4, rate: 0.3, fee: 6000, refund: 14000 });\n    expect(cancellationFee(20000, '2026-05-10', '2026-05-08', tiers)).toMatchObject({ rate: 0.5, fee: 10000 });\n    expect(cancellationFee(20000, '2026-05-10', '2026-05-10', tiers)).toMatchObject({ rate: 1, refund: 0 });\n  });\n  it('境界: 6 日前は 30%、3 日前も 30%、2 日前は 50%。利用日を過ぎたら最も重い率', () => {\n    expect(cancellationFee(1000, '2026-05-10', '2026-05-04', tiers).rate).toBe(0.3);\n    expect(cancellationFee(1000, '2026-05-10', '2026-05-07', tiers).rate).toBe(0.3);\n    expect(cancellationFee(1000, '2026-05-10', '2026-05-08', tiers).rate).toBe(0.5);\n    expect(cancellationFee(1000, '2026-05-10', '2026-05-12', tiers)).toMatchObject({ daysBefore: -2, rate: 1 });\n  });\n  it('手数料は切り捨て、返金は残り（合計が一致）。月またぎ・うるう日', () => {\n    const r = cancellationFee(10001, '2026-05-10', '2026-05-06', tiers);\n    expect(r.fee + r.refund).toBe(10001);\n    expect(r.fee).toBe(3000);\n    expect(daysBetween('2028-02-28', '2028-03-01')).toBe(2);\n    expect(daysBetween('2026-12-31', '2027-01-01')).toBe(1);\n  });\n  it('不正な入力は例外', () => {\n    expect(() => cancellationFee(-1, '2026-05-10', '2026-05-01', tiers)).toThrow(PolicyError);\n    expect(() => cancellationFee(100, '2026-02-30', '2026-05-01', tiers)).toThrow(PolicyError);\n    expect(() => cancellationFee(100, '2026-05-10', '2026-05-01', [])).toThrow(PolicyError);\n    expect(() => cancellationFee(100, '2026-05-10', '2026-05-01', [{ fromDaysBefore: 0, rate: 1.5 }])).toThrow(PolicyError);\n  });\n});\n\ndescribe('Waitlist', () => {\n  it('定員までは確定、超えたら待ち。キャンセルで先頭が繰り上がる', () => {\n    const w = new Waitlist(2);\n    expect(w.join('a').type).toBe('confirmed');\n    expect(w.join('b').type).toBe('confirmed');\n    expect(w.join('c').type).toBe('waitlisted');\n    expect(w.join('d').type).toBe('waitlisted');\n    expect(w.position('d')).toBe(2);\n    expect(w.cancel('a')).toEqual([{ type: 'promoted', id: 'c' }]);\n    expect([...w.confirmed]).toEqual(['b', 'c']);\n    expect(w.position('d')).toBe(1);\n  });\n  it('待ちの人のキャンセルでは繰り上げは起きない。二重登録・未登録のキャンセルは例外', () => {\n    const w = new Waitlist(1);\n    w.join('a'); w.join('b'); w.join('c');\n    expect(w.cancel('b')).toEqual([]);\n    expect(w.position('c')).toBe(1);\n    expect(() => w.join('a')).toThrow(PolicyError);\n    expect(() => w.cancel('zzz')).toThrow(PolicyError);\n  });\n  it('承諾期限つき: 繰り上げ後は承諾待ちで枠を押さえ、期限切れで次の人へ', () => {\n    const w = new Waitlist(1, 1000);\n    w.join('a'); w.join('b'); w.join('c');\n    expect(w.cancel('a', 0)).toEqual([{ type: 'promoted', id: 'b' }]);\n    expect(w.confirmed.has('b')).toBe(false);\n    expect(w.join('d').type).toBe('waitlisted'); // 承諾待ちが枠を押さえている\n    expect(w.expire(999)).toEqual([]);\n    expect(w.expire(1000)).toEqual([{ type: 'offer_expired', id: 'b' }, { type: 'promoted', id: 'c' }]);\n    w.accept('c');\n    expect([...w.confirmed]).toEqual(['c']);\n    expect(() => w.accept('c')).toThrow(PolicyError);\n  });\n  it('定員が不正なら例外。待ちがいる間は新規が割り込まない', () => {\n    expect(() => new Waitlist(0)).toThrow(PolicyError);\n    const w = new Waitlist(1, 1000);\n    w.join('a'); w.join('b');\n    w.cancel('a', 0); // b は承諾待ち\n    w.cancel('b', 0); // 承諾待ちのキャンセル → 枠が空く\n    expect(w.join('x').type).toBe('confirmed');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T22:48:36.609Z",
+  "updatedAt": "2026-11-28T22:48:36.609Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "利用日の何日前にキャンセルしたかで率が変わる手数料（7 日前まで無料・3 日前 30% など）を暦日で計算し、手数料と返金額を返す。定員つきの参加者管理では、満員なら待ちに入り、キャンセルで先頭から繰り上げ、承諾期限が切れたら次の人へ回す。",
+    "useCases": [
+      "予約のキャンセル料と返金額（利用日までの日数で段階的な率）と定員つきのキャンセル待ち（繰り上げ・承諾期限）が必要な案件の実装で。",
+      "利用日の何日前にキャンセルしたかで率が変わる手数料（7 日前まで無料・3 日前 30% など）を暦日で計算し、手数料と返金額を返す。定員つきの参加者管理では、満員なら待ちに入り、キャンセルで先頭から繰り上げ、承諾期限が切れたら次の人へ回す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "cancellationPolicy",
+      "日本向け",
+      "予約 キャンセル ポリシー 返金率",
+      "キャンセル料 計算",
+      "キャンセル待ち 繰り上げ",
+      "イベント 参加 登録 定員 キャンセル待ち",
+      "ウェイティングリスト",
+      "キャンセルポリシー",
+      "定員 管理",
+      "予約",
+      "キャンセル",
+      "宿泊",
+      "イベント"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "cancellationPolicy.ts",
+        "name": "FeeTier",
+        "declaration": "export type FeeTier = { fromDaysBefore: number; rate: number };"
+      },
+      {
+        "file": "cancellationPolicy.ts",
+        "name": "PolicyError",
+        "declaration": "export class PolicyError"
+      },
+      {
+        "file": "cancellationPolicy.ts",
+        "name": "daysBetween",
+        "declaration": "export const daysBetween"
+      },
+      {
+        "file": "cancellationPolicy.ts",
+        "name": "cancellationFee",
+        "declaration": "export function cancellationFee(amount: number, useDate: string, cancelDate: string, tiers: FeeTier[]);"
+      },
+      {
+        "file": "cancellationPolicy.ts",
+        "name": "WaitlistEvent",
+        "declaration": "export type WaitlistEvent = { type: 'confirmed' | 'waitlisted' | 'promoted' | 'offer_expired'; id: string };"
+      },
+      {
+        "file": "cancellationPolicy.ts",
+        "name": "Waitlist",
+        "declaration": "export class Waitlist"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル cancellationPolicy.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "日数は暦日（時刻は見ない）。返金の実行・決済会社への取り消しは含まない。キャンセル料の率は消費者契約法などの上限に注意し、約款で定める。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（cancellationPolicy.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/cancellationPolicy.ts",
+    "commit": null,
+    "sha256": "566e6333c63622786e95103a66d94447f8aa5ccfb1f6fd549e73ca46c95b8e56",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "cancellationPolicy.ts",
+      "path": "scripts/catalog/biz-library/cancellationPolicy.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "73c9c30a31455c348409e33332c9933ddd3632c8d72758d75e1e57f678f5a368",
+    "checkedAt": "2026-11-28T22:49:09.769Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T22:49:09.769Z"
+      }
+    ]
+  }
+}

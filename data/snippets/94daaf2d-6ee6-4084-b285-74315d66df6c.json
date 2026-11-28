@@ -1,0 +1,150 @@
+{
+  "schemaVersion": 2,
+  "id": "94daaf2d-6ee6-4084-b285-74315d66df6c",
+  "title": "部分返金の按分（クーポン・ポイント利用・税率別の税・複数回の返品でも全返品と一致）",
+  "description": "注文全体のクーポン値引きとポイント利用を行へ按分し、返品する行・数量ごとの返金額（現金）と戻すポイント、含まれる消費税を出す。端数は最大剰余法で配り、何回に分けて返品しても合計が全返品と一致する。\n前提・注意: 送料は refundShipping で指定した場合だけ返す。決済会社への返金の実行・返品の可否判断は含まない。税込価格を前提にしている。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "金額・決済",
+    "返金",
+    "EC",
+    "ポイント",
+    "決済",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "partialRefund.ts",
+      "language": "typescript",
+      "code": "/**\n * 部分返金の按分。注文全体に対する値引き（クーポン）・ポイント利用・送料・税を、返品する行へ按分して、\n * 返金額・戻すポイント・戻す税額を出す。端数は最大剰余法で配るので、全部返品すれば元の支払額に一致する。外部ライブラリ不要。\n */\nexport type OrderLine = { id: string; unitPrice: number; qty: number; taxRate: 10 | 8 }; // 税込の単価\nexport type Order = { lines: OrderLine[]; couponDiscount?: number; pointsUsed?: number; shipping?: number };\nexport class RefundError extends Error {}\n\nfunction allocate(total: number, weights: number[]): number[] {\n  const sum = weights.reduce((a, b) => a + b, 0);\n  if (sum <= 0 || total === 0) return weights.map(() => 0);\n  const raw = weights.map((w) => (total * w) / sum);\n  const base = raw.map(Math.floor);\n  let left = total - base.reduce((a, b) => a + b, 0);\n  for (const { i } of raw.map((r, i) => ({ i, f: r - Math.floor(r) })).sort((a, b) => b.f - a.f || a.i - b.i)) {\n    if (left-- <= 0) break;\n    base[i]!++;\n  }\n  return base;\n}\n\n/**\n * returns: 返品する行と数量（単位ごと）。refundShipping: 送料も返すか（全返品のときなど）。\n * 戻り値の cash は現金・カードへの返金、points は戻すポイント。cash + points = 返品した商品の値引き後の金額（+ 送料）。\n */\nexport function partialRefund(order: Order, returns: { id: string; qty: number; alreadyReturned?: number }[], opts: { refundShipping?: boolean } = {}) {\n  const lines = order.lines;\n  const amounts = lines.map((l) => l.unitPrice * l.qty);\n  const gross = amounts.reduce((a, b) => a + b, 0);\n  const coupon = order.couponDiscount ?? 0, points = order.pointsUsed ?? 0;\n  if (coupon + points > gross) throw new RefundError('値引きとポイントが商品代金を超えています');\n  // 値引き → ポイントの順に、行の金額に比例して按分（ポイントは値引き後の金額に比例）\n  const couponShare = allocate(coupon, amounts);\n  const afterCoupon = amounts.map((a, i) => a - couponShare[i]!);\n  const pointShare = allocate(points, afterCoupon);\n  let goods = 0, pointsBack = 0;\n  const tax: Record<number, number> = {};\n  const detail = returns.map((r) => {\n    const i = lines.findIndex((l) => l.id === r.id);\n    if (i < 0) throw new RefundError(`注文にない行です: ${r.id}`);\n    const l = lines[i]!;\n    const done = r.alreadyReturned ?? 0;\n    if (!Number.isInteger(r.qty) || r.qty < 1 || done < 0 || r.qty + done > l.qty) throw new RefundError(`返品数が不正です: ${r.id}`);\n    // 単位ごとに「全体の按分額」を数量で割る代わりに、返品前後の累計差で出す（端数が累積しても全返品で一致）\n    const upTo = (n: number) => ({ c: Math.floor((couponShare[i]! * n) / l.qty), p: Math.floor((pointShare[i]! * n) / l.qty) });\n    const full = r.qty + done === l.qty;\n    const before = upTo(done), after = full ? { c: couponShare[i]!, p: pointShare[i]! } : upTo(done + r.qty);\n    const lineAmount = l.unitPrice * r.qty - (after.c - before.c);\n    const p = after.p - before.p;\n    goods += lineAmount;\n    pointsBack += p;\n    const cashPart = lineAmount - p;\n    tax[l.taxRate] = (tax[l.taxRate] ?? 0) + Math.floor((cashPart * l.taxRate) / (100 + l.taxRate));\n    return { id: r.id, qty: r.qty, amount: lineAmount, points: p, cash: cashPart };\n  });\n  const shipping = opts.refundShipping ? order.shipping ?? 0 : 0;\n  return { lines: detail, cash: goods - pointsBack + shipping, points: pointsBack, shipping, taxIncluded: tax };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { partialRefund } from './partialRefund';\n\nconst order = {\n  lines: [{ id: 'pen', unitPrice: 1100, qty: 2, taxRate: 10 as const }, { id: 'tea', unitPrice: 540, qty: 1, taxRate: 8 as const }],\n  couponDiscount: 274, pointsUsed: 100, shipping: 500,\n};\n// ペン 1 本だけ返品: 値引き・ポイントも按分される\nconsole.log(partialRefund(order, [{ id: 'pen', qty: 1 }]));\n",
+      "role": "example"
+    },
+    {
+      "name": "partialRefund.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { RefundError, partialRefund } from './partialRefund';\n\nconst order = {\n  lines: [{ id: 'pen', unitPrice: 1100, qty: 2, taxRate: 10 as const }, { id: 'tea', unitPrice: 540, qty: 1, taxRate: 8 as const }],\n  couponDiscount: 274, pointsUsed: 100, shipping: 500,\n};\n// 手計算: 小計 2,740。値引き 274 → ペン 220・茶 54。値引き後 1,980 / 486。ポイント 100 → ペン 100×1980/2466 = 80.29 → 80、茶 19.7 → 20\n\ndescribe('partialRefund', () => {\n  it('全部返品すると、商品代金 - 値引き - ポイント + 送料 に一致（2,740 - 274 - 100 + 500 = 2,866）', () => {\n    const r = partialRefund(order, [{ id: 'pen', qty: 2 }, { id: 'tea', qty: 1 }], { refundShipping: true });\n    expect(r.points).toBe(100);\n    expect(r.cash).toBe(2740 - 274 - 100 + 500);\n  });\n  it('ペン 1 本: 値引き 110 → 990、ポイント 40 → 現金 950', () => {\n    const r = partialRefund(order, [{ id: 'pen', qty: 1 }]);\n    expect(r.lines[0]).toEqual({ id: 'pen', qty: 1, amount: 990, points: 40, cash: 950 });\n    expect(r).toMatchObject({ cash: 950, points: 40, shipping: 0 });\n    expect(r.taxIncluded[10]).toBe(Math.floor((950 * 10) / 110));\n  });\n  it('2 回に分けて返品しても、合計は全返品と一致する（端数が漏れない）', () => {\n    const a = partialRefund(order, [{ id: 'pen', qty: 1 }]);\n    const b = partialRefund(order, [{ id: 'pen', qty: 1, alreadyReturned: 1 }]);\n    const all = partialRefund(order, [{ id: 'pen', qty: 2 }]);\n    expect(a.cash + b.cash).toBe(all.cash);\n    expect(a.points + b.points).toBe(all.points);\n  });\n  it('どんな端数でも「現金 + ポイント」は返品した行の値引き後の合計', () => {\n    const o = { lines: [{ id: 'x', unitPrice: 333, qty: 3, taxRate: 10 as const }, { id: 'y', unitPrice: 107, qty: 7, taxRate: 8 as const }], couponDiscount: 101, pointsUsed: 77 };\n    const parts = [1, 2, 3].map((n, k) => partialRefund(o, [{ id: 'x', qty: 1, alreadyReturned: k }]));\n    const rest = partialRefund(o, [{ id: 'y', qty: 7 }]);\n    const sum = parts.reduce((s, p) => s + p.cash + p.points, 0) + rest.cash + rest.points;\n    expect(sum).toBe(333 * 3 + 107 * 7 - 101);\n    expect(parts.reduce((s, p) => s + p.points, 0) + rest.points).toBe(77);\n  });\n  it('不正な指定は例外', () => {\n    expect(() => partialRefund(order, [{ id: 'zzz', qty: 1 }])).toThrow(RefundError);\n    expect(() => partialRefund(order, [{ id: 'pen', qty: 3 }])).toThrow(RefundError);\n    expect(() => partialRefund(order, [{ id: 'pen', qty: 2, alreadyReturned: 1 }])).toThrow(RefundError);\n    expect(() => partialRefund(order, [{ id: 'pen', qty: 0 }])).toThrow(RefundError);\n    expect(() => partialRefund({ ...order, couponDiscount: 3000 }, [{ id: 'pen', qty: 1 }])).toThrow(RefundError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T22:48:36.609Z",
+  "updatedAt": "2026-11-28T22:48:36.609Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "注文全体のクーポン値引きとポイント利用を行へ按分し、返品する行・数量ごとの返金額（現金）と戻すポイント、含まれる消費税を出す。端数は最大剰余法で配り、何回に分けて返品しても合計が全返品と一致する。",
+    "useCases": [
+      "部分返金の按分（クーポン・ポイント利用・税率別の税・複数回の返品でも全返品と一致）が必要な案件の実装で。",
+      "注文全体のクーポン値引きとポイント利用を行へ按分し、返品する行・数量ごとの返金額（現金）と戻すポイント、含まれる消費税を出す。端数は最大剰余法で配り、何回に分けて返品しても合計が全返品と一致する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "partialRefund",
+      "金額・決済",
+      "返金 部分 返金 按分",
+      "ポイント 利用 按分 返金",
+      "一部返品",
+      "返品 返金額 計算",
+      "クーポン 按分 返金",
+      "部分返品",
+      "返金",
+      "EC",
+      "ポイント",
+      "決済"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "partialRefund.ts",
+        "name": "OrderLine",
+        "declaration": "export type OrderLine = { id: string; unitPrice: number; qty: number; taxRate: 10 | 8 };"
+      },
+      {
+        "file": "partialRefund.ts",
+        "name": "Order",
+        "declaration": "export type Order = { lines: OrderLine[]; couponDiscount?: number; pointsUsed?: number; shipping?: number };"
+      },
+      {
+        "file": "partialRefund.ts",
+        "name": "RefundError",
+        "declaration": "export class RefundError"
+      },
+      {
+        "file": "partialRefund.ts",
+        "name": "partialRefund",
+        "declaration": "export function partialRefund(order: Order, returns: { id: string; qty: number; alreadyReturned?: number }[], opts: { refundShipping?: boolean } = {});"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル partialRefund.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "送料は refundShipping で指定した場合だけ返す。決済会社への返金の実行・返品の可否判断は含まない。税込価格を前提にしている。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（partialRefund.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/partialRefund.ts",
+    "commit": null,
+    "sha256": "ae3434e8a1452bdd02ed4b3aae78bcdebf07b704c0a184bbb977718f600eef1a",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "partialRefund.ts",
+      "path": "scripts/catalog/biz-library/partialRefund.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "94aea1fddb77152e8e9e2efb5d6ab5e747d3ab6be2e35049c679b008a8505867",
+    "checkedAt": "2026-11-28T22:49:09.768Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T22:49:09.768Z"
+      }
+    ]
+  }
+}

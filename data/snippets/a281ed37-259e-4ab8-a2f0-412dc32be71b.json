@@ -1,0 +1,151 @@
+{
+  "schemaVersion": 2,
+  "id": "a281ed37-259e-4ab8-a2f0-412dc32be71b",
+  "title": "不正検知のベロシティルール（時間窓での回数・合計金額・異なる値の数・review と block の判定）",
+  "description": "同じカード・IP・端末・ユーザーからの試行を時間窓で数え、回数・合計金額・異なる値の種類数がしきい値を超えたら review か block を返す。複数ルールの合成（block 優先）と古い記録の掃除に対応する。\n前提・注意: メモリ版は単一プロセス用（複数台では Redis などへ）。ルールのしきい値は事業ごとに調整が必要で、機械学習による判定は含まない。誤検知の救済（問い合わせ導線）を用意する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "金額・決済",
+    "不正検知",
+    "決済",
+    "セキュリティ",
+    "リスク",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "velocityRules.ts",
+      "language": "typescript",
+      "code": "/**\n * 不正検知のベロシティ（短時間の回数・金額の急増）ルール。同じカード・IP・端末・メールからの\n * 試行を時間窓で数え、しきい値を超えたら判定を返す。外部ライブラリ不要。メモリ版（単一プロセス）。\n */\nexport type VelocityRule = {\n  name: string;\n  /** 数える単位（'card' | 'ip' | 'device' など。イベントの keys から選ぶ） */\n  by: string;\n  windowMs: number;\n  /** 窓内の最大回数 */\n  maxCount?: number;\n  /** 窓内の最大合計金額 */\n  maxAmount?: number;\n  /** 窓内の異なる値の最大数（例: 同じ IP から試されたカード数） */\n  maxDistinct?: { field: string; max: number };\n  action: 'review' | 'block';\n};\nexport type VelocityEvent = { ts: number; keys: Record<string, string>; amount?: number; attrs?: Record<string, string> };\nexport type Hit = { rule: string; action: 'review' | 'block'; reason: string };\n\nexport class VelocityChecker {\n  private readonly log = new Map<string, VelocityEvent[]>();\n  constructor(private readonly rules: VelocityRule[]) {\n    for (const r of rules) if (!(r.windowMs > 0) || (r.maxCount === undefined && r.maxAmount === undefined && !r.maxDistinct)) throw new RangeError(`ルールが不正です: ${r.name}`);\n  }\n  /** 新しいイベントを判定して記録する。block が 1 つでもあれば全体を block にする */\n  check(ev: VelocityEvent): { decision: 'allow' | 'review' | 'block'; hits: Hit[] } {\n    const hits: Hit[] = [];\n    for (const r of this.rules) {\n      const id = ev.keys[r.by];\n      if (!id) continue;\n      const bucket = `${r.name}\\u0000${id}`;\n      const past = (this.log.get(bucket) ?? []).filter((e) => e.ts > ev.ts - r.windowMs && e.ts <= ev.ts);\n      const window = [...past, ev]; // 新しいイベントを含めて数える\n      const count = window.length, amount = window.reduce((a, e) => a + (e.amount ?? 0), 0);\n      if (r.maxCount !== undefined && count > r.maxCount) hits.push({ rule: r.name, action: r.action, reason: `${count} 回 > ${r.maxCount} 回` });\n      else if (r.maxAmount !== undefined && amount > r.maxAmount) hits.push({ rule: r.name, action: r.action, reason: `合計 ${amount} > ${r.maxAmount}` });\n      else if (r.maxDistinct) {\n        const d = new Set(window.map((e) => e.attrs?.[r.maxDistinct!.field]).filter(Boolean)).size;\n        if (d > r.maxDistinct.max) hits.push({ rule: r.name, action: r.action, reason: `${r.maxDistinct.field} が ${d} 種類 > ${r.maxDistinct.max}` });\n      }\n      this.log.set(bucket, window);\n    }\n    return { decision: hits.some((h) => h.action === 'block') ? 'block' : hits.length ? 'review' : 'allow', hits };\n  }\n  /** 古い記録を捨てる（定期的に呼ぶ） */\n  prune(now: number): void {\n    const longest = Math.max(...this.rules.map((r) => r.windowMs));\n    for (const [k, v] of this.log) {\n      const kept = v.filter((e) => e.ts > now - longest);\n      if (kept.length) this.log.set(k, kept);\n      else this.log.delete(k);\n    }\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { VelocityChecker } from './velocityRules';\n\nconst v = new VelocityChecker([\n  { name: 'card-10min', by: 'card', windowMs: 600_000, maxCount: 3, action: 'review' },\n  { name: 'ip-cards', by: 'ip', windowMs: 3_600_000, maxDistinct: { field: 'card', max: 5 }, action: 'block' },\n  { name: 'user-day-amount', by: 'user', windowMs: 86_400_000, maxAmount: 300_000, action: 'review' },\n]);\nconsole.log(v.check({ ts: Date.now(), keys: { card: 'c1', ip: '203.0.113.5', user: 'u1' }, attrs: { card: 'c1' }, amount: 12000 }));\n",
+      "role": "example"
+    },
+    {
+      "name": "velocityRules.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { VelocityChecker, type VelocityEvent } from './velocityRules';\n\nconst ev = (ts: number, keys: Record<string, string>, extra: Partial<VelocityEvent> = {}): VelocityEvent => ({ ts, keys, ...extra });\n\ndescribe('velocityRules', () => {\n  it('回数: 窓内で上限を超えた回から review（3 回まではよい）', () => {\n    const v = new VelocityChecker([{ name: 'n', by: 'card', windowMs: 600_000, maxCount: 3, action: 'review' }]);\n    const r = [0, 1, 2, 3].map((i) => v.check(ev(i * 1000, { card: 'c1' })).decision);\n    expect(r).toEqual(['allow', 'allow', 'allow', 'review']);\n  });\n  it('窓から外れた古い試行は数えない（ちょうど窓の長さ前は外れる）', () => {\n    const v = new VelocityChecker([{ name: 'n', by: 'card', windowMs: 1000, maxCount: 1, action: 'block' }]);\n    expect(v.check(ev(0, { card: 'c' })).decision).toBe('allow');\n    expect(v.check(ev(999, { card: 'c' })).decision).toBe('block');\n    expect(v.check(ev(2000, { card: 'c' })).decision).toBe('allow'); // 0 と 999 は窓の外\n  });\n  it('金額の合計。単位ごとに独立（別カードは別枠）', () => {\n    const v = new VelocityChecker([{ name: 'amt', by: 'user', windowMs: 86_400_000, maxAmount: 300_000, action: 'review' }]);\n    expect(v.check(ev(0, { user: 'u1' }, { amount: 200_000 })).decision).toBe('allow');\n    expect(v.check(ev(1, { user: 'u2' }, { amount: 200_000 })).decision).toBe('allow');\n    const r = v.check(ev(2, { user: 'u1' }, { amount: 100_001 }));\n    expect(r.decision).toBe('review');\n    expect(r.hits[0]!.reason).toContain('300001');\n  });\n  it('異なる値の数: 同じ IP から 6 種類のカードを試したら block', () => {\n    const v = new VelocityChecker([{ name: 'ip', by: 'ip', windowMs: 3_600_000, maxDistinct: { field: 'card', max: 5 }, action: 'block' }]);\n    const out = Array.from({ length: 7 }, (_, i) => v.check(ev(i, { ip: '1.1.1.1' }, { attrs: { card: `c${i % 6}` } })).decision);\n    expect(out).toEqual(['allow', 'allow', 'allow', 'allow', 'allow', 'block', 'block']);\n    expect(v.check(ev(8, { ip: '1.1.1.1' }, { attrs: { card: 'c0' } })).decision).toBe('block'); // 既出のカードでも窓内は 6 種類のまま\n  });\n  it('複数のルールで block が優先。キーが無いイベントは対象外', () => {\n    const v = new VelocityChecker([\n      { name: 'a', by: 'card', windowMs: 1000, maxCount: 0, action: 'review' },\n      { name: 'b', by: 'ip', windowMs: 1000, maxCount: 0, action: 'block' },\n    ]);\n    expect(v.check(ev(0, { card: 'c', ip: 'i' })).decision).toBe('block');\n    expect(v.check(ev(0, { card: 'c' })).decision).toBe('review');\n    expect(v.check(ev(0, {})).decision).toBe('allow');\n  });\n  it('prune で古い記録を捨てる。不正なルールは例外', () => {\n    const v = new VelocityChecker([{ name: 'n', by: 'card', windowMs: 1000, maxCount: 1, action: 'block' }]);\n    v.check(ev(0, { card: 'c' }));\n    v.prune(5000);\n    expect(v.check(ev(5000, { card: 'c' })).decision).toBe('allow');\n    expect(() => new VelocityChecker([{ name: 'x', by: 'a', windowMs: 0, maxCount: 1, action: 'block' }])).toThrow(RangeError);\n    expect(() => new VelocityChecker([{ name: 'x', by: 'a', windowMs: 1, action: 'block' }])).toThrow(RangeError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T22:48:36.609Z",
+  "updatedAt": "2026-11-28T22:48:36.609Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "同じカード・IP・端末・ユーザーからの試行を時間窓で数え、回数・合計金額・異なる値の種類数がしきい値を超えたら review か block を返す。複数ルールの合成（block 優先）と古い記録の掃除に対応する。",
+    "useCases": [
+      "不正検知のベロシティルール（時間窓での回数・合計金額・異なる値の数・review と block の判定）が必要な案件の実装で。",
+      "同じカード・IP・端末・ユーザーからの試行を時間窓で数え、回数・合計金額・異なる値の種類数がしきい値を超えたら review か block を返す。複数ルールの合成（block 優先）と古い記録の掃除に対応する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "velocityRules",
+      "金額・決済",
+      "不正 検知 ルール ベロシティ",
+      "ベロシティチェック",
+      "カード不正",
+      "クレジットカード 試行 制限",
+      "不正利用 検知",
+      "カードテスト 攻撃",
+      "リスクルール",
+      "不正検知",
+      "決済",
+      "セキュリティ",
+      "リスク"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "velocityRules.ts",
+        "name": "VelocityRule",
+        "declaration": "export type VelocityRule = {\n  name: string;\n  /** 数える単位（'card' | 'ip' | 'device' など。イベントの keys から選ぶ） */\n  by: string;\n  windowMs: number;\n  /** 窓内の最大回数 */\n  maxCount?: number;\n  /** 窓内の最大合計金額 */\n  maxAmount?: number;\n  /** 窓内の異なる値の最大数（例: 同じ IP から試されたカード数） */\n  maxDistinct?: { field: string; max: number };\n  action: 'review' | 'block';\n};"
+      },
+      {
+        "file": "velocityRules.ts",
+        "name": "VelocityEvent",
+        "declaration": "export type VelocityEvent = { ts: number; keys: Record<string, string>; amount?: number; attrs?: Record<string, string> };"
+      },
+      {
+        "file": "velocityRules.ts",
+        "name": "Hit",
+        "declaration": "export type Hit = { rule: string; action: 'review' | 'block'; reason: string };"
+      },
+      {
+        "file": "velocityRules.ts",
+        "name": "VelocityChecker",
+        "declaration": "export class VelocityChecker"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル velocityRules.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "メモリ版は単一プロセス用（複数台では Redis などへ）。ルールのしきい値は事業ごとに調整が必要で、機械学習による判定は含まない。誤検知の救済（問い合わせ導線）を用意する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（velocityRules.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/velocityRules.ts",
+    "commit": null,
+    "sha256": "0a9d4e5ca59ca82c5513a000242f39f84cfc0839ddd0f247e4cf36e7294e308c",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "velocityRules.ts",
+      "path": "scripts/catalog/biz-library/velocityRules.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "8ad26e4ec318295f9c633fbcb7c3e9354d414ab0258d354611a9a679c6200a3e",
+    "checkedAt": "2026-11-28T22:49:09.768Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T22:49:09.768Z"
+      }
+    ]
+  }
+}
