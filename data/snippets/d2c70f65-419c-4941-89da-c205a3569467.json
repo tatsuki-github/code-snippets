@@ -1,0 +1,432 @@
+{
+  "schemaVersion": 2,
+  "id": "d2c70f65-419c-4941-89da-c205a3569467",
+  "title": "FastAPI アプリの土台（FastAPI 0.165・create_app ファクトリー：pydantic-settings の設定と SecretStr・lifespan での接続の準備と後片付け・CORS・リクエスト ID・problem+json のエラー・本文サイズの上限・/healthz）",
+  "description": "create_app() で FastAPI アプリを組み立てる土台。環境変数と .env から読む Settings（秘密は SecretStr、本番で CORS の * を拒否）、lifespan での共有 httpx クライアントと追加資源の準備・後片付け（AsyncExitStack）、X-Request-ID のミドルウェアとログ用フィルター、HTTPException・検証エラー・想定外の例外をすべて application/problem+json で返すハンドラー、本文サイズの上限（413）、/healthz、ルーターの登録と OpenAPI のタイトル・版をまとめる。\n前提・注意: 本文サイズの上限は自前の ASGI ミドルウェアで行う（FastAPI 0.165 の max_body_size 引数は例外ハンドラーより外側で text/plain の 413 を返すため使わない）。500 の応答は最外層の ServerErrorMiddleware が返すので CORS ヘッダーが付かない。X-Request-ID は形式が安全なものだけ受け取る（信頼できないクライアントから直接受けるなら trust_request_id_header=False）。本番では /docs と /openapi.json を閉じる。FastAPI 0.165 のネイティブの OpenTelemetry 計装は既定でグローバルのプロバイダーに送るため、ログの送り先を設定すると例外メッセージも送られる。Starlette 1.x の TestClient は httpx を使うと非推奨の警告（httpx2 を勧める）が出る。\n動作環境: Python 3.10 以上。pip install fastapi starlette pydantic pydantic-settings httpx。\n検証: 同梱テスト（fastapi.testclient の TestClient・httpx）で lifespan の準備と後片付け、共有クライアントとルーターの接頭辞、OpenAPI のタイトル・版と本番での非公開、リクエスト ID の受け取りと生成、404 / 405 / 409 / 402 / 422 / 413（Content-Length と chunked）/ 500 の problem+json と中身の非公開、検証エラーで入力値を返さないこと、Content-Type のない本文の拒否、CORS の許可・拒否、設定の環境変数からの読み込みと誤りの検出を確認。FastAPI 0.165.0・Starlette 1.10・Pydantic 2.14・pydantic-settings 2.16・Python 3.13 で実行。uvicorn での起動・プロキシ越しの動作は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Python",
+    "FastAPI",
+    "Pydantic",
+    "pydantic-settings",
+    "httpx"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "fastapi",
+    "FastAPI",
+    "案件の土台",
+    "fastapi",
+    "python",
+    "app-factory",
+    "pydantic-settings",
+    "lifespan",
+    "cors",
+    "request-id",
+    "problem-details",
+    "rfc9457",
+    "error-handling",
+    "healthcheck",
+    "body-limit",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "fastapi_app.py",
+      "language": "python",
+      "code": "\"\"\"FastAPI アプリの土台（create_app ファクトリー）。FastAPI 0.165 / Pydantic 2 / pydantic-settings 2 向け。\n\n- 設定: Settings（pydantic-settings）。環境変数（接頭辞 APP_）と .env から読み、秘密は SecretStr で持つ（repr やログに出ない）。\n  CORS の許可オリジンは APP_CORS_ORIGINS=https://a.example,https://b.example のカンマ区切り。本番で \"*\" は拒否する。\n- lifespan: 起動時に共有の httpx.AsyncClient（タイムアウトつき）を作り、resources フックで DB プールなどを足す。\n  後片付けは AsyncExitStack で逆順に行う。値は lifespan の state として request.state から取れる（get_http_client など）。\n- リクエスト ID: X-Request-ID を受け取る（形式が安全なときだけ）か新たに作り、応答ヘッダー・エラー本文・ログ（RequestIdLogFilter）に載せる。\n- エラー: HTTPException・検証エラー（422）・想定外の例外（500）をすべて application/problem+json（RFC 9457）で返す。\n  500 は中身（例外メッセージ・スタック）を返さず、ログにだけ残す。検証エラーは入力値（input）を返さない（パスワード等の反射を防ぐ）。\n- 本文サイズの上限: BodySizeLimitMiddleware（Content-Length で先に断り、chunked は読みながら数える）。超えると 413 の problem+json。\n  FastAPI 0.165 の max_body_size 引数も同じことをするが、例外ハンドラーより外側で text/plain の 413 を返すため、ここでは使わない。\n- その他: /healthz（スキーマ外）、ルーターの登録（api_prefix）、OpenAPI のタイトルと版、本番では /docs と /openapi.json を閉じる。\n\n注意: FastAPI 0.165 はネイティブの OpenTelemetry 計装（telemetry 引数）を持ち、既定でグローバルのプロバイダーに送る。\nSDK を設定しなければ何も出ないが、ログの送り先を設定した場合は例外メッセージも送られる点に注意する。\n\"\"\"\nfrom __future__ import annotations\n\nimport logging\nimport re\nimport uuid\nfrom collections.abc import AsyncIterator, Awaitable, Callable, Sequence\nfrom contextlib import AsyncExitStack, asynccontextmanager\nfrom contextvars import ContextVar\nfrom functools import lru_cache\nfrom http import HTTPStatus\nfrom typing import Annotated, Any, Literal\n\nimport httpx\nfrom fastapi import APIRouter, FastAPI, HTTPException, Request\nfrom fastapi.encoders import jsonable_encoder\nfrom fastapi.exceptions import RequestValidationError\nfrom fastapi.middleware.cors import CORSMiddleware\nfrom fastapi.responses import JSONResponse, Response\nfrom pydantic import Field, SecretStr, field_validator, model_validator\nfrom pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict\nfrom starlette.datastructures import Headers, MutableHeaders\nfrom starlette.exceptions import HTTPException as StarletteHTTPException\nfrom starlette.types import ASGIApp, Message, Receive, Scope, Send\n\nlogger = logging.getLogger(__name__)\n\nPROBLEM_JSON = \"application/problem+json\"\nREQUEST_ID_HEADER = \"x-request-id\"\n_REQUEST_ID_RE = re.compile(r\"^[A-Za-z0-9._:-]{1,128}$\")\n_ORIGIN_RE = re.compile(r\"^https?://[A-Za-z0-9.-]+(:\\d{1,5})?$\")\n\n#: 現在のリクエスト ID（ログ用）。リクエストの外では None。\nrequest_id_var: ContextVar[str | None] = ContextVar(\"request_id\", default=None)\n\n\n# --- 設定 ---------------------------------------------------------------------------------------\n\n\nclass Settings(BaseSettings):\n    \"\"\"アプリの設定。環境変数 APP_<名前>（大文字小文字は区別しない）と .env から読む。\"\"\"\n\n    model_config = SettingsConfigDict(env_prefix=\"APP_\", env_file=\".env\", env_file_encoding=\"utf-8\", extra=\"ignore\")\n\n    name: str = \"api\"\n    version: str = \"0.1.0\"\n    environment: Literal[\"development\", \"staging\", \"production\"] = \"development\"\n    #: ルーターをまとめて載せる接頭辞（例: /api/v1）。空なら直下。\n    api_prefix: str = \"\"\n    #: CORS の許可オリジン（カンマ区切り）。空なら CORS ヘッダーを出さない（同一オリジンのみ）。\n    cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)\n    cors_allow_credentials: bool = False\n    #: 例: postgresql+asyncpg://...。SecretStr なので str() や repr では伏せ字になる。使うときは get_secret_value()。\n    database_url: SecretStr | None = None\n    #: 外部 API の呼び出しに使う共有クライアントのタイムアウト（秒）\n    http_timeout_seconds: float = Field(10.0, gt=0, le=120)\n    #: リクエスト本文の上限（バイト）。超えると 413。\n    max_body_bytes: int = Field(1_048_576, ge=1)\n    #: 手前のプロキシ・クライアントが付けた X-Request-ID を使うか（形式が安全なときだけ）\n    trust_request_id_header: bool = True\n\n    @field_validator(\"cors_origins\", mode=\"before\")\n    @classmethod\n    def _split_origins(cls, v: Any) -> Any:\n        if isinstance(v, str):\n            return [s.strip() for s in v.split(\",\") if s.strip()]\n        return v\n\n    @field_validator(\"cors_origins\")\n    @classmethod\n    def _check_origins(cls, v: list[str]) -> list[str]:\n        out: list[str] = []\n        for origin in v:\n            origin = origin.rstrip(\"/\")\n            if origin != \"*\" and not _ORIGIN_RE.match(origin):\n                raise ValueError(f\"オリジンの形式が不正（scheme://host[:port] で、パスは付けない）: {origin}\")\n            out.append(origin)\n        return out\n\n    @field_validator(\"api_prefix\")\n    @classmethod\n    def _check_prefix(cls, v: str) -> str:\n        v = v.rstrip(\"/\")\n        if v and not re.match(r\"^(/[A-Za-z0-9._-]+)+$\", v):\n            raise ValueError(\"api_prefix は /api/v1 のように / で始める\")\n        return v\n\n    @model_validator(mode=\"after\")\n    def _check_production(self) -> Settings:\n        if \"*\" in self.cors_origins:\n            if self.environment == \"production\":\n                raise ValueError(\"本番で CORS の許可オリジンに * は使えない\")\n            if self.cors_allow_credentials:\n                raise ValueError(\"cors_origins が * のときは cors_allow_credentials を有効にできない\")\n        return self\n\n    @property\n    def docs_enabled(self) -> bool:\n        return self.environment != \"production\"\n\n\n@lru_cache\ndef get_settings() -> Settings:\n    \"\"\"環境変数から 1 度だけ読む。テストでは create_app(Settings(...)) で直接渡す。\"\"\"\n    return Settings()\n\n\n# --- リクエスト ID ------------------------------------------------------------------------------\n\n\nclass RequestIdMiddleware:\n    \"\"\"X-Request-ID を受け取るか作り、request.state.request_id・contextvar・応答ヘッダーに載せる（純粋な ASGI ミドルウェア）。\n\n    BaseHTTPMiddleware と違い、ストリーミング応答やバックグラウンドタスクを妨げない。\n    \"\"\"\n\n    def __init__(self, app: ASGIApp, *, header_name: str = REQUEST_ID_HEADER, trust_incoming: bool = True) -> None:\n        self.app = app\n        self.header_name = header_name.lower()\n        self.trust_incoming = trust_incoming\n\n    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:\n        if scope[\"type\"] != \"http\":\n            await self.app(scope, receive, send)\n            return\n        incoming = Headers(scope=scope).get(self.header_name)\n        rid = incoming if self.trust_incoming and incoming and _REQUEST_ID_RE.match(incoming) else uuid.uuid4().hex\n        # scope[\"state\"] は外側（500 のハンドラー）とも共有される\n        scope.setdefault(\"state\", {})[\"request_id\"] = rid\n\n        async def send_with_id(message: Message) -> None:\n            if message[\"type\"] == \"http.response.start\":\n                MutableHeaders(scope=message)[self.header_name] = rid\n            await send(message)\n\n        token = request_id_var.set(rid)\n        try:\n            await self.app(scope, receive, send_with_id)\n        finally:\n            request_id_var.reset(token)\n\n\nclass BodySizeLimitMiddleware:\n    \"\"\"リクエスト本文の大きさを制限する。Content-Length が上限を超えればすぐ 413、なければ読みながら数えて超えた時点で 413。\"\"\"\n\n    def __init__(self, app: ASGIApp, *, max_bytes: int) -> None:\n        self.app = app\n        self.max_bytes = max_bytes\n\n    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:\n        if scope[\"type\"] != \"http\":\n            await self.app(scope, receive, send)\n            return\n        length = Headers(scope=scope).get(\"content-length\")\n        if length is not None and length.isdigit() and int(length) > self.max_bytes:\n            response = problem_response(Request(scope), 413, detail=f\"本文が大きすぎる（上限 {self.max_bytes} バイト）\")\n            await response(scope, receive, send)\n            return\n        total = 0\n\n        async def limited_receive() -> Message:\n            nonlocal total\n            message = await receive()\n            if message[\"type\"] == \"http.request\":\n                total += len(message.get(\"body\", b\"\"))\n                if total > self.max_bytes:\n                    # 本文の読み取り中に投げると、内側の例外ハンドラーが problem+json にする\n                    raise HTTPException(413, detail=f\"本文が大きすぎる（上限 {self.max_bytes} バイト）\")\n            return message\n\n        await self.app(scope, limited_receive, send)\n\n\nclass RequestIdLogFilter(logging.Filter):\n    \"\"\"ログレコードに request_id 属性を足す。書式に %(request_id)s を入れて使う。\"\"\"\n\n    def filter(self, record: logging.LogRecord) -> bool:\n        record.request_id = request_id_var.get() or \"-\"\n        return True\n\n\n# --- problem+json -------------------------------------------------------------------------------\n\n\nclass ProblemError(Exception):\n    \"\"\"業務上のエラーを problem+json で返すための例外。type には問題の種類を表す URI（なければ about:blank）。\"\"\"\n\n    def __init__(self, status: int, detail: str | None = None, *, title: str | None = None, type_: str = \"about:blank\",\n                 headers: dict[str, str] | None = None, **extra: Any) -> None:\n        super().__init__(detail or title or str(status))\n        self.status = status\n        self.detail = detail\n        self.title = title\n        self.type = type_\n        self.headers = headers\n        self.extra = extra\n\n\ndef problem_response(request: Request, status: int, *, detail: str | None = None, title: str | None = None,\n                     type_: str = \"about:blank\", headers: dict[str, str] | None = None, **extra: Any) -> Response:\n    \"\"\"RFC 9457 の本文を作る。instance はパス、request_id は追加の項目。\"\"\"\n    phrase = _phrase(status)\n    rid = getattr(request.state, \"request_id\", None)\n    merged = dict(headers or {})\n    if rid:\n        merged[REQUEST_ID_HEADER] = rid\n    if status < 200 or status in (204, 304):\n        return Response(status_code=status, headers=merged)\n    body: dict[str, Any] = {\"type\": type_, \"title\": title or phrase, \"status\": status}\n    if detail and detail != body[\"title\"]:\n        body[\"detail\"] = detail\n    body[\"instance\"] = request.url.path\n    if rid:\n        body[\"request_id\"] = rid\n    body.update({k: v for k, v in extra.items() if k not in body})\n    return JSONResponse(jsonable_encoder(body), status_code=status, media_type=PROBLEM_JSON, headers=merged)\n\n\ndef _phrase(status: int) -> str:\n    try:\n        return HTTPStatus(status).phrase\n    except ValueError:\n        return \"Error\"\n\n\nasync def _http_exception_handler(request: Request, exc: Exception) -> Response:\n    assert isinstance(exc, StarletteHTTPException)\n    detail = exc.detail\n    extra: dict[str, Any] = {}\n    if isinstance(detail, dict):  # HTTPException(409, detail={\"detail\": \"...\", \"code\": \"duplicate\"}) の形も受ける\n        extra = {k: v for k, v in detail.items() if k != \"detail\"}\n        detail = detail.get(\"detail\")\n    elif detail is not None and not isinstance(detail, str):\n        extra = {\"errors\": detail}\n        detail = None\n    return problem_response(request, exc.status_code, detail=detail, headers=dict(exc.headers or {}), **extra)\n\n\nasync def _problem_error_handler(request: Request, exc: Exception) -> Response:\n    assert isinstance(exc, ProblemError)\n    return problem_response(request, exc.status, detail=exc.detail, title=exc.title, type_=exc.type, headers=exc.headers, **exc.extra)\n\n\nasync def _validation_exception_handler(request: Request, exc: Exception) -> Response:\n    assert isinstance(exc, RequestValidationError)\n    # input（送られた値）と ctx・url は返さない。loc は [\"body\", \"name\"] のような配列。\n    errors = [{\"loc\": list(e.get(\"loc\", ())), \"msg\": e.get(\"msg\", \"\"), \"type\": e.get(\"type\", \"\")} for e in exc.errors()]\n    return problem_response(request, 422, detail=\"入力内容に誤りがある\", type_=\"about:blank\", errors=errors)\n\n\nasync def _unhandled_exception_handler(request: Request, exc: Exception) -> Response:\n    # ServerErrorMiddleware（最外層）から呼ばれる。中身はログにだけ出す。\n    logger.exception(\"想定外の例外 request_id=%s path=%s\", getattr(request.state, \"request_id\", None), request.url.path)\n    return problem_response(request, 500, detail=\"サーバー内部でエラーが発生した\")\n\n\n# --- lifespan と依存 ----------------------------------------------------------------------------\n\n#: 追加の資源を準備するフック。stack に後片付けを登録し、request.state に載せる値を返す。\nResourceFactory = Callable[[Settings, AsyncExitStack], Awaitable[dict[str, Any]]]\n\n\ndef get_http_client(request: Request) -> httpx.AsyncClient:\n    \"\"\"lifespan で作った共有の httpx.AsyncClient。Depends(get_http_client) で受け取る。\"\"\"\n    client = getattr(request.state, \"http\", None)\n    if client is None:\n        raise RuntimeError(\"http クライアントが未準備（TestClient は with 文で使い、lifespan を走らせる）\")\n    return client\n\n\ndef get_app_settings(request: Request) -> Settings:\n    return request.app.state.settings\n\n\ndef create_app(settings: Settings | None = None, *, routers: Sequence[APIRouter] = (),\n               resources: ResourceFactory | None = None) -> FastAPI:\n    \"\"\"アプリを組み立てる。uvicorn からは `uvicorn myapp.main:app` か `--factory myapp.main:create_app`。\"\"\"\n    settings = settings or get_settings()\n\n    @asynccontextmanager\n    async def lifespan(app: FastAPI) -> AsyncIterator[dict[str, Any]]:\n        async with AsyncExitStack() as stack:\n            http = await stack.enter_async_context(\n                httpx.AsyncClient(timeout=httpx.Timeout(settings.http_timeout_seconds), follow_redirects=False)\n            )\n            state: dict[str, Any] = {\"http\": http}\n            if resources is not None:\n                state.update(await resources(settings, stack))\n            logger.info(\"起動: %s %s (%s)\", settings.name, settings.version, settings.environment)\n            yield state\n            logger.info(\"停止: 資源を片付ける\")\n\n    app = FastAPI(\n        title=settings.name,\n        version=settings.version,\n        lifespan=lifespan,\n        docs_url=\"/docs\" if settings.docs_enabled else None,\n        redoc_url=None,\n        openapi_url=\"/openapi.json\" if settings.docs_enabled else None,\n    )\n    app.state.settings = settings\n\n    app.add_exception_handler(StarletteHTTPException, _http_exception_handler)\n    app.add_exception_handler(ProblemError, _problem_error_handler)\n    app.add_exception_handler(RequestValidationError, _validation_exception_handler)\n    app.add_exception_handler(Exception, _unhandled_exception_handler)\n\n    # add_middleware は後に足したものが外側。CORS を外側にして、エラー応答にも CORS ヘッダーが付くようにする。\n    app.add_middleware(BodySizeLimitMiddleware, max_bytes=settings.max_body_bytes)\n    app.add_middleware(RequestIdMiddleware, trust_incoming=settings.trust_request_id_header)\n    if settings.cors_origins:\n        app.add_middleware(\n            CORSMiddleware,\n            allow_origins=settings.cors_origins,\n            allow_credentials=settings.cors_allow_credentials,\n            allow_methods=[\"GET\", \"POST\", \"PUT\", \"PATCH\", \"DELETE\", \"OPTIONS\"],\n            allow_headers=[\"Authorization\", \"Content-Type\", \"If-Match\", REQUEST_ID_HEADER],\n            expose_headers=[REQUEST_ID_HEADER, \"ETag\", \"Location\"],\n            max_age=600,\n        )\n\n    @app.get(\"/healthz\", include_in_schema=False)\n    async def healthz() -> dict[str, str]:\n        return {\"status\": \"ok\", \"version\": settings.version}\n\n    for router in routers:\n        app.include_router(router, prefix=settings.api_prefix)\n    return app\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"使用例: main.py でアプリを組み立てる。\n\n起動: uvicorn main:app --host 0.0.0.0 --port 8000（本番は --proxy-headers --forwarded-allow-ips で手前のプロキシを指定）\n.env の例（コミットしない）:\n    APP_NAME=orders-api\n    APP_VERSION=1.4.0\n    APP_ENVIRONMENT=production\n    APP_API_PREFIX=/api/v1\n    APP_CORS_ORIGINS=https://app.example.com,https://admin.example.com\n    APP_DATABASE_URL=postgresql://...（秘密。App Service ならアプリ設定・Key Vault 参照から渡す）\n\"\"\"\nfrom __future__ import annotations\n\nimport logging\nfrom contextlib import AsyncExitStack\nfrom typing import Annotated, Any\n\nimport httpx\nfrom fastapi import APIRouter, Depends, Request\n\nfrom fastapi_app import ProblemError, RequestIdLogFilter, Settings, create_app, get_http_client\n\n# ログに request_id を出す（uvicorn のアクセスログとも並べて追える）\nhandler = logging.StreamHandler()\nhandler.addFilter(RequestIdLogFilter())\nhandler.setFormatter(logging.Formatter(\"%(asctime)s %(levelname)s [%(request_id)s] %(name)s: %(message)s\"))\nlogging.basicConfig(level=logging.INFO, handlers=[handler])\n\n\nasync def resources(settings: Settings, stack: AsyncExitStack) -> dict[str, Any]:\n    \"\"\"DB プールなどを準備して request.state に載せる。後片付けは stack に登録する（逆順で呼ばれる）。\"\"\"\n    # 例: SQLAlchemy の非同期エンジン\n    # engine = create_async_engine(settings.database_url.get_secret_value(), pool_pre_ping=True)\n    # stack.push_async_callback(engine.dispose)\n    # return {\"engine\": engine}\n    return {}\n\n\norders = APIRouter(prefix=\"/orders\", tags=[\"orders\"])\n\n\n@orders.get(\"/{order_id}/shipping\")\nasync def shipping_status(order_id: str, request: Request,\n                          http: Annotated[httpx.AsyncClient, Depends(get_http_client)]) -> dict[str, Any]:\n    # 共有クライアントで外部 API を呼ぶ（タイムアウトは APP_HTTP_TIMEOUT_SECONDS）。リクエスト ID を引き継ぐ。\n    try:\n        res = await http.get(f\"https://carrier.example.com/v1/shipments/{order_id}\",\n                             headers={\"x-request-id\": request.state.request_id})\n    except httpx.TimeoutException:\n        raise ProblemError(504, \"配送業者の API が応答しない\", type_=\"https://errors.example.com/upstream-timeout\")\n    if res.status_code == 404:\n        raise ProblemError(404, \"配送情報が見つからない\")\n    res.raise_for_status()\n    return res.json()\n\n\napp = create_app(routers=[orders], resources=resources)\n# 他のスニペットと組み合わせる場合:\n#   from fastapi_crud_router import create_items_router, InMemoryItemRepository\n#   from fastapi_auth import JWTVerifier, OIDCSettings, get_principal\n#   app = create_app(routers=[orders, create_items_router(get_owner_id=owner_from_principal)], resources=resources)\n",
+      "role": "example"
+    },
+    {
+      "name": "test_fastapi_app.py",
+      "language": "python",
+      "code": "\"\"\"fastapi_app のテスト。TestClient（httpx）で lifespan・リクエスト ID・problem+json・CORS・設定の検証を確かめる（外部には接続しない）。\"\"\"\nfrom __future__ import annotations\n\nimport logging\nfrom contextlib import AsyncExitStack\nfrom typing import Annotated, Any\n\nimport httpx\nimport pytest\nfrom fastapi import APIRouter, Depends, HTTPException\nfrom fastapi.testclient import TestClient\nfrom pydantic import BaseModel, Field, ValidationError\n\nfrom fastapi_app import PROBLEM_JSON, ProblemError, RequestIdLogFilter, Settings, create_app, get_http_client, request_id_var\n\n\nclass Body(BaseModel):\n    name: str = Field(min_length=1)\n    password: str\n\n\ndef make_router(log: list[str]) -> APIRouter:\n    r = APIRouter(prefix=\"/things\", tags=[\"things\"])\n\n    @r.get(\"/http\")\n    async def uses_http(client: Annotated[httpx.AsyncClient, Depends(get_http_client)]) -> dict[str, Any]:\n        return {\"timeout\": client.timeout.read, \"closed\": client.is_closed}\n\n    @r.post(\"\")\n    async def create(body: Body) -> dict[str, str]:\n        return {\"name\": body.name}\n\n    @r.get(\"/missing\")\n    async def missing() -> None:\n        raise HTTPException(404, detail=\"見つからない\")\n\n    @r.get(\"/conflict\")\n    async def conflict() -> None:\n        raise HTTPException(409, detail={\"detail\": \"同名がある\", \"code\": \"duplicate\"})\n\n    @r.get(\"/problem\")\n    async def problem() -> None:\n        raise ProblemError(402, \"残高が足りない\", type_=\"https://errors.example/insufficient-funds\", balance=0)\n\n    @r.get(\"/boom\")\n    async def boom() -> None:\n        raise RuntimeError(\"秘密の内部情報\")\n\n    @r.get(\"/rid\")\n    async def rid() -> dict[str, str | None]:\n        log.append(request_id_var.get() or \"\")\n        return {\"rid\": request_id_var.get()}\n\n    return r\n\n\n@pytest.fixture()\ndef events() -> list[str]:\n    return []\n\n\n@pytest.fixture()\ndef client(events: list[str]):\n    async def resources(settings: Settings, stack: AsyncExitStack) -> dict[str, Any]:\n        events.append(\"open\")\n        stack.callback(lambda: events.append(\"close\"))\n        return {\"db\": \"fake-pool\"}\n\n    settings = Settings(_env_file=None, name=\"テスト API\", version=\"1.2.3\", api_prefix=\"/api/v1\",\n                        cors_origins=\"https://app.example, http://localhost:3000\", max_body_bytes=200)\n    app = create_app(settings, routers=[make_router(events)], resources=resources)\n    with TestClient(app, raise_server_exceptions=False) as c:\n        yield c\n\n\ndef test_lifespan_で資源を準備し後片付けする(events: list[str]):\n    app = create_app(Settings(_env_file=None), resources=lambda s, st: _record(events, st))\n    with TestClient(app) as c:\n        assert events == [\"open\"]\n        assert c.get(\"/healthz\").json() == {\"status\": \"ok\", \"version\": \"0.1.0\"}\n    assert events == [\"open\", \"close\"]\n\n\nasync def _record(events: list[str], stack: AsyncExitStack) -> dict[str, Any]:\n    events.append(\"open\")\n    stack.callback(lambda: events.append(\"close\"))\n    return {}\n\n\ndef test_共有の_http_クライアントとルーターの接頭辞(client: TestClient):\n    r = client.get(\"/api/v1/things/http\")\n    assert r.status_code == 200\n    assert r.json() == {\"timeout\": 10.0, \"closed\": False}\n\n\ndef test_openapi_のタイトルと版(client: TestClient):\n    doc = client.get(\"/openapi.json\").json()\n    assert doc[\"info\"] == {\"title\": \"テスト API\", \"version\": \"1.2.3\"}\n    assert \"/healthz\" not in doc[\"paths\"]\n\n\ndef test_本番では_docs_を閉じる():\n    app = create_app(Settings(_env_file=None, environment=\"production\"))\n    with TestClient(app) as c:\n        assert c.get(\"/openapi.json\").status_code == 404\n        assert c.get(\"/docs\").status_code == 404\n\n\ndef test_リクエスト_ID_を受け取るか作る(client: TestClient, events: list[str]):\n    r = client.get(\"/api/v1/things/rid\", headers={\"X-Request-ID\": \"abc-123\"})\n    assert r.headers[\"x-request-id\"] == \"abc-123\"\n    assert r.json() == {\"rid\": \"abc-123\"}\n    # 不正な形式（改行・長すぎ）は使わず、新たに作る\n    r = client.get(\"/api/v1/things/rid\", headers={\"X-Request-ID\": \"x\" * 200})\n    assert len(r.headers[\"x-request-id\"]) == 32\n    assert r.json()[\"rid\"] == r.headers[\"x-request-id\"]\n\n\ndef test_HTTPException_は_problem_json(client: TestClient):\n    r = client.get(\"/api/v1/things/missing\", headers={\"X-Request-ID\": \"rid-1\"})\n    assert r.status_code == 404\n    assert r.headers[\"content-type\"] == PROBLEM_JSON\n    assert r.json() == {\"type\": \"about:blank\", \"title\": \"Not Found\", \"status\": 404, \"detail\": \"見つからない\",\n                        \"instance\": \"/api/v1/things/missing\", \"request_id\": \"rid-1\"}\n    r = client.get(\"/api/v1/things/conflict\")\n    assert r.status_code == 409 and r.json()[\"detail\"] == \"同名がある\" and r.json()[\"code\"] == \"duplicate\"\n\n\ndef test_存在しないパスとメソッドも_problem_json(client: TestClient):\n    r = client.get(\"/nope\")\n    assert r.status_code == 404 and r.headers[\"content-type\"] == PROBLEM_JSON\n    assert \"detail\" not in r.json()  # title と同じなら省く\n    r = client.delete(\"/healthz\")\n    assert r.status_code == 405 and r.headers[\"allow\"] == \"GET\"\n\n\ndef test_ProblemError_は_type_と追加項目を返す(client: TestClient):\n    r = client.get(\"/api/v1/things/problem\")\n    assert r.status_code == 402\n    body = r.json()\n    assert body[\"type\"] == \"https://errors.example/insufficient-funds\" and body[\"balance\"] == 0 and body[\"title\"] == \"Payment Required\"\n\n\ndef test_検証エラーは入力値を返さない(client: TestClient):\n    r = client.post(\"/api/v1/things\", json={\"name\": \"\", \"password\": \"hunter2\"})\n    assert r.status_code == 422\n    body = r.json()\n    assert body[\"title\"] == \"Unprocessable Content\"\n    assert body[\"errors\"] == [{\"loc\": [\"body\", \"name\"], \"msg\": \"String should have at least 1 character\", \"type\": \"string_too_short\"}]\n    assert \"hunter2\" not in r.text\n\n\ndef test_Content_Type_のない本文は_JSON_として読まない(client: TestClient):\n    r = client.post(\"/api/v1/things\", content=b'{\"name\":\"a\",\"password\":\"p\"}', headers={\"content-type\": \"\"})\n    assert r.status_code == 422\n\n\ndef test_本文サイズの上限で_413(client: TestClient):\n    r = client.post(\"/api/v1/things\", json={\"name\": \"a\" * 300, \"password\": \"p\"}, headers={\"X-Request-ID\": \"rid-413\"})\n    assert r.status_code == 413\n    assert r.headers[\"content-type\"] == PROBLEM_JSON and r.json()[\"request_id\"] == \"rid-413\"\n    # Content-Length のない chunked の本文も読みながら数えて止める\n    chunks = iter([b'{\"name\": \"', b\"a\" * 150, b\"a\" * 150, b'\", \"password\": \"p\"}'])\n    r = client.post(\"/api/v1/things\", content=chunks, headers={\"content-type\": \"application/json\"})\n    assert r.status_code == 413 and r.headers[\"content-type\"] == PROBLEM_JSON\n    # 上限ちょうどは通る\n    body = b'{\"name\": \"' + b\"a\" * (200 - 29) + b'\", \"password\": \"p\"}'\n    assert len(body) == 200\n    r = client.post(\"/api/v1/things\", content=body, headers={\"content-type\": \"application/json\"})\n    assert r.status_code == 200\n\n\ndef test_想定外の例外は中身を出さずに_500(client: TestClient, caplog: pytest.LogCaptureFixture):\n    with caplog.at_level(logging.ERROR, logger=\"fastapi_app\"):\n        r = client.get(\"/api/v1/things/boom\", headers={\"X-Request-ID\": \"rid-500\"})\n    assert r.status_code == 500\n    assert r.headers[\"content-type\"] == PROBLEM_JSON and r.headers[\"x-request-id\"] == \"rid-500\"\n    assert \"秘密\" not in r.text and r.json()[\"request_id\"] == \"rid-500\"\n    assert any(\"rid-500\" in rec.getMessage() for rec in caplog.records)\n\n\ndef test_CORS_は許可したオリジンだけ(client: TestClient):\n    pre = {\"Origin\": \"https://app.example\", \"Access-Control-Request-Method\": \"POST\", \"Access-Control-Request-Headers\": \"content-type\"}\n    r = client.options(\"/api/v1/things\", headers=pre)\n    assert r.status_code == 200 and r.headers[\"access-control-allow-origin\"] == \"https://app.example\"\n    r = client.options(\"/api/v1/things\", headers={**pre, \"Origin\": \"https://evil.example\"})\n    assert r.status_code == 400 and \"access-control-allow-origin\" not in r.headers\n    r = client.get(\"/api/v1/things/missing\", headers={\"Origin\": \"http://localhost:3000\"})\n    assert r.headers[\"access-control-allow-origin\"] == \"http://localhost:3000\"  # エラー応答にも付く\n\n\ndef test_設定は環境変数から読み_秘密を伏せる(monkeypatch: pytest.MonkeyPatch):\n    monkeypatch.setenv(\"APP_NAME\", \"env-api\")\n    monkeypatch.setenv(\"APP_CORS_ORIGINS\", \"https://a.example/,https://b.example\")\n    monkeypatch.setenv(\"APP_DATABASE_URL\", \"postgresql://user:pw@db/app\")\n    s = Settings(_env_file=None)\n    assert s.name == \"env-api\" and s.cors_origins == [\"https://a.example\", \"https://b.example\"]\n    assert s.database_url is not None and s.database_url.get_secret_value().endswith(\"/app\")\n    assert \"pw@\" not in repr(s) and \"pw@\" not in str(s.model_dump())\n\n\n@pytest.mark.parametrize(\"kwargs\", [\n    {\"environment\": \"production\", \"cors_origins\": \"*\"},\n    {\"cors_origins\": \"*\", \"cors_allow_credentials\": True},\n    {\"cors_origins\": \"https://a.example/path\"},\n    {\"api_prefix\": \"api\"},\n    {\"http_timeout_seconds\": 0},\n])\ndef test_設定の誤りは起動時に止める(kwargs: dict[str, Any]):\n    with pytest.raises(ValidationError):\n        Settings(_env_file=None, **kwargs)\n\n\ndef test_ログに_request_id_を足す():\n    rec = logging.LogRecord(\"x\", logging.INFO, __file__, 1, \"msg\", None, None)\n    token = request_id_var.set(\"rid-log\")\n    try:\n        assert RequestIdLogFilter().filter(rec) and getattr(rec, \"request_id\") == \"rid-log\"\n    finally:\n        request_id_var.reset(token)\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "create_app() で FastAPI アプリを組み立てる土台。環境変数と .env から読む Settings（秘密は SecretStr、本番で CORS の * を拒否）、lifespan での共有 httpx クライアントと追加資源の準備・後片付け（AsyncExitStack）、X-Request-ID のミドルウェアとログ用フィルター、HTTPException・検証エラー・想定外の例外をすべて application/problem+json で返すハンドラー、本文サイズの上限（413）、/healthz、ルーターの登録と OpenAPI のタイトル・版をまとめる。",
+    "useCases": [
+      "FastAPIを新しい案件に組み込むときの土台として。",
+      "create_app() で FastAPI アプリを組み立てる土台。環境変数と .env から読む Settings（秘密は SecretStr、本番で CORS の * を拒否）、lifespan での共有 httpx クライアントと追加資源の準備・後片付け（AsyncExitStack）、X-Request-ID のミドルウェアとログ用フィルター、HTTPException・検証エラー・想定外の例外をすべて application/problem+json で返すハンドラー、本文サイズの上限（413）、/healthz、ルーターの登録と OpenAPI のタイトル・版をまとめる。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "fastapi_app.py",
+      "FastAPI",
+      "FastAPI のプロジェクトの雛形が欲しい",
+      "FastAPI で create_app ファクトリーを作りたい",
+      "FastAPI のエラーを problem+json で返したい",
+      "FastAPI の設定を環境変数と .env から読みたい",
+      "FastAPI にリクエスト ID を付けたい",
+      "FastAPI の lifespan で接続を準備したい",
+      "fastapi",
+      "python",
+      "app-factory",
+      "pydantic-settings",
+      "lifespan",
+      "cors",
+      "request-id",
+      "problem-details",
+      "rfc9457",
+      "error-handling",
+      "healthcheck",
+      "body-limit"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "logging",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "uuid",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "collections.abc",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "contextlib",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "contextvars",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "functools",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "http",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "httpx",
+        "range": ">=0.28",
+        "kind": "runtime",
+        "notes": "pip install httpx。外部 API 用の共有 AsyncClient。TestClient も httpx を使う。"
+      },
+      {
+        "name": "fastapi",
+        "range": ">=0.165",
+        "kind": "runtime",
+        "notes": "pip install fastapi。Web フレームワーク。0.165 で確認（strict_content_type が既定で有効）。"
+      },
+      {
+        "name": "fastapi.encoders",
+        "range": ">=0.165",
+        "kind": "runtime",
+        "notes": "pip install fastapi。Web フレームワーク。0.165 で確認（strict_content_type が既定で有効）。"
+      },
+      {
+        "name": "fastapi.exceptions",
+        "range": ">=0.165",
+        "kind": "runtime",
+        "notes": "pip install fastapi。Web フレームワーク。0.165 で確認（strict_content_type が既定で有効）。"
+      },
+      {
+        "name": "fastapi.middleware.cors",
+        "range": ">=0.165",
+        "kind": "runtime",
+        "notes": "pip install fastapi。Web フレームワーク。0.165 で確認（strict_content_type が既定で有効）。"
+      },
+      {
+        "name": "fastapi.responses",
+        "range": ">=0.165",
+        "kind": "runtime",
+        "notes": "pip install fastapi。Web フレームワーク。0.165 で確認（strict_content_type が既定で有効）。"
+      },
+      {
+        "name": "pydantic",
+        "range": ">=2.10",
+        "kind": "runtime",
+        "notes": "pip install pydantic。fastapi に同梱（Field・SecretStr・検証）。"
+      },
+      {
+        "name": "pydantic_settings",
+        "range": ">=2.7",
+        "kind": "runtime",
+        "notes": "pip install pydantic-settings。環境変数・.env からの設定（NoDecode でカンマ区切りの一覧を読む）。"
+      },
+      {
+        "name": "starlette.datastructures",
+        "range": ">=1.0",
+        "kind": "runtime",
+        "notes": "pip install starlette。fastapi に同梱（HTTPException の基底・ASGI の型・Headers）。"
+      },
+      {
+        "name": "starlette.exceptions",
+        "range": ">=1.0",
+        "kind": "runtime",
+        "notes": "pip install starlette。fastapi に同梱（HTTPException の基底・ASGI の型・Headers）。"
+      },
+      {
+        "name": "starlette.types",
+        "range": ">=1.0",
+        "kind": "runtime",
+        "notes": "pip install starlette。fastapi に同梱（HTTPException の基底・ASGI の型・Headers）。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install fastapi starlette pydantic pydantic-settings httpx。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "fastapi_app.py",
+        "name": "Settings",
+        "declaration": "class Settings"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "_split_origins",
+        "declaration": "def _split_origins(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "_check_origins",
+        "declaration": "def _check_origins(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "_check_prefix",
+        "declaration": "def _check_prefix(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "_check_production",
+        "declaration": "def _check_production(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "docs_enabled",
+        "declaration": "def docs_enabled(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "get_settings",
+        "declaration": "def get_settings(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "RequestIdMiddleware",
+        "declaration": "class RequestIdMiddleware"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "__call__",
+        "declaration": "def __call__(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "send_with_id",
+        "declaration": "def send_with_id(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "BodySizeLimitMiddleware",
+        "declaration": "class BodySizeLimitMiddleware"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "__call__",
+        "declaration": "def __call__(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "limited_receive",
+        "declaration": "def limited_receive(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "RequestIdLogFilter",
+        "declaration": "class RequestIdLogFilter"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "filter",
+        "declaration": "def filter(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "ProblemError",
+        "declaration": "class ProblemError"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "problem_response",
+        "declaration": "def problem_response(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "_phrase",
+        "declaration": "def _phrase(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "_http_exception_handler",
+        "declaration": "def _http_exception_handler(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "_problem_error_handler",
+        "declaration": "def _problem_error_handler(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "_validation_exception_handler",
+        "declaration": "def _validation_exception_handler(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "_unhandled_exception_handler",
+        "declaration": "def _unhandled_exception_handler(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "get_http_client",
+        "declaration": "def get_http_client(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "get_app_settings",
+        "declaration": "def get_app_settings(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "create_app",
+        "declaration": "def create_app(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "lifespan",
+        "declaration": "def lifespan(...)"
+      },
+      {
+        "file": "fastapi_app.py",
+        "name": "healthz",
+        "declaration": "def healthz(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "fastapi_app.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_fastapi_app.py）を同じフォルダーに置き、pytest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "本文サイズの上限は自前の ASGI ミドルウェアで行う（FastAPI 0.165 の max_body_size 引数は例外ハンドラーより外側で text/plain の 413 を返すため使わない）。500 の応答は最外層の ServerErrorMiddleware が返すので CORS ヘッダーが付かない。X-Request-ID は形式が安全なものだけ受け取る（信頼できないクライアントから直接受けるなら trust_request_id_header=False）。本番では /docs と /openapi.json を閉じる。FastAPI 0.165 のネイティブの OpenTelemetry 計装は既定でグローバルのプロバイダーに送るため、ログの送り先を設定すると例外メッセージも送られる。Starlette 1.x の TestClient は httpx を使うと非推奨の警告（httpx2 を勧める）が出る。",
+      "同梱テスト（fastapi.testclient の TestClient・httpx）で lifespan の準備と後片付け、共有クライアントとルーターの接頭辞、OpenAPI のタイトル・版と本番での非公開、リクエスト ID の受け取りと生成、404 / 405 / 409 / 402 / 422 / 413（Content-Length と chunked）/ 500 の problem+json と中身の非公開、検証エラーで入力値を返さないこと、Content-Type のない本文の拒否、CORS の許可・拒否、設定の環境変数からの読み込みと誤りの検出を確認。FastAPI 0.165.0・Starlette 1.10・Pydantic 2.14・pydantic-settings 2.16・Python 3.13 で実行。uvicorn での起動・プロキシ越しの動作は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・pytest を実行する。",
+      "同梱のテスト（test_fastapi_app.py）を実行する（pip install fastapi starlette pydantic pydantic-settings httpx pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/fastapi/fastapi_app.py",
+    "commit": null,
+    "sha256": "8332055ebcadd91b34f404ef1e9a9dd9ce2fe61b4aedfb35f17226e99d04801a",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "fastapi_app.py",
+      "path": "scripts/catalog/stack-library/fastapi/fastapi_app.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "f1b0c1e000600b14fa823785d9c684973fe0c1b2962192f0cbf8266609afeb21",
+    "checkedAt": "2026-11-28T10:53:53.684Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（20 passed, 1 warning）。外部サービス（JWKS など）は差し替えて未接続",
+        "command": "npm run catalog:test-databricks -- --library=stack-library",
+        "checkedAt": "2026-11-28T10:53:53.684Z"
+      }
+    ]
+  }
+}

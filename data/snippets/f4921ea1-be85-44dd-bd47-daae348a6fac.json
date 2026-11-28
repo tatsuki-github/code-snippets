@@ -1,0 +1,277 @@
+{
+  "schemaVersion": 2,
+  "id": "f4921ea1-be85-44dd-bd47-daae348a6fac",
+  "title": "Supabase Auth の Server Actions とコールバック（メール＋パスワード・マジックリンク OTP・OAuth の開始と PKCE・サインアウト・/auth/callback の exchangeCodeForSession と verifyOtp・next の同一オリジン検証）",
+  "description": "Next.js の Server Actions で、メール＋パスワードのサインイン、マジックリンク（登録の有無を漏らさない応答・新規登録はさせない）、許可したプロバイダーだけの OAuth の開始、サインアウトを行い、OAuth とメールのリンクの戻り先の Route Handler で code の交換（PKCE）または token_hash の確認をしてセッションを Cookie に書く。戻り先の next は同一オリジンのパスに限定し、オープンリダイレクトを防ぐ。useActionState で使う結果の形と入力の検証（zod）を含む。\n前提・注意: Supabase ダッシュボードの Site URL と Redirect URLs に NEXT_PUBLIC_SITE_URL/auth/callback を登録する（Host ヘッダーは使わない）。PKCE の code_verifier はログインを始めたブラウザーの Cookie にあるため、別のブラウザーでメールのリンクを開くと code の交換は失敗する（token_hash 方式のメールテンプレートなら通る）。'use server' のファイルは async 関数しか export できない。redirect() を try / catch の中で呼ばない。総当たり対策は Supabase のレート制限と CAPTCHA で行う。OAuth のプロバイダーはダッシュボードで有効にし、許可リスト（google / github / azure）を合わせる。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @supabase/ssr next zod。\n検証: 同梱テスト（supabaseAuthActions.test.ts）で、next/headers・next/navigation・next/cache を偽物にし、偽の fetch で Supabase Auth の応答を返して、パスワードのサインインの成功（セッション Cookie・revalidatePath・next への遷移）・外部の next の拒否・失敗時の文言・入力の誤り、マジックリンクの redirect_to と create_user: false・未登録と同じ応答・レート制限、OAuth の認可 URL（redirect_to・PKCE の s256）と code_verifier の Cookie・許可外のプロバイダー、サインアウト、/auth/callback の token_hash の確認・オープンリダイレクトの拒否・パスワード再設定・失敗時のリダイレクトを確認。実際の Supabase への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Next.js",
+    "Supabase",
+    "TypeScript",
+    "Zod",
+    "React"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "supabase",
+    "Supabase",
+    "案件の土台",
+    "supabase-auth",
+    "server-actions",
+    "magic-link",
+    "otp",
+    "oauth",
+    "pkce",
+    "auth-callback",
+    "open-redirect",
+    "sign-in",
+    "sign-out",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "supabaseAuthActions.ts",
+      "language": "typescript",
+      "code": "'use server';\n/**\n * Supabase Auth の Server Actions（Next.js App Router）。メール＋パスワード、マジックリンク（メールの OTP）、\n * OAuth の開始、サインアウト。戻り先（next）は safeNextPath で同一オリジンのパスに限定する。\n * - 'use server' のファイルなので、export できるのは async 関数だけ（補助関数は supabaseClients.ts に置く）。\n * - redirect() は例外で遷移を伝えるので、try / catch の中で呼ばない。\n * - 失敗時のメッセージは「メールアドレスまたはパスワードが違います」のようにまとめ、アカウントの有無を漏らさない。\n *   マジックリンクも登録の有無に関わらず同じ文言を返す（shouldCreateUser: false で新規登録はさせない）。\n * - 総当たり対策は Supabase Auth のレート制限（ダッシュボードの Rate Limits）と CAPTCHA（captchaToken）で行う。\n * - メールのリンク・OAuth の戻り先は NEXT_PUBLIC_SITE_URL + /auth/callback。Supabase の「Redirect URLs」に登録する。\n */\nimport { revalidatePath } from 'next/cache';\nimport { redirect } from 'next/navigation';\nimport { z } from 'zod';\nimport { getSiteOrigin, safeNextPath } from './supabaseClients';\nimport { createSupabaseServerClient } from './supabaseServer';\n\n/** useActionState で受け取る結果の形。 */\nexport type AuthActionState = { status: 'idle' | 'error' | 'sent'; message?: string; fieldErrors?: Record<string, string[]> };\n\nconst Email = z.string().trim().toLowerCase().pipe(z.email('メールアドレスの形式が正しくありません'));\nconst PasswordSignIn = z.object({ email: Email, password: z.string().min(8, 'パスワードは 8 文字以上です').max(128) });\n/** 使う OAuth プロバイダーだけを許可する（ダッシュボードで有効にしたもの）。 */\nconst OAuthProvider = z.enum(['google', 'github', 'azure']);\n\nconst callbackUrl = (next: string) => `${getSiteOrigin()}/auth/callback?next=${encodeURIComponent(next)}`;\nconst fieldErrors = (e: z.ZodError) => z.flattenError(e).fieldErrors as Record<string, string[]>;\n\nexport async function signInWithPassword(_prev: AuthActionState, formData: FormData): Promise<AuthActionState> {\n  const parsed = PasswordSignIn.safeParse({ email: formData.get('email'), password: formData.get('password') });\n  if (!parsed.success) return { status: 'error', message: '入力を確認してください', fieldErrors: fieldErrors(parsed.error) };\n  const supabase = await createSupabaseServerClient();\n  const { error } = await supabase.auth.signInWithPassword(parsed.data);\n  if (error) {\n    if (error.code === 'email_not_confirmed') return { status: 'error', message: 'メールアドレスの確認が済んでいません。届いたメールのリンクを開いてください' };\n    if (error.status === 429) return { status: 'error', message: '試行が多すぎます。しばらくしてからお試しください' };\n    return { status: 'error', message: 'メールアドレスまたはパスワードが違います' };\n  }\n  revalidatePath('/', 'layout');\n  redirect(safeNextPath(formData.get('next'), '/'));\n}\n\nexport async function signInWithMagicLink(_prev: AuthActionState, formData: FormData): Promise<AuthActionState> {\n  const parsed = z.object({ email: Email }).safeParse({ email: formData.get('email') });\n  if (!parsed.success) return { status: 'error', message: '入力を確認してください', fieldErrors: fieldErrors(parsed.error) };\n  const supabase = await createSupabaseServerClient();\n  const { error } = await supabase.auth.signInWithOtp({\n    email: parsed.data.email,\n    options: { shouldCreateUser: false, emailRedirectTo: callbackUrl(safeNextPath(formData.get('next'), '/')) },\n  });\n  if (error?.status === 429) return { status: 'error', message: '送信が多すぎます。しばらくしてからお試しください' };\n  // 未登録（otp_disabled / user_not_found など）でも同じ応答にする\n  if (error && error.status !== 400 && error.status !== 422) {\n    console.error('[auth] マジックリンクの送信に失敗しました', { code: error.code, status: error.status });\n    return { status: 'error', message: 'メールを送信できませんでした。時間をおいてお試しください' };\n  }\n  return { status: 'sent', message: '登録されているメールアドレスであれば、ログイン用のリンクを送信しました' };\n}\n\n/** OAuth の開始。フォームの hidden の provider / next を受け取り、プロバイダーの認可画面へ遷移する。 */\nexport async function signInWithOAuth(formData: FormData): Promise<void> {\n  const provider = OAuthProvider.parse(formData.get('provider'));\n  const supabase = await createSupabaseServerClient();\n  // PKCE の code_verifier は Cookie に保存され、/auth/callback の exchangeCodeForSession で使われる\n  const { data, error } = await supabase.auth.signInWithOAuth({\n    provider,\n    options: { redirectTo: callbackUrl(safeNextPath(formData.get('next'), '/')) },\n  });\n  if (error || !data.url) redirect('/login?error=oauth');\n  redirect(data.url);\n}\n\nexport async function signOut(): Promise<void> {\n  const supabase = await createSupabaseServerClient();\n  // scope: 'local' はこの端末だけ。全端末からログアウトさせるなら 'global'\n  await supabase.auth.signOut({ scope: 'local' });\n  revalidatePath('/', 'layout');\n  redirect('/login');\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "authCallbackRoute.ts",
+      "language": "typescript",
+      "code": "/**\n * OAuth とメール（確認・マジックリンク・招待・パスワード再設定）のコールバックの Route Handler。\n * app/auth/callback/route.ts に置くか、`export { GET } from '@/lib/supabase/authCallbackRoute'` で再エクスポートする。\n * - ?code=…（PKCE。OAuth と、テンプレートが {{ .ConfirmationURL }} のメール）→ exchangeCodeForSession。\n *   code_verifier はログインを始めたブラウザーの Cookie にあるので、別のブラウザーで開くと失敗する。\n * - ?token_hash=…&type=…（メールテンプレートを {{ .SiteURL }}/auth/callback?token_hash={{ .TokenHash }}&type=email\n *   にした場合）→ verifyOtp。別のブラウザーで開いても使える。\n * - ?next= は同一オリジンのパスだけを許す（https://evil.example や //evil.example に飛ばさない）。\n * - 失敗したら /login?error=… へ。エラーの詳細（error_description）は画面に出さずログに残す。\n */\nimport { NextResponse } from 'next/server';\nimport { z } from 'zod';\nimport { getSiteOrigin, safeNextPath } from './supabaseClients';\nimport { createSupabaseServerClient } from './supabaseServer';\n\nconst EmailOtpType = z.enum(['signup', 'invite', 'magiclink', 'recovery', 'email_change', 'email']);\n\nexport async function GET(request: Request): Promise<NextResponse> {\n  const url = new URL(request.url);\n  const origin = getSiteOrigin();\n  const type = EmailOtpType.safeParse(url.searchParams.get('type'));\n  // パスワード再設定は、再設定の画面へ（next より優先）\n  const next = type.success && type.data === 'recovery' ? '/account/reset-password' : safeNextPath(url.searchParams.get('next'), '/');\n  const fail = (reason: string) => NextResponse.redirect(new URL(`/login?error=${encodeURIComponent(reason)}`, origin), 303);\n\n  const providerError = url.searchParams.get('error');\n  if (providerError) {\n    console.warn('[auth] コールバックでエラー', { error: providerError, code: url.searchParams.get('error_code') });\n    return fail('auth_callback');\n  }\n\n  const code = url.searchParams.get('code');\n  const tokenHash = url.searchParams.get('token_hash');\n  const supabase = await createSupabaseServerClient();\n\n  if (code) {\n    const { error } = await supabase.auth.exchangeCodeForSession(code);\n    if (error) {\n      console.warn('[auth] code の交換に失敗', { code: error.code, status: error.status });\n      return fail('auth_callback');\n    }\n  } else if (tokenHash && type.success) {\n    const { error } = await supabase.auth.verifyOtp({ token_hash: tokenHash, type: type.data });\n    if (error) {\n      console.warn('[auth] メールのトークンの確認に失敗', { code: error.code, status: error.status });\n      return fail('link_expired');\n    }\n  } else {\n    return fail('invalid_link');\n  }\n  // cookies() で書いたセッションの Cookie は、この応答に Next.js が付ける\n  return NextResponse.redirect(new URL(next, origin), 303);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "supabaseServer.ts",
+      "language": "typescript",
+      "code": "/**\n * サーバー（Server Components・Server Actions・Route Handlers）用の Supabase クライアント。\n * - next/headers の cookies() で Cookie を getAll / setAll する（@supabase/ssr 0.12 の方式。get/set/remove は非推奨）。\n * - 要求ごとに新しいクライアントを作る（Cookie と、認証 Cookie に付けるキャッシュ禁止ヘッダーが要求ごとのため）。\n * - Server Component からは Cookie を書けない（setAll が例外になる）。セッションの更新は proxy（supabaseProxy.ts）が\n *   行うので、ここでは握りつぶしてよい。\n * - 利用者の確認は getClaims()（JWT の署名を検証）か getUser()（Auth サーバーに問い合わせる）で行う。\n *   getSession() の user は Cookie の中身をそのまま返すだけなので、認可の判断に使わない。\n */\nimport { createServerClient } from '@supabase/ssr';\nimport { cookies } from 'next/headers';\nimport { readSupabasePublicEnv } from './supabaseClients';\n\n// eslint-disable-next-line @typescript-eslint/no-explicit-any\nexport async function createSupabaseServerClient<Database = any>() {\n  const cookieStore = await cookies();\n  const { url, publishableKey } = readSupabasePublicEnv();\n  return createServerClient<Database>(url, publishableKey, {\n    cookies: {\n      getAll() {\n        return cookieStore.getAll();\n      },\n      setAll(cookiesToSet) {\n        try {\n          for (const { name, value, options } of cookiesToSet) cookieStore.set(name, value, options);\n        } catch {\n          // Server Component から呼ばれた場合は書けない。proxy がセッションを更新するので無視する\n        }\n      },\n    },\n  });\n}\n\nexport interface CurrentUser {\n  id: string;\n  email: string | undefined;\n  role: string | undefined;\n}\n\n/** ログイン中の利用者（JWT を検証した結果）。未ログイン・期限切れ・改ざんは null。 */\nexport async function getCurrentUser(): Promise<CurrentUser | null> {\n  const supabase = await createSupabaseServerClient();\n  const { data, error } = await supabase.auth.getClaims();\n  if (error || !data?.claims?.sub) return null;\n  const claims = data.claims;\n  return { id: claims.sub, email: typeof claims.email === 'string' ? claims.email : undefined, role: typeof claims.role === 'string' ? claims.role : undefined };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "supabaseClients.ts",
+      "language": "typescript",
+      "code": "/**\n * Supabase を Next.js（App Router）で使うときの共通設定。ブラウザー・サーバー・proxy・管理用の各クライアント\n * （supabaseBrowser.ts / supabaseServer.ts / supabaseProxy.ts / supabaseAdmin.ts）がここを使う。\n * - 公開してよいのは URL と publishable キー（旧 anon キー）だけ。NEXT_PUBLIC_ の変数はビルド時にブラウザー向けの\n *   JS に埋め込まれる。secret キー（旧 service_role キー）を NEXT_PUBLIC_ に入れていたら起動時に止める。\n * - Next.js が NEXT_PUBLIC_ の値を埋め込むのは `process.env.NEXT_PUBLIC_X` と字句どおりに書いた箇所だけなので、\n *   既定の引数でそのまま参照している（process.env[name] のような動的な参照にしない）。\n * - safeNextPath: ログイン後の戻り先（?next=）を同一オリジンのパスに限定する（オープンリダイレクト対策）。\n */\nimport { z } from 'zod';\n\nexport interface SupabasePublicEnv {\n  url: string;\n  publishableKey: string;\n}\n\nconst SupabaseUrl = z\n  .string({ error: 'NEXT_PUBLIC_SUPABASE_URL を設定してください' })\n  .url('NEXT_PUBLIC_SUPABASE_URL の形式が不正です')\n  .refine((u) => {\n    const { protocol, hostname } = new URL(u);\n    return protocol === 'https:' || (protocol === 'http:' && ['localhost', '127.0.0.1', 'host.docker.internal'].includes(hostname));\n  }, 'Supabase の URL は https（ローカル開発は http://localhost も可）にしてください')\n  .transform((u) => u.replace(/\\/+$/, ''));\n\n/** JWT 形式の旧キーなら role を読む（署名は検証しない。誤設定の検出だけに使う）。 */\nfunction legacyJwtRole(key: string): string | undefined {\n  const parts = key.split('.');\n  if (parts.length !== 3) return undefined;\n  try {\n    const json = JSON.parse(atob(parts[1]!.replace(/-/g, '+').replace(/_/g, '/')));\n    return typeof json?.role === 'string' ? json.role : undefined;\n  } catch {\n    return undefined;\n  }\n}\n\n/** キーが secret（サーバー専用）なら true。 */\nexport function isSecretKey(key: string): boolean {\n  return key.startsWith('sb_secret_') || legacyJwtRole(key) === 'service_role';\n}\n\n/**\n * ブラウザーにも出してよい設定を読む。publishable キーがなければ旧 anon キーを使う。\n * secret キーが入っていたら例外（ブラウザーへの漏えいを防ぐ）。\n */\nexport function readSupabasePublicEnv(\n  env: Record<string, string | undefined> = {\n    NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,\n    NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,\n    NEXT_PUBLIC_SUPABASE_ANON_KEY: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,\n  },\n): SupabasePublicEnv {\n  const url = SupabaseUrl.parse(env.NEXT_PUBLIC_SUPABASE_URL);\n  const publishableKey = env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || env.NEXT_PUBLIC_SUPABASE_ANON_KEY;\n  if (!publishableKey) throw new Error('NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY（または旧 NEXT_PUBLIC_SUPABASE_ANON_KEY）を設定してください');\n  if (isSecretKey(publishableKey)) {\n    throw new Error('公開用の環境変数に secret / service_role キーが入っています。publishable（anon）キーに替え、secret キーを再発行してください');\n  }\n  return { url, publishableKey };\n}\n\n/**\n * 認証のメール・OAuth の戻り先に使うサイトのオリジン。Host ヘッダーは偽装できるので使わず、環境変数で固定する。\n * Vercel のプレビューでは NEXT_PUBLIC_VERCEL_URL を使う（Supabase 側の Redirect URLs に許可の登録が要る）。\n */\nexport function getSiteOrigin(\n  env: Record<string, string | undefined> = {\n    NEXT_PUBLIC_SITE_URL: process.env.NEXT_PUBLIC_SITE_URL,\n    NEXT_PUBLIC_VERCEL_URL: process.env.NEXT_PUBLIC_VERCEL_URL,\n  },\n): string {\n  const raw = env.NEXT_PUBLIC_SITE_URL || (env.NEXT_PUBLIC_VERCEL_URL ? `https://${env.NEXT_PUBLIC_VERCEL_URL}` : '');\n  if (!raw) throw new Error('NEXT_PUBLIC_SITE_URL を設定してください（例: https://app.example.com、開発は http://localhost:3000）');\n  const u = new URL(raw);\n  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(u.hostname))) {\n    throw new Error('NEXT_PUBLIC_SITE_URL は https にしてください');\n  }\n  return u.origin;\n}\n\n/**\n * ?next= の値を「同一オリジンのパス」に限定する。外部 URL・//evil.example・/\\evil・制御文字・長すぎる値は fallback。\n * 戻り値は「/path?query#hash」の形（オリジンは含めない）。\n */\nexport function safeNextPath(next: unknown, fallback = '/'): string {\n  if (typeof next !== 'string' || next.length === 0 || next.length > 2048) return fallback;\n  if (!next.startsWith('/') || next.startsWith('//') || next.includes('\\\\') || /[\\u0000-\\u001f\\u007f]/.test(next)) return fallback;\n  const base = 'https://next-path.invalid';\n  let u: URL;\n  try {\n    u = new URL(next, base);\n  } catch {\n    return fallback;\n  }\n  if (u.origin !== base) return fallback;\n  return `${u.pathname}${u.search}${u.hash}`;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.tsx",
+      "language": "tsx",
+      "code": "/**\n * 使用例: app/login/page.tsx（クライアント コンポーネントのフォーム）と app/auth/callback/route.ts。\n *   app/auth/callback/route.ts:  export { GET } from '@/lib/supabase/authCallbackRoute';\n *   src/lib/supabase/actions.ts: supabaseAuthActions.ts（先頭の 'use server' を残す）\n * Supabase ダッシュボード: Authentication → URL Configuration の Site URL と Redirect URLs に\n *   https://app.example.com/auth/callback（開発は http://localhost:3000/auth/callback）を登録する。\n * メールテンプレートを token_hash 方式にする場合（別のブラウザーで開いても通る）:\n *   <a href=\"{{ .SiteURL }}/auth/callback?token_hash={{ .TokenHash }}&type=email&next=/dashboard\">ログイン</a>\n */\n'use client';\nimport { useActionState } from 'react';\nimport { signInWithMagicLink, signInWithOAuth, signInWithPassword, signOut, type AuthActionState } from './supabaseAuthActions';\n\nconst initial: AuthActionState = { status: 'idle' };\n\nexport default function LoginPage({ next = '/dashboard' }: { next?: string }) {\n  const [state, passwordAction, pending] = useActionState(signInWithPassword, initial);\n  const [linkState, magicLinkAction, sending] = useActionState(signInWithMagicLink, initial);\n\n  return (\n    <main>\n      <form action={passwordAction}>\n        <input type=\"hidden\" name=\"next\" value={next} />\n        <label>\n          メールアドレス\n          <input name=\"email\" type=\"email\" autoComplete=\"email\" required />\n        </label>\n        {state.fieldErrors?.email && <p role=\"alert\">{state.fieldErrors.email[0]}</p>}\n        <label>\n          パスワード\n          <input name=\"password\" type=\"password\" autoComplete=\"current-password\" required minLength={8} />\n        </label>\n        <button disabled={pending}>ログイン</button>\n        {state.status === 'error' && <p role=\"alert\">{state.message}</p>}\n      </form>\n\n      <form action={magicLinkAction}>\n        <input type=\"hidden\" name=\"next\" value={next} />\n        <input name=\"email\" type=\"email\" autoComplete=\"email\" required />\n        <button disabled={sending}>ログイン用のリンクを送る</button>\n        {linkState.message && <p role=\"status\">{linkState.message}</p>}\n      </form>\n\n      <form action={signInWithOAuth}>\n        <input type=\"hidden\" name=\"next\" value={next} />\n        <button name=\"provider\" value=\"google\">Google でログイン</button>\n        <button name=\"provider\" value=\"github\">GitHub でログイン</button>\n      </form>\n\n      <form action={signOut}>\n        <button>ログアウト</button>\n      </form>\n    </main>\n  );\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "supabaseAuthActions.test.ts",
+      "language": "typescript",
+      "code": "import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';\n\nconst jar = new Map<string, string>();\nvi.mock('next/headers', () => ({\n  cookies: async () => ({\n    getAll: () => [...jar].map(([name, value]) => ({ name, value })),\n    set: (name: string, value: string) => void (value ? jar.set(name, value) : jar.delete(name)),\n  }),\n}));\nclass RedirectSignal extends Error {\n  constructor(public url: string) {\n    super(`NEXT_REDIRECT:${url}`);\n  }\n}\nvi.mock('next/navigation', () => ({\n  redirect: (url: string) => {\n    throw new RedirectSignal(url);\n  },\n}));\nconst revalidatePath = vi.fn();\nvi.mock('next/cache', () => ({ revalidatePath: (...a: unknown[]) => revalidatePath(...a) }));\n\nimport { signInWithMagicLink, signInWithOAuth, signInWithPassword, signOut, type AuthActionState } from './supabaseAuthActions';\nimport { GET } from './authCallbackRoute';\n\nconst SUPA = 'https://abcdefghijkl.supabase.co';\nconst idle: AuthActionState = { status: 'idle' };\nconst form = (o: Record<string, string>) => {\n  const f = new FormData();\n  for (const [k, v] of Object.entries(o)) f.set(k, v);\n  return f;\n};\nconst session = { access_token: 'a.b.c', refresh_token: 'r', expires_in: 3600, token_type: 'bearer', user: { id: 'u1', email: 'a@example.com' } };\ntype Handler = (url: URL, init: RequestInit) => Response;\nlet handler: Handler;\nconst calls: { url: URL; body: unknown }[] = [];\n\nbeforeEach(() => {\n  vi.stubEnv('NEXT_PUBLIC_SUPABASE_URL', SUPA);\n  vi.stubEnv('NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY', 'sb_publishable_test');\n  vi.stubEnv('NEXT_PUBLIC_SITE_URL', 'https://app.example.com');\n  jar.clear();\n  calls.length = 0;\n  revalidatePath.mockClear();\n  handler = () => new Response('not found', { status: 404 });\n  vi.stubGlobal(\n    'fetch',\n    vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {\n      const url = new URL(String(input instanceof Request ? input.url : input));\n      calls.push({ url, body: init.body ? JSON.parse(String(init.body)) : undefined });\n      return handler(url, init);\n    }),\n  );\n});\nafterEach(() => {\n  vi.unstubAllEnvs();\n  vi.unstubAllGlobals();\n});\n\nasync function redirectOf(p: Promise<unknown>): Promise<string> {\n  try {\n    await p;\n  } catch (e) {\n    if (e instanceof RedirectSignal) return e.url;\n    throw e;\n  }\n  throw new Error('redirect しませんでした');\n}\n\ndescribe('signInWithPassword', () => {\n  it('成功したらセッションを Cookie に書き、検証済みの next へ', async () => {\n    handler = (url) => (url.pathname === '/auth/v1/token' ? Response.json(session) : new Response('', { status: 404 }));\n    const to = await redirectOf(signInWithPassword(idle, form({ email: ' A@Example.com ', password: 'password-1', next: '/projects?x=1' })));\n    expect(to).toBe('/projects?x=1');\n    expect(calls[0]!.url.searchParams.get('grant_type')).toBe('password');\n    expect(calls[0]!.body).toMatchObject({ email: 'a@example.com', password: 'password-1' });\n    expect([...jar.keys()]).toContain('sb-abcdefghijkl-auth-token');\n    expect(revalidatePath).toHaveBeenCalledWith('/', 'layout');\n  });\n  it('外部の next は / にする', async () => {\n    handler = () => Response.json(session);\n    await expect(redirectOf(signInWithPassword(idle, form({ email: 'a@example.com', password: 'password-1', next: 'https://evil.example' })))).resolves.toBe('/');\n  });\n  it('認証の失敗はアカウントの有無を漏らさない文言、入力の誤りは通信せずに返す', async () => {\n    handler = () => Response.json({ code: 400, error_code: 'invalid_credentials', msg: 'Invalid login credentials' }, { status: 400 });\n    await expect(signInWithPassword(idle, form({ email: 'a@example.com', password: 'password-1' }))).resolves.toEqual({\n      status: 'error',\n      message: 'メールアドレスまたはパスワードが違います',\n    });\n    const before = calls.length;\n    const bad = await signInWithPassword(idle, form({ email: 'not-email', password: 'short' }));\n    expect(bad.status).toBe('error');\n    expect(Object.keys(bad.fieldErrors!)).toEqual(expect.arrayContaining(['email', 'password']));\n    expect(calls.length).toBe(before);\n  });\n});\n\ndescribe('signInWithMagicLink', () => {\n  it('戻り先を /auth/callback にし、新規登録はさせない', async () => {\n    handler = () => Response.json({});\n    const r = await signInWithMagicLink(idle, form({ email: 'a@example.com', next: '/dashboard' }));\n    expect(r.status).toBe('sent');\n    expect(calls[0]!.url.pathname).toBe('/auth/v1/otp');\n    expect(calls[0]!.url.searchParams.get('redirect_to')).toBe('https://app.example.com/auth/callback?next=%2Fdashboard');\n    expect(calls[0]!.body).toMatchObject({ email: 'a@example.com', create_user: false });\n  });\n  it('未登録でも同じ応答（422）、レート制限は伝える', async () => {\n    handler = () => Response.json({ code: 422, error_code: 'otp_disabled', msg: 'Signups not allowed for otp' }, { status: 422 });\n    expect((await signInWithMagicLink(idle, form({ email: 'nobody@example.com' }))).status).toBe('sent');\n    handler = () => Response.json({ code: 429, error_code: 'over_email_send_rate_limit', msg: 'rate limit' }, { status: 429 });\n    expect((await signInWithMagicLink(idle, form({ email: 'a@example.com' }))).status).toBe('error');\n  });\n});\n\ndescribe('signInWithOAuth / signOut', () => {\n  it('許可したプロバイダーだけ。認可 URL へ遷移し、PKCE の code_verifier を Cookie に置く', async () => {\n    const to = await redirectOf(signInWithOAuth(form({ provider: 'github', next: '/dashboard' })));\n    const u = new URL(to);\n    expect(u.origin + u.pathname).toBe(`${SUPA}/auth/v1/authorize`);\n    expect(u.searchParams.get('provider')).toBe('github');\n    expect(u.searchParams.get('redirect_to')).toBe('https://app.example.com/auth/callback?next=%2Fdashboard');\n    expect(u.searchParams.get('code_challenge_method')).toBe('s256');\n    expect([...jar.keys()].some((k) => k.endsWith('-code-verifier'))).toBe(true);\n    await expect(signInWithOAuth(form({ provider: 'evil' }))).rejects.toThrow();\n  });\n  it('サインアウトはログイン画面へ', async () => {\n    await expect(redirectOf(signOut())).resolves.toBe('/login');\n  });\n});\n\ndescribe('GET /auth/callback', () => {\n  const get = (q: string) => GET(new Request(`https://internal-host:3000/auth/callback?${q}`));\n\n  it('token_hash を確認し、同一オリジンの next へ（オリジンは NEXT_PUBLIC_SITE_URL）', async () => {\n    handler = (url) => (url.pathname === '/auth/v1/verify' ? Response.json(session) : new Response('', { status: 404 }));\n    const res = await get('token_hash=abc&type=email&next=%2Fdashboard');\n    expect(res.status).toBe(303);\n    expect(res.headers.get('location')).toBe('https://app.example.com/dashboard');\n    expect(calls[0]!.body).toMatchObject({ token_hash: 'abc', type: 'email' });\n  });\n  it('オープンリダイレクトを防ぐ', async () => {\n    handler = () => Response.json(session);\n    for (const next of ['https://evil.example', '//evil.example', '/\\\\evil.example']) {\n      const res = await get(`token_hash=abc&type=magiclink&next=${encodeURIComponent(next)}`);\n      expect(res.headers.get('location')).toBe('https://app.example.com/');\n    }\n  });\n  it('パスワード再設定は専用の画面へ', async () => {\n    handler = () => Response.json(session);\n    expect((await get('token_hash=abc&type=recovery&next=%2Fx')).headers.get('location')).toBe('https://app.example.com/account/reset-password');\n  });\n  it('code の交換に失敗（code_verifier がない）・期限切れ・不正なリンクはログイン画面へ', async () => {\n    expect((await get('code=xyz')).headers.get('location')).toBe('https://app.example.com/login?error=auth_callback');\n    handler = () => Response.json({ code: 403, error_code: 'otp_expired', msg: 'expired' }, { status: 403 });\n    expect((await get('token_hash=abc&type=email')).headers.get('location')).toBe('https://app.example.com/login?error=link_expired');\n    expect((await get('type=unknown')).headers.get('location')).toBe('https://app.example.com/login?error=invalid_link');\n    expect((await get('error=access_denied&error_description=x')).headers.get('location')).toBe('https://app.example.com/login?error=auth_callback');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Next.js の Server Actions で、メール＋パスワードのサインイン、マジックリンク（登録の有無を漏らさない応答・新規登録はさせない）、許可したプロバイダーだけの OAuth の開始、サインアウトを行い、OAuth とメールのリンクの戻り先の Route Handler で code の交換（PKCE）または token_hash の確認をしてセッションを Cookie に書く。戻り先の next は同一オリジンのパスに限定し、オープンリダイレクトを防ぐ。useActionState で使う結果の形と入力の検証（zod）を含む。",
+    "useCases": [
+      "Supabaseを新しい案件に組み込むときの土台として。",
+      "Next.js の Server Actions で、メール＋パスワードのサインイン、マジックリンク（登録の有無を漏らさない応答・新規登録はさせない）、許可したプロバイダーだけの OAuth の開始、サインアウトを行い、OAuth とメールのリンクの戻り先の Route Handler で code の交換（PKCE）または token_hash の確認をしてセッションを Cookie に書く。戻り先の next は同一オリジンのパスに限定し、オープンリダイレクトを防ぐ。useActionState で使う結果の形と入力の検証（zod）を含む。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "supabaseAuthActions.ts",
+      "Supabase",
+      "Supabase でログイン画面を作りたい",
+      "Server Actions で Supabase にサインイン",
+      "マジックリンクでログインさせたい",
+      "Supabase の OAuth のコールバック",
+      "exchangeCodeForSession の置き場所",
+      "ログイン後に元のページへ戻したい",
+      "オープンリダイレクトを防ぎたい",
+      "supabase-auth",
+      "server-actions",
+      "magic-link",
+      "otp",
+      "oauth",
+      "pkce",
+      "auth-callback",
+      "open-redirect",
+      "sign-in",
+      "sign-out"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "next",
+        "range": "^16.4.6",
+        "kind": "runtime",
+        "notes": "next/headers・next/navigation・next/cache・next/server を使う。"
+      },
+      {
+        "name": "zod",
+        "range": "^4.6.7",
+        "kind": "runtime",
+        "notes": "フォームの入力の検証。"
+      },
+      {
+        "name": "@supabase/ssr",
+        "range": "^0.12.7",
+        "kind": "runtime",
+        "notes": "SSR 向けの Supabase クライアント。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @supabase/ssr next zod。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "supabaseAuthActions.ts",
+        "name": "AuthActionState",
+        "declaration": "export type AuthActionState = { status: 'idle' | 'error' | 'sent'; message?: string; fieldErrors?: Record<string, string[]> };"
+      },
+      {
+        "file": "supabaseAuthActions.ts",
+        "name": "signInWithPassword",
+        "declaration": "export async function signInWithPassword(_prev: AuthActionState, formData: FormData): Promise<AuthActionState>;"
+      },
+      {
+        "file": "supabaseAuthActions.ts",
+        "name": "signInWithMagicLink",
+        "declaration": "export async function signInWithMagicLink(_prev: AuthActionState, formData: FormData): Promise<AuthActionState>;"
+      },
+      {
+        "file": "supabaseAuthActions.ts",
+        "name": "signInWithOAuth",
+        "declaration": "export async function signInWithOAuth(formData: FormData): Promise<void>;"
+      },
+      {
+        "file": "supabaseAuthActions.ts",
+        "name": "signOut",
+        "declaration": "export async function signOut(): Promise<void>;"
+      },
+      {
+        "file": "authCallbackRoute.ts",
+        "name": "GET",
+        "declaration": "export async function GET(request: Request): Promise<NextResponse>;"
+      },
+      {
+        "file": "supabaseServer.ts",
+        "name": "createSupabaseServerClient",
+        "declaration": "export async function createSupabaseServerClient<Database = any>();"
+      },
+      {
+        "file": "supabaseServer.ts",
+        "name": "CurrentUser",
+        "declaration": "export interface CurrentUser {\n  id: string;\n  email: string | undefined;\n  role: string | undefined;\n}"
+      },
+      {
+        "file": "supabaseServer.ts",
+        "name": "getCurrentUser",
+        "declaration": "export async function getCurrentUser(): Promise<CurrentUser | null>;"
+      },
+      {
+        "file": "supabaseClients.ts",
+        "name": "SupabasePublicEnv",
+        "declaration": "export interface SupabasePublicEnv {\n  url: string;\n  publishableKey: string;\n}"
+      },
+      {
+        "file": "supabaseClients.ts",
+        "name": "isSecretKey",
+        "declaration": "export function isSecretKey(key: string): boolean;"
+      },
+      {
+        "file": "supabaseClients.ts",
+        "name": "readSupabasePublicEnv",
+        "declaration": "export function readSupabasePublicEnv(\n  env: Record<string, string | undefined> = {\n    NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,\n    NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,\n    NEXT_PUBLIC_SUPABASE_ANON_KEY: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,\n  },\n): SupabasePublicEnv;"
+      },
+      {
+        "file": "supabaseClients.ts",
+        "name": "getSiteOrigin",
+        "declaration": "export function getSiteOrigin(\n  env: Record<string, string | undefined> = {\n    NEXT_PUBLIC_SITE_URL: process.env.NEXT_PUBLIC_SITE_URL,\n    NEXT_PUBLIC_VERCEL_URL: process.env.NEXT_PUBLIC_VERCEL_URL,\n  },\n): string;"
+      },
+      {
+        "file": "supabaseClients.ts",
+        "name": "safeNextPath",
+        "declaration": "export function safeNextPath(next: unknown, fallback = '/'): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.tsx"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "supabaseAuthActions.ts、authCallbackRoute.ts、supabaseServer.ts、supabaseClients.ts を配置する（import のパスを調整する）。",
+      "example.tsx を参考に組み込む。",
+      "同梱のテスト（supabaseAuthActions.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "Supabase ダッシュボードの Site URL と Redirect URLs に NEXT_PUBLIC_SITE_URL/auth/callback を登録する（Host ヘッダーは使わない）。PKCE の code_verifier はログインを始めたブラウザーの Cookie にあるため、別のブラウザーでメールのリンクを開くと code の交換は失敗する（token_hash 方式のメールテンプレートなら通る）。'use server' のファイルは async 関数しか export できない。redirect() を try / catch の中で呼ばない。総当たり対策は Supabase のレート制限と CAPTCHA で行う。OAuth のプロバイダーはダッシュボードで有効にし、許可リスト（google / github / azure）を合わせる。",
+      "同梱テスト（supabaseAuthActions.test.ts）で、next/headers・next/navigation・next/cache を偽物にし、偽の fetch で Supabase Auth の応答を返して、パスワードのサインインの成功（セッション Cookie・revalidatePath・next への遷移）・外部の next の拒否・失敗時の文言・入力の誤り、マジックリンクの redirect_to と create_user: false・未登録と同じ応答・レート制限、OAuth の認可 URL（redirect_to・PKCE の s256）と code_verifier の Cookie・許可外のプロバイダー、サインアウト、/auth/callback の token_hash の確認・オープンリダイレクトの拒否・パスワード再設定・失敗時のリダイレクトを確認。実際の Supabase への接続は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（supabaseAuthActions.test.ts）を実行する。",
+      "example.tsx の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/supabase/supabaseAuthActions.ts",
+    "commit": null,
+    "sha256": "c7e6daceffd48ee133cae327d91e296d4ebcf592708d5974ba558b6125615089",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "supabaseAuthActions.ts",
+      "path": "scripts/catalog/stack-library/supabase/supabaseAuthActions.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "authCallbackRoute.ts",
+      "path": "scripts/catalog/stack-library/supabase/authCallbackRoute.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "supabaseServer.ts",
+      "path": "scripts/catalog/stack-library/supabase/supabaseServer.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "supabaseClients.ts",
+      "path": "scripts/catalog/stack-library/supabase/supabaseClients.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "625626a84b2e8996dc0d07f8d5925e958a7b12002017e3a8d8985e585e35d324",
+    "checkedAt": "2026-11-28T10:54:04.141Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.141Z"
+      }
+    ]
+  }
+}

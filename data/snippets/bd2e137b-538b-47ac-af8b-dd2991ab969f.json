@@ -1,0 +1,250 @@
+{
+  "schemaVersion": 2,
+  "id": "bd2e137b-538b-47ac-af8b-dd2991ab969f",
+  "title": "Microsoft Entra External ID（CIAM）の Auth.js 設定と、Entra のアクセス トークンを API で検証する関数（jose：issuer・audience・tid・scp / roles・時計のずれ）",
+  "description": "Entra External ID（https://<テナントID>.ciamlogin.com/<テナントID>/v2.0）を Auth.js の MicrosoftEntraID プロバイダーで使う設定と、API 側で Workforce / External ID 両方のアクセス トークンを jose の createRemoteJWKSet + jwtVerify で検証する関数。issuer・audience・exp / nbf（時計のずれの許容）・tid・クライアント・scp（委任）/ roles（アプリ）を確かめ、失敗は 401 / 403 と WWW-Authenticate にする。\n前提・注意: External ID のメタデータとトークンの iss はテナント ID のホスト（https://<テナントID>.ciamlogin.com/<テナントID>/v2.0）で、ポータルに出る authority（<テナント名>.ciamlogin.com）とは違う。Auth.js は issuer の完全一致を求めるので前者を使い、実際のトークンの iss を一度確かめて違えば extraIssuers に足す。API のアプリ登録で requestedAccessTokenVersion を 2 にし、aud にはクライアント ID と api://... の両方を入れる。Microsoft Graph 向けのトークンは自前の API では検証できない。ユーザーの識別は oid を使う。JWKS の取得失敗（ネットワーク）は 401 にせず投げ直す。既存の JWT 署名の自作スニペットとは別物で、Entra が発行したトークンの検証に特化する。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install jose next-auth。\n検証: 同梱テスト（entraExternalId.test.ts）で、jose で作った RSA 鍵と createLocalJWKSet（ネットワークに出ない）を使い、正しいトークン・issuer / audience / tid の不一致・未知の kid・HS256・期限切れと時計のずれ・nbf・スコープ不足の 403 と WWW-Authenticate・許可外のクライアント・v1 トークン・アプリ ロールのトークン、Auth.js のプロバイダー設定（issuer・スコープ・profile）を確認。実際の Entra テナントのトークン・JWKS・サインインは未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "TypeScript",
+    "Microsoft Entra ID",
+    "Auth.js",
+    "jose"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "auth",
+    "認証サービスの組み込み",
+    "案件の土台",
+    "entra-external-id",
+    "ciam",
+    "entra-id",
+    "azure-ad",
+    "jwt",
+    "jwks",
+    "access-token",
+    "authjs",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "entraExternalId.ts",
+      "language": "typescript",
+      "code": "/**\n * Microsoft Entra のアクセス トークン（Workforce テナント・External ID（CIAM）テナントの両方）を、API 側で jose により検証する。\n * - 鍵: createRemoteJWKSet でテナントの JWKS（discovery/v2.0/keys）を取得・キャッシュする。テストや閉域では createLocalJWKSet に差し替える。\n * - 確認: 署名（RS256 のみ）・issuer・audience・exp / nbf（時計のずれを許容）・tid・scp（委任）/ roles（アプリ）・クライアント（azp / appid）。\n * - 失敗は EntraTokenError（401: invalid_token、403: insufficient_scope）にし、WWW-Authenticate の値も返す。\n * issuer の形:\n *   Workforce v2: https://login.microsoftonline.com/<テナントID>/v2.0（v1 トークンは https://sts.windows.net/<テナントID>/）\n *   External ID : https://<テナントID>.ciamlogin.com/<テナントID>/v2.0（ポータルの authority は https://<テナント名>.ciamlogin.com/<テナントID>/v2.0\n *                 だが、メタデータとトークンの iss はテナント ID のホストになる。実際のトークンの iss を一度確認して extraIssuers で足す）\n * 前提: API のアプリ登録で「API の公開」（スコープ / アプリ ロール）を設定し、マニフェストの requestedAccessTokenVersion を 2 にする。\n * 注意: Microsoft Graph 向けのトークン（aud が Graph）は自前の API では検証できない（署名の形が違う）。自分の API のスコープでトークンを取る。\n * Auth.js（next-auth）を使わない Express / Hono / Route Handler でも使える（依存は jose だけ）。\n */\nimport { createRemoteJWKSet, errors, jwtVerify, type JWTPayload, type JWTVerifyGetKey } from 'jose';\n\nexport type EntraTenantKind = 'workforce' | 'external-id';\n\nexport interface EntraVerifierConfig {\n  kind: EntraTenantKind;\n  /** テナント ID（GUID）。 */\n  tenantId: string;\n  /** 受け付ける aud（API のクライアント ID と、Application ID URI（api://...）の両方を入れておくと v1 / v2 の差で困らない）。 */\n  audience: string | string[];\n  /** v1 トークン（iss が sts.windows.net）も受け付ける（Workforce のみ）。既定 false。 */\n  acceptV1Tokens?: boolean;\n  /** 追加で受け付ける issuer（実際のトークンで確認したもの）。 */\n  extraIssuers?: string[];\n  /** 呼び出しを許すクライアント（azp / appid）。空なら見ない。 */\n  allowedClientIds?: string[];\n  /** 時計のずれの許容（秒）。既定 120。Microsoft は最大 5 分のずれを想定する。 */\n  clockToleranceSec?: number;\n  /** 鍵の取得先を差し替える（テストは createLocalJWKSet、閉域ではキャッシュ済みの JWKS）。既定はテナントの JWKS。 */\n  keys?: JWTVerifyGetKey;\n  /** JWKS 取得のタイムアウト（ミリ秒、既定 5000）。 */\n  jwksTimeoutMs?: number;\n}\n\nexport interface Requirement {\n  /** 委任トークン（ユーザー）に要るスコープ（scp）。全部が要る。 */\n  scopes?: string[];\n  /** アプリ トークン（client credentials）または割り当てられたロール（roles）。どれか 1 つで足りる。 */\n  roles?: string[];\n}\n\nexport interface EntraClaims {\n  /** ユーザー（またはサービス プリンシパル）の不変の ID（oid）。 */\n  oid: string;\n  sub: string;\n  tid: string;\n  /** 呼び出し元のクライアント（azp / appid）。 */\n  clientId: string | null;\n  scopes: string[];\n  roles: string[];\n  /** ユーザーの委任トークンか、アプリだけのトークンか。 */\n  isAppOnly: boolean;\n  name: string | null;\n  preferredUsername: string | null;\n  raw: JWTPayload;\n}\n\nexport class EntraTokenError extends Error {\n  constructor(\n    readonly status: 401 | 403,\n    readonly code: 'invalid_request' | 'invalid_token' | 'insufficient_scope',\n    message: string,\n    readonly requiredScope?: string,\n  ) {\n    super(message);\n    this.name = 'EntraTokenError';\n  }\n  /** WWW-Authenticate ヘッダーの値（RFC 6750）。ヘッダーは ASCII だけなので、説明は英語の定型文にする（日本語の message は本文で返す）。 */\n  get wwwAuthenticate(): string {\n    const parts = [`error=\"${this.code}\"`, `error_description=\"${DESCRIPTIONS[this.code]}\"`];\n    if (this.requiredScope) parts.push(`scope=\"${this.requiredScope}\"`);\n    return `Bearer ${parts.join(', ')}`;\n  }\n}\n\nconst DESCRIPTIONS: Record<EntraTokenError['code'], string> = {\n  invalid_request: 'The access token is missing',\n  invalid_token: 'The access token is invalid or expired',\n  insufficient_scope: 'The access token lacks the required scope or role',\n};\n\nconst GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;\n\n/** External ID のトークン・メタデータの issuer。 */\nexport function entraExternalIdIssuer(tenantId: string): string {\n  assertTenantId(tenantId);\n  return `https://${tenantId}.ciamlogin.com/${tenantId}/v2.0`;\n}\n\n/** External ID の authority（ポータル・MSAL に書く形。テナント名はサブドメイン、例: contoso → contoso.ciamlogin.com）。 */\nexport function entraExternalIdAuthority(tenantSubdomain: string, tenantId: string): string {\n  assertTenantId(tenantId);\n  if (!/^[a-z0-9-]+$/i.test(tenantSubdomain)) throw new Error(`テナント名（サブドメイン）が不正です: ${tenantSubdomain}`);\n  return `https://${tenantSubdomain.toLowerCase()}.ciamlogin.com/${tenantId}/v2.0`;\n}\n\n/** テナントの issuer（受け付ける順）。 */\nexport function entraIssuers(c: Pick<EntraVerifierConfig, 'kind' | 'tenantId' | 'acceptV1Tokens' | 'extraIssuers'>): string[] {\n  assertTenantId(c.tenantId);\n  const base =\n    c.kind === 'external-id'\n      ? [entraExternalIdIssuer(c.tenantId)]\n      : [`https://login.microsoftonline.com/${c.tenantId}/v2.0`, ...(c.acceptV1Tokens ? [`https://sts.windows.net/${c.tenantId}/`] : [])];\n  return [...base, ...(c.extraIssuers ?? [])];\n}\n\n/** テナントの JWKS の URL。 */\nexport function entraJwksUrl(kind: EntraTenantKind, tenantId: string): URL {\n  assertTenantId(tenantId);\n  return new URL(\n    kind === 'external-id'\n      ? `https://${tenantId}.ciamlogin.com/${tenantId}/discovery/v2.0/keys`\n      : `https://login.microsoftonline.com/${tenantId}/discovery/v2.0/keys`,\n  );\n}\n\nfunction assertTenantId(tenantId: string) {\n  if (!GUID.test(tenantId)) throw new Error(`テナント ID は GUID で指定してください: ${tenantId}`);\n}\n\n/** Authorization: Bearer <token> を取り出す。なければ EntraTokenError(401)。 */\nexport function bearerToken(req: Request | Headers): string {\n  const h = (req instanceof Headers ? req : req.headers).get('authorization') ?? '';\n  const m = /^Bearer\\s+([A-Za-z0-9\\-_]+\\.[A-Za-z0-9\\-_]+\\.[A-Za-z0-9\\-_]*)\\s*$/i.exec(h);\n  if (!m) throw new EntraTokenError(401, 'invalid_request', 'Bearer トークンがありません');\n  return m[1]!;\n}\n\n/** 検証器を作る。鍵のキャッシュを共有するため、アプリで 1 つを使い回す。 */\nexport function createEntraTokenVerifier(config: EntraVerifierConfig) {\n  const issuers = entraIssuers(config);\n  const audience = Array.isArray(config.audience) ? config.audience : [config.audience];\n  if (!audience.length || audience.some((a) => !a)) throw new Error('audience を指定してください');\n  const keys =\n    config.keys ??\n    createRemoteJWKSet(entraJwksUrl(config.kind, config.tenantId), {\n      timeoutDuration: config.jwksTimeoutMs ?? 5000,\n      cooldownDuration: 30_000, // 未知の kid が来たときの再取得の間隔（鍵の更新に追従しつつ、取得の連打を防ぐ）\n      cacheMaxAge: 10 * 60_000,\n    });\n  const tenantId = config.tenantId.toLowerCase();\n\n  /** トークンを検証してクレームを返す。requirement を満たさなければ 403。 */\n  async function verify(token: string, requirement: Requirement = {}): Promise<EntraClaims> {\n    let payload: JWTPayload;\n    try {\n      ({ payload } = await jwtVerify(token, keys, {\n        issuer: issuers,\n        audience,\n        algorithms: ['RS256'],\n        clockTolerance: config.clockToleranceSec ?? 120,\n        requiredClaims: ['exp', 'iat', 'tid', 'sub'],\n      }));\n    } catch (e) {\n      throw toTokenError(e);\n    }\n    if (String(payload.tid).toLowerCase() !== tenantId) throw new EntraTokenError(401, 'invalid_token', 'テナントが一致しません');\n    const claims = toClaims(payload);\n    if (config.allowedClientIds?.length && (!claims.clientId || !config.allowedClientIds.includes(claims.clientId))) {\n      throw new EntraTokenError(403, 'insufficient_scope', '許可されていないクライアントです');\n    }\n    authorize(claims, requirement);\n    return claims;\n  }\n\n  /** Request の Authorization ヘッダーから検証する。 */\n  async function verifyRequest(req: Request, requirement?: Requirement): Promise<EntraClaims> {\n    return verify(bearerToken(req), requirement);\n  }\n\n  return { verify, verifyRequest, issuers };\n}\n\nfunction toClaims(p: JWTPayload): EntraClaims {\n  const scopes = typeof p.scp === 'string' ? p.scp.split(' ').filter(Boolean) : [];\n  const roles = Array.isArray(p.roles) ? p.roles.filter((r): r is string => typeof r === 'string') : [];\n  const clientId = typeof p.azp === 'string' ? p.azp : typeof p.appid === 'string' ? p.appid : null;\n  // idtyp=app（任意クレーム）か、scp がなく oid === sub ならアプリだけのトークン\n  const isAppOnly = p.idtyp === 'app' || (scopes.length === 0 && typeof p.oid === 'string' && p.oid === p.sub);\n  return {\n    oid: typeof p.oid === 'string' ? p.oid : String(p.sub),\n    sub: String(p.sub),\n    tid: String(p.tid),\n    clientId,\n    scopes,\n    roles,\n    isAppOnly,\n    name: typeof p.name === 'string' ? p.name : null,\n    preferredUsername: typeof p.preferred_username === 'string' ? p.preferred_username : null,\n    raw: p,\n  };\n}\n\n/** 要件の判定（スコープは全部、ロールはどれか）。両方を指定したらどちらかを満たせばよい。 */\nexport function authorize(claims: Pick<EntraClaims, 'scopes' | 'roles' | 'isAppOnly'>, req: Requirement): void {\n  const needScopes = req.scopes ?? [];\n  const needRoles = req.roles ?? [];\n  if (!needScopes.length && !needRoles.length) return;\n  const scopeOk = needScopes.length > 0 && !claims.isAppOnly && needScopes.every((s) => claims.scopes.includes(s));\n  const roleOk = needRoles.length > 0 && needRoles.some((r) => claims.roles.includes(r));\n  if (scopeOk || roleOk) return;\n  throw new EntraTokenError(403, 'insufficient_scope', '必要なスコープまたはロールがありません', needScopes.join(' ') || undefined);\n}\n\nfunction toTokenError(e: unknown): EntraTokenError {\n  if (e instanceof EntraTokenError) return e;\n  if (e instanceof errors.JWTExpired) return new EntraTokenError(401, 'invalid_token', 'トークンの有効期限が切れています');\n  if (e instanceof errors.JWTClaimValidationFailed) return new EntraTokenError(401, 'invalid_token', `クレームが不正です（${e.claim}）`);\n  if (e instanceof errors.JWKSTimeout) return new EntraTokenError(401, 'invalid_token', '署名の鍵を取得できませんでした（時間切れ）');\n  if (e instanceof errors.JOSEError) return new EntraTokenError(401, 'invalid_token', `トークンを検証できません（${e.code}）`);\n  // JWKS の取得失敗（ネットワーク）などはサーバー側の問題なので 401 にせず投げ直す（500 / 503 として扱う）\n  throw e;\n}\n\n/** EntraTokenError を Response にする（Route Handler / Hono 用）。それ以外の例外は投げ直す。 */\nexport function tokenErrorResponse(e: unknown): Response {\n  if (!(e instanceof EntraTokenError)) throw e;\n  return Response.json({ error: e.code, message: e.message }, { status: e.status, headers: { 'www-authenticate': e.wwwAuthenticate } });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "entraExternalIdProvider.ts",
+      "language": "typescript",
+      "code": "/**\n * Microsoft Entra External ID（CIAM。顧客向けのサインイン）を Auth.js（next-auth v5）の MicrosoftEntraID プロバイダーで使う設定。\n * - issuer は https://<テナントID>.ciamlogin.com/<テナントID>/v2.0。Auth.js（oauth4webapi）はメタデータの issuer と完全一致を求めるため、\n *   ポータルに出る authority（https://<テナント名>.ciamlogin.com/<テナントID>/v2.0）ではなくテナント ID のホストを使う。\n * - 既定のプロバイダーは Microsoft Graph からプロフィール写真を取りに行く（User.Read）。External ID では不要なことが多いので、\n *   scope を OIDC だけにし、profile() で Graph を呼ばない。\n * - id を変えられる（Workforce 用の microsoft-entra-id と並べるとき）。リダイレクト URI は /api/auth/callback/<id>。\n * 前提: External ID テナントにアプリを登録し、ユーザー フローにアプリを紐づける。email を ID トークンに入れるにはトークン構成で email を追加する。\n */\nimport MicrosoftEntraID from 'next-auth/providers/microsoft-entra-id';\nimport { entraExternalIdIssuer } from './entraExternalId';\n\nexport interface EntraExternalIdProviderOptions {\n  clientId: string;\n  clientSecret: string;\n  tenantId: string;\n  /** プロバイダーの id（既定 'entra-external-id'）。 */\n  id?: string;\n  /** サインイン画面に出す名前。 */\n  name?: string;\n  /** 追加のスコープ（自分の API を呼ぶなら api://<API のクライアント ID>/<スコープ> を足す）。 */\n  extraScopes?: string[];\n}\n\nexport function createEntraExternalIdProvider(o: EntraExternalIdProviderOptions) {\n  if (!o.clientId || !o.clientSecret) throw new Error('External ID のクライアント ID とシークレットを指定してください');\n  return MicrosoftEntraID({\n    id: o.id ?? 'entra-external-id',\n    name: o.name ?? 'Microsoft Entra External ID',\n    clientId: o.clientId,\n    clientSecret: o.clientSecret,\n    issuer: entraExternalIdIssuer(o.tenantId),\n    authorization: { params: { scope: ['openid', 'profile', 'email', 'offline_access', ...(o.extraScopes ?? [])].join(' ') } },\n    profile(p) {\n      return {\n        id: p.oid ?? p.sub,\n        name: p.name ?? null,\n        // email はトークン構成で追加したときだけ入る。なければサインイン名（メール形式のことが多い）\n        email: p.email ?? (p.preferred_username?.includes('@') ? p.preferred_username : null),\n        image: null,\n      };\n    },\n  });\n}\n\n/** 環境変数（AUTH_ENTRA_EXTERNAL_ID_ID / _SECRET / _TENANT_ID）から作る。未設定なら null（プロバイダー一覧に入れない）。 */\nexport function entraExternalIdProviderFromEnv(env: Record<string, string | undefined> = process.env) {\n  const { AUTH_ENTRA_EXTERNAL_ID_ID: clientId, AUTH_ENTRA_EXTERNAL_ID_SECRET: clientSecret, AUTH_ENTRA_EXTERNAL_ID_TENANT_ID: tenantId } = env;\n  if (!clientId && !clientSecret && !tenantId) return null;\n  if (!clientId || !clientSecret || !tenantId) throw new Error('AUTH_ENTRA_EXTERNAL_ID_ID / _SECRET / _TENANT_ID をそろえて設定してください');\n  return createEntraExternalIdProvider({ clientId, clientSecret, tenantId });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * Entra External ID の組み込み例。\n *\n * A) サインイン（Next.js + Auth.js）: auth.ts の providers に足す。\n *      providers: [createEntraExternalIdProvider({ clientId, clientSecret, tenantId })]\n *    External ID のアプリ登録のリダイレクト URI: https://<ホスト>/api/auth/callback/entra-external-id\n *    環境変数: AUTH_ENTRA_EXTERNAL_ID_ID / AUTH_ENTRA_EXTERNAL_ID_SECRET / AUTH_ENTRA_EXTERNAL_ID_TENANT_ID\n *\n * B) API（Route Handler / Hono / Express）: フロント（SPA・モバイル）が MSAL で取った\n *    api://<API のクライアント ID>/<スコープ> のアクセス トークンを検証する。\n *    環境変数: ENTRA_TENANT_ID、ENTRA_API_CLIENT_ID（API のアプリ登録のクライアント ID）\n */\nimport { entraExternalIdProviderFromEnv } from './entraExternalIdProvider';\nimport { createEntraTokenVerifier, tokenErrorResponse } from './entraExternalId';\n\n// --- auth.ts の providers に入れる（未設定なら入れない）---\nexport function providers() {\n  const externalId = entraExternalIdProviderFromEnv();\n  return externalId ? [externalId] : [];\n}\n\n// --- lib/entra.ts: 検証器は 1 つ作って使い回す（JWKS のキャッシュを共有）。環境変数は最初の要求で読む ---\nlet customer: ReturnType<typeof createEntraTokenVerifier> | undefined;\nexport function customerTokens() {\n  const apiClientId = process.env.ENTRA_API_CLIENT_ID ?? '';\n  return (customer ??= createEntraTokenVerifier({\n    kind: 'external-id',\n    tenantId: process.env.ENTRA_TENANT_ID ?? '',\n    audience: [apiClientId, `api://${apiClientId}`],\n  }));\n}\n// 社内向け API（Workforce テナント）なら kind: 'workforce'。v1 トークンも来るなら acceptV1Tokens: true。\nlet staff: ReturnType<typeof createEntraTokenVerifier> | undefined;\nexport function staffTokens() {\n  return (staff ??= createEntraTokenVerifier({\n    kind: 'workforce',\n    tenantId: process.env.ENTRA_WORKFORCE_TENANT_ID ?? '',\n    audience: `api://${process.env.ENTRA_WORKFORCE_API_CLIENT_ID ?? ''}`,\n    allowedClientIds: (process.env.ENTRA_ALLOWED_CLIENT_IDS ?? '').split(',').filter(Boolean),\n  }));\n}\n\n// --- app/api/orders/route.ts（GET は Orders.Read スコープ、または夜間バッチのアプリ ロール Orders.Read.All）---\nexport async function GET(req: Request): Promise<Response> {\n  try {\n    const claims = await customerTokens().verifyRequest(req, { scopes: ['Orders.Read'], roles: ['Orders.Read.All'] });\n    // ユーザーの識別には oid を使う（メールや名前は変わる・重複しうる）\n    return Response.json({ owner: claims.oid, orders: [] });\n  } catch (e) {\n    return tokenErrorResponse(e); // 401 / 403 と WWW-Authenticate。JWKS の取得失敗などは投げ直す → 500\n  }\n}\n\n// --- Hono の場合 ---\n// app.use('/api/*', async (c, next) => {\n//   try { c.set('claims', await customerTokens().verifyRequest(c.req.raw, { scopes: ['Orders.Read'] })); }\n//   catch (e) { return tokenErrorResponse(e); }\n//   await next();\n// });\n\n// --- Express の場合（Authorization ヘッダーだけ渡す）---\n// app.use(async (req, res, next) => {\n//   try { req.claims = await staffTokens().verify(bearerToken(new Headers({ authorization: req.get('authorization') ?? '' }))); next(); }\n//   catch (e) { if (e instanceof EntraTokenError) res.status(e.status).set('WWW-Authenticate', e.wwwAuthenticate).json({ error: e.code }); else next(e); }\n// });\n",
+      "role": "example"
+    },
+    {
+      "name": "entraExternalId.test.ts",
+      "language": "typescript",
+      "code": "import { SignJWT, createLocalJWKSet, exportJWK, generateKeyPair, type JWTPayload } from 'jose';\nimport { beforeAll, describe, expect, it } from 'vitest';\nimport {\n  EntraTokenError,\n  authorize,\n  bearerToken,\n  createEntraTokenVerifier,\n  entraExternalIdAuthority,\n  entraExternalIdIssuer,\n  entraIssuers,\n  entraJwksUrl,\n  tokenErrorResponse,\n  type EntraVerifierConfig,\n} from './entraExternalId';\nimport { createEntraExternalIdProvider, entraExternalIdProviderFromEnv } from './entraExternalIdProvider';\n\nconst TID = 'aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb';\nconst OTHER_TID = 'cccccccc-1111-2222-3333-dddddddddddd';\nconst API = '99999999-8888-7777-6666-555555555555';\nconst CLIENT = '12345678-1234-1234-1234-123456789012';\nconst now = () => Math.floor(Date.now() / 1000);\n\nlet sign: (claims: JWTPayload, o?: { kid?: string; alg?: string; exp?: number; nbf?: number }) => Promise<string>;\nlet keys: ReturnType<typeof createLocalJWKSet>;\n\nbeforeAll(async () => {\n  const { privateKey, publicKey } = await generateKeyPair('RS256');\n  const other = await generateKeyPair('RS256'); // JWKS に載っていない鍵\n  const jwk = { ...(await exportJWK(publicKey)), kid: 'k1', alg: 'RS256', use: 'sig' };\n  keys = createLocalJWKSet({ keys: [jwk] });\n  sign = async (claims, o = {}) => {\n    const jwt = new SignJWT(claims).setProtectedHeader({ alg: 'RS256', kid: o.kid ?? 'k1', typ: 'JWT' }).setIssuedAt(now() - 10);\n    jwt.setExpirationTime(o.exp ?? now() + 3600);\n    if (o.nbf) jwt.setNotBefore(o.nbf);\n    return jwt.sign(o.kid === 'unknown' ? other.privateKey : privateKey);\n  };\n});\n\nconst externalConfig = (): EntraVerifierConfig => ({ kind: 'external-id', tenantId: TID, audience: [API, `api://${API}`], keys });\nconst userClaims = (over: JWTPayload = {}): JWTPayload => ({\n  iss: entraExternalIdIssuer(TID), aud: API, tid: TID, sub: 'sub-1', oid: 'oid-1', azp: CLIENT, scp: 'Orders.Read Profile.Read', name: '利用者', ...over,\n});\n\ndescribe('issuer・authority・JWKS の URL', () => {\n  it('External ID はテナント ID のホスト、authority はテナント名のホスト', () => {\n    expect(entraExternalIdIssuer(TID)).toBe(`https://${TID}.ciamlogin.com/${TID}/v2.0`);\n    expect(entraExternalIdAuthority('Contoso', TID)).toBe(`https://contoso.ciamlogin.com/${TID}/v2.0`);\n    expect(entraJwksUrl('external-id', TID).href).toBe(`https://${TID}.ciamlogin.com/${TID}/discovery/v2.0/keys`);\n    expect(entraJwksUrl('workforce', TID).href).toBe(`https://login.microsoftonline.com/${TID}/discovery/v2.0/keys`);\n  });\n  it('Workforce は v2 の issuer、acceptV1Tokens で sts.windows.net も足す', () => {\n    expect(entraIssuers({ kind: 'workforce', tenantId: TID })).toEqual([`https://login.microsoftonline.com/${TID}/v2.0`]);\n    expect(entraIssuers({ kind: 'workforce', tenantId: TID, acceptV1Tokens: true })).toContain(`https://sts.windows.net/${TID}/`);\n  });\n  it('テナント ID が GUID でない・テナント名が不正ならエラー', () => {\n    expect(() => entraExternalIdIssuer('contoso')).toThrow(/GUID/);\n    expect(() => entraExternalIdAuthority('a.b', TID)).toThrow(/サブドメイン/);\n    expect(() => createEntraTokenVerifier({ kind: 'external-id', tenantId: TID, audience: [], keys })).toThrow(/audience/);\n  });\n});\n\ndescribe('createEntraTokenVerifier（External ID）', () => {\n  it('正しいトークンを検証し、クレームを整えて返す', async () => {\n    const v = createEntraTokenVerifier(externalConfig());\n    const c = await v.verify(await sign(userClaims()), { scopes: ['Orders.Read'] });\n    expect(c).toMatchObject({ oid: 'oid-1', tid: TID, clientId: CLIENT, scopes: ['Orders.Read', 'Profile.Read'], roles: [], isAppOnly: false, name: '利用者' });\n  });\n  it('Application ID URI の aud も受け付ける', async () => {\n    const v = createEntraTokenVerifier(externalConfig());\n    await expect(v.verify(await sign(userClaims({ aud: `api://${API}` })))).resolves.toMatchObject({ oid: 'oid-1' });\n  });\n  it.each([\n    ['issuer が違う（Workforce の形）', { iss: `https://login.microsoftonline.com/${TID}/v2.0` }, /iss/],\n    ['audience が違う（別の API・Graph）', { aud: '00000003-0000-0000-c000-000000000000' }, /aud/],\n    ['tid が違う', { tid: OTHER_TID }, /テナント/],\n  ])('%s → 401', async (_label, over, msg) => {\n    const v = createEntraTokenVerifier(externalConfig());\n    const err = await v.verify(await sign(userClaims(over))).catch((e: unknown) => e);\n    expect(err).toBeInstanceOf(EntraTokenError);\n    expect(err).toMatchObject({ status: 401, code: 'invalid_token' });\n    expect((err as Error).message).toMatch(msg);\n  });\n  it('extraIssuers で実際に観測した issuer を足せる', async () => {\n    const iss = `https://login.microsoftonline.com/${TID}/v2.0`;\n    const v = createEntraTokenVerifier({ ...externalConfig(), extraIssuers: [iss] });\n    await expect(v.verify(await sign(userClaims({ iss })))).resolves.toMatchObject({ tid: TID });\n  });\n  it('JWKS にない鍵（kid）の署名は 401', async () => {\n    const v = createEntraTokenVerifier(externalConfig());\n    await expect(v.verify(await sign(userClaims(), { kid: 'unknown' }))).rejects.toMatchObject({ status: 401 });\n  });\n  it('HS256 など RS256 以外は受け付けない', async () => {\n    const v = createEntraTokenVerifier(externalConfig());\n    const hs = await new SignJWT(userClaims()).setProtectedHeader({ alg: 'HS256', kid: 'k1' }).setIssuedAt().setExpirationTime('1h').sign(new TextEncoder().encode('x'.repeat(32)));\n    await expect(v.verify(hs)).rejects.toMatchObject({ status: 401 });\n  });\n  it('期限切れは許容（既定 120 秒）を超えたら 401、許容内なら通す', async () => {\n    const v = createEntraTokenVerifier(externalConfig());\n    await expect(v.verify(await sign(userClaims(), { exp: now() - 60 }))).resolves.toMatchObject({ oid: 'oid-1' });\n    await expect(v.verify(await sign(userClaims(), { exp: now() - 300 }))).rejects.toMatchObject({ status: 401, message: expect.stringMatching(/有効期限/) });\n    const strict = createEntraTokenVerifier({ ...externalConfig(), clockToleranceSec: 0 });\n    await expect(strict.verify(await sign(userClaims(), { exp: now() - 60 }))).rejects.toMatchObject({ status: 401 });\n  });\n  it('nbf が未来すぎるトークンは 401（時計のずれの範囲なら通す）', async () => {\n    const v = createEntraTokenVerifier(externalConfig());\n    await expect(v.verify(await sign(userClaims(), { nbf: now() + 60 }))).resolves.toBeTruthy();\n    await expect(v.verify(await sign(userClaims(), { nbf: now() + 600 }))).rejects.toMatchObject({ status: 401 });\n  });\n  it('スコープが足りなければ 403 と WWW-Authenticate の insufficient_scope', async () => {\n    const v = createEntraTokenVerifier(externalConfig());\n    const err = (await v.verify(await sign(userClaims({ scp: 'Profile.Read' })), { scopes: ['Orders.Write'] }).catch((e: unknown) => e)) as EntraTokenError;\n    expect(err).toMatchObject({ status: 403, code: 'insufficient_scope' });\n    expect(err.wwwAuthenticate).toBe('Bearer error=\"insufficient_scope\", error_description=\"The access token lacks the required scope or role\", scope=\"Orders.Write\"');\n  });\n  it('許可していないクライアント（azp）は 403', async () => {\n    const v = createEntraTokenVerifier({ ...externalConfig(), allowedClientIds: ['other-client'] });\n    await expect(v.verify(await sign(userClaims()))).rejects.toMatchObject({ status: 403 });\n  });\n});\n\ndescribe('Workforce・アプリ トークン', () => {\n  const wf = (): EntraVerifierConfig => ({ kind: 'workforce', tenantId: TID, audience: `api://${API}`, keys, acceptV1Tokens: true });\n  it('v1 トークン（sts.windows.net・appid）を acceptV1Tokens で受け付ける', async () => {\n    const v = createEntraTokenVerifier(wf());\n    const c = await v.verify(await sign({ iss: `https://sts.windows.net/${TID}/`, aud: `api://${API}`, tid: TID, sub: 's', oid: 'o', appid: CLIENT, scp: 'User.Read' }));\n    expect(c.clientId).toBe(CLIENT);\n  });\n  it('アプリ ロールのトークン（scp なし・oid = sub）は roles で認可し、スコープ要求では通さない', async () => {\n    const v = createEntraTokenVerifier(wf());\n    const token = await sign({ iss: `https://login.microsoftonline.com/${TID}/v2.0`, aud: `api://${API}`, tid: TID, sub: 'sp', oid: 'sp', azp: CLIENT, roles: ['Orders.Read.All'] });\n    await expect(v.verify(token, { scopes: ['Orders.Read'], roles: ['Orders.Read.All'] })).resolves.toMatchObject({ isAppOnly: true, roles: ['Orders.Read.All'] });\n    await expect(v.verify(token, { scopes: ['Orders.Read'] })).rejects.toMatchObject({ status: 403 });\n  });\n});\n\ndescribe('authorize（判定だけ）', () => {\n  it('スコープは全部、ロールはどれか。要件なしは通す', () => {\n    const user = { scopes: ['a', 'b'], roles: [], isAppOnly: false };\n    expect(() => authorize(user, {})).not.toThrow();\n    expect(() => authorize(user, { scopes: ['a', 'b'] })).not.toThrow();\n    expect(() => authorize(user, { scopes: ['a', 'c'] })).toThrow(EntraTokenError);\n    expect(() => authorize({ scopes: [], roles: ['x'], isAppOnly: true }, { roles: ['y', 'x'] })).not.toThrow();\n  });\n});\n\ndescribe('bearerToken・tokenErrorResponse', () => {\n  it('Authorization: Bearer を取り出し、なければ 401（invalid_request）', () => {\n    expect(bearerToken(new Headers({ authorization: 'Bearer aaa.bbb.ccc' }))).toBe('aaa.bbb.ccc');\n    expect(() => bearerToken(new Request('https://x', { headers: { authorization: 'Basic abc' } }))).toThrow(EntraTokenError);\n    expect(() => bearerToken(new Headers())).toThrow(/Bearer/);\n  });\n  it('EntraTokenError を JSON と WWW-Authenticate にする。それ以外は投げ直す', async () => {\n    const res = tokenErrorResponse(new EntraTokenError(401, 'invalid_token', '期限切れ'));\n    expect(res.status).toBe(401);\n    expect(res.headers.get('www-authenticate')).toContain('error=\"invalid_token\"');\n    expect(await res.json()).toEqual({ error: 'invalid_token', message: '期限切れ' });\n    expect(() => tokenErrorResponse(new Error('db down'))).toThrow('db down');\n  });\n  it('verifyRequest は Request のヘッダーから検証する', async () => {\n    const v = createEntraTokenVerifier(externalConfig());\n    const req = new Request('https://api.example.com/orders', { headers: { authorization: `Bearer ${await sign(userClaims())}` } });\n    await expect(v.verifyRequest(req, { scopes: ['Orders.Read'] })).resolves.toMatchObject({ oid: 'oid-1' });\n  });\n});\n\ndescribe('createEntraExternalIdProvider（Auth.js）', () => {\n  it('テナント ID のホストの issuer と OIDC だけのスコープで MicrosoftEntraID を作る', async () => {\n    const p = createEntraExternalIdProvider({ clientId: 'cid', clientSecret: 'sec', tenantId: TID, extraScopes: [`api://${API}/Orders.Read`] });\n    expect(p.id).toBe('microsoft-entra-id'); // 既定値。利用者の設定（options）が Auth.js の初期化時に上書きする\n    expect(p.options).toMatchObject({ id: 'entra-external-id', issuer: `https://${TID}.ciamlogin.com/${TID}/v2.0`, clientId: 'cid' });\n    expect(p.options?.authorization).toEqual({ params: { scope: `openid profile email offline_access api://${API}/Orders.Read` } });\n    const profile = await p.options!.profile!({ sub: 's', oid: 'o', name: 'N', preferred_username: 'n@example.com' } as never, {} as never);\n    expect(profile).toEqual({ id: 'o', name: 'N', email: 'n@example.com', image: null });\n  });\n  it('環境変数が一部だけならエラー、全部ないなら null', () => {\n    expect(entraExternalIdProviderFromEnv({})).toBeNull();\n    expect(() => entraExternalIdProviderFromEnv({ AUTH_ENTRA_EXTERNAL_ID_ID: 'x' })).toThrow(/そろえて/);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Entra External ID（https://<テナントID>.ciamlogin.com/<テナントID>/v2.0）を Auth.js の MicrosoftEntraID プロバイダーで使う設定と、API 側で Workforce / External ID 両方のアクセス トークンを jose の createRemoteJWKSet + jwtVerify で検証する関数。issuer・audience・exp / nbf（時計のずれの許容）・tid・クライアント・scp（委任）/ roles（アプリ）を確かめ、失敗は 401 / 403 と WWW-Authenticate にする。",
+    "useCases": [
+      "認証サービスの組み込みを新しい案件に組み込むときの土台として。",
+      "Entra External ID（https://<テナントID>.ciamlogin.com/<テナントID>/v2.0）を Auth.js の MicrosoftEntraID プロバイダーで使う設定と、API 側で Workforce / External ID 両方のアクセス トークンを jose の createRemoteJWKSet + jwtVerify で検証する関数。issuer・audience・exp / nbf（時計のずれの許容）・tid・クライアント・scp（委任）/ roles（アプリ）を確かめ、失敗は 401 / 403 と WWW-Authenticate にする。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "entraExternalId.ts",
+      "認証サービスの組み込み",
+      "Entra External ID でログインしたい",
+      "Azure AD のアクセストークンを API で検証したい",
+      "ciamlogin.com の issuer",
+      "Bearer トークンのスコープを確認したい",
+      "顧客向けの Microsoft ログイン",
+      "entra-external-id",
+      "ciam",
+      "entra-id",
+      "azure-ad",
+      "jwt",
+      "jwks",
+      "access-token",
+      "authjs"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "jose",
+        "range": "^6.2.18",
+        "kind": "runtime",
+        "notes": "JWT の検証と JWKS の取得・キャッシュ（Node.js・Edge・Workers で動く）。"
+      },
+      {
+        "name": "next-auth",
+        "range": "^5.0.0-beta.32",
+        "kind": "runtime",
+        "notes": "MicrosoftEntraID プロバイダー（entraExternalIdProvider.ts だけが使う。API だけなら不要）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install jose next-auth。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "entraExternalId.ts",
+        "name": "EntraTenantKind",
+        "declaration": "export type EntraTenantKind = 'workforce' | 'external-id';"
+      },
+      {
+        "file": "entraExternalId.ts",
+        "name": "EntraVerifierConfig",
+        "declaration": "export interface EntraVerifierConfig {\n  kind: EntraTenantKind;\n  /** テナント ID（GUID）。 */\n  tenantId: string;\n  /** 受け付ける aud（API のクライアント ID と、Application ID URI（api://...）の両方を入れておくと v1 / v2 の差で困らない）。 */\n  audience: string | string[];\n  /** v1 トークン（iss が sts.windows.net）も受け付ける（Workforce のみ）。既定 false。 */\n  acceptV1Tokens?: boolean;\n  /** 追加で受け付ける issuer（実際のトークンで確認したもの）。 */\n  extraIssuers?: string[];\n  /** 呼び出しを許すクライアント（azp / appid）。空なら見ない。 */\n  allowedClientIds?: string[];\n  /** 時計のずれの許容（秒）。既定 120。Microsoft は最大 5 分のずれを想定する。 */\n  clockToleranceSec?: number;\n  /** 鍵の取得先を差し替える（テストは createLocalJWKSet、閉域ではキャッシュ済みの JWKS）。既定はテナントの JWKS。 */\n  keys?: JWTVerifyGetKey;\n  /** JWKS 取得のタイムアウト（ミリ秒、既定 5000）。 */\n  jwksTimeoutMs?: number;\n}"
+      },
+      {
+        "file": "entraExternalId.ts",
+        "name": "Requirement",
+        "declaration": "export interface Requirement {\n  /** 委任トークン（ユーザー）に要るスコープ（scp）。全部が要る。 */\n  scopes?: string[];\n  /** アプリ トークン（client credentials）または割り当てられたロール（roles）。どれか 1 つで足りる。 */\n  roles?: string[];\n}"
+      },
+      {
+        "file": "entraExternalId.ts",
+        "name": "EntraClaims",
+        "declaration": "export interface EntraClaims {\n  /** ユーザー（またはサービス プリンシパル）の不変の ID（oid）。 */\n  oid: string;\n  sub: string;\n  tid: string;\n  /** 呼び出し元のクライアント（azp / appid）。 */\n  clientId: string | null;\n  scopes: string[];\n  roles: string[];\n  /** ユーザーの委任トークンか、アプリだけのトークンか。 */\n  isAppOnly: boolean;\n  name: string | null;\n  preferredUsername: string | null;\n  raw: JWTPayload;\n}"
+      },
+      {
+        "file": "entraExternalId.ts",
+        "name": "EntraTokenError",
+        "declaration": "export class EntraTokenError"
+      },
+      {
+        "file": "entraExternalId.ts",
+        "name": "entraExternalIdIssuer",
+        "declaration": "export function entraExternalIdIssuer(tenantId: string): string;"
+      },
+      {
+        "file": "entraExternalId.ts",
+        "name": "entraExternalIdAuthority",
+        "declaration": "export function entraExternalIdAuthority(tenantSubdomain: string, tenantId: string): string;"
+      },
+      {
+        "file": "entraExternalId.ts",
+        "name": "entraIssuers",
+        "declaration": "export function entraIssuers(c: Pick<EntraVerifierConfig, 'kind' | 'tenantId' | 'acceptV1Tokens' | 'extraIssuers'>): string[];"
+      },
+      {
+        "file": "entraExternalId.ts",
+        "name": "entraJwksUrl",
+        "declaration": "export function entraJwksUrl(kind: EntraTenantKind, tenantId: string): URL;"
+      },
+      {
+        "file": "entraExternalId.ts",
+        "name": "bearerToken",
+        "declaration": "export function bearerToken(req: Request | Headers): string;"
+      },
+      {
+        "file": "entraExternalId.ts",
+        "name": "createEntraTokenVerifier",
+        "declaration": "export function createEntraTokenVerifier(config: EntraVerifierConfig);"
+      },
+      {
+        "file": "entraExternalId.ts",
+        "name": "authorize",
+        "declaration": "export function authorize(claims: Pick<EntraClaims, 'scopes' | 'roles' | 'isAppOnly'>, req: Requirement): void;"
+      },
+      {
+        "file": "entraExternalId.ts",
+        "name": "tokenErrorResponse",
+        "declaration": "export function tokenErrorResponse(e: unknown): Response;"
+      },
+      {
+        "file": "entraExternalIdProvider.ts",
+        "name": "EntraExternalIdProviderOptions",
+        "declaration": "export interface EntraExternalIdProviderOptions {\n  clientId: string;\n  clientSecret: string;\n  tenantId: string;\n  /** プロバイダーの id（既定 'entra-external-id'）。 */\n  id?: string;\n  /** サインイン画面に出す名前。 */\n  name?: string;\n  /** 追加のスコープ（自分の API を呼ぶなら api://<API のクライアント ID>/<スコープ> を足す）。 */\n  extraScopes?: string[];\n}"
+      },
+      {
+        "file": "entraExternalIdProvider.ts",
+        "name": "createEntraExternalIdProvider",
+        "declaration": "export function createEntraExternalIdProvider(o: EntraExternalIdProviderOptions);"
+      },
+      {
+        "file": "entraExternalIdProvider.ts",
+        "name": "entraExternalIdProviderFromEnv",
+        "declaration": "export function entraExternalIdProviderFromEnv(env: Record<string, string | undefined> = process.env);"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "entraExternalId.ts、entraExternalIdProvider.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（entraExternalId.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "External ID のメタデータとトークンの iss はテナント ID のホスト（https://<テナントID>.ciamlogin.com/<テナントID>/v2.0）で、ポータルに出る authority（<テナント名>.ciamlogin.com）とは違う。Auth.js は issuer の完全一致を求めるので前者を使い、実際のトークンの iss を一度確かめて違えば extraIssuers に足す。API のアプリ登録で requestedAccessTokenVersion を 2 にし、aud にはクライアント ID と api://... の両方を入れる。Microsoft Graph 向けのトークンは自前の API では検証できない。ユーザーの識別は oid を使う。JWKS の取得失敗（ネットワーク）は 401 にせず投げ直す。既存の JWT 署名の自作スニペットとは別物で、Entra が発行したトークンの検証に特化する。",
+      "同梱テスト（entraExternalId.test.ts）で、jose で作った RSA 鍵と createLocalJWKSet（ネットワークに出ない）を使い、正しいトークン・issuer / audience / tid の不一致・未知の kid・HS256・期限切れと時計のずれ・nbf・スコープ不足の 403 と WWW-Authenticate・許可外のクライアント・v1 トークン・アプリ ロールのトークン、Auth.js のプロバイダー設定（issuer・スコープ・profile）を確認。実際の Entra テナントのトークン・JWKS・サインインは未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（entraExternalId.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/auth/entraExternalId.ts",
+    "commit": null,
+    "sha256": "7f87a5798848f6a133b478b426c90f61a01cf465a861cd6df3383d8f78dc9d45",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "entraExternalId.ts",
+      "path": "scripts/catalog/stack-library/auth/entraExternalId.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "entraExternalIdProvider.ts",
+      "path": "scripts/catalog/stack-library/auth/entraExternalIdProvider.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "c316d7e5a0bb5d57526e22e3b013d0c5fb16b92bf2aa9eca55813a02f848c685",
+    "checkedAt": "2026-11-28T10:54:04.119Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.119Z"
+      }
+    ]
+  }
+}

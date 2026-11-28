@@ -1,0 +1,353 @@
+{
+  "schemaVersion": 2,
+  "id": "727e24d2-ec5d-48b3-bcca-1d59d484461e",
+  "title": "FastAPI の Bearer JWT 検証（PyJWT の PyJWKClient・OIDC 共通：JWKS のキャッシュと鍵のローテーション・RS256 / ES256・iss・aud・exp・Entra ID / Supabase / Auth0 の雛形・スコープとロールの Depends・401 と 403 と WWW-Authenticate）",
+  "description": "OIDC のアクセストークンを JWKS で検証して Principal（sub・スコープ・ロール・クレーム）を返す JWTVerifier と、FastAPI の依存 get_principal / get_optional_principal / require_scopes / require_roles。JWKS は PyJWKClient がキャッシュし、未知の kid では cooldown つきで取り直す。設定は環境変数（OIDC_*）か Entra ID・Supabase・Auth0 の雛形から作り、未認証・不正は 401（RFC 6750 の WWW-Authenticate）、権限不足は 403、JWKS の障害は 503 と区別する。\n前提・注意: PyJWKClient は同期の HTTP なので依存は def（スレッドプールで実行）にしてある。async def から verify を直接呼ばない。アクセストークン（ID トークンではない）を送ること。Entra ID は v2.0 のトークンを前提にし（アプリ登録で requestedAccessTokenVersion=2）、マルチテナントの issuer は扱わない。Supabase は非対称の JWT 署名鍵に移行したプロジェクトのみ（旧来の HS256 の共有秘密は JWKS で検証できない）。Auth0 の issuer は末尾の / まで一致させる。WWW-Authenticate の error_description は ASCII に限るので英語、本文の detail は日本語。トークンのクレームをログにそのまま出さない。\n動作環境: Python 3.10 以上。pip install pyjwt[crypto] fastapi pydantic pydantic-settings。\n検証: 同梱テスト（cryptography で作った RSA / EC 鍵で PyJWT が署名し、PyJWKClient の urllib の opener だけを偽物にしてネットワークに出ない）で正常系、JWKS のキャッシュ（3 回で取得 1 回）、トークンなし・Basic・形式不正・kid なしの 401、期限切れ・aud / iss 違い・exp / sub なし・nbf の 401 と WWW-Authenticate、leeway、別の鍵の署名、HS256 と none のすり替えの拒否、鍵のローテーション（未知の kid で取り直し）と cooldown 中の抑止、JWKS 障害の 503、スコープ不足の 403 insufficient_scope、ロール、任意の認証、ES256 と入れ子のクレーム（Supabase 形式）、Auth0 の permissions と名前空間つきクレーム、設定の環境変数と危険な値の拒否を確認。PyJWT 2.15.1・cryptography 50・FastAPI 0.165.0・Python 3.13 で実行。実際の Entra ID / Supabase / Auth0 のトークンでは未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Python",
+    "FastAPI",
+    "PyJWT",
+    "OIDC",
+    "pydantic-settings"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "fastapi",
+    "FastAPI",
+    "案件の土台",
+    "fastapi",
+    "python",
+    "jwt",
+    "jwks",
+    "oidc",
+    "bearer-token",
+    "pyjwt",
+    "entra-id",
+    "supabase-auth",
+    "auth0",
+    "scopes",
+    "rbac",
+    "www-authenticate",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "fastapi_auth.py",
+      "language": "python",
+      "code": "\"\"\"FastAPI の Bearer JWT 検証（PyJWT の PyJWKClient・OIDC 共通：Entra ID / Supabase / Auth0 など）。\n\n- JWKS（公開鍵の一覧）は PyJWKClient が取得してキャッシュする（既定 5 分）。未知の kid が来たときは 1 度だけ取り直す\n  （鍵のローテーション対応。cooldown の間は取り直さないので、偽の kid を大量に送られても JWKS を叩き続けない）。\n- 検証: 署名（許可した非対称アルゴリズムのみ。HS256 や none は設定で拒否）、iss・aud・exp・nbf・iat、必須クレーム。\n  exp などの時刻は leeway（既定 30 秒）だけ時計のずれを許す。\n- 依存: get_principal（必須）/ get_optional_principal（任意）/ require_scopes（すべて必要）/ require_roles（どれか 1 つ）。\n  未認証・トークン不正は 401 と WWW-Authenticate: Bearer（RFC 6750。不正なら error=\"invalid_token\"）、\n  権限不足は 403 と error=\"insufficient_scope\"、JWKS が取れないときは 503（認証の失敗と区別する）。\n- 設定: OIDCSettings（pydantic-settings。環境変数 OIDC_ISSUER / OIDC_AUDIENCE / OIDC_JWKS_URL など）か、\n  OIDCSettings.entra_id() / supabase() / auth0() の雛形から作る。\n\n注意:\n- PyJWKClient は同期（urllib）なので、依存は def（スレッドプールで実行）にしている。async def の中で verify を直接呼ばない。\n- Entra ID のマルチテナント（issuer にテナントごとの値が入る）は、この単一 issuer の検証では扱えない。テナントの許可リストで issuer を検証する形に変える。\n  Entra の v1 トークン（issuer が https://sts.windows.net/<tenant>/）を受けるなら、アプリ登録のマニフェストで\n  accessTokenAcceptedVersion=2（requestedAccessTokenVersion）にするか、issuer を合わせる。\n- 利用者の識別には sub を使う（Entra では oid＋tid の組を推奨）。トークンの中身（claims）をログにそのまま出さない。\n\"\"\"\nfrom __future__ import annotations\n\nimport re\nfrom collections.abc import Callable, Iterable, Mapping\nfrom dataclasses import dataclass, field\nfrom typing import Annotated, Any\n\nimport jwt\nfrom fastapi import Depends, HTTPException, Request\nfrom fastapi.security import HTTPAuthorizationCredentials, HTTPBearer\nfrom pydantic import Field, field_validator\nfrom pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict\n\nASYMMETRIC_ALGORITHMS = frozenset({\"RS256\", \"RS384\", \"RS512\", \"PS256\", \"PS384\", \"PS512\", \"ES256\", \"ES384\", \"ES512\", \"EdDSA\"})\n_SAFE_HEADER_VALUE = re.compile(r\"^[\\x20-\\x21\\x23-\\x5b\\x5d-\\x7e]*$\")  # RFC 6750 の error_description に使える文字\n\n\ndef _split(v: Any) -> Any:\n    if isinstance(v, str):\n        return [s.strip() for s in v.split(\",\") if s.strip()]\n    return v\n\n\nclass OIDCSettings(BaseSettings):\n    \"\"\"JWT 検証の設定。環境変数は OIDC_ 接頭辞（一覧はカンマ区切り）。\"\"\"\n\n    model_config = SettingsConfigDict(env_prefix=\"OIDC_\", extra=\"ignore\", frozen=True)\n\n    issuer: str\n    audience: Annotated[list[str], NoDecode] = Field(min_length=1)\n    jwks_url: str\n    algorithms: Annotated[list[str], NoDecode] = Field(default_factory=lambda: [\"RS256\"], min_length=1)\n    #: 時刻（exp・nbf・iat）の許容ずれ（秒）\n    leeway_seconds: int = Field(30, ge=0, le=300)\n    required_claims: Annotated[list[str], NoDecode] = Field(default_factory=lambda: [\"exp\", \"iat\", \"iss\", \"aud\", \"sub\"])\n    #: スコープを読むクレーム（空白区切りの文字列か配列）。ドット区切りで入れ子も読める（例: app_metadata.scopes）\n    scope_claims: Annotated[list[str], NoDecode] = Field(default_factory=lambda: [\"scp\", \"scope\"])\n    #: ロールを読むクレーム（文字列か配列）\n    role_claims: Annotated[list[str], NoDecode] = Field(default_factory=lambda: [\"roles\"])\n    jwks_cache_seconds: float = Field(300, gt=0)\n    jwks_timeout_seconds: float = Field(5, gt=0, le=30)\n    #: 未知の kid で JWKS を取り直す最短間隔（秒）\n    jwks_refresh_cooldown_seconds: float = Field(30, ge=0)\n    realm: str = \"api\"\n\n    @field_validator(\"audience\", \"algorithms\", \"required_claims\", \"scope_claims\", \"role_claims\", mode=\"before\")\n    @classmethod\n    def _split_lists(cls, v: Any) -> Any:\n        return _split(v)\n\n    @field_validator(\"algorithms\")\n    @classmethod\n    def _only_asymmetric(cls, v: list[str]) -> list[str]:\n        bad = [a for a in v if a not in ASYMMETRIC_ALGORITHMS]\n        if bad:\n            raise ValueError(f\"非対称アルゴリズムだけを許可する（HS256・none は不可）: {bad}\")\n        return v\n\n    @field_validator(\"jwks_url\")\n    @classmethod\n    def _https_only(cls, v: str) -> str:\n        if not (v.startswith(\"https://\") or re.match(r\"^http://(localhost|127\\.0\\.0\\.1)(:\\d+)?/\", v)):\n            raise ValueError(\"jwks_url は https://（ローカル開発のみ http://localhost）\")\n        return v\n\n    @field_validator(\"realm\")\n    @classmethod\n    def _ascii_realm(cls, v: str) -> str:\n        if not _SAFE_HEADER_VALUE.match(v):\n            raise ValueError(\"realm は ASCII（\\\" と \\\\ を除く）\")\n        return v\n\n    # --- よく使う IdP の雛形 ---\n\n    @classmethod\n    def entra_id(cls, tenant_id: str, audience: str | list[str], **overrides: Any) -> OIDCSettings:\n        \"\"\"Microsoft Entra ID（v2.0 のアクセストークン）。audience はアプリ登録のクライアント ID か api://... の ID。\n        委任のスコープは scp、アプリのロール（アプリ専用トークンを含む）は roles。\"\"\"\n        base = f\"https://login.microsoftonline.com/{tenant_id}\"\n        return cls(**{\"issuer\": f\"{base}/v2.0\", \"audience\": audience, \"jwks_url\": f\"{base}/discovery/v2.0/keys\",\n                      \"scope_claims\": [\"scp\"], \"role_claims\": [\"roles\"], **overrides})\n\n    @classmethod\n    def supabase(cls, project_url: str, **overrides: Any) -> OIDCSettings:\n        \"\"\"Supabase Auth（非対称の JWT 署名鍵を有効にしたプロジェクト）。project_url は https://<ref>.supabase.co。\n        旧来の共有秘密（HS256）のプロジェクトでは JWKS が使えないので、署名鍵の移行を先に行う。\"\"\"\n        url = project_url.rstrip(\"/\")\n        return cls(**{\"issuer\": f\"{url}/auth/v1\", \"audience\": [\"authenticated\"], \"jwks_url\": f\"{url}/auth/v1/.well-known/jwks.json\",\n                      \"algorithms\": [\"ES256\", \"RS256\"], \"scope_claims\": [], \"role_claims\": [\"app_metadata.roles\"], **overrides})\n\n    @classmethod\n    def auth0(cls, domain: str, audience: str | list[str], **overrides: Any) -> OIDCSettings:\n        \"\"\"Auth0。domain は <tenant>.<region>.auth0.com かカスタムドメイン。issuer は末尾の / まで一致させる。\n        RBAC の permissions（API の設定で「Add Permissions in the Access Token」）もスコープとして読む。\"\"\"\n        return cls(**{\"issuer\": f\"https://{domain}/\", \"audience\": audience, \"jwks_url\": f\"https://{domain}/.well-known/jwks.json\",\n                      \"scope_claims\": [\"scope\", \"permissions\"], \"role_claims\": [], **overrides})\n\n\n# --- 検証 ---------------------------------------------------------------------------------------\n\n\n@dataclass(frozen=True)\nclass Principal:\n    \"\"\"検証済みの利用者。claims は検証済みのクレーム全体（読み取り専用として扱う）。\"\"\"\n\n    subject: str\n    scopes: frozenset[str] = frozenset()\n    roles: frozenset[str] = frozenset()\n    claims: Mapping[str, Any] = field(default_factory=dict, repr=False)\n\n\nclass TokenRejected(Exception):\n    \"\"\"トークンを受け付けない。description は WWW-Authenticate に入れる英語（ASCII）、message は本文用。\"\"\"\n\n    def __init__(self, description: str, message: str) -> None:\n        super().__init__(message)\n        self.description = description\n        self.message = message\n\n\nclass JWKSUnavailable(Exception):\n    \"\"\"JWKS を取得できない（IdP 側・ネットワークの障害）。認証の失敗ではない。\"\"\"\n\n\nclass JWTVerifier:\n    \"\"\"アクセストークンを検証して Principal を返す。アプリで 1 つ作って使い回す（JWKS のキャッシュを共有する）。\"\"\"\n\n    def __init__(self, settings: OIDCSettings, jwk_client: jwt.PyJWKClient | None = None) -> None:\n        self.settings = settings\n        self._jwks = jwk_client or jwt.PyJWKClient(\n            settings.jwks_url,\n            cache_jwk_set=True,\n            lifespan=settings.jwks_cache_seconds,\n            timeout=settings.jwks_timeout_seconds,\n            cooldown_duration=settings.jwks_refresh_cooldown_seconds,\n        )\n\n    def verify(self, token: str) -> Principal:\n        s = self.settings\n        try:\n            header = jwt.get_unverified_header(token)\n        except jwt.PyJWTError:\n            raise TokenRejected(\"malformed token\", \"トークンの形式が不正\") from None\n        alg, kid = header.get(\"alg\"), header.get(\"kid\")\n        if alg not in s.algorithms:\n            raise TokenRejected(\"unsupported algorithm\", \"許可していない署名アルゴリズム\")\n        if not isinstance(kid, str) or not kid:\n            raise TokenRejected(\"missing kid\", \"トークンに kid がない\")\n        try:\n            key = self._jwks.get_signing_key(kid)\n        except jwt.PyJWKClientConnectionError as e:\n            raise JWKSUnavailable(str(e)) from e\n        except jwt.PyJWKClientError:\n            raise TokenRejected(\"signing key not found\", \"署名鍵が見つからない\") from None\n        except jwt.PyJWKSetError as e:\n            raise JWKSUnavailable(str(e)) from e\n        try:\n            claims = jwt.decode(\n                token, key=key, algorithms=[alg], audience=s.audience, issuer=s.issuer, leeway=s.leeway_seconds,\n                options={\"require\": s.required_claims},\n            )\n        except jwt.ExpiredSignatureError:\n            raise TokenRejected(\"token expired\", \"トークンの有効期限が切れている\") from None\n        except jwt.InvalidAudienceError:\n            raise TokenRejected(\"invalid audience\", \"トークンの対象（aud）が違う\") from None\n        except jwt.InvalidIssuerError:\n            raise TokenRejected(\"invalid issuer\", \"トークンの発行者（iss）が違う\") from None\n        except jwt.MissingRequiredClaimError as e:\n            name = e.claim if _SAFE_HEADER_VALUE.match(e.claim) else \"?\"\n            raise TokenRejected(f\"missing claim {name}\", f\"必須のクレーム {e.claim} がない\") from None\n        except jwt.ImmatureSignatureError:\n            raise TokenRejected(\"token not yet valid\", \"トークンがまだ有効になっていない\") from None\n        except jwt.InvalidSignatureError:\n            raise TokenRejected(\"invalid signature\", \"署名が一致しない\") from None\n        except jwt.PyJWTError:  # 鍵の種類の不一致（InvalidKeyError）なども含む\n            raise TokenRejected(\"invalid token\", \"トークンを検証できない\") from None\n        sub = claims.get(\"sub\")\n        if not isinstance(sub, str) or not sub:\n            raise TokenRejected(\"missing claim sub\", \"必須のクレーム sub がない\")\n        return Principal(subject=sub, scopes=frozenset(_values(claims, s.scope_claims, split=True)),\n                         roles=frozenset(_values(claims, s.role_claims, split=False)), claims=claims)\n\n\ndef _claim(claims: Mapping[str, Any], name: str) -> Any:\n    \"\"\"そのままの名前（https://example.com/roles のような名前空間つきを含む）を先に見て、なければドット区切りで辿る。\"\"\"\n    if name in claims:\n        return claims[name]\n    cur: Any = claims\n    for part in name.split(\".\"):\n        if not isinstance(cur, Mapping) or part not in cur:\n            return None\n        cur = cur[part]\n    return cur\n\n\ndef _values(claims: Mapping[str, Any], names: Iterable[str], *, split: bool) -> set[str]:\n    out: set[str] = set()\n    for name in names:\n        v = _claim(claims, name)\n        if isinstance(v, str):\n            out.update(v.split() if split else [v])\n        elif isinstance(v, list):\n            out.update(x for x in v if isinstance(x, str))\n    return out\n\n\n# --- FastAPI の依存 -----------------------------------------------------------------------------\n\nbearer_scheme = HTTPBearer(auto_error=False, bearerFormat=\"JWT\", description=\"OIDC のアクセストークン\")\n\n\ndef get_verifier(request: Request) -> JWTVerifier:\n    \"\"\"既定は app.state.jwt_verifier。テストでは app.dependency_overrides[get_verifier] で差し替えてもよい。\"\"\"\n    verifier = getattr(request.app.state, \"jwt_verifier\", None)\n    if verifier is None:\n        raise RuntimeError(\"app.state.jwt_verifier が未設定（起動時に JWTVerifier(OIDCSettings(...)) を入れる）\")\n    return verifier\n\n\ndef _challenge(realm: str, **params: str) -> str:\n    parts = [f'realm=\"{realm}\"'] + [f'{k}=\"{v}\"' for k, v in params.items() if _SAFE_HEADER_VALUE.match(v)]\n    return \"Bearer \" + \", \".join(parts)\n\n\ndef _authenticate(request: Request, credentials: HTTPAuthorizationCredentials | None, verifier: JWTVerifier,\n                  *, optional: bool) -> Principal | None:\n    realm = verifier.settings.realm\n    if credentials is None:\n        if request.headers.get(\"authorization\"):  # Basic など Bearer 以外\n            raise HTTPException(401, detail=\"Authorization は Bearer で送る\",\n                                headers={\"WWW-Authenticate\": _challenge(realm, error=\"invalid_request\")})\n        if optional:\n            return None\n        raise HTTPException(401, detail=\"認証が必要\", headers={\"WWW-Authenticate\": _challenge(realm)})\n    try:\n        return verifier.verify(credentials.credentials)\n    except TokenRejected as e:\n        raise HTTPException(401, detail=e.message, headers={\n            \"WWW-Authenticate\": _challenge(realm, error=\"invalid_token\", error_description=e.description)}) from None\n    except JWKSUnavailable:\n        raise HTTPException(503, detail=\"認証基盤に接続できない。しばらくして再試行する\", headers={\"Retry-After\": \"30\"}) from None\n\n\n# def にしているのは、JWKS の取得（同期の HTTP）でイベントループを止めないため（FastAPI がスレッドプールで実行する）\ndef get_principal(request: Request,\n                  credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],\n                  verifier: Annotated[JWTVerifier, Depends(get_verifier)]) -> Principal:\n    \"\"\"認証必須。Depends(get_principal) で Principal を受け取る。\"\"\"\n    principal = _authenticate(request, credentials, verifier, optional=False)\n    assert principal is not None\n    return principal\n\n\ndef get_optional_principal(request: Request,\n                           credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],\n                           verifier: Annotated[JWTVerifier, Depends(get_verifier)]) -> Principal | None:\n    \"\"\"トークンがなければ None。あるのに不正なら 401（黙って匿名にしない）。\"\"\"\n    return _authenticate(request, credentials, verifier, optional=True)\n\n\ndef require_scopes(*scopes: str) -> Callable[..., Principal]:\n    \"\"\"指定したスコープをすべて持つことを要求する。例: Depends(require_scopes(\"items.read\"))。\"\"\"\n    needed = frozenset(scopes)\n\n    def checker(principal: Annotated[Principal, Depends(get_principal)],\n                verifier: Annotated[JWTVerifier, Depends(get_verifier)]) -> Principal:\n        if not needed <= principal.scopes:\n            raise HTTPException(403, detail=\"この操作に必要な権限（スコープ）がない\", headers={\n                \"WWW-Authenticate\": _challenge(verifier.settings.realm, error=\"insufficient_scope\", scope=\" \".join(sorted(needed)))})\n        return principal\n\n    return checker\n\n\ndef require_roles(*roles: str) -> Callable[..., Principal]:\n    \"\"\"指定したロールのどれか 1 つを持つことを要求する。例: Depends(require_roles(\"Admin\", \"Approver\"))。\"\"\"\n    allowed = frozenset(roles)\n\n    def checker(principal: Annotated[Principal, Depends(get_principal)]) -> Principal:\n        if not allowed & principal.roles:\n            raise HTTPException(403, detail=\"この操作に必要なロールがない\")\n        return principal\n\n    return checker\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"使用例: Entra ID のアクセストークンで API を守る（Supabase / Auth0 も雛形を替えるだけ）。\n\n環境変数の例:\n    ENTRA_TENANT_ID=<テナント ID>\n    ENTRA_API_AUDIENCE=api://<API のアプリ登録のクライアント ID>\nEntra 側: API のアプリ登録で「API の公開」にスコープ（例: orders.read / orders.write）とアプリ ロール（例: Admin）を作り、\nマニフェストの requestedAccessTokenVersion を 2 にする（v2 の issuer にそろえる）。\nクライアントは Authorization: Bearer <アクセストークン> を付けて呼ぶ。ID トークンではなくアクセストークンを送る。\n\"\"\"\nimport os\nfrom contextlib import asynccontextmanager\nfrom typing import Annotated\n\nfrom fastapi import Depends, FastAPI\n\nfrom fastapi_auth import JWTVerifier, OIDCSettings, Principal, get_principal, require_roles, require_scopes\n\nsettings = OIDCSettings.entra_id(os.environ[\"ENTRA_TENANT_ID\"], os.environ[\"ENTRA_API_AUDIENCE\"])\n# settings = OIDCSettings.supabase(os.environ[\"SUPABASE_URL\"])\n# settings = OIDCSettings.auth0(\"your-tenant.jp.auth0.com\", \"https://api.example.com\")\n# settings = OIDCSettings()  # OIDC_ISSUER / OIDC_AUDIENCE / OIDC_JWKS_URL / OIDC_ALGORITHMS から読む\n\n\n@asynccontextmanager\nasync def lifespan(app: FastAPI):\n    app.state.jwt_verifier = JWTVerifier(settings)  # JWKS のキャッシュを共有するため 1 つだけ作る\n    yield\n\n\napp = FastAPI(title=\"orders-api\", lifespan=lifespan)\n\n\n@app.get(\"/me\")\ndef me(principal: Annotated[Principal, Depends(get_principal)]) -> dict[str, object]:\n    # Entra では利用者の識別に oid と tid の組を使う\n    return {\"sub\": principal.subject, \"oid\": principal.claims.get(\"oid\"), \"scopes\": sorted(principal.scopes)}\n\n\n@app.get(\"/orders\", dependencies=[Depends(require_scopes(\"orders.read\"))])\ndef list_orders() -> list[dict[str, str]]:\n    return []\n\n\n@app.post(\"/orders\")\ndef create_order(principal: Annotated[Principal, Depends(require_scopes(\"orders.write\"))]) -> dict[str, str]:\n    return {\"created_by\": principal.subject}\n\n\n@app.delete(\"/orders/{order_id}\", dependencies=[Depends(require_roles(\"Admin\"))])\ndef delete_order(order_id: str) -> None:\n    return None\n",
+      "role": "example"
+    },
+    {
+      "name": "test_fastapi_auth.py",
+      "language": "python",
+      "code": "\"\"\"fastapi_auth のテスト。cryptography で RSA / EC 鍵を作って署名し、JWKS の取得は差し替える（ネットワークに出ない）。\n\nJWKS は PyJWKClient が使う urllib の opener だけを偽物にし、キャッシュ・kid の取り直し・cooldown は本物の動きで確かめる。\n\"\"\"\nfrom __future__ import annotations\n\nimport io\nimport json\nimport time\nimport urllib.error\nimport urllib.request\nfrom typing import Annotated, Any\n\nimport jwt\nimport pytest\nfrom cryptography.hazmat.primitives.asymmetric import ec, rsa\nfrom fastapi import Depends, FastAPI\nfrom fastapi.testclient import TestClient\nfrom pydantic import ValidationError\n\nfrom fastapi_auth import (\n    OIDCSettings, Principal, JWTVerifier, get_optional_principal, get_principal, require_roles, require_scopes,\n)\n\nISS = \"https://login.example.com/tenant-1/v2.0\"\nAUD = \"api://orders\"\n\n\ndef make_rsa(kid: str) -> tuple[Any, dict[str, Any]]:\n    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)\n    jwk = jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)\n    return key, {**jwk, \"kid\": kid, \"use\": \"sig\", \"alg\": \"RS256\"}\n\n\nclass FakeIdP:\n    \"\"\"JWKS のエンドポイントの偽物。urllib.request.build_opener を差し替えて、取得の回数と URL を記録する。\"\"\"\n\n    def __init__(self) -> None:\n        self.keys: list[dict[str, Any]] = []\n        self.urls: list[str] = []\n        self.fail = False\n\n    def build_opener(self, *handlers: Any) -> Any:\n        idp = self\n\n        class Opener:\n            def open(self, req: urllib.request.Request, timeout: float | None = None) -> io.BytesIO:\n                idp.urls.append(req.full_url)\n                if idp.fail:\n                    raise urllib.error.URLError(\"接続できない（テスト）\")\n                return io.BytesIO(json.dumps({\"keys\": idp.keys}).encode())\n\n        return Opener()\n\n    @property\n    def calls(self) -> int:\n        return len(self.urls)\n\n\n@pytest.fixture(autouse=True)\ndef idp(monkeypatch: pytest.MonkeyPatch) -> FakeIdP:\n    fake = FakeIdP()\n    monkeypatch.setattr(jwt.jwks_client.urllib.request, \"build_opener\", fake.build_opener)\n    return fake\n\n\ndef jwk_client_for(keys: list[dict[str, Any]], *, idp: FakeIdP, **kwargs: Any) -> jwt.PyJWKClient:\n    idp.keys = keys\n    return jwt.PyJWKClient(\"https://login.example.com/tenant-1/discovery/v2.0/keys\", **kwargs)\n\n\n@pytest.fixture(scope=\"module\")\ndef rsa_key() -> tuple[Any, dict[str, Any]]:\n    return make_rsa(\"k1\")\n\n\n@pytest.fixture()\ndef settings() -> OIDCSettings:\n    return OIDCSettings(issuer=ISS, audience=AUD, jwks_url=\"https://login.example.com/keys\",\n                        scope_claims=[\"scp\"], role_claims=[\"roles\"], jwks_refresh_cooldown_seconds=0)\n\n\n@pytest.fixture()\ndef client(settings: OIDCSettings, idp: FakeIdP, rsa_key: tuple[Any, dict[str, Any]]) -> TestClient:\n    idp.keys = [rsa_key[1]]\n    app = FastAPI()\n    app.state.jwt_verifier = JWTVerifier(settings)  # 本物の PyJWKClient（設定の jwks_url・cooldown 0）\n\n    @app.get(\"/me\")\n    def me(p: Annotated[Principal, Depends(get_principal)]) -> dict[str, Any]:\n        return {\"sub\": p.subject, \"scopes\": sorted(p.scopes), \"roles\": sorted(p.roles)}\n\n    @app.get(\"/maybe\")\n    def maybe(p: Annotated[Principal | None, Depends(get_optional_principal)]) -> dict[str, Any]:\n        return {\"sub\": p.subject if p else None}\n\n    @app.post(\"/orders\", dependencies=[Depends(require_scopes(\"orders.write\"))])\n    def write() -> dict[str, bool]:\n        return {\"ok\": True}\n\n    @app.delete(\"/orders\", dependencies=[Depends(require_roles(\"Admin\", \"Owner\"))])\n    def admin() -> dict[str, bool]:\n        return {\"ok\": True}\n\n    return TestClient(app)\n\n\ndef token(key: Any, kid: str = \"k1\", alg: str = \"RS256\", **overrides: Any) -> str:\n    now = int(time.time())\n    claims: dict[str, Any] = {\"iss\": ISS, \"aud\": AUD, \"sub\": \"user-1\", \"iat\": now, \"exp\": now + 600,\n                              \"scp\": \"orders.read orders.write\", \"roles\": [\"Owner\"]}\n    claims.update(overrides)\n    claims = {k: v for k, v in claims.items() if v is not None}\n    return jwt.encode(claims, key, algorithm=alg, headers={\"kid\": kid} if kid else None)\n\n\ndef bearer(t: str) -> dict[str, str]:\n    return {\"Authorization\": f\"Bearer {t}\"}\n\n\ndef test_正しいトークンで_Principal(client: TestClient, rsa_key: Any):\n    r = client.get(\"/me\", headers=bearer(token(rsa_key[0])))\n    assert r.status_code == 200\n    assert r.json() == {\"sub\": \"user-1\", \"scopes\": [\"orders.read\", \"orders.write\"], \"roles\": [\"Owner\"]}\n\n\ndef test_JWKS_はキャッシュする(client: TestClient, rsa_key: Any, idp: FakeIdP):\n    for _ in range(3):\n        assert client.get(\"/me\", headers=bearer(token(rsa_key[0]))).status_code == 200\n    assert idp.urls == [\"https://login.example.com/keys\"]\n\n\ndef test_トークンなしは_401_と_WWW_Authenticate(client: TestClient):\n    r = client.get(\"/me\")\n    assert r.status_code == 401\n    assert r.headers[\"www-authenticate\"] == 'Bearer realm=\"api\"'\n    r = client.get(\"/me\", headers={\"Authorization\": \"Basic dXNlcjpwYXNz\"})\n    assert r.status_code == 401 and 'error=\"invalid_request\"' in r.headers[\"www-authenticate\"]\n\n\n@pytest.mark.parametrize((\"overrides\", \"description\"), [\n    ({\"exp\": int(time.time()) - 3600}, \"token expired\"),\n    ({\"aud\": \"api://other\"}, \"invalid audience\"),\n    ({\"iss\": \"https://evil.example.com/\"}, \"invalid issuer\"),\n    ({\"exp\": None}, \"missing claim exp\"),\n    ({\"sub\": None}, \"missing claim sub\"),\n    ({\"nbf\": int(time.time()) + 3600}, \"token not yet valid\"),\n])\ndef test_クレームの不正は_401_invalid_token(client: TestClient, rsa_key: Any, overrides: dict[str, Any], description: str):\n    r = client.get(\"/me\", headers=bearer(token(rsa_key[0], **overrides)))\n    assert r.status_code == 401\n    assert r.headers[\"www-authenticate\"] == f'Bearer realm=\"api\", error=\"invalid_token\", error_description=\"{description}\"'\n\n\ndef test_leeway_の範囲の期限切れは通す(client: TestClient, rsa_key: Any):\n    assert client.get(\"/me\", headers=bearer(token(rsa_key[0], exp=int(time.time()) - 10))).status_code == 200\n\n\ndef test_他の鍵で署名したトークンは_401(client: TestClient):\n    other, _ = make_rsa(\"k1\")  # 同じ kid の偽の鍵\n    r = client.get(\"/me\", headers=bearer(token(other)))\n    assert r.status_code == 401 and \"invalid signature\" in r.headers[\"www-authenticate\"]\n\n\ndef test_アルゴリズムのすり替えを拒否(client: TestClient, rsa_key: Any):\n    # 公開鍵を HS256 の共有秘密として使う古典的な攻撃と、alg=none\n    pem = rsa_key[1][\"n\"].encode()\n    hs = jwt.encode({\"iss\": ISS, \"aud\": AUD, \"sub\": \"x\", \"exp\": int(time.time()) + 60, \"iat\": int(time.time())},\n                    pem, algorithm=\"HS256\", headers={\"kid\": \"k1\"})\n    none = jwt.encode({\"iss\": ISS, \"aud\": AUD, \"sub\": \"x\"}, None, algorithm=\"none\", headers={\"kid\": \"k1\"})\n    for t in (hs, none):\n        r = client.get(\"/me\", headers=bearer(t))\n        assert r.status_code == 401 and \"unsupported algorithm\" in r.headers[\"www-authenticate\"]\n\n\ndef test_形式の不正と_kid_なし(client: TestClient, rsa_key: Any):\n    r = client.get(\"/me\", headers=bearer(\"not-a-jwt\"))\n    assert r.status_code == 401 and \"malformed token\" in r.headers[\"www-authenticate\"]\n    r = client.get(\"/me\", headers=bearer(token(rsa_key[0], kid=\"\")))\n    assert r.status_code == 401 and \"missing kid\" in r.headers[\"www-authenticate\"]\n\n\ndef test_未知の_kid_は取り直してから判断する(client: TestClient, rsa_key: Any, idp: FakeIdP):\n    new_key, new_jwk = make_rsa(\"k2\")\n    assert client.get(\"/me\", headers=bearer(token(rsa_key[0]))).status_code == 200\n    # IdP が鍵をローテーションした（k2 を追加）\n    idp.keys.append(new_jwk)\n    assert client.get(\"/me\", headers=bearer(token(new_key, kid=\"k2\"))).status_code == 200\n    assert idp.calls == 2\n    r = client.get(\"/me\", headers=bearer(token(new_key, kid=\"unknown\")))\n    assert r.status_code == 401 and \"signing key not found\" in r.headers[\"www-authenticate\"]\n\n\ndef test_取り直しの_cooldown_中は_JWKS_を叩かない(settings: OIDCSettings, rsa_key: Any, idp: FakeIdP):\n    verifier = JWTVerifier(settings.model_copy(update={\"jwks_refresh_cooldown_seconds\": 60}))\n    idp.keys = [rsa_key[1]]\n    verifier.verify(token(rsa_key[0]))\n    for i in range(5):\n        with pytest.raises(Exception, match=\"署名鍵が見つからない\"):\n            verifier.verify(token(rsa_key[0], kid=f\"bogus-{i}\"))\n    assert idp.calls == 1\n\n\ndef test_JWKS_が取れないときは_503(client: TestClient, rsa_key: Any, idp: FakeIdP):\n    idp.fail = True\n    r = client.get(\"/me\", headers=bearer(token(rsa_key[0])))\n    assert r.status_code == 503 and r.headers[\"retry-after\"] == \"30\"\n    assert \"www-authenticate\" not in r.headers\n\n\ndef test_スコープ不足は_403_insufficient_scope(client: TestClient, rsa_key: Any):\n    assert client.post(\"/orders\", headers=bearer(token(rsa_key[0]))).status_code == 200\n    r = client.post(\"/orders\", headers=bearer(token(rsa_key[0], scp=\"orders.read\")))\n    assert r.status_code == 403\n    assert r.headers[\"www-authenticate\"] == 'Bearer realm=\"api\", error=\"insufficient_scope\", scope=\"orders.write\"'\n    assert client.post(\"/orders\").status_code == 401  # 未認証は 403 ではなく 401\n\n\ndef test_ロールはどれか_1_つ(client: TestClient, rsa_key: Any):\n    assert client.delete(\"/orders\", headers=bearer(token(rsa_key[0], roles=[\"Admin\"]))).status_code == 200\n    assert client.delete(\"/orders\", headers=bearer(token(rsa_key[0], roles=[\"Reader\"]))).status_code == 403\n    assert client.delete(\"/orders\", headers=bearer(token(rsa_key[0], roles=None))).status_code == 403\n\n\ndef test_任意の認証(client: TestClient, rsa_key: Any):\n    assert client.get(\"/maybe\").json() == {\"sub\": None}\n    assert client.get(\"/maybe\", headers=bearer(token(rsa_key[0]))).json() == {\"sub\": \"user-1\"}\n    assert client.get(\"/maybe\", headers=bearer(\"broken\")).status_code == 401  # 不正なトークンは匿名にしない\n\n\ndef test_ES256_と入れ子のロール_Supabase_形式(rsa_key: Any, idp: FakeIdP):\n    key = ec.generate_private_key(ec.SECP256R1())\n    jwk = {**jwt.algorithms.ECAlgorithm.to_jwk(key.public_key(), as_dict=True), \"kid\": \"ec1\", \"alg\": \"ES256\"}\n    s = OIDCSettings.supabase(\"https://abcd.supabase.co/\")\n    assert s.issuer == \"https://abcd.supabase.co/auth/v1\" and s.jwks_url.endswith(\"/auth/v1/.well-known/jwks.json\")\n    verifier = JWTVerifier(s, jwk_client=jwk_client_for([jwk, rsa_key[1]], idp=idp))\n    now = int(time.time())\n    t = jwt.encode({\"iss\": s.issuer, \"aud\": \"authenticated\", \"sub\": \"u-9\", \"iat\": now, \"exp\": now + 60, \"role\": \"authenticated\",\n                    \"app_metadata\": {\"roles\": [\"editor\"]}}, key, algorithm=\"ES256\", headers={\"kid\": \"ec1\"})\n    p = verifier.verify(t)\n    assert p.subject == \"u-9\" and p.roles == {\"editor\"} and p.scopes == frozenset()\n    # EC の kid に RS256 を名乗るトークン（鍵の種類の不一致）は拒否\n    bad = jwt.encode({\"iss\": s.issuer, \"aud\": \"authenticated\", \"sub\": \"u\", \"iat\": now, \"exp\": now + 60}, rsa_key[0],\n                     algorithm=\"RS256\", headers={\"kid\": \"ec1\"})\n    with pytest.raises(Exception, match=\"トークンを検証できない|署名が一致しない\"):\n        verifier.verify(bad)\n\n\ndef test_IdP_の雛形():\n    e = OIDCSettings.entra_id(\"tenant-1\", \"api://orders\")\n    assert e.issuer == \"https://login.microsoftonline.com/tenant-1/v2.0\"\n    assert e.jwks_url == \"https://login.microsoftonline.com/tenant-1/discovery/v2.0/keys\" and e.audience == [\"api://orders\"]\n    a = OIDCSettings.auth0(\"example.jp.auth0.com\", \"https://api.example.com\")\n    assert a.issuer == \"https://example.jp.auth0.com/\" and a.scope_claims == [\"scope\", \"permissions\"]\n\n\ndef test_Auth0_の_permissions_と名前空間つきクレーム(rsa_key: Any, idp: FakeIdP):\n    s = OIDCSettings.auth0(\"example.jp.auth0.com\", AUD, role_claims=[\"https://example.com/roles\"])\n    verifier = JWTVerifier(s, jwk_client=jwk_client_for([rsa_key[1]], idp=idp))\n    p = verifier.verify(token(rsa_key[0], iss=s.issuer, scp=None, scope=\"read:orders\", permissions=[\"write:orders\"],\n                              roles=None, **{\"https://example.com/roles\": [\"admin\"]}))\n    assert p.scopes == {\"read:orders\", \"write:orders\"} and p.roles == {\"admin\"}\n\n\ndef test_設定は環境変数から読み_危険な値を拒否(monkeypatch: pytest.MonkeyPatch):\n    monkeypatch.setenv(\"OIDC_ISSUER\", ISS)\n    monkeypatch.setenv(\"OIDC_AUDIENCE\", \"api://a, api://b\")\n    monkeypatch.setenv(\"OIDC_JWKS_URL\", \"https://login.example.com/keys\")\n    monkeypatch.setenv(\"OIDC_ALGORITHMS\", \"RS256,ES256\")\n    s = OIDCSettings()\n    assert s.audience == [\"api://a\", \"api://b\"] and s.algorithms == [\"RS256\", \"ES256\"]\n    for bad in ({\"algorithms\": \"HS256\"}, {\"algorithms\": \"none\"}, {\"jwks_url\": \"http://login.example.com/keys\"},\n                {\"jwks_url\": \"file:///etc/passwd\"}, {\"audience\": \"\"}, {\"realm\": 'a\"b'}):\n        with pytest.raises(ValidationError):\n            OIDCSettings(**bad)\n    assert OIDCSettings(jwks_url=\"http://localhost:9000/keys\").jwks_url.startswith(\"http://localhost\")\n\n\ndef test_verifier_未設定は分かる例外():\n    app = FastAPI()\n\n    @app.get(\"/x\")\n    def x(p: Annotated[Principal, Depends(get_principal)]) -> str:\n        return p.subject\n\n    with pytest.raises(RuntimeError, match=\"jwt_verifier\"):\n        TestClient(app).get(\"/x\", headers=bearer(\"t\"))\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "OIDC のアクセストークンを JWKS で検証して Principal（sub・スコープ・ロール・クレーム）を返す JWTVerifier と、FastAPI の依存 get_principal / get_optional_principal / require_scopes / require_roles。JWKS は PyJWKClient がキャッシュし、未知の kid では cooldown つきで取り直す。設定は環境変数（OIDC_*）か Entra ID・Supabase・Auth0 の雛形から作り、未認証・不正は 401（RFC 6750 の WWW-Authenticate）、権限不足は 403、JWKS の障害は 503 と区別する。",
+    "useCases": [
+      "FastAPIを新しい案件に組み込むときの土台として。",
+      "OIDC のアクセストークンを JWKS で検証して Principal（sub・スコープ・ロール・クレーム）を返す JWTVerifier と、FastAPI の依存 get_principal / get_optional_principal / require_scopes / require_roles。JWKS は PyJWKClient がキャッシュし、未知の kid では cooldown つきで取り直す。設定は環境変数（OIDC_*）か Entra ID・Supabase・Auth0 の雛形から作り、未認証・不正は 401（RFC 6750 の WWW-Authenticate）、権限不足は 403、JWKS の障害は 503 と区別する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "fastapi_auth.py",
+      "FastAPI",
+      "FastAPI で JWT を検証したい",
+      "FastAPI で Entra ID のトークンを検証したい",
+      "FastAPI で Supabase の JWT を検証したい",
+      "FastAPI で Auth0 のアクセストークンを検証したい",
+      "FastAPI でスコープやロールを要求したい",
+      "PyJWKClient で JWKS をキャッシュしたい",
+      "fastapi",
+      "python",
+      "jwt",
+      "jwks",
+      "oidc",
+      "bearer-token",
+      "pyjwt",
+      "entra-id",
+      "supabase-auth",
+      "auth0",
+      "scopes",
+      "rbac",
+      "www-authenticate"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "collections.abc",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "jwt",
+        "range": ">=2.15",
+        "kind": "runtime",
+        "notes": "pip install pyjwt[crypto]。PyJWT（PyJWKClient の cooldown_duration を使う）。RS256 / ES256 の検証に cryptography が要るので [crypto] つきで入れる。"
+      },
+      {
+        "name": "fastapi",
+        "range": ">=0.165",
+        "kind": "runtime",
+        "notes": "pip install fastapi。Depends・HTTPBearer。"
+      },
+      {
+        "name": "fastapi.security",
+        "range": ">=0.165",
+        "kind": "runtime",
+        "notes": "pip install fastapi。Depends・HTTPBearer。"
+      },
+      {
+        "name": "pydantic",
+        "range": ">=2.10",
+        "kind": "runtime",
+        "notes": "pip install pydantic。fastapi に同梱（設定の検証）。"
+      },
+      {
+        "name": "pydantic_settings",
+        "range": ">=2.7",
+        "kind": "runtime",
+        "notes": "pip install pydantic-settings。OIDC_ 接頭辞の環境変数から設定を読む。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install pyjwt[crypto] fastapi pydantic pydantic-settings。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "fastapi_auth.py",
+        "name": "_split",
+        "declaration": "def _split(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "OIDCSettings",
+        "declaration": "class OIDCSettings"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "_split_lists",
+        "declaration": "def _split_lists(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "_only_asymmetric",
+        "declaration": "def _only_asymmetric(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "_https_only",
+        "declaration": "def _https_only(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "_ascii_realm",
+        "declaration": "def _ascii_realm(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "entra_id",
+        "declaration": "def entra_id(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "supabase",
+        "declaration": "def supabase(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "auth0",
+        "declaration": "def auth0(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "Principal",
+        "declaration": "class Principal"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "TokenRejected",
+        "declaration": "class TokenRejected"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "JWKSUnavailable",
+        "declaration": "class JWKSUnavailable"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "JWTVerifier",
+        "declaration": "class JWTVerifier"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "verify",
+        "declaration": "def verify(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "_claim",
+        "declaration": "def _claim(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "_values",
+        "declaration": "def _values(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "get_verifier",
+        "declaration": "def get_verifier(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "_challenge",
+        "declaration": "def _challenge(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "_authenticate",
+        "declaration": "def _authenticate(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "get_principal",
+        "declaration": "def get_principal(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "get_optional_principal",
+        "declaration": "def get_optional_principal(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "require_scopes",
+        "declaration": "def require_scopes(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "checker",
+        "declaration": "def checker(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "require_roles",
+        "declaration": "def require_roles(...)"
+      },
+      {
+        "file": "fastapi_auth.py",
+        "name": "checker",
+        "declaration": "def checker(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "fastapi_auth.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_fastapi_auth.py）を同じフォルダーに置き、pytest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "PyJWKClient は同期の HTTP なので依存は def（スレッドプールで実行）にしてある。async def から verify を直接呼ばない。アクセストークン（ID トークンではない）を送ること。Entra ID は v2.0 のトークンを前提にし（アプリ登録で requestedAccessTokenVersion=2）、マルチテナントの issuer は扱わない。Supabase は非対称の JWT 署名鍵に移行したプロジェクトのみ（旧来の HS256 の共有秘密は JWKS で検証できない）。Auth0 の issuer は末尾の / まで一致させる。WWW-Authenticate の error_description は ASCII に限るので英語、本文の detail は日本語。トークンのクレームをログにそのまま出さない。",
+      "同梱テスト（cryptography で作った RSA / EC 鍵で PyJWT が署名し、PyJWKClient の urllib の opener だけを偽物にしてネットワークに出ない）で正常系、JWKS のキャッシュ（3 回で取得 1 回）、トークンなし・Basic・形式不正・kid なしの 401、期限切れ・aud / iss 違い・exp / sub なし・nbf の 401 と WWW-Authenticate、leeway、別の鍵の署名、HS256 と none のすり替えの拒否、鍵のローテーション（未知の kid で取り直し）と cooldown 中の抑止、JWKS 障害の 503、スコープ不足の 403 insufficient_scope、ロール、任意の認証、ES256 と入れ子のクレーム（Supabase 形式）、Auth0 の permissions と名前空間つきクレーム、設定の環境変数と危険な値の拒否を確認。PyJWT 2.15.1・cryptography 50・FastAPI 0.165.0・Python 3.13 で実行。実際の Entra ID / Supabase / Auth0 のトークンでは未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・pytest を実行する。",
+      "同梱のテスト（test_fastapi_auth.py）を実行する（pip install pyjwt[crypto] fastapi pydantic pydantic-settings pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/fastapi/fastapi_auth.py",
+    "commit": null,
+    "sha256": "b0a212bf2b2bc3cddb81fcff61844e6d844d6a61c823d2ba58a3a74bb317dee1",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "fastapi_auth.py",
+      "path": "scripts/catalog/stack-library/fastapi/fastapi_auth.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "7b7834802345d878e3c39eddf0528de8f108baa95ff876d4120e4dfb96fd68d8",
+    "checkedAt": "2026-11-28T10:53:53.680Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（24 passed, 1 warning）。外部サービス（JWKS など）は差し替えて未接続",
+        "command": "npm run catalog:test-databricks -- --library=stack-library",
+        "checkedAt": "2026-11-28T10:53:53.680Z"
+      }
+    ]
+  }
+}

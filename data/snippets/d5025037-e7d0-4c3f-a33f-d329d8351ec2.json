@@ -1,0 +1,293 @@
+{
+  "schemaVersion": 2,
+  "id": "d5025037-e7d0-4c3f-a33f-d329d8351ec2",
+  "title": "Next.js 用の Supabase クライアント一式（@supabase/ssr 0.12：createBrowserClient・cookies() の getAll / setAll で createServerClient・proxy.ts の updateSession と保護パスのリダイレクト・secret キーのサーバー専用クライアント）",
+  "description": "Next.js 16（App Router）で Supabase を使うための 4 種類のクライアント。ブラウザー用、Server Components / Server Actions / Route Handlers 用（next/headers の cookies() を getAll / setAll）、proxy.ts でのセッション更新（要求と応答の両方に Cookie を書き、キャッシュ禁止ヘッダーを付け、保護パスは ?next= 付きでログイン画面へ）、secret キーの管理用（server-only）。公開用の環境変数に secret キーが入っていたら止める検査と、オープンリダイレクトを防ぐ戻り先の検証を含む。\n前提・注意: 公開してよいのは URL と publishable（anon）キーだけで、データの保護は RLS で行う。secret / service_role キーは RLS を素通りするので NEXT_PUBLIC_ を付けず、管理用クライアントを呼ぶ前に操作者の権限を確かめる。認可の判断には getClaims() / getUser() を使い、getSession() の user を信用しない。サーバー用クライアントは要求ごとに作る。proxy は Node.js ランタイムで動き、createServerClient と getClaims() の間に処理を挟まない。proxy は画面遷移の入口の確認にすぎず、Server Actions・Route Handlers でも権限を確かめる。Next.js 15 以前は proxy.ts ではなく middleware.ts / export function middleware。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @supabase/ssr @supabase/supabase-js next server-only zod。\n検証: 同梱テスト（supabaseClients.test.ts）で、環境変数の検証（secret / service_role キーの拒否・http の拒否・旧 anon キー）、safeNextPath の外部 URL・//・\\・制御文字・長さの拒否、サイトのオリジン、NextRequest を使った updateSession の未ログイン時のリダイレクト（next 付き）・保護外の通過・ログイン済みの通過とゲスト用パスからの戻り（@supabase/ssr と同じ形のセッション Cookie を作り、偽の fetch で Auth の /user を返す）・トークンが拒否されたときの扱い、next/headers を偽物にした getCurrentUser と Server Component で Cookie を書けない場合、管理用クライアントのキーの検査を確認。実際の Supabase への接続とブラウザー用クライアントの動作は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Next.js",
+    "Supabase",
+    "TypeScript",
+    "Zod"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "supabase",
+    "Supabase",
+    "案件の土台",
+    "supabase-ssr",
+    "supabase-auth",
+    "nextjs",
+    "proxy",
+    "middleware",
+    "cookies",
+    "session",
+    "service-role",
+    "open-redirect",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "supabaseClients.ts",
+      "language": "typescript",
+      "code": "/**\n * Supabase を Next.js（App Router）で使うときの共通設定。ブラウザー・サーバー・proxy・管理用の各クライアント\n * （supabaseBrowser.ts / supabaseServer.ts / supabaseProxy.ts / supabaseAdmin.ts）がここを使う。\n * - 公開してよいのは URL と publishable キー（旧 anon キー）だけ。NEXT_PUBLIC_ の変数はビルド時にブラウザー向けの\n *   JS に埋め込まれる。secret キー（旧 service_role キー）を NEXT_PUBLIC_ に入れていたら起動時に止める。\n * - Next.js が NEXT_PUBLIC_ の値を埋め込むのは `process.env.NEXT_PUBLIC_X` と字句どおりに書いた箇所だけなので、\n *   既定の引数でそのまま参照している（process.env[name] のような動的な参照にしない）。\n * - safeNextPath: ログイン後の戻り先（?next=）を同一オリジンのパスに限定する（オープンリダイレクト対策）。\n */\nimport { z } from 'zod';\n\nexport interface SupabasePublicEnv {\n  url: string;\n  publishableKey: string;\n}\n\nconst SupabaseUrl = z\n  .string({ error: 'NEXT_PUBLIC_SUPABASE_URL を設定してください' })\n  .url('NEXT_PUBLIC_SUPABASE_URL の形式が不正です')\n  .refine((u) => {\n    const { protocol, hostname } = new URL(u);\n    return protocol === 'https:' || (protocol === 'http:' && ['localhost', '127.0.0.1', 'host.docker.internal'].includes(hostname));\n  }, 'Supabase の URL は https（ローカル開発は http://localhost も可）にしてください')\n  .transform((u) => u.replace(/\\/+$/, ''));\n\n/** JWT 形式の旧キーなら role を読む（署名は検証しない。誤設定の検出だけに使う）。 */\nfunction legacyJwtRole(key: string): string | undefined {\n  const parts = key.split('.');\n  if (parts.length !== 3) return undefined;\n  try {\n    const json = JSON.parse(atob(parts[1]!.replace(/-/g, '+').replace(/_/g, '/')));\n    return typeof json?.role === 'string' ? json.role : undefined;\n  } catch {\n    return undefined;\n  }\n}\n\n/** キーが secret（サーバー専用）なら true。 */\nexport function isSecretKey(key: string): boolean {\n  return key.startsWith('sb_secret_') || legacyJwtRole(key) === 'service_role';\n}\n\n/**\n * ブラウザーにも出してよい設定を読む。publishable キーがなければ旧 anon キーを使う。\n * secret キーが入っていたら例外（ブラウザーへの漏えいを防ぐ）。\n */\nexport function readSupabasePublicEnv(\n  env: Record<string, string | undefined> = {\n    NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,\n    NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,\n    NEXT_PUBLIC_SUPABASE_ANON_KEY: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,\n  },\n): SupabasePublicEnv {\n  const url = SupabaseUrl.parse(env.NEXT_PUBLIC_SUPABASE_URL);\n  const publishableKey = env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || env.NEXT_PUBLIC_SUPABASE_ANON_KEY;\n  if (!publishableKey) throw new Error('NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY（または旧 NEXT_PUBLIC_SUPABASE_ANON_KEY）を設定してください');\n  if (isSecretKey(publishableKey)) {\n    throw new Error('公開用の環境変数に secret / service_role キーが入っています。publishable（anon）キーに替え、secret キーを再発行してください');\n  }\n  return { url, publishableKey };\n}\n\n/**\n * 認証のメール・OAuth の戻り先に使うサイトのオリジン。Host ヘッダーは偽装できるので使わず、環境変数で固定する。\n * Vercel のプレビューでは NEXT_PUBLIC_VERCEL_URL を使う（Supabase 側の Redirect URLs に許可の登録が要る）。\n */\nexport function getSiteOrigin(\n  env: Record<string, string | undefined> = {\n    NEXT_PUBLIC_SITE_URL: process.env.NEXT_PUBLIC_SITE_URL,\n    NEXT_PUBLIC_VERCEL_URL: process.env.NEXT_PUBLIC_VERCEL_URL,\n  },\n): string {\n  const raw = env.NEXT_PUBLIC_SITE_URL || (env.NEXT_PUBLIC_VERCEL_URL ? `https://${env.NEXT_PUBLIC_VERCEL_URL}` : '');\n  if (!raw) throw new Error('NEXT_PUBLIC_SITE_URL を設定してください（例: https://app.example.com、開発は http://localhost:3000）');\n  const u = new URL(raw);\n  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(u.hostname))) {\n    throw new Error('NEXT_PUBLIC_SITE_URL は https にしてください');\n  }\n  return u.origin;\n}\n\n/**\n * ?next= の値を「同一オリジンのパス」に限定する。外部 URL・//evil.example・/\\evil・制御文字・長すぎる値は fallback。\n * 戻り値は「/path?query#hash」の形（オリジンは含めない）。\n */\nexport function safeNextPath(next: unknown, fallback = '/'): string {\n  if (typeof next !== 'string' || next.length === 0 || next.length > 2048) return fallback;\n  if (!next.startsWith('/') || next.startsWith('//') || next.includes('\\\\') || /[\\u0000-\\u001f\\u007f]/.test(next)) return fallback;\n  const base = 'https://next-path.invalid';\n  let u: URL;\n  try {\n    u = new URL(next, base);\n  } catch {\n    return fallback;\n  }\n  if (u.origin !== base) return fallback;\n  return `${u.pathname}${u.search}${u.hash}`;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "supabaseBrowser.ts",
+      "language": "typescript",
+      "code": "/**\n * ブラウザー（クライアント コンポーネント）用の Supabase クライアント。\n * - @supabase/ssr の createBrowserClient はブラウザーでは既定で 1 つだけ作られる（isSingleton）。何度呼んでもよい。\n * - セッションは Cookie に保存され、サーバー（supabaseServer.ts）と proxy（supabaseProxy.ts）が同じセッションを読む。\n * - ここで使えるのは publishable キーだけ。データの保護は RLS で行う（ブラウザーのコードは利用者が自由に書き換えられる）。\n */\nimport { createBrowserClient } from '@supabase/ssr';\nimport { readSupabasePublicEnv } from './supabaseClients';\n\n// eslint-disable-next-line @typescript-eslint/no-explicit-any\nexport function createSupabaseBrowserClient<Database = any>() {\n  const { url, publishableKey } = readSupabasePublicEnv();\n  return createBrowserClient<Database>(url, publishableKey);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "supabaseServer.ts",
+      "language": "typescript",
+      "code": "/**\n * サーバー（Server Components・Server Actions・Route Handlers）用の Supabase クライアント。\n * - next/headers の cookies() で Cookie を getAll / setAll する（@supabase/ssr 0.12 の方式。get/set/remove は非推奨）。\n * - 要求ごとに新しいクライアントを作る（Cookie と、認証 Cookie に付けるキャッシュ禁止ヘッダーが要求ごとのため）。\n * - Server Component からは Cookie を書けない（setAll が例外になる）。セッションの更新は proxy（supabaseProxy.ts）が\n *   行うので、ここでは握りつぶしてよい。\n * - 利用者の確認は getClaims()（JWT の署名を検証）か getUser()（Auth サーバーに問い合わせる）で行う。\n *   getSession() の user は Cookie の中身をそのまま返すだけなので、認可の判断に使わない。\n */\nimport { createServerClient } from '@supabase/ssr';\nimport { cookies } from 'next/headers';\nimport { readSupabasePublicEnv } from './supabaseClients';\n\n// eslint-disable-next-line @typescript-eslint/no-explicit-any\nexport async function createSupabaseServerClient<Database = any>() {\n  const cookieStore = await cookies();\n  const { url, publishableKey } = readSupabasePublicEnv();\n  return createServerClient<Database>(url, publishableKey, {\n    cookies: {\n      getAll() {\n        return cookieStore.getAll();\n      },\n      setAll(cookiesToSet) {\n        try {\n          for (const { name, value, options } of cookiesToSet) cookieStore.set(name, value, options);\n        } catch {\n          // Server Component から呼ばれた場合は書けない。proxy がセッションを更新するので無視する\n        }\n      },\n    },\n  });\n}\n\nexport interface CurrentUser {\n  id: string;\n  email: string | undefined;\n  role: string | undefined;\n}\n\n/** ログイン中の利用者（JWT を検証した結果）。未ログイン・期限切れ・改ざんは null。 */\nexport async function getCurrentUser(): Promise<CurrentUser | null> {\n  const supabase = await createSupabaseServerClient();\n  const { data, error } = await supabase.auth.getClaims();\n  if (error || !data?.claims?.sub) return null;\n  const claims = data.claims;\n  return { id: claims.sub, email: typeof claims.email === 'string' ? claims.email : undefined, role: typeof claims.role === 'string' ? claims.role : undefined };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "supabaseProxy.ts",
+      "language": "typescript",
+      "code": "/**\n * Next.js 16 の proxy.ts（旧 middleware.ts）で、要求ごとに Supabase のセッションを更新し、保護パスを守る。\n * - 期限の近いアクセストークンをここで更新し、新しい Cookie を「要求」（後続の Server Components が読む）と\n *   「応答」（ブラウザーが保存する）の両方に書く。@supabase/ssr が渡すキャッシュ禁止ヘッダーも応答に付ける\n *   （CDN が他人のセッション Cookie をキャッシュして配るのを防ぐ）。\n * - createServerClient と getClaims() の間に別の処理を挟まない（更新の取りこぼしで、ランダムにログアウトされる）。\n * - 保護パスで未ログインならログイン画面へ（?next= に元のパス）。ログイン済みでログイン画面に来たら戻り先へ。\n * - proxy は画面遷移の入口の確認にすぎない。Server Actions・Route Handlers・RLS でも必ず権限を確かめる。\n * proxy.ts の置き方は使用例（supabaseClients.example.ts）を参照。proxy は Node.js ランタイムで動く。\n */\nimport { createServerClient } from '@supabase/ssr';\nimport { NextResponse, type NextRequest } from 'next/server';\nimport { readSupabasePublicEnv, safeNextPath } from './supabaseClients';\n\nexport interface UpdateSessionOptions {\n  /** ログインが必要なパスの接頭辞（例: ['/dashboard', '/settings']）。'/dashboard' は '/dashboard-x' には一致しない。 */\n  protectedPaths?: string[];\n  /** ログイン画面のパス（既定 '/login'）。 */\n  loginPath?: string;\n  /** ログイン済みなら入らなくてよいパス（既定は loginPath と '/signup'）。 */\n  guestOnlyPaths?: string[];\n  /** ログイン済みでゲスト用パスに来たときの戻り先（既定 '/'）。 */\n  afterLoginPath?: string;\n  /** テスト・計測用に fetch を差し替える。 */\n  fetch?: typeof fetch;\n}\n\nexport function matchesPath(pathname: string, prefixes: string[]): boolean {\n  return prefixes.some((p) => pathname === p || pathname.startsWith(p.endsWith('/') ? p : `${p}/`));\n}\n\nexport async function updateSession(request: NextRequest, options: UpdateSessionOptions = {}): Promise<NextResponse> {\n  const { protectedPaths = [], loginPath = '/login', afterLoginPath = '/' } = options;\n  const guestOnlyPaths = options.guestOnlyPaths ?? [loginPath, '/signup'];\n  const { url, publishableKey } = readSupabasePublicEnv();\n\n  let response = NextResponse.next({ request });\n  const supabase = createServerClient(url, publishableKey, {\n    ...(options.fetch ? { global: { fetch: options.fetch } } : {}),\n    cookies: {\n      getAll() {\n        return request.cookies.getAll();\n      },\n      setAll(cookiesToSet, headers) {\n        for (const { name, value } of cookiesToSet) request.cookies.set(name, value);\n        response = NextResponse.next({ request });\n        for (const { name, value, options: o } of cookiesToSet) response.cookies.set(name, value, o);\n        for (const [k, v] of Object.entries(headers)) response.headers.set(k, v);\n      },\n    },\n  });\n\n  // ここで何も挟まずに検証する（トークンの更新もここで起きる）\n  const { data } = await supabase.auth.getClaims();\n  const signedIn = Boolean(data?.claims?.sub);\n  const { pathname, search } = request.nextUrl;\n\n  const redirectWithCookies = (to: string) => {\n    const target = new URL(to, request.nextUrl.origin);\n    const redirect = NextResponse.redirect(target);\n    // 更新・削除した認証 Cookie とキャッシュ禁止ヘッダーを引き継ぐ\n    for (const c of response.cookies.getAll()) redirect.cookies.set(c);\n    for (const h of ['cache-control', 'expires', 'pragma']) {\n      const v = response.headers.get(h);\n      if (v) redirect.headers.set(h, v);\n    }\n    return redirect;\n  };\n\n  if (!signedIn && matchesPath(pathname, protectedPaths)) {\n    const next = safeNextPath(`${pathname}${search}`, '/');\n    return redirectWithCookies(`${loginPath}?next=${encodeURIComponent(next)}`);\n  }\n  if (signedIn && matchesPath(pathname, guestOnlyPaths)) {\n    return redirectWithCookies(safeNextPath(request.nextUrl.searchParams.get('next'), afterLoginPath));\n  }\n  return response;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "supabaseAdmin.ts",
+      "language": "typescript",
+      "code": "/**\n * secret キー（旧 service_role キー）で動く管理用の Supabase クライアント。サーバー専用。\n * - RLS を素通りする（全テナントの全行を読み書きできる）。利用者の要求をそのまま渡さず、呼ぶ前に権限を必ず確かめる。\n * - 'server-only' を import しているので、クライアント コンポーネントから import するとビルドが失敗する。\n * - キーは SUPABASE_SECRET_KEY（または旧 SUPABASE_SERVICE_ROLE_KEY）。絶対に NEXT_PUBLIC_ を付けない・ログに出さない・\n *   ブラウザーへ返さない。漏れたら即座にダッシュボードで再発行する。\n * - 利用者のセッションを持たない（Cookie を読まない・保存しない）。\n */\nimport 'server-only';\nimport { createClient } from '@supabase/supabase-js';\nimport { isSecretKey } from './supabaseClients';\n\n// eslint-disable-next-line @typescript-eslint/no-explicit-any\nexport function createSupabaseAdminClient<Database = any>(\n  env: Record<string, string | undefined> = {\n    SUPABASE_URL: process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL,\n    SUPABASE_SECRET_KEY: process.env.SUPABASE_SECRET_KEY ?? process.env.SUPABASE_SERVICE_ROLE_KEY,\n  },\n) {\n  if (typeof window !== 'undefined') throw new Error('管理用クライアントはブラウザーでは作れません');\n  const url = env.SUPABASE_URL;\n  const key = env.SUPABASE_SECRET_KEY;\n  if (!url || !/^https?:\\/\\//.test(url)) throw new Error('SUPABASE_URL を設定してください');\n  if (!key) throw new Error('SUPABASE_SECRET_KEY を設定してください（サーバーの環境変数だけに置く）');\n  if (!isSecretKey(key)) throw new Error('SUPABASE_SECRET_KEY に secret / service_role 以外のキーが入っています');\n  return createClient<Database>(url, key, {\n    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },\n  });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.tsx",
+      "language": "tsx",
+      "code": "/**\n * 使用例: Next.js 16（App Router）での置き場所。\n *   src/lib/supabase/env.ts     … supabaseClients.ts\n *   src/lib/supabase/client.ts  … supabaseBrowser.ts\n *   src/lib/supabase/server.ts  … supabaseServer.ts\n *   src/lib/supabase/proxy.ts   … supabaseProxy.ts\n *   src/lib/supabase/admin.ts   … supabaseAdmin.ts（npm install server-only）\n *   proxy.ts（src/ を使うなら src/proxy.ts）… 下の proxy と config\n * 環境変数（.env.local）:\n *   NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co\n *   NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_...（旧プロジェクトは NEXT_PUBLIC_SUPABASE_ANON_KEY）\n *   NEXT_PUBLIC_SITE_URL=http://localhost:3000\n *   SUPABASE_SECRET_KEY=sb_secret_...（サーバーだけ。NEXT_PUBLIC_ を付けない）\n */\nimport { useEffect, useState } from 'react';\nimport type { NextRequest } from 'next/server';\nimport { createSupabaseBrowserClient } from './supabaseBrowser';\nimport { updateSession } from './supabaseProxy';\n\n// ---- proxy.ts（そのまま置く。matcher は定数で書く） ----\nexport async function proxy(request: NextRequest) {\n  return updateSession(request, { protectedPaths: ['/dashboard', '/settings'], loginPath: '/login' });\n}\nexport const config = {\n  // 静的ファイル・画像最適化・favicon などでは動かさない\n  matcher: ['/((?!_next/static|_next/image|favicon.ico|.*\\\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)'],\n};\n\n// ---- app/dashboard/page.tsx（Server Component。'use client' のファイルには書かない） ----\n// import { redirect } from 'next/navigation';\n// import { createSupabaseServerClient, getCurrentUser } from '@/lib/supabase/server';\n// export default async function DashboardPage() {\n//   const user = await getCurrentUser();\n//   if (!user) redirect('/login?next=/dashboard');\n//   const supabase = await createSupabaseServerClient();\n//   const { data: projects, error } = await supabase.from('projects').select('id, name').order('created_at', { ascending: false }).limit(20);\n//   if (error) throw error;\n//   return <ul>{projects.map((p) => <li key={p.id}>{p.name}</li>)}</ul>;\n// }\n\n// ---- 管理用（Route Handler / Server Action / バッチだけ） ----\n// import { createSupabaseAdminClient } from '@/lib/supabase/admin';\n// const admin = createSupabaseAdminClient();\n// await admin.auth.admin.inviteUserByEmail(email); // 呼ぶ前に、操作者が管理者であることを確かめる\n\n// ---- クライアント コンポーネント（実際は先頭に 'use client' を書いた別ファイルに置く） ----\nexport function SignedInEmail() {\n  const [email, setEmail] = useState<string | null>(null);\n  useEffect(() => {\n    const supabase = createSupabaseBrowserClient();\n    supabase.auth.getClaims().then(({ data }) => setEmail(typeof data?.claims.email === 'string' ? data.claims.email : null));\n    // ほかのタブでのログイン・ログアウトに追従する\n    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => setEmail(session?.user.email ?? null));\n    return () => sub.subscription.unsubscribe();\n  }, []);\n  return <span>{email ?? '未ログイン'}</span>;\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "supabaseClients.test.ts",
+      "language": "typescript",
+      "code": "import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';\nimport { NextRequest } from 'next/server';\n\n// next/headers の cookies() を、要求ごとの Cookie 置き場の偽物にする\nconst jar = new Map<string, string>();\nlet cookiesWritable = true;\nvi.mock('next/headers', () => ({\n  cookies: async () => ({\n    getAll: () => [...jar].map(([name, value]) => ({ name, value })),\n    set: (name: string, value: string) => {\n      if (!cookiesWritable) throw new Error('Cookies can only be modified in a Server Action or Route Handler.');\n      jar.set(name, value);\n    },\n  }),\n}));\n// 'server-only' はクライアントから import されたときに例外を投げる目印のパッケージ。テストでは空にする\nvi.mock('server-only', () => ({}));\n\nimport { getSiteOrigin, isSecretKey, readSupabasePublicEnv, safeNextPath } from './supabaseClients';\nimport { createSupabaseServerClient, getCurrentUser } from './supabaseServer';\nimport { matchesPath, updateSession } from './supabaseProxy';\nimport { createSupabaseAdminClient } from './supabaseAdmin';\n\nconst URL_ = 'https://abcdefghijkl.supabase.co';\nconst COOKIE = 'sb-abcdefghijkl-auth-token';\nconst b64url = (s: string) => Buffer.from(s).toString('base64url');\n/** 旧形式（JWT）のキー。署名は検証されないので中身だけ作る。 */\nconst legacyKey = (role: string) => `${b64url('{\"alg\":\"HS256\",\"typ\":\"JWT\"}')}.${b64url(JSON.stringify({ role, iss: 'supabase' }))}.sig`;\n/** @supabase/ssr が書くのと同じ形のセッション Cookie（base64- + base64url(JSON)）。HS256 の JWT は getUser で確かめられる。 */\nfunction sessionCookie(sub = 'user-1') {\n  const exp = Math.floor(Date.now() / 1000) + 3600;\n  const access = `${b64url('{\"alg\":\"HS256\",\"typ\":\"JWT\"}')}.${b64url(JSON.stringify({ sub, exp, email: 'a@example.com', role: 'authenticated' }))}.sig`;\n  const session = { access_token: access, refresh_token: 'r', token_type: 'bearer', expires_in: 3600, expires_at: exp, user: { id: sub, email: 'a@example.com' } };\n  return `base64-${b64url(JSON.stringify(session))}`;\n}\nconst okUserFetch = vi.fn(async (input: RequestInfo | URL) => {\n  const u = String(input instanceof Request ? input.url : input);\n  if (u.endsWith('/auth/v1/user')) return Response.json({ id: 'user-1', aud: 'authenticated', email: 'a@example.com', app_metadata: {}, user_metadata: {}, created_at: '' });\n  return new Response('not found', { status: 404 });\n});\n\nbeforeEach(() => {\n  vi.stubEnv('NEXT_PUBLIC_SUPABASE_URL', URL_);\n  vi.stubEnv('NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY', 'sb_publishable_test');\n  jar.clear();\n  cookiesWritable = true;\n});\nafterEach(() => {\n  vi.unstubAllEnvs();\n  vi.unstubAllGlobals();\n});\n\ndescribe('readSupabasePublicEnv', () => {\n  it('URL の末尾の / を取り、旧 anon キーにも対応する', () => {\n    expect(readSupabasePublicEnv({ NEXT_PUBLIC_SUPABASE_URL: `${URL_}/`, NEXT_PUBLIC_SUPABASE_ANON_KEY: legacyKey('anon') })).toEqual({ url: URL_, publishableKey: legacyKey('anon') });\n  });\n  it('secret / service_role キーが公開用に入っていたら止める', () => {\n    expect(() => readSupabasePublicEnv({ NEXT_PUBLIC_SUPABASE_URL: URL_, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'sb_secret_x' })).toThrow(/secret/);\n    expect(() => readSupabasePublicEnv({ NEXT_PUBLIC_SUPABASE_URL: URL_, NEXT_PUBLIC_SUPABASE_ANON_KEY: legacyKey('service_role') })).toThrow(/secret/);\n  });\n  it('未設定・http（localhost 以外）を拒否する', () => {\n    expect(() => readSupabasePublicEnv({})).toThrow(/NEXT_PUBLIC_SUPABASE_URL/);\n    expect(() => readSupabasePublicEnv({ NEXT_PUBLIC_SUPABASE_URL: 'http://db.example.com', NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'k' })).toThrow(/https/);\n    expect(readSupabasePublicEnv({ NEXT_PUBLIC_SUPABASE_URL: 'http://127.0.0.1:54321', NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'k' }).url).toBe('http://127.0.0.1:54321');\n    expect(() => readSupabasePublicEnv({ NEXT_PUBLIC_SUPABASE_URL: URL_ })).toThrow(/PUBLISHABLE_KEY/);\n  });\n  it('isSecretKey', () => {\n    expect(isSecretKey('sb_secret_abc')).toBe(true);\n    expect(isSecretKey('sb_publishable_abc')).toBe(false);\n    expect(isSecretKey('not.a.jwt')).toBe(false);\n  });\n});\n\ndescribe('safeNextPath / getSiteOrigin', () => {\n  it.each([\n    ['/dashboard?tab=1#top', '/dashboard?tab=1#top'],\n    ['/a/../b', '/b'],\n    ['https://evil.example/', '/'],\n    ['//evil.example/x', '/'],\n    ['/\\\\evil.example', '/'],\n    ['/%5C%5Cevil.example', '/%5C%5Cevil.example'],\n    ['javascript:alert(1)', '/'],\n    ['/ok\\nSet-Cookie:x', '/'],\n    ['', '/'],\n    [123, '/'],\n  ])('%s → %s', (input, expected) => {\n    expect(safeNextPath(input)).toBe(expected);\n  });\n  it('長すぎる値と fallback', () => {\n    expect(safeNextPath(`/${'a'.repeat(3000)}`, '/home')).toBe('/home');\n  });\n  it('サイトのオリジンは環境変数から（https 必須・localhost は http 可）', () => {\n    expect(getSiteOrigin({ NEXT_PUBLIC_SITE_URL: 'https://app.example.com/some/path' })).toBe('https://app.example.com');\n    expect(getSiteOrigin({ NEXT_PUBLIC_VERCEL_URL: 'my-app-git-x.vercel.app' })).toBe('https://my-app-git-x.vercel.app');\n    expect(getSiteOrigin({ NEXT_PUBLIC_SITE_URL: 'http://localhost:3000' })).toBe('http://localhost:3000');\n    expect(() => getSiteOrigin({ NEXT_PUBLIC_SITE_URL: 'http://app.example.com' })).toThrow();\n    expect(() => getSiteOrigin({})).toThrow(/NEXT_PUBLIC_SITE_URL/);\n  });\n});\n\ndescribe('updateSession（proxy）', () => {\n  it('保護パスで未ログインならログイン画面へ（next に元のパス）', async () => {\n    const res = await updateSession(new NextRequest('https://app.example.com/dashboard/projects?tab=open'), { protectedPaths: ['/dashboard'] });\n    expect(res.status).toBe(307);\n    expect(res.headers.get('location')).toBe('https://app.example.com/login?next=%2Fdashboard%2Fprojects%3Ftab%3Dopen');\n  });\n  it('保護外のパスはそのまま通す（接頭辞は区切りで判定）', async () => {\n    const res = await updateSession(new NextRequest('https://app.example.com/dashboard-public'), { protectedPaths: ['/dashboard'] });\n    expect(res.headers.get('location')).toBeNull();\n    expect(res.headers.get('x-middleware-next')).toBe('1');\n    expect(matchesPath('/dashboard', ['/dashboard'])).toBe(true);\n    expect(matchesPath('/dashboard/x', ['/dashboard/'])).toBe(true);\n  });\n  it('ログイン済み（JWT を Auth サーバーで確認）なら保護パスを通し、ログイン画面からは next へ戻す', async () => {\n    const headers = { cookie: `${COOKIE}=${sessionCookie()}` };\n    const ok = await updateSession(new NextRequest('https://app.example.com/dashboard', { headers }), { protectedPaths: ['/dashboard'], fetch: okUserFetch });\n    expect(ok.headers.get('location')).toBeNull();\n    expect(okUserFetch).toHaveBeenCalled();\n    const back = await updateSession(new NextRequest('https://app.example.com/login?next=%2Fsettings', { headers }), { fetch: okUserFetch });\n    expect(back.headers.get('location')).toBe('https://app.example.com/settings');\n    const evil = await updateSession(new NextRequest('https://app.example.com/login?next=https%3A%2F%2Fevil.example', { headers }), { fetch: okUserFetch });\n    expect(evil.headers.get('location')).toBe('https://app.example.com/');\n  });\n  it('Auth サーバーがトークンを拒否したら未ログイン扱い', async () => {\n    const rejecting = vi.fn(async () => Response.json({ code: 401, error_code: 'bad_jwt', msg: 'invalid JWT' }, { status: 401 }));\n    const res = await updateSession(new NextRequest('https://app.example.com/dashboard', { headers: { cookie: `${COOKIE}=${sessionCookie()}` } }), {\n      protectedPaths: ['/dashboard'],\n      fetch: rejecting,\n    });\n    expect(res.headers.get('location')).toMatch(/\\/login\\?next=%2Fdashboard$/);\n  });\n});\n\ndescribe('createSupabaseServerClient / getCurrentUser', () => {\n  it('next/headers の Cookie からセッションを読み、検証できれば利用者を返す', async () => {\n    jar.set(COOKIE, sessionCookie('user-9'));\n    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ id: 'user-9', aud: 'authenticated', app_metadata: {}, user_metadata: {}, created_at: '' })));\n    await expect(getCurrentUser()).resolves.toEqual({ id: 'user-9', email: 'a@example.com', role: 'authenticated' });\n  });\n  it('Cookie がなければ null（通信しない）', async () => {\n    const f = vi.fn();\n    vi.stubGlobal('fetch', f);\n    await expect(getCurrentUser()).resolves.toBeNull();\n    expect(f).not.toHaveBeenCalled();\n  });\n  it('Server Component で Cookie を書けなくても例外にしない', async () => {\n    cookiesWritable = false;\n    const supabase = await createSupabaseServerClient();\n    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ access_token: 'x', refresh_token: 'y', expires_in: 3600, token_type: 'bearer', user: { id: 'u' } })));\n    await expect(supabase.auth.signInWithPassword({ email: 'a@example.com', password: 'pw-123456' })).resolves.toMatchObject({ error: null });\n    expect(jar.size).toBe(0);\n  });\n});\n\ndescribe('createSupabaseAdminClient', () => {\n  it('secret キーだけを受け付ける', () => {\n    expect(() => createSupabaseAdminClient({ SUPABASE_URL: URL_ })).toThrow(/SUPABASE_SECRET_KEY/);\n    expect(() => createSupabaseAdminClient({ SUPABASE_URL: URL_, SUPABASE_SECRET_KEY: 'sb_publishable_x' })).toThrow(/secret/);\n    expect(() => createSupabaseAdminClient({ SUPABASE_SECRET_KEY: 'sb_secret_x' })).toThrow(/SUPABASE_URL/);\n    const admin = createSupabaseAdminClient({ SUPABASE_URL: URL_, SUPABASE_SECRET_KEY: 'sb_secret_x' });\n    expect(typeof admin.from).toBe('function');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Next.js 16（App Router）で Supabase を使うための 4 種類のクライアント。ブラウザー用、Server Components / Server Actions / Route Handlers 用（next/headers の cookies() を getAll / setAll）、proxy.ts でのセッション更新（要求と応答の両方に Cookie を書き、キャッシュ禁止ヘッダーを付け、保護パスは ?next= 付きでログイン画面へ）、secret キーの管理用（server-only）。公開用の環境変数に secret キーが入っていたら止める検査と、オープンリダイレクトを防ぐ戻り先の検証を含む。",
+    "useCases": [
+      "Supabaseを新しい案件に組み込むときの土台として。",
+      "Next.js 16（App Router）で Supabase を使うための 4 種類のクライアント。ブラウザー用、Server Components / Server Actions / Route Handlers 用（next/headers の cookies() を getAll / setAll）、proxy.ts でのセッション更新（要求と応答の両方に Cookie を書き、キャッシュ禁止ヘッダーを付け、保護パスは ?next= 付きでログイン画面へ）、secret キーの管理用（server-only）。公開用の環境変数に secret キーが入っていたら止める検査と、オープンリダイレクトを防ぐ戻り先の検証を含む。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "supabaseClients.ts",
+      "Supabase",
+      "Next.js で Supabase のクライアントを作りたい",
+      "Supabase のセッションを proxy で更新したい",
+      "createServerClient の cookies の書き方",
+      "Supabase でログインしていなければリダイレクト",
+      "service_role キーをサーバーだけで使いたい",
+      "@supabase/ssr の使い方",
+      "middleware.ts から proxy.ts への移行",
+      "supabase-ssr",
+      "supabase-auth",
+      "nextjs",
+      "proxy",
+      "middleware",
+      "cookies",
+      "session",
+      "service-role",
+      "open-redirect"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "zod",
+        "range": "^4.6.7",
+        "kind": "runtime",
+        "notes": "環境変数の検証。"
+      },
+      {
+        "name": "@supabase/ssr",
+        "range": "^0.12.7",
+        "kind": "runtime",
+        "notes": "SSR 向けの Supabase クライアント（Cookie にセッションを保存）。"
+      },
+      {
+        "name": "next",
+        "range": "^16.4.6",
+        "kind": "runtime",
+        "notes": "next/headers・next/server を使う。"
+      },
+      {
+        "name": "server-only",
+        "range": "^0.0.1",
+        "kind": "runtime",
+        "notes": "クライアント コンポーネントからの import をビルド時に止める目印。"
+      },
+      {
+        "name": "@supabase/supabase-js",
+        "range": "^2.119.2",
+        "kind": "runtime",
+        "notes": "Supabase の JavaScript クライアント。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @supabase/ssr @supabase/supabase-js next server-only zod。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "supabaseClients.ts",
+        "name": "SupabasePublicEnv",
+        "declaration": "export interface SupabasePublicEnv {\n  url: string;\n  publishableKey: string;\n}"
+      },
+      {
+        "file": "supabaseClients.ts",
+        "name": "isSecretKey",
+        "declaration": "export function isSecretKey(key: string): boolean;"
+      },
+      {
+        "file": "supabaseClients.ts",
+        "name": "readSupabasePublicEnv",
+        "declaration": "export function readSupabasePublicEnv(\n  env: Record<string, string | undefined> = {\n    NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,\n    NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,\n    NEXT_PUBLIC_SUPABASE_ANON_KEY: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,\n  },\n): SupabasePublicEnv;"
+      },
+      {
+        "file": "supabaseClients.ts",
+        "name": "getSiteOrigin",
+        "declaration": "export function getSiteOrigin(\n  env: Record<string, string | undefined> = {\n    NEXT_PUBLIC_SITE_URL: process.env.NEXT_PUBLIC_SITE_URL,\n    NEXT_PUBLIC_VERCEL_URL: process.env.NEXT_PUBLIC_VERCEL_URL,\n  },\n): string;"
+      },
+      {
+        "file": "supabaseClients.ts",
+        "name": "safeNextPath",
+        "declaration": "export function safeNextPath(next: unknown, fallback = '/'): string;"
+      },
+      {
+        "file": "supabaseBrowser.ts",
+        "name": "createSupabaseBrowserClient",
+        "declaration": "export function createSupabaseBrowserClient<Database = any>();"
+      },
+      {
+        "file": "supabaseServer.ts",
+        "name": "createSupabaseServerClient",
+        "declaration": "export async function createSupabaseServerClient<Database = any>();"
+      },
+      {
+        "file": "supabaseServer.ts",
+        "name": "CurrentUser",
+        "declaration": "export interface CurrentUser {\n  id: string;\n  email: string | undefined;\n  role: string | undefined;\n}"
+      },
+      {
+        "file": "supabaseServer.ts",
+        "name": "getCurrentUser",
+        "declaration": "export async function getCurrentUser(): Promise<CurrentUser | null>;"
+      },
+      {
+        "file": "supabaseProxy.ts",
+        "name": "UpdateSessionOptions",
+        "declaration": "export interface UpdateSessionOptions {\n  /** ログインが必要なパスの接頭辞（例: ['/dashboard', '/settings']）。'/dashboard' は '/dashboard-x' には一致しない。 */\n  protectedPaths?: string[];\n  /** ログイン画面のパス（既定 '/login'）。 */\n  loginPath?: string;\n  /** ログイン済みなら入らなくてよいパス（既定は loginPath と '/signup'）。 */\n  guestOnlyPaths?: string[];\n  /** ログイン済みでゲスト用パスに来たときの戻り先（既定 '/'）。 */\n  afterLoginPath?: string;\n  /** テスト・計測用に fetch を差し替える。 */\n  fetch?: typeof fetch;\n}"
+      },
+      {
+        "file": "supabaseProxy.ts",
+        "name": "matchesPath",
+        "declaration": "export function matchesPath(pathname: string, prefixes: string[]): boolean;"
+      },
+      {
+        "file": "supabaseProxy.ts",
+        "name": "updateSession",
+        "declaration": "export async function updateSession(request: NextRequest, options: UpdateSessionOptions = {}): Promise<NextResponse>;"
+      },
+      {
+        "file": "supabaseAdmin.ts",
+        "name": "createSupabaseAdminClient",
+        "declaration": "export function createSupabaseAdminClient<Database = any>(\n  env: Record<string, string | undefined> = {\n    SUPABASE_URL: process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL,\n    SUPABASE_SECRET_KEY: process.env.SUPABASE_SECRET_KEY ?? process.env.SUPABASE_SERVICE_ROLE_KEY,\n  },\n);"
+      }
+    ],
+    "exampleFiles": [
+      "example.tsx"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "supabaseClients.ts、supabaseBrowser.ts、supabaseServer.ts、supabaseProxy.ts、supabaseAdmin.ts を配置する（import のパスを調整する）。",
+      "example.tsx を参考に組み込む。",
+      "同梱のテスト（supabaseClients.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "公開してよいのは URL と publishable（anon）キーだけで、データの保護は RLS で行う。secret / service_role キーは RLS を素通りするので NEXT_PUBLIC_ を付けず、管理用クライアントを呼ぶ前に操作者の権限を確かめる。認可の判断には getClaims() / getUser() を使い、getSession() の user を信用しない。サーバー用クライアントは要求ごとに作る。proxy は Node.js ランタイムで動き、createServerClient と getClaims() の間に処理を挟まない。proxy は画面遷移の入口の確認にすぎず、Server Actions・Route Handlers でも権限を確かめる。Next.js 15 以前は proxy.ts ではなく middleware.ts / export function middleware。",
+      "同梱テスト（supabaseClients.test.ts）で、環境変数の検証（secret / service_role キーの拒否・http の拒否・旧 anon キー）、safeNextPath の外部 URL・//・\\・制御文字・長さの拒否、サイトのオリジン、NextRequest を使った updateSession の未ログイン時のリダイレクト（next 付き）・保護外の通過・ログイン済みの通過とゲスト用パスからの戻り（@supabase/ssr と同じ形のセッション Cookie を作り、偽の fetch で Auth の /user を返す）・トークンが拒否されたときの扱い、next/headers を偽物にした getCurrentUser と Server Component で Cookie を書けない場合、管理用クライアントのキーの検査を確認。実際の Supabase への接続とブラウザー用クライアントの動作は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（supabaseClients.test.ts）を実行する。",
+      "example.tsx の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/supabase/supabaseClients.ts",
+    "commit": null,
+    "sha256": "28f0ec243101106e4546fd2719a230f424400fc2b56823140859900d9d708476",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "supabaseClients.ts",
+      "path": "scripts/catalog/stack-library/supabase/supabaseClients.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "supabaseBrowser.ts",
+      "path": "scripts/catalog/stack-library/supabase/supabaseBrowser.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "supabaseServer.ts",
+      "path": "scripts/catalog/stack-library/supabase/supabaseServer.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "supabaseProxy.ts",
+      "path": "scripts/catalog/stack-library/supabase/supabaseProxy.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "supabaseAdmin.ts",
+      "path": "scripts/catalog/stack-library/supabase/supabaseAdmin.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "aba1bd5ff5ff9452355ffb53f982fbbf6af33c2117baf4de8533fb8cdef42ef1",
+    "checkedAt": "2026-11-28T10:54:04.132Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.132Z"
+      }
+    ]
+  }
+}

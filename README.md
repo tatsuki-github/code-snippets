@@ -150,6 +150,30 @@ npm run catalog:test-cloud-python -- --no-record                           # Pyt
 
 テストは偽のクライアントで動き、実際のクラウドへは接続しません。ロールの割り当て・実環境での読み書き・`az bicep build` / `terraform validate` は利用先で確認してください。型検査のために公式 SDK を devDependencies に入れています（アプリ本体は使いません）。
 
+## 案件の土台（Next.js・AI チャット・RAG・Postgres・Supabase など）
+
+受託案件の立ち上げで毎回書く土台を、TypeScript と Python で収録しています（`scripts/catalog/stack-library`、タグ `案件の土台`）。キーや接続文字列はコードに書かず、環境変数とマネージド ID から読みます。
+
+- **Next.js（6 件）:** Server Action、Route Handler、認証の proxy.ts（Next 16）、環境変数の検証、metadata、error / not-found
+- **AI チャット（4 件）:** Vercel AI SDK のモデル選択（Claude / Azure OpenAI）、streamText の Route Handler、useChat の画面、ツール呼び出し
+- **RAG（5 件）:** 埋め込み、Azure AI Search・pgvector・Cosmos DB のベクトル検索、検索結果を根拠にした回答
+- **Postgres（4 件）:** Drizzle のスキーマ・接続とリポジトリ・マイグレーションとシード、Prisma のスキーマと接続
+- **Supabase（5 件）:** SSR のクライアント、Auth（サインイン・コールバック）、Realtime、Edge Functions、型付きクエリ
+- **認証（3 件）:** Auth.js v5（beta）、Entra External ID、Clerk
+- **FastAPI（3 件）:** アプリの土台、Pydantic の CRUD ルーター、JWT 認証
+- **監視（3 件）:** Sentry（Next.js）、Application Insights、OpenTelemetry の Node SDK
+- **Cloudflare Workers（4 件）:** Hono の API、D1 のリポジトリ、Hono RPC のクライアント、Cron と Queues
+- **多言語化（3 件）:** next-intl のルーティングとメッセージ、訳のキーの突き合わせ、日付・数値の書式
+- **テンプレート（2 件）:** 稼働報告書（準委任の時間精算）、業務委託基本契約書（準委任型）。どちらも一般的な雛形で、法的助言ではありません。
+
+```bash
+npm run catalog:test-snippets -- --no-record                               # TypeScript の同梱テスト（vitest）
+pip install -r scripts/catalog/stack-library/requirements-test.txt
+npm run catalog:test-stack-python -- --no-record                           # FastAPI の同梱テスト（pytest）
+```
+
+テストは偽のクライアントと差し替えたモデルで動き、IdP・クラウド・DB・Cloudflare へは接続しません。Next.js の実ビルドでの描画、`wrangler dev`、`prisma validate` / `prisma generate` は利用先で確認してください。型検査のために使うライブラリを devDependencies に入れています（アプリ本体は使いません）。
+
 ## 案件向けの定型機能
 
 認証（JWT・パスワード・2FA・OAuth・RBAC・Webhook 署名）、金額・消費税・インボイス、日本向け（祝日・和暦・かな・郵便番号・電話番号）、CSV・ページネーション・ファイル検証、メール・ジョブ・署名付き URL、Slack／LINE／GAS／スクレイピング、生成 AI（Claude クライアント・ストリーミング・ツール利用・構造化出力・RAG・コスト管理・個人情報マスキング）を、外部ライブラリなしの TypeScript で収録しています（`scripts/catalog/biz-library`、タグ `authored`）。

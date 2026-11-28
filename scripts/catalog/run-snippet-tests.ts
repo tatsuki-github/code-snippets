@@ -35,7 +35,7 @@ try {
   }
   await writeFile(
     join(root, "vitest.config.mjs"),
-    "export default { test: { include: ['*/*.test.ts'], testTimeout: 60000 } };\n",
+    "export default { test: { include: ['*/*.test.ts'], testTimeout: 60000, server: { deps: { inline: ['next-intl'] } } } };\n",
   );
   const outputFile = join(root, "result.json");
   const run = spawnSync(

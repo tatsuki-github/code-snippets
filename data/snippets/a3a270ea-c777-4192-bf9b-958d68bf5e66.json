@@ -1,0 +1,199 @@
+{
+  "schemaVersion": 2,
+  "id": "a3a270ea-c777-4192-bf9b-958d68bf5e66",
+  "title": "OpenTelemetry を Node.js サーバーに入れる（@opentelemetry/sdk-node + OTLP HTTP、resource、SIGTERM での shutdown、処理を span で包む traced()、Next.js は @vercel/otel）",
+  "description": "@opentelemetry/sdk-node と OTLP/HTTP のトレース エクスポーターで、一般の Node.js サーバーに OpenTelemetry を入れる。resource に service.name・version・environment を入れ、プロセスで 1 回だけ開始し、SIGTERM / SIGINT で送り切ってから終了する。@opentelemetry/api で任意の処理を span で包む traced()（属性・例外の記録・status・同期 / 非同期）を含み、Next.js 向けに @vercel/otel の registerOTel の使用例を付ける。\n前提・注意: 起動の最初に読み込む（node --import ./telemetry.js）。計装（instrumentations）は自分で選んで渡す（auto-instrumentations-node は重い）。既定はトレースだけで、メトリック・ログのプロバイダーは作らない（tracesOnly: false で OTEL_METRICS_EXPORTER などに従う）。送り先・ヘッダー・サンプラーは OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_HEADERS / OTEL_TRACES_SAMPLER でも決められる。属性に個人情報を入れない。Next.js では NodeSDK ではなく @vercel/otel（別途 npm install、使用例のみで利用）を使う。Application Insights の Distro と同時に使わない。既存の OpenTelemetry Collector の設定（otel-collector.yaml）は受け手の設定で、これはアプリ側の送り手。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @opentelemetry/api @opentelemetry/exporter-trace-otlp-http @opentelemetry/sdk-node。\n検証: 同梱テスト（otelNodeSdk.test.ts）で、グローバルの TracerProvider をメモリのエクスポーターに差し替え、traced() の同期・非同期・例外の記録と ERROR・Error でない値・入れ子の親子関係・属性とイベント・tracer の差し替え、resource の属性、トレースだけの設定と送り先の検証、二重開始の防止と SIGTERM での shutdown を確認。実際の Collector への送信・HTTP の計装・@vercel/otel は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Node.js",
+    "TypeScript",
+    "OpenTelemetry"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "observability",
+    "監視（Sentry / Application Insights / OpenTelemetry）",
+    "案件の土台",
+    "opentelemetry",
+    "otlp",
+    "tracing",
+    "span",
+    "graceful-shutdown",
+    "vercel-otel",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "otelNodeSdk.ts",
+      "language": "typescript",
+      "code": "/**\n * 一般の Node.js サーバー（Express / Fastify / Hono on Node / バッチ）に OpenTelemetry を入れる（@opentelemetry/sdk-node + OTLP HTTP）。\n * - resource: service.name・service.version・deployment.environment.name（と service.namespace）。\n * - 送り先: OTLP/HTTP（protobuf ではなく JSON。Collector・Grafana Tempo・Honeycomb・Datadog Agent など）。\n *   既定は OTEL_EXPORTER_OTLP_TRACES_ENDPOINT / OTEL_EXPORTER_OTLP_ENDPOINT（+ /v1/traces）と OTEL_EXPORTER_OTLP_HEADERS を SDK が読む。\n * - SIGTERM / SIGINT で shutdown（バッファのスパンを送り切る）。\n * - traced(): 任意の処理を span で包む（属性・例外の記録・status・同期 / 非同期の両方）。\n * 注意:\n *   - 起動の最初に読み込む（node --import ./telemetry.js server.js）。計装は、対象のモジュールが読み込まれる前に登録されている必要がある。\n *   - 計装（instrumentations）は自分で渡す（@opentelemetry/auto-instrumentations-node は重いので、必要なものだけ選ぶのがよい）。\n *   - 既定ではトレースだけ送る（tracesOnly）。メトリック・ログも OTLP で送るなら tracesOnly: false にし、OTEL_METRICS_EXPORTER などで決める。\n *   - OTEL_SDK_DISABLED=true で無効になる。Application Insights の Distro（appInsights.ts）と同時に使わない。\n *   - 既存の OpenTelemetry Collector の設定（otel-collector.yaml）は受け手の設定で、これはアプリ側の送り手。\n */\nimport { SpanStatusCode, trace, type Attributes, type Span, type SpanOptions, type Tracer } from '@opentelemetry/api';\nimport { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';\nimport { NodeSDK, resources, type NodeSDKConfiguration } from '@opentelemetry/sdk-node';\n\ntype Env = Record<string, string | undefined>;\n\nexport interface OtelOptions {\n  serviceName: string;\n  serviceVersion?: string;\n  /** production / staging など。既定は APP_ENV か NODE_ENV。 */\n  environment?: string;\n  namespace?: string;\n  /** トレースの送り先（https://collector:4318/v1/traces）。省略時は OTEL_EXPORTER_OTLP_* を SDK が読む。 */\n  tracesEndpoint?: string;\n  /** 送信時のヘッダー（API キーなど。値は環境変数から渡す）。省略時は OTEL_EXPORTER_OTLP_HEADERS。 */\n  headers?: Record<string, string>;\n  /** 1 回の送信のタイムアウト（ミリ秒、既定 10000）。 */\n  exportTimeoutMs?: number;\n  instrumentations?: NodeSDKConfiguration['instrumentations'];\n  /** トレースだけ送る（メトリック・ログのプロバイダーを作らない）。既定 true。 */\n  tracesOnly?: boolean;\n  /** テスト用: エクスポーターを差し替える。 */\n  traceExporter?: NodeSDKConfiguration['traceExporter'];\n}\n\n/** resource の属性を作る。 */\nexport function otelResourceAttributes(o: OtelOptions, env: Env = process.env): Record<string, string> {\n  if (!o.serviceName.trim()) throw new Error('serviceName を指定してください');\n  const attrs: Record<string, string> = { 'service.name': o.serviceName };\n  const version = o.serviceVersion ?? env.APP_VERSION ?? env.npm_package_version;\n  if (version) attrs['service.version'] = version;\n  const environment = o.environment ?? env.APP_ENV ?? env.NODE_ENV;\n  if (environment) attrs['deployment.environment.name'] = environment;\n  if (o.namespace) attrs['service.namespace'] = o.namespace;\n  return attrs;\n}\n\n/** NodeSDK に渡す設定を作る（テストできるように切り離す）。 */\nexport function buildNodeSdkConfig(o: OtelOptions, env: Env = process.env): Partial<NodeSDKConfiguration> {\n  if (o.tracesEndpoint && !/^https?:\\/\\/[^/]+/.test(o.tracesEndpoint)) throw new Error(`tracesEndpoint の形式が不正です: ${o.tracesEndpoint}`);\n  const tracesOnly = o.tracesOnly ?? true;\n  return {\n    resource: resources.resourceFromAttributes(otelResourceAttributes(o, env)),\n    traceExporter:\n      o.traceExporter ??\n      new OTLPTraceExporter({\n        ...(o.tracesEndpoint && { url: o.tracesEndpoint }),\n        ...(o.headers && { headers: o.headers }),\n        timeoutMillis: o.exportTimeoutMs ?? 10_000,\n      }),\n    instrumentations: o.instrumentations ?? [],\n    ...(tracesOnly && { metricReaders: [], logRecordProcessors: [] }),\n  };\n}\n\nconst STARTED = Symbol.for('app.otelNodeSdk.started');\nconst g = globalThis as unknown as Record<symbol, NodeSDK | undefined>;\n\n/** SDK を開始する（プロセスで 1 回だけ。2 回目は最初の SDK を返す）。 */\nexport function startOtel(o: OtelOptions, env: Env = process.env): NodeSDK {\n  const current = g[STARTED];\n  if (current) return current;\n  const sdk = new NodeSDK(buildNodeSdkConfig(o, env));\n  sdk.start();\n  g[STARTED] = sdk;\n  return sdk;\n}\n\n/** 送り残しを送って止める。開始していなければ何もしない。 */\nexport async function shutdownOtel(): Promise<void> {\n  const sdk = g[STARTED];\n  if (!sdk) return;\n  g[STARTED] = undefined;\n  await sdk.shutdown();\n}\n\n/**\n * SIGTERM / SIGINT で shutdown してから終了する。timeoutMs を過ぎたら送り残しがあっても終了する（Collector が落ちているとき止まらないように）。\n * サーバーの close など既存の停止処理があるなら、そちらの最後で shutdownOtel() を呼ぶ方がよい。\n */\nexport function shutdownOtelOnSignal(proc: Pick<NodeJS.Process, 'once' | 'exit'> = process, timeoutMs = 5000): void {\n  const handler = (signal: string) => {\n    const timer = setTimeout(() => proc.exit(1), timeoutMs);\n    void shutdownOtel()\n      .catch((e: unknown) => console.error('[otel] shutdown に失敗', { signal, error: e instanceof Error ? e.message : String(e) }))\n      .finally(() => {\n        clearTimeout(timer);\n        proc.exit(0);\n      });\n  };\n  proc.once('SIGTERM', () => handler('SIGTERM'));\n  proc.once('SIGINT', () => handler('SIGINT'));\n}\n\nexport interface TracedOptions extends SpanOptions {\n  /** 既定は trace.getTracer('app')（グローバルの TracerProvider）。 */\n  tracer?: Tracer;\n  /** 戻り値から属性を足す（件数など。個人情報は入れない）。 */\n  resultAttributes?: (result: unknown) => Attributes;\n}\n\n/**\n * fn を span で包んで実行する。例外は span に記録して status を ERROR にし、そのまま投げ直す。\n * fn の中で作った span・外部呼び出しの span はこの span の子になる（startActiveSpan）。\n */\nexport function traced<T>(name: string, fn: (span: Span) => T, o: TracedOptions = {}): T {\n  const { tracer = trace.getTracer('app'), resultAttributes, ...spanOptions } = o;\n  return tracer.startActiveSpan(name, spanOptions, (span) => {\n    const fail = (e: unknown) => {\n      span.recordException(e instanceof Error ? e : String(e));\n      span.setStatus({ code: SpanStatusCode.ERROR, message: e instanceof Error ? e.message : String(e) });\n      span.end();\n    };\n    const ok = (r: unknown) => {\n      if (resultAttributes) span.setAttributes(resultAttributes(r));\n      span.setStatus({ code: SpanStatusCode.OK });\n      span.end();\n    };\n    let result: T;\n    try {\n      result = fn(span);\n    } catch (e) {\n      fail(e);\n      throw e;\n    }\n    if (result instanceof Promise) {\n      return result.then(\n        (r) => {\n          ok(r);\n          return r;\n        },\n        (e: unknown) => {\n          fail(e);\n          throw e;\n        },\n      ) as T;\n    }\n    ok(result);\n    return result;\n  });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * OpenTelemetry の組み込み例。\n *\n * ■ 一般の Node.js サーバー（Express など）: telemetry.ts を作り、最初に読み込む\n *     node --import ./dist/telemetry.js ./dist/server.js\n *   環境変数:\n *     OTEL_EXPORTER_OTLP_ENDPOINT=https://otel-collector.internal:4318（/v1/traces は SDK が足す）\n *     OTEL_EXPORTER_OTLP_HEADERS=x-api-key=...（送り先が要求するとき。値はシークレットから）\n *     OTEL_TRACES_SAMPLER=parentbased_traceidratio、OTEL_TRACES_SAMPLER_ARG=0.1（本番で 10% だけ残す）\n *   計装は必要なものだけ入れる（npm install @opentelemetry/instrumentation-http @opentelemetry/instrumentation-express など）。\n *\n * ■ Next.js: instrumentation.ts で @vercel/otel の registerOTel を使う（Node.js と Edge の両方で動き、Next.js の span と合う）\n *     import { registerOTel } from '@vercel/otel'\n *     export function register() {\n *       registerOTel({ serviceName: 'web', attributes: { 'deployment.environment.name': process.env.APP_ENV ?? 'development' } })\n *     }\n *   送り先は同じく OTEL_EXPORTER_OTLP_ENDPOINT。Vercel 上では Vercel の連携（OTel Collector）にも送れる。\n */\nimport { HttpInstrumentation } from '@opentelemetry/instrumentation-http';\nimport { registerOTel } from '@vercel/otel';\nimport { shutdownOtelOnSignal, startOtel, traced } from './otelNodeSdk';\n\n// --- telemetry.ts（一般の Node.js サーバー）---\nexport function setupTelemetry() {\n  startOtel({\n    serviceName: 'orders-api',\n    namespace: 'shop',\n    // ヘルスチェックはトレースしない（件数と費用を抑える）\n    instrumentations: [new HttpInstrumentation({ ignoreIncomingRequestHook: (req) => req.url === '/healthz' })],\n  });\n  shutdownOtelOnSignal();\n}\n\n// --- 任意の処理を span にする ---\nexport async function chargeOrder(orderId: string, amountYen: number) {\n  return traced(\n    'charge-order',\n    async (span) => {\n      span.setAttribute('order.amount_yen', amountYen); // 金額は可。カード番号・メールは入れない\n      span.addEvent('payment.requested');\n      const res = await fetch('https://payments.example.com/charges', { method: 'POST', body: JSON.stringify({ orderId, amountYen }), signal: AbortSignal.timeout(10_000) });\n      if (!res.ok) throw new Error(`決済 API が ${res.status} を返しました`); // span に例外が記録され、status が ERROR になる\n      return (await res.json()) as { chargeId: string };\n    },\n    { attributes: { 'order.id': orderId }, resultAttributes: (r) => ({ 'charge.created': Boolean((r as { chargeId?: string }).chargeId) }) },\n  );\n}\n\n// --- instrumentation.ts（Next.js）---\nexport function register() {\n  registerOTel({\n    serviceName: 'web',\n    attributes: { 'deployment.environment.name': process.env.APP_ENV ?? 'development', 'service.version': process.env.APP_VERSION ?? 'dev' },\n  });\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "otelNodeSdk.test.ts",
+      "language": "typescript",
+      "code": "import { SpanStatusCode, context, trace } from '@opentelemetry/api';\nimport { node, tracing } from '@opentelemetry/sdk-node';\nimport { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';\nimport { buildNodeSdkConfig, otelResourceAttributes, shutdownOtel, shutdownOtelOnSignal, startOtel, traced } from './otelNodeSdk';\n\n// グローバルの TracerProvider を、メモリに貯めるエクスポーターに差し替える（ネットワークに出ない）\nconst exporter = new tracing.InMemorySpanExporter();\nlet provider: InstanceType<typeof node.NodeTracerProvider>;\nbeforeAll(() => {\n  provider = new node.NodeTracerProvider({ spanProcessors: [new tracing.SimpleSpanProcessor(exporter)] });\n  provider.register(); // コンテキスト マネージャー（AsyncLocalStorage）も登録され、親子関係が付く\n});\nafterEach(() => exporter.reset());\nafterAll(async () => {\n  await provider.shutdown();\n  trace.disable();\n  context.disable();\n});\n\nconst spans = () => exporter.getFinishedSpans();\n\ndescribe('traced', () => {\n  it('同期の処理を span で包み、OK で終える', () => {\n    expect(traced('sync-work', () => 42, { attributes: { 'job.kind': 'sync' } })).toBe(42);\n    expect(spans()).toHaveLength(1);\n    expect(spans()[0]).toMatchObject({ name: 'sync-work', status: { code: SpanStatusCode.OK }, attributes: { 'job.kind': 'sync' } });\n  });\n  it('非同期の処理は Promise が終わってから span を閉じ、戻り値から属性を足す', async () => {\n    const r = await traced('async-work', async () => {\n      await new Promise((ok) => setTimeout(ok, 5));\n      return [1, 2, 3];\n    }, { resultAttributes: (v) => ({ 'items.count': (v as number[]).length }) });\n    expect(r).toEqual([1, 2, 3]);\n    expect(spans()[0]).toMatchObject({ name: 'async-work', attributes: { 'items.count': 3 }, status: { code: SpanStatusCode.OK } });\n    const [s] = spans();\n    const ms = (s!.endTime[0] - s!.startTime[0]) * 1000 + (s!.endTime[1] - s!.startTime[1]) / 1e6;\n    expect(ms).toBeGreaterThanOrEqual(4);\n  });\n  it('例外は span に記録して ERROR にし、そのまま投げ直す（同期・非同期）', async () => {\n    expect(() => traced('sync-fail', () => { throw new Error('壊れた'); })).toThrow('壊れた');\n    await expect(traced('async-fail', async () => { throw new TypeError('非同期で壊れた'); })).rejects.toThrow(TypeError);\n    const [a, b] = spans();\n    expect(a).toMatchObject({ name: 'sync-fail', status: { code: SpanStatusCode.ERROR, message: '壊れた' } });\n    expect(a!.events[0]).toMatchObject({ name: 'exception', attributes: { 'exception.message': '壊れた', 'exception.type': 'Error' } });\n    expect(b).toMatchObject({ name: 'async-fail', status: { code: SpanStatusCode.ERROR, message: '非同期で壊れた' } });\n  });\n  it('Error でない値を投げても記録する', async () => {\n    await expect(traced('odd-fail', async () => { throw 'oops'; })).rejects.toBe('oops');\n    expect(spans()[0]).toMatchObject({ status: { code: SpanStatusCode.ERROR, message: 'oops' } });\n  });\n  it('入れ子の traced は親子になる（startActiveSpan）', async () => {\n    await traced('parent', async () => {\n      await traced('child', async () => 'x');\n    });\n    const child = spans().find((s) => s.name === 'child')!;\n    const parent = spans().find((s) => s.name === 'parent')!;\n    expect(child.parentSpanContext?.spanId).toBe(parent.spanContext().spanId);\n    expect(child.spanContext().traceId).toBe(parent.spanContext().traceId);\n  });\n  it('fn に span が渡り、属性・イベントを足せる。tracer を差し替えられる', () => {\n    traced('with-span', (span) => {\n      span.setAttribute('custom', 'yes');\n      span.addEvent('step-1');\n    }, { tracer: provider.getTracer('custom-lib') });\n    expect(spans()[0]).toMatchObject({ attributes: { custom: 'yes' }, events: [{ name: 'step-1' }] });\n    expect(spans()[0]!.instrumentationScope.name).toBe('custom-lib');\n  });\n});\n\ndescribe('resource と SDK の設定', () => {\n  it('service.name・version・environment・namespace を入れる（環境変数からも）', () => {\n    expect(otelResourceAttributes({ serviceName: 'api', serviceVersion: '1.0.0', environment: 'production', namespace: 'shop' }, {})).toEqual({\n      'service.name': 'api', 'service.version': '1.0.0', 'deployment.environment.name': 'production', 'service.namespace': 'shop',\n    });\n    expect(otelResourceAttributes({ serviceName: 'api' }, { APP_VERSION: '2.0.0', NODE_ENV: 'development' })).toEqual({\n      'service.name': 'api', 'service.version': '2.0.0', 'deployment.environment.name': 'development',\n    });\n    expect(() => otelResourceAttributes({ serviceName: '' }, {})).toThrow(/serviceName/);\n  });\n  it('既定はトレースだけ（メトリック・ログのプロバイダーを作らない）。不正な送り先はエラー', () => {\n    const c = buildNodeSdkConfig({ serviceName: 'api', tracesEndpoint: 'https://collector:4318/v1/traces' }, {});\n    expect(c).toMatchObject({ metricReaders: [], logRecordProcessors: [], instrumentations: [] });\n    expect(c.resource?.attributes['service.name']).toBe('api');\n    expect(buildNodeSdkConfig({ serviceName: 'api', tracesOnly: false }, {})).not.toHaveProperty('metricReaders');\n    expect(() => buildNodeSdkConfig({ serviceName: 'api', tracesEndpoint: 'collector:4318' }, {})).toThrow(/tracesEndpoint/);\n  });\n});\n\ndescribe('startOtel / shutdownOtel', () => {\n  it('1 回だけ開始し、shutdown で送り切る。SIGTERM で exit(0)', async () => {\n    const memory = new tracing.InMemorySpanExporter();\n    const shutdownSpy = vi.spyOn(memory, 'shutdown');\n    // NodeSDK はグローバルの TracerProvider を登録しようとするが、すでに登録済み（上の provider）なので差し替わらない。ここでは開始・停止の流れだけを見る\n    vi.spyOn(console, 'error').mockImplementation(() => {});\n    const sdk = startOtel({ serviceName: 'api', traceExporter: memory }, {});\n    expect(startOtel({ serviceName: 'other' }, {})).toBe(sdk);\n    const handlers = new Map<string, () => void>();\n    const proc = { once: vi.fn((s: string, h: () => void) => handlers.set(s, h)), exit: vi.fn() };\n    shutdownOtelOnSignal(proc as never);\n    handlers.get('SIGTERM')!();\n    await vi.waitFor(() => expect(proc.exit).toHaveBeenCalledWith(0));\n    expect(shutdownSpy).toHaveBeenCalled();\n    await shutdownOtel(); // 2 回目は何もしない\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "@opentelemetry/sdk-node と OTLP/HTTP のトレース エクスポーターで、一般の Node.js サーバーに OpenTelemetry を入れる。resource に service.name・version・environment を入れ、プロセスで 1 回だけ開始し、SIGTERM / SIGINT で送り切ってから終了する。@opentelemetry/api で任意の処理を span で包む traced()（属性・例外の記録・status・同期 / 非同期）を含み、Next.js 向けに @vercel/otel の registerOTel の使用例を付ける。",
+    "useCases": [
+      "監視（Sentry / Application Insights / OpenTelemetry）を新しい案件に組み込むときの土台として。",
+      "@opentelemetry/sdk-node と OTLP/HTTP のトレース エクスポーターで、一般の Node.js サーバーに OpenTelemetry を入れる。resource に service.name・version・environment を入れ、プロセスで 1 回だけ開始し、SIGTERM / SIGINT で送り切ってから終了する。@opentelemetry/api で任意の処理を span で包む traced()（属性・例外の記録・status・同期 / 非同期）を含み、Next.js 向けに @vercel/otel の registerOTel の使用例を付ける。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "otelNodeSdk.ts",
+      "監視（Sentry / Application Insights / OpenTelemetry）",
+      "Node.js に OpenTelemetry を入れたい",
+      "OTLP でトレースを送りたい",
+      "処理を span で包みたい",
+      "SIGTERM でトレースを送り切る",
+      "Next.js で registerOTel",
+      "opentelemetry",
+      "otlp",
+      "tracing",
+      "span",
+      "graceful-shutdown",
+      "vercel-otel"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@opentelemetry/api",
+        "range": "^1.9.1",
+        "kind": "runtime",
+        "notes": "trace・SpanStatusCode などの API（traced()）。"
+      },
+      {
+        "name": "@opentelemetry/exporter-trace-otlp-http",
+        "range": "^0.221.0",
+        "kind": "runtime",
+        "notes": "OTLP/HTTP（JSON）のトレース エクスポーター。"
+      },
+      {
+        "name": "@opentelemetry/sdk-node",
+        "range": "^0.221.0",
+        "kind": "runtime",
+        "notes": "NodeSDK と resources（0.x 系は破壊的変更がありうるので版を固定する）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @opentelemetry/api @opentelemetry/exporter-trace-otlp-http @opentelemetry/sdk-node。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "otelNodeSdk.ts",
+        "name": "OtelOptions",
+        "declaration": "export interface OtelOptions {\n  serviceName: string;\n  serviceVersion?: string;\n  /** production / staging など。既定は APP_ENV か NODE_ENV。 */\n  environment?: string;\n  namespace?: string;\n  /** トレースの送り先（https://collector:4318/v1/traces）。省略時は OTEL_EXPORTER_OTLP_* を SDK が読む。 */\n  tracesEndpoint?: string;\n  /** 送信時のヘッダー（API キーなど。値は環境変数から渡す）。省略時は OTEL_EXPORTER_OTLP_HEADERS。 */\n  headers?: Record<string, string>;\n  /** 1 回の送信のタイムアウト（ミリ秒、既定 10000）。 */\n  exportTimeoutMs?: number;\n  instrumentations?: NodeSDKConfiguration['instrumentations'];\n  /** トレースだけ送る（メトリック・ログのプロバイダーを作らない）。既定 true。 */\n  tracesOnly?: boolean;\n  /** テスト用: エクスポーターを差し替える。 */\n  traceExporter?: NodeSDKConfiguration['traceExporter'];\n}"
+      },
+      {
+        "file": "otelNodeSdk.ts",
+        "name": "otelResourceAttributes",
+        "declaration": "export function otelResourceAttributes(o: OtelOptions, env: Env = process.env): Record<string, string>;"
+      },
+      {
+        "file": "otelNodeSdk.ts",
+        "name": "buildNodeSdkConfig",
+        "declaration": "export function buildNodeSdkConfig(o: OtelOptions, env: Env = process.env): Partial<NodeSDKConfiguration>;"
+      },
+      {
+        "file": "otelNodeSdk.ts",
+        "name": "startOtel",
+        "declaration": "export function startOtel(o: OtelOptions, env: Env = process.env): NodeSDK;"
+      },
+      {
+        "file": "otelNodeSdk.ts",
+        "name": "shutdownOtel",
+        "declaration": "export async function shutdownOtel(): Promise<void>;"
+      },
+      {
+        "file": "otelNodeSdk.ts",
+        "name": "shutdownOtelOnSignal",
+        "declaration": "export function shutdownOtelOnSignal(proc: Pick<NodeJS.Process, 'once' | 'exit'> = process, timeoutMs = 5000): void;"
+      },
+      {
+        "file": "otelNodeSdk.ts",
+        "name": "TracedOptions",
+        "declaration": "export interface TracedOptions extends SpanOptions {\n  /** 既定は trace.getTracer('app')（グローバルの TracerProvider）。 */\n  tracer?: Tracer;\n  /** 戻り値から属性を足す（件数など。個人情報は入れない）。 */\n  resultAttributes?: (result: unknown) => Attributes;\n}"
+      },
+      {
+        "file": "otelNodeSdk.ts",
+        "name": "traced",
+        "declaration": "export function traced<T>(name: string, fn: (span: Span) => T, o: TracedOptions = {}): T;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "otelNodeSdk.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（otelNodeSdk.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "起動の最初に読み込む（node --import ./telemetry.js）。計装（instrumentations）は自分で選んで渡す（auto-instrumentations-node は重い）。既定はトレースだけで、メトリック・ログのプロバイダーは作らない（tracesOnly: false で OTEL_METRICS_EXPORTER などに従う）。送り先・ヘッダー・サンプラーは OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_HEADERS / OTEL_TRACES_SAMPLER でも決められる。属性に個人情報を入れない。Next.js では NodeSDK ではなく @vercel/otel（別途 npm install、使用例のみで利用）を使う。Application Insights の Distro と同時に使わない。既存の OpenTelemetry Collector の設定（otel-collector.yaml）は受け手の設定で、これはアプリ側の送り手。",
+      "同梱テスト（otelNodeSdk.test.ts）で、グローバルの TracerProvider をメモリのエクスポーターに差し替え、traced() の同期・非同期・例外の記録と ERROR・Error でない値・入れ子の親子関係・属性とイベント・tracer の差し替え、resource の属性、トレースだけの設定と送り先の検証、二重開始の防止と SIGTERM での shutdown を確認。実際の Collector への送信・HTTP の計装・@vercel/otel は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（otelNodeSdk.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/observability/otelNodeSdk.ts",
+    "commit": null,
+    "sha256": "1204b9928a68b1ef057fd48dcbb144d06092723e9a9f2bceddae370809053552",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "otelNodeSdk.ts",
+      "path": "scripts/catalog/stack-library/observability/otelNodeSdk.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "df97769c69fa8dfcc2c1793aa348121f84a12ad184450e002c386a65ccb9a834",
+    "checkedAt": "2026-11-28T10:54:04.109Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.109Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,220 @@
+{
+  "schemaVersion": 2,
+  "id": "6e0a491b-aba8-4171-8829-0473c75bfa49",
+  "title": "Cloudflare Workers の Cron Triggers と Queues の同居（export default の fetch / scheduled / queue：cron の文字列で処理を選ぶ・zod で検証したジョブを send / sendBatch で積む・メッセージごとの ack / retry と指数バックオフ・ポイズンメッセージ・並列数の制限）",
+  "description": "defineWorker() で Hono アプリ（fetch）・Cron Triggers（scheduled）・Queues の consumer（queue）を 1 つの Worker にまとめる。scheduled は controller.cron の文字列で処理を選び、ジョブは zod の判別共用体で検証して send（1 件）か sendBatch（100 件ずつ）で積み、consumer はメッセージごとに ack / retry（指数バックオフの delaySeconds）し、形式が不正なものは ack して捨て、同時に処理する数を絞る。\n前提・注意: Queues は Workers Paid プランで使える。配信は少なくとも 1 回なので、ハンドラーは冪等にする（同じメッセージが 2 回来る）。max_retries を超えたメッセージは consumer の dead_letter_queue に移る（キューは先に作る）。1 メッセージは 128 KB まで、sendBatch は 100 件・合計 256 KB まで。Cron の時刻は UTC（日本時間 03:00 は 0 18 * * *）で、wrangler.json の triggers.crons と crons のキーの文字列を完全に一致させる（未登録の cron は例外にしてある）。POST /jobs には認証が付いていないので、本番では honoWorkerApi の認証ミドルウェアなどを掛ける。triggers と queues の設定は wrangler.json に足す（ファイルの先頭のコメントに例）。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install hono zod @cloudflare/workers-types。\n検証: 同梱テスト（vitest。送ったものを記録する偽の Queue・ScheduledController・ack / retry を記録する偽の MessageBatch で 3 つのハンドラーを直接呼ぶ）で fetch の受け渡し、POST /jobs の検証と send / sendBatch、100 件ずつの分割、cron の文字列での振り分けと未登録の例外、成功の ack・失敗の指数バックオフの retry・形式の不正の ack、並列数の制限、待ち時間の上限を確認。hono 4.13.23・zod 4.6.7・Node 22 で実行。wrangler dev --test-scheduled・本物の Queues での動作は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Cloudflare Workers",
+    "TypeScript",
+    "Hono",
+    "Cloudflare Queues",
+    "Cron Triggers",
+    "zod"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "cloudflare-workers",
+    "Cloudflare Workers（Hono / D1）",
+    "案件の土台",
+    "cloudflare-workers",
+    "cloudflare-queues",
+    "cron-triggers",
+    "scheduled",
+    "background-jobs",
+    "retry",
+    "exponential-backoff",
+    "dead-letter-queue",
+    "hono",
+    "zod",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "workerCronQueue.ts",
+      "language": "typescript",
+      "code": "/**\n * Hono アプリ・Cron Triggers（scheduled）・Queues（producer と consumer）を 1 つの Worker に同居させる export default の形。\n *\n * - fetch: Hono アプリ。POST /jobs で検証済みのジョブを Queue に積む（1 件は send、複数は sendBatch。100 件ずつ）。\n * - scheduled: controller.cron（wrangler.json の triggers.crons の文字列そのもの）で処理を選ぶ。未登録の cron は例外にする。\n *   Cron の時刻は UTC（日本時間 03:00 は \"0 18 * * *\"）。\n * - queue: メッセージごとに zod で検証 → 種類ごとのハンドラー。成功は ack、失敗は retry（指数バックオフの delaySeconds）、\n *   形式が不正なものは何度やり直しても直らないので ack して捨て、console.error に残す（ポイズンメッセージ）。\n *   max_retries を超えたものは dead_letter_queue に移る（consumer の設定）。並列数は concurrency で絞る。\n *\n * wrangler.json に足す設定（例）:\n *   \"triggers\": { \"crons\": [\"0 * * * *\", \"0 18 * * *\"] },\n *   \"queues\": {\n *     \"producers\": [{ \"binding\": \"JOBS\", \"queue\": \"jobs\" }],\n *     \"consumers\": [{ \"queue\": \"jobs\", \"max_batch_size\": 10, \"max_batch_timeout\": 5, \"max_retries\": 5, \"dead_letter_queue\": \"jobs-dlq\" }]\n *   }\n * キューの作成: npx wrangler queues create jobs && npx wrangler queues create jobs-dlq\n * ローカル確認: npx wrangler dev --test-scheduled → curl \"http://localhost:8787/__scheduled?cron=0+18+*+*+*\"\n *\n * 注意: 配信は少なくとも 1 回（同じメッセージが 2 回来ることがある）なので、ハンドラーは冪等にする。\n * Queues は有料プラン（Workers Paid）で使える。1 メッセージは 128 KB まで、sendBatch は 100 件・合計 256 KB まで。\n */\nimport { Hono } from 'hono';\nimport type { ExecutionContext, Message, MessageBatch, Queue, ScheduledController } from '@cloudflare/workers-types';\nimport { z } from 'zod';\n\nexport const JobMessage = z.discriminatedUnion('type', [\n  z.object({ type: z.literal('send-reminder'), itemId: z.uuid(), ownerId: z.string().min(1).max(128) }),\n  z.object({ type: z.literal('cleanup'), olderThanDays: z.number().int().min(1).max(365) }),\n]);\nexport type JobMessage = z.infer<typeof JobMessage>;\n\n/** この Worker が必要とする Bindings の最小形。アプリ側で D1 などを足した型を Env に渡す。 */\nexport type QueueBindings = { JOBS: Queue<JobMessage> };\n\nexport type JobHandlers<Env> = {\n  [K in JobMessage['type']]: (job: Extract<JobMessage, { type: K }>, env: Env, meta: { id: string; attempts: number }) => Promise<void>;\n};\nexport type CronHandler<Env> = (env: Env, info: { cron: string; scheduledTime: Date }, ctx: ExecutionContext) => Promise<void>;\n\nexport type WorkerOptions<Env extends QueueBindings> = {\n  app?: Hono<{ Bindings: Env }>;\n  crons: Record<string, CronHandler<Env>>;\n  jobs: JobHandlers<Env>;\n  /** 再試行の待ち時間 = min(base * 2^(attempts-1), max) 秒。既定 base 10・max 900。 */\n  retry?: { baseDelaySeconds?: number; maxDelaySeconds?: number };\n  /** 1 バッチ内で同時に処理する数（既定 5）。D1 や外部 API の負荷に合わせる。 */\n  concurrency?: number;\n};\n\nexport const MAX_SEND_BATCH = 100;\n\n/** ジョブを積む（検証してから）。100 件ずつ sendBatch に分ける。 */\nexport async function enqueueJobs(queue: Queue<JobMessage>, jobs: unknown[], options: { delaySeconds?: number } = {}): Promise<number> {\n  const parsed = jobs.map((j) => JobMessage.parse(j));\n  if (parsed.length === 1) {\n    await queue.send(parsed[0]!, { contentType: 'json', delaySeconds: options.delaySeconds });\n    return 1;\n  }\n  for (let i = 0; i < parsed.length; i += MAX_SEND_BATCH) {\n    await queue.sendBatch(\n      parsed.slice(i, i + MAX_SEND_BATCH).map((body) => ({ body, contentType: 'json' as const })),\n      { delaySeconds: options.delaySeconds },\n    );\n  }\n  return parsed.length;\n}\n\nexport function retryDelaySeconds(attempts: number, base = 10, max = 900): number {\n  return Math.min(base * 2 ** Math.max(attempts - 1, 0), max);\n}\n\nasync function runWithConcurrency<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {\n  let next = 0;\n  const workers = Array.from({ length: Math.min(Math.max(limit, 1), items.length) }, async () => {\n    while (next < items.length) await fn(items[next++]!);\n  });\n  await Promise.all(workers);\n}\n\n/** fetch・scheduled・queue をまとめた Worker の定義を作る。`export default defineWorker({...})` で使う。 */\nexport function defineWorker<Env extends QueueBindings>(options: WorkerOptions<Env>) {\n  const app = options.app ?? new Hono<{ Bindings: Env }>();\n  const base = options.retry?.baseDelaySeconds ?? 10;\n  const max = options.retry?.maxDelaySeconds ?? 900;\n\n  // ジョブを積むエンドポイント（本番では認証を掛ける。honoWorkerApi の bearerJwt など）\n  app.post('/jobs', async (c) => {\n    let body: unknown;\n    try {\n      body = await c.req.json();\n    } catch {\n      return c.json({ error: { code: 'invalid_json', message: '本文が JSON ではない' } }, 400);\n    }\n    const list = Array.isArray(body) ? body : [body];\n    if (list.length === 0 || list.length > 1000) return c.json({ error: { code: 'invalid_request', message: 'ジョブは 1〜1000 件' } }, 400);\n    const checked = list.map((j) => JobMessage.safeParse(j));\n    const bad = checked.findIndex((r) => !r.success);\n    if (bad >= 0) return c.json({ error: { code: 'invalid_request', message: `${bad} 件目のジョブの形式が不正` } }, 400);\n    const count = await enqueueJobs(c.env.JOBS, list);\n    return c.json({ enqueued: count }, 202);\n  });\n\n  async function handleMessage(message: Message<unknown>, env: Env) {\n    const parsed = JobMessage.safeParse(message.body);\n    if (!parsed.success) {\n      console.error('形式が不正なメッセージを捨てる', { id: message.id, issues: parsed.error.issues.map((i) => i.message) });\n      message.ack();\n      return;\n    }\n    const job = parsed.data;\n    try {\n      const handler = options.jobs[job.type] as (job: JobMessage, env: Env, meta: { id: string; attempts: number }) => Promise<void>;\n      await handler(job, env, { id: message.id, attempts: message.attempts });\n      message.ack();\n    } catch (err) {\n      const delaySeconds = retryDelaySeconds(message.attempts, base, max);\n      console.warn('ジョブが失敗。再試行する', { id: message.id, type: job.type, attempts: message.attempts, delaySeconds, error: String(err) });\n      message.retry({ delaySeconds });\n    }\n  }\n\n  return {\n    fetch: (request: Request, env: Env, ctx: ExecutionContext) => app.fetch(request, env, ctx),\n\n    async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {\n      const handler = options.crons[controller.cron];\n      if (!handler) throw new Error(`未登録の cron: ${controller.cron}`);\n      await handler(env, { cron: controller.cron, scheduledTime: new Date(controller.scheduledTime) }, ctx);\n    },\n\n    async queue(batch: MessageBatch<unknown>, env: Env): Promise<void> {\n      // ack / retry を 1 件ずつ呼ぶので、1 件の失敗でバッチ全体が再配信されることはない\n      await runWithConcurrency(batch.messages, options.concurrency ?? 5, (m) => handleMessage(m, env));\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * 使用例: src/index.ts。HTTP の API・毎晩の掃除（Cron）・リマインダー送信（Queue）を 1 つの Worker にまとめる。\n * wrangler.json には workerCronQueue.ts の先頭にある triggers と queues の設定を足す（D1 は honoWorkerApi の wrangler.json と同じ）。\n */\nimport { Hono } from 'hono';\nimport type { D1Database, Queue } from '@cloudflare/workers-types';\nimport { defineWorker, enqueueJobs, type JobMessage } from './workerCronQueue';\n\ntype Env = { DB: D1Database; JOBS: Queue<JobMessage>; NOTIFY_WEBHOOK_URL: string };\n\nconst app = new Hono<{ Bindings: Env }>().get('/healthz', (c) => c.json({ status: 'ok' }));\n\nexport default defineWorker<Env>({\n  app,\n  crons: {\n    // 毎時: 期限が近い item のリマインダーを積む（処理は Queue 側。Cron は軽く保つ）。due_at 列（ISO 8601 の UTC）がある前提。\n    // 時刻は ISO 8601（2026-01-01T00:00:00.000Z）で保存しているので、比較する側も strftime で同じ形にそろえる。\n    '0 * * * *': async (env) => {\n      const { results } = await env.DB.prepare(\n        `SELECT id, owner_id FROM items\n         WHERE due_at BETWEEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AND strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 hour') LIMIT 1000`,\n      ).all<{ id: string; owner_id: string }>();\n      await enqueueJobs(env.JOBS, results.map((r) => ({ type: 'send-reminder', itemId: r.id, ownerId: r.owner_id })));\n    },\n    // 毎日 03:00（日本時間）= 18:00 UTC: 古いデータの掃除\n    '0 18 * * *': async (env) => {\n      await enqueueJobs(env.JOBS, [{ type: 'cleanup', olderThanDays: 90 }]);\n    },\n  },\n  jobs: {\n    'send-reminder': async (job, env, meta) => {\n      // 冪等にする: 同じメッセージ（meta.id）が 2 回来ても、受け手が idempotency-key で重複を弾く前提（弾けない相手なら送信済みを D1 に記録する）\n      const res = await fetch(env.NOTIFY_WEBHOOK_URL, {\n        method: 'POST',\n        headers: { 'content-type': 'application/json', 'idempotency-key': meta.id },\n        body: JSON.stringify({ itemId: job.itemId, ownerId: job.ownerId }),\n        signal: AbortSignal.timeout(10_000),\n      });\n      if (!res.ok) throw new Error(`通知に失敗: ${res.status}`); // 例外 → retry（指数バックオフ）\n    },\n    cleanup: async (job, env) => {\n      // 1 回で消す件数を絞る（DELETE ... LIMIT は D1 では使えないので副問い合わせで）。残りは次回の Cron で消える。\n      await env.DB.prepare(\n        \"DELETE FROM items WHERE id IN (SELECT id FROM items WHERE updated_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1) LIMIT 5000)\",\n      )\n        .bind(`-${job.olderThanDays} days`)\n        .run();\n    },\n  },\n  concurrency: 5,\n});\n",
+      "role": "example"
+    },
+    {
+      "name": "workerCronQueue.test.ts",
+      "language": "typescript",
+      "code": "/**\n * workerCronQueue のテスト。偽の Queue（送ったものを記録）・ScheduledController・MessageBatch（ack / retry を記録）で\n * fetch・scheduled・queue の 3 つのハンドラーを直接呼ぶ。\n */\nimport { Hono } from 'hono';\nimport type { ExecutionContext, Message, MessageBatch, Queue, ScheduledController } from '@cloudflare/workers-types';\nimport { describe, expect, it, vi } from 'vitest';\nimport { MAX_SEND_BATCH, defineWorker, enqueueJobs, retryDelaySeconds, type JobMessage } from './workerCronQueue';\n\ntype Env = { JOBS: Queue<JobMessage>; APP_NAME: string };\n\nfunction fakeQueue() {\n  const sent: { body: unknown; options: unknown }[] = [];\n  const batches: { messages: unknown[]; options: unknown }[] = [];\n  const queue = {\n    send: vi.fn(async (body: unknown, options?: unknown) => {\n      sent.push({ body, options });\n      return { metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } } };\n    }),\n    sendBatch: vi.fn(async (messages: Iterable<unknown>, options?: unknown) => {\n      batches.push({ messages: [...messages], options });\n      return { metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } } };\n    }),\n    metrics: vi.fn(),\n  };\n  return { queue: queue as unknown as Queue<JobMessage>, sent, batches };\n}\n\nfunction fakeMessage(body: unknown, attempts = 1) {\n  const state = { acked: false, retried: undefined as undefined | { delaySeconds?: number } };\n  const message = {\n    id: `m-${Math.random().toString(36).slice(2)}`,\n    timestamp: new Date(),\n    body,\n    attempts,\n    ack: () => void (state.acked = true),\n    retry: (o?: { delaySeconds?: number }) => void (state.retried = o ?? {}),\n  };\n  return { message: message as unknown as Message<unknown>, state };\n}\n\nconst batchOf = (messages: Message<unknown>[]) =>\n  ({ messages, queue: 'jobs', metadata: { metrics: { backlogCount: 0, backlogBytes: 0 } }, ackAll() {}, retryAll() {} }) as unknown as MessageBatch<unknown>;\nconst ctx = { waitUntil: () => {}, passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;\nconst ITEM = '6f1c2b8e-3d4a-4e5f-9a0b-1c2d3e4f5a6b';\n\nfunction setup(overrides: Partial<Parameters<typeof defineWorker<Env>>[0]> = {}) {\n  const { queue, sent, batches } = fakeQueue();\n  const env: Env = { JOBS: queue, APP_NAME: 'test' };\n  const handled: string[] = [];\n  const worker = defineWorker<Env>({\n    app: new Hono<{ Bindings: Env }>().get('/healthz', (c) => c.json({ ok: true, app: c.env.APP_NAME })),\n    crons: {\n      '0 18 * * *': async (e, info) => {\n        handled.push(`cron:${info.cron}:${info.scheduledTime.toISOString()}`);\n        await enqueueJobs(e.JOBS, [{ type: 'cleanup', olderThanDays: 30 }]);\n      },\n    },\n    jobs: {\n      'send-reminder': async (job) => void handled.push(`reminder:${job.itemId}`),\n      cleanup: async (job) => {\n        if (job.olderThanDays === 99) throw new Error('一時的な失敗');\n        handled.push(`cleanup:${job.olderThanDays}`);\n      },\n    },\n    ...overrides,\n  });\n  return { worker, env, sent, batches, handled };\n}\n\ndescribe('workerCronQueue', () => {\n  it('fetch は Hono アプリにそのまま渡す', async () => {\n    const { worker, env } = setup();\n    const res = await worker.fetch(new Request('http://w.test/healthz'), env, ctx);\n    expect(await res.json()).toEqual({ ok: true, app: 'test' });\n  });\n\n  it('POST /jobs は検証してから積む（1 件は send、複数は sendBatch）', async () => {\n    const { worker, env, sent, batches } = setup();\n    const post = (body: unknown) => worker.fetch(new Request('http://w.test/jobs', { method: 'POST', body: JSON.stringify(body) }), env, ctx);\n    const one = await post({ type: 'send-reminder', itemId: ITEM, ownerId: 'u1' });\n    expect(one.status).toBe(202);\n    expect(sent).toEqual([{ body: { type: 'send-reminder', itemId: ITEM, ownerId: 'u1' }, options: { contentType: 'json', delaySeconds: undefined } }]);\n    expect((await post([{ type: 'cleanup', olderThanDays: 1 }, { type: 'cleanup', olderThanDays: 2 }])).status).toBe(202);\n    expect(batches[0]?.messages).toHaveLength(2);\n    // 形式の誤り・空・JSON でない本文は 400 で、何も積まない\n    expect((await post({ type: 'cleanup', olderThanDays: 0 })).status).toBe(400);\n    expect((await post({ type: 'unknown' })).status).toBe(400);\n    expect((await post([])).status).toBe(400);\n    const notJson = await worker.fetch(new Request('http://w.test/jobs', { method: 'POST', body: '{' }), env, ctx);\n    expect(notJson.status).toBe(400);\n    expect(sent).toHaveLength(1);\n  });\n\n  it('enqueueJobs は 100 件ずつ分ける', async () => {\n    const { queue, batches } = fakeQueue();\n    const jobs = Array.from({ length: 250 }, (_, i) => ({ type: 'cleanup', olderThanDays: (i % 365) + 1 }));\n    expect(await enqueueJobs(queue, jobs, { delaySeconds: 60 })).toBe(250);\n    expect(batches.map((b) => b.messages.length)).toEqual([MAX_SEND_BATCH, MAX_SEND_BATCH, 50]);\n    expect(batches[0]?.options).toEqual({ delaySeconds: 60 });\n    await expect(enqueueJobs(queue, [{ type: 'cleanup' }])).rejects.toThrow();\n  });\n\n  it('scheduled は cron の文字列で処理を選ぶ（未登録は例外）', async () => {\n    const { worker, env, handled, sent } = setup();\n    const controller = (cron: string) => ({ cron, scheduledTime: Date.parse('2026-11-28T18:00:00Z'), noRetry() {} }) as ScheduledController;\n    await worker.scheduled(controller('0 18 * * *'), env, ctx);\n    expect(handled).toEqual(['cron:0 18 * * *:2026-11-28T18:00:00.000Z']);\n    expect(sent[0]?.body).toEqual({ type: 'cleanup', olderThanDays: 30 });\n    await expect(worker.scheduled(controller('*/5 * * * *'), env, ctx)).rejects.toThrow('未登録の cron');\n  });\n\n  it('queue: 成功は ack、失敗は指数バックオフで retry、形式の不正は ack して捨てる', async () => {\n    const { worker, env, handled } = setup({ retry: { baseDelaySeconds: 5, maxDelaySeconds: 60 } });\n    const ok = fakeMessage({ type: 'send-reminder', itemId: ITEM, ownerId: 'u1' });\n    const fail = fakeMessage({ type: 'cleanup', olderThanDays: 99 }, 3);\n    const poison = fakeMessage({ type: 'send-reminder', itemId: 'not-uuid' });\n    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});\n    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});\n    await worker.queue(batchOf([ok.message, fail.message, poison.message]), env);\n    expect(ok.state).toEqual({ acked: true, retried: undefined });\n    expect(fail.state).toEqual({ acked: false, retried: { delaySeconds: 20 } });\n    expect(poison.state).toEqual({ acked: true, retried: undefined });\n    expect(handled).toEqual([`reminder:${ITEM}`]);\n    expect(errSpy).toHaveBeenCalledTimes(1);\n    errSpy.mockRestore();\n    warnSpy.mockRestore();\n  });\n\n  it('queue: 同時に処理する数を concurrency で絞る', async () => {\n    let running = 0;\n    let peak = 0;\n    const { worker, env } = setup({\n      concurrency: 2,\n      jobs: {\n        'send-reminder': async () => {\n          running++;\n          peak = Math.max(peak, running);\n          await new Promise((r) => setTimeout(r, 5));\n          running--;\n        },\n        cleanup: async () => {},\n      },\n    });\n    const msgs = Array.from({ length: 6 }, () => fakeMessage({ type: 'send-reminder', itemId: ITEM, ownerId: 'u' }));\n    await worker.queue(batchOf(msgs.map((m) => m.message)), env);\n    expect(peak).toBe(2);\n    expect(msgs.every((m) => m.state.acked)).toBe(true);\n  });\n\n  it('再試行の待ち時間は上限で頭打ち', () => {\n    expect([1, 2, 3, 4, 10, 20].map((a) => retryDelaySeconds(a))).toEqual([10, 20, 40, 80, 900, 900]);\n    expect(retryDelaySeconds(0)).toBe(10);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "defineWorker() で Hono アプリ（fetch）・Cron Triggers（scheduled）・Queues の consumer（queue）を 1 つの Worker にまとめる。scheduled は controller.cron の文字列で処理を選び、ジョブは zod の判別共用体で検証して send（1 件）か sendBatch（100 件ずつ）で積み、consumer はメッセージごとに ack / retry（指数バックオフの delaySeconds）し、形式が不正なものは ack して捨て、同時に処理する数を絞る。",
+    "useCases": [
+      "Cloudflare Workers（Hono / D1）を新しい案件に組み込むときの土台として。",
+      "defineWorker() で Hono アプリ（fetch）・Cron Triggers（scheduled）・Queues の consumer（queue）を 1 つの Worker にまとめる。scheduled は controller.cron の文字列で処理を選び、ジョブは zod の判別共用体で検証して send（1 件）か sendBatch（100 件ずつ）で積み、consumer はメッセージごとに ack / retry（指数バックオフの delaySeconds）し、形式が不正なものは ack して捨て、同時に処理する数を絞る。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "workerCronQueue.ts",
+      "Cloudflare Workers（Hono / D1）",
+      "Cloudflare Workers で定期実行したい",
+      "Workers の Cron Triggers を使いたい",
+      "Cloudflare Queues でジョブを処理したい",
+      "Queues の再試行を指数バックオフにしたい",
+      "1 つの Worker に API と Cron と Queue をまとめたい",
+      "cloudflare-workers",
+      "cloudflare-queues",
+      "cron-triggers",
+      "scheduled",
+      "background-jobs",
+      "retry",
+      "exponential-backoff",
+      "dead-letter-queue",
+      "hono",
+      "zod"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "hono",
+        "range": "^4.13.0",
+        "kind": "runtime",
+        "notes": "fetch ハンドラーの Hono アプリ（POST /jobs を足す）。"
+      },
+      {
+        "name": "@cloudflare/workers-types",
+        "range": "^5.20261128.0",
+        "kind": "runtime",
+        "notes": "Queue・MessageBatch・ScheduledController・ExecutionContext の型（import type だけ。npm install -D で入れる）。"
+      },
+      {
+        "name": "zod",
+        "range": "^4.6.7",
+        "kind": "runtime",
+        "notes": "ジョブのメッセージの検証（判別共用体）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install hono zod @cloudflare/workers-types。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "workerCronQueue.ts",
+        "name": "JobMessage",
+        "declaration": "export const JobMessage"
+      },
+      {
+        "file": "workerCronQueue.ts",
+        "name": "JobMessage",
+        "declaration": "export type JobMessage = z.infer<typeof JobMessage>;"
+      },
+      {
+        "file": "workerCronQueue.ts",
+        "name": "QueueBindings",
+        "declaration": "export type QueueBindings = { JOBS: Queue<JobMessage> };"
+      },
+      {
+        "file": "workerCronQueue.ts",
+        "name": "JobHandlers",
+        "declaration": "export type JobHandlers<Env> = {\n  [K in JobMessage['type']]: (job: Extract<JobMessage, { type: K }>, env: Env, meta: { id: string; attempts: number }) => Promise<void>;\n};"
+      },
+      {
+        "file": "workerCronQueue.ts",
+        "name": "CronHandler",
+        "declaration": "export type CronHandler<Env> = (env: Env, info: { cron: string; scheduledTime: Date }, ctx: ExecutionContext) => Promise<void>;"
+      },
+      {
+        "file": "workerCronQueue.ts",
+        "name": "WorkerOptions",
+        "declaration": "export type WorkerOptions<Env extends QueueBindings> = {\n  app?: Hono<{ Bindings: Env }>;\n  crons: Record<string, CronHandler<Env>>;\n  jobs: JobHandlers<Env>;\n  /** 再試行の待ち時間 = min(base * 2^(attempts-1), max) 秒。既定 base 10・max 900。 */\n  retry?: { baseDelaySeconds?: number; maxDelaySeconds?: number };\n  /** 1 バッチ内で同時に処理する数（既定 5）。D1 や外部 API の負荷に合わせる。 */\n  concurrency?: number;\n};"
+      },
+      {
+        "file": "workerCronQueue.ts",
+        "name": "MAX_SEND_BATCH",
+        "declaration": "export const MAX_SEND_BATCH"
+      },
+      {
+        "file": "workerCronQueue.ts",
+        "name": "enqueueJobs",
+        "declaration": "export async function enqueueJobs(queue: Queue<JobMessage>, jobs: unknown[], options: { delaySeconds?: number } = {}): Promise<number>;"
+      },
+      {
+        "file": "workerCronQueue.ts",
+        "name": "retryDelaySeconds",
+        "declaration": "export function retryDelaySeconds(attempts: number, base = 10, max = 900): number;"
+      },
+      {
+        "file": "workerCronQueue.ts",
+        "name": "defineWorker",
+        "declaration": "export function defineWorker<Env extends QueueBindings>(options: WorkerOptions<Env>);"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "workerCronQueue.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（workerCronQueue.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "Queues は Workers Paid プランで使える。配信は少なくとも 1 回なので、ハンドラーは冪等にする（同じメッセージが 2 回来る）。max_retries を超えたメッセージは consumer の dead_letter_queue に移る（キューは先に作る）。1 メッセージは 128 KB まで、sendBatch は 100 件・合計 256 KB まで。Cron の時刻は UTC（日本時間 03:00 は 0 18 * * *）で、wrangler.json の triggers.crons と crons のキーの文字列を完全に一致させる（未登録の cron は例外にしてある）。POST /jobs には認証が付いていないので、本番では honoWorkerApi の認証ミドルウェアなどを掛ける。triggers と queues の設定は wrangler.json に足す（ファイルの先頭のコメントに例）。",
+      "同梱テスト（vitest。送ったものを記録する偽の Queue・ScheduledController・ack / retry を記録する偽の MessageBatch で 3 つのハンドラーを直接呼ぶ）で fetch の受け渡し、POST /jobs の検証と send / sendBatch、100 件ずつの分割、cron の文字列での振り分けと未登録の例外、成功の ack・失敗の指数バックオフの retry・形式の不正の ack、並列数の制限、待ち時間の上限を確認。hono 4.13.23・zod 4.6.7・Node 22 で実行。wrangler dev --test-scheduled・本物の Queues での動作は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（workerCronQueue.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/workers/workerCronQueue.ts",
+    "commit": null,
+    "sha256": "cfcc7638c956ed8548e961f7a804e222ea49d2a5382af0aff34167c12c885024",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "workerCronQueue.ts",
+      "path": "scripts/catalog/stack-library/workers/workerCronQueue.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "ebcbf54d320eb50717387c8a73241cae378aa0e5f890ed44eaee42231c26a5f7",
+    "checkedAt": "2026-11-28T10:54:04.099Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.099Z"
+      }
+    ]
+  }
+}

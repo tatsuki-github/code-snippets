@@ -1,0 +1,298 @@
+{
+  "schemaVersion": 2,
+  "id": "49693089-0400-425b-9f61-23794a4e4f0d",
+  "title": "Azure AI Search を RAG のベクトルストアにする（@azure/search-documents 13：HNSW のインデックス定義・バッチ投入・テナントで絞ったハイブリッド検索・セマンティック ランカー）",
+  "description": "チャンク用のインデックス（filterable な tenantId・日本語アナライザー・HNSW / cosine のベクトル フィールド・任意のセマンティック構成）を定義して作る。mergeOrUploadDocuments でバッチ投入し、一部だけ失敗した結果も例外にする。検索はテキストとベクトルのハイブリッドで、OData の $filter（値はエスケープ）と preFilter で必ずテナントに絞る。認証は既定で DefaultAzureCredential、環境変数のキーにも対応する。\n前提・注意: Entra ID で使うにはサービスの API アクセス制御を RBAC（または両方）にし、Search Index Data Contributor / Reader などのロールを付ける。ベクトル フィールドの次元数やアナライザーは後から変えられず、インデックスの作り直しが要る。セマンティック ランカーは Basic 以上で、有効化と従量課金が必要。ハイブリッドの score は RRF の値で、しきい値には使えない（rerankerScore を使う）。テナントの絞り込みは filter に頼るので、クライアント側から filter を受け取らない。キーはサーバーだけに置き、ブラウザーに出さない。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/search-documents @azure/identity ai。\n検証: 同梱テスト（azureAiSearchStore.snippet-test.ts）で偽の SearchClient を使い、インデックス定義（キー・filterable・アナライザー・HNSW・プロファイル・セマンティック構成）、バッチの分け方と 207 の一部失敗、送る前の検証、ハイブリッド検索の filter・preFilter・select・queryType、OData のエスケープとキーの形式、削除の条件を確認。実際の Azure AI Search への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "TypeScript",
+    "Azure AI Search",
+    "RAG"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "rag",
+    "RAG のベクトルストア",
+    "案件の土台",
+    "rag",
+    "azure-ai-search",
+    "vector-search",
+    "hybrid-search",
+    "semantic-ranker",
+    "multi-tenant",
+    "managed-identity",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azureAiSearchStore.ts",
+      "language": "typescript",
+      "code": "/**\n * Azure AI Search を RAG のベクトルストアにする（@azure/search-documents 13）。\n * - インデックス定義: id（キー）・tenantId（filterable）・docId・title / content（日本語アナライザー ja.microsoft）・url・embedding\n *   （Collection(Edm.Single)・次元数・HNSW / cosine のプロファイル）。セマンティック ランカーの構成は任意。\n * - 投入: mergeOrUploadDocuments を最大 batchSize 件（既定 500・上限 1,000）ずつ。一部だけ失敗した結果（207）も見落とさず例外にする。\n * - 検索: テキスト（BM25）+ ベクトル（kNN）のハイブリッド（RRF で統合）。semantic を指定すると再ランク付け（Basic 以上・有効化と従量課金が必要）。\n *   テナントの絞り込みは OData の $filter（tenantId eq '...'）で必ず付け、ベクトル側も preFilter で先に絞る。値の ' は '' にエスケープする。\n * 認証: 既定は Microsoft Entra ID（DefaultAzureCredential・キーなし）。サービスの「API アクセス制御」を RBAC（または両方）にし、\n *   投入する ID に Search Index Data Contributor、検索だけなら Search Index Data Reader、インデックス作成に Search Service Contributor を付ける。\n *   AZURE_SEARCH_API_KEY があればキーで認証する（管理キーはサーバーだけに置く）。\n */\nimport { AzureKeyCredential, SearchClient, SearchIndexClient, type SearchIndex, type SearchOptions } from '@azure/search-documents';\nimport { DefaultAzureCredential, type TokenCredential } from '@azure/identity';\n\n/** インデックスの 1 件（1 チャンク）。 */\nexport interface SearchChunk {\n  /** キー。英数字・_・-・= だけ（chunkKey で作る）。 */\n  id: string;\n  tenantId: string;\n  docId: string;\n  chunkIndex: number;\n  title: string;\n  content: string;\n  url?: string | null;\n  /** 見出しの階層。 */\n  headings?: string[];\n  updatedAt?: Date;\n  embedding: number[];\n}\n\nexport interface ChunkIndexOptions {\n  name: string;\n  dimensions: number;\n  /** 日本語なら ja.microsoft（既定）か ja.lucene。 */\n  analyzer?: string;\n  /** セマンティック ランカーの構成名（付けると semanticSearch を定義する）。 */\n  semanticConfigurationName?: string;\n  /** HNSW のパラメーター（既定 m=4, efConstruction=400, efSearch=500）。 */\n  hnsw?: { m?: number; efConstruction?: number; efSearch?: number };\n}\n\nexport const VECTOR_PROFILE = 'rag-hnsw-profile';\nexport const VECTOR_ALGORITHM = 'rag-hnsw';\n\n/** ベクトル フィールド付きのインデックス定義を作る。 */\nexport function buildChunkIndex(o: ChunkIndexOptions): SearchIndex {\n  if (!/^[a-z0-9][a-z0-9-]{0,127}$/.test(o.name) || o.name.includes('--') || o.name.endsWith('-')) throw new RangeError(`インデックス名が不正です（英小文字・数字・ハイフン）: ${o.name}`);\n  if (!Number.isInteger(o.dimensions) || o.dimensions < 2 || o.dimensions > 4096) throw new RangeError('dimensions は 2〜4096 の整数');\n  const analyzerName = o.analyzer ?? 'ja.microsoft';\n  return {\n    name: o.name,\n    fields: [\n      { name: 'id', type: 'Edm.String', key: true, filterable: true },\n      { name: 'tenantId', type: 'Edm.String', filterable: true, facetable: false, searchable: false },\n      { name: 'docId', type: 'Edm.String', filterable: true, searchable: false },\n      { name: 'chunkIndex', type: 'Edm.Int32', filterable: true, sortable: true },\n      { name: 'title', type: 'Edm.String', searchable: true, analyzerName },\n      { name: 'content', type: 'Edm.String', searchable: true, analyzerName },\n      { name: 'url', type: 'Edm.String', searchable: false },\n      { name: 'headings', type: 'Collection(Edm.String)', searchable: true, analyzerName },\n      { name: 'updatedAt', type: 'Edm.DateTimeOffset', filterable: true, sortable: true },\n      // ベクトルは検索結果に返さない（hidden）。stored は既定 true（mergeOrUpload の部分更新で消えないように）\n      { name: 'embedding', type: 'Collection(Edm.Single)', searchable: true, hidden: true, vectorSearchDimensions: o.dimensions, vectorSearchProfileName: VECTOR_PROFILE },\n    ],\n    vectorSearch: {\n      algorithms: [{ name: VECTOR_ALGORITHM, kind: 'hnsw', parameters: { metric: 'cosine', m: o.hnsw?.m ?? 4, efConstruction: o.hnsw?.efConstruction ?? 400, efSearch: o.hnsw?.efSearch ?? 500 } }],\n      profiles: [{ name: VECTOR_PROFILE, algorithmConfigurationName: VECTOR_ALGORITHM }],\n    },\n    ...(o.semanticConfigurationName\n      ? {\n          semanticSearch: {\n            defaultConfigurationName: o.semanticConfigurationName,\n            configurations: [{ name: o.semanticConfigurationName, prioritizedFields: { titleField: { name: 'title' }, contentFields: [{ name: 'content' }], keywordsFields: [{ name: 'headings' }] } }],\n          },\n        }\n      : {}),\n  };\n}\n\n/** インデックスを作成・更新する（次元数やアナライザーの変更は既存のインデックスに適用できない＝作り直しになる）。 */\nexport async function ensureChunkIndex(indexClient: Pick<SearchIndexClient, 'createOrUpdateIndex'>, o: ChunkIndexOptions): Promise<SearchIndex> {\n  return indexClient.createOrUpdateIndex(buildChunkIndex(o));\n}\n\nexport interface SearchConnection {\n  /** https://<service>.search.windows.net */\n  endpoint: string;\n  indexName: string;\n  credential?: TokenCredential;\n  /** 指定（または環境変数 AZURE_SEARCH_API_KEY）があればキー認証。 */\n  apiKey?: string;\n}\n\nfunction credentialOf(c: SearchConnection) {\n  if (!/^https:\\/\\/[a-z0-9-]+\\.search\\.(windows\\.net|azure\\.us|azure\\.cn)\\/?$/.test(c.endpoint)) throw new Error(`Azure AI Search のエンドポイントの形式が不正です: ${c.endpoint}`);\n  const key = c.apiKey ?? process.env.AZURE_SEARCH_API_KEY;\n  return key ? new AzureKeyCredential(key) : (c.credential ?? new DefaultAzureCredential());\n}\n/** 検索・投入用のクライアント（アプリで 1 つを使い回す）。 */\nexport function createChunkSearchClient(c: SearchConnection): SearchClient<SearchChunk> {\n  return new SearchClient<SearchChunk>(c.endpoint, c.indexName, credentialOf(c));\n}\n/** インデックス管理用のクライアント。 */\nexport function createChunkIndexClient(c: Omit<SearchConnection, 'indexName'>): SearchIndexClient {\n  return new SearchIndexClient(c.endpoint, credentialOf({ ...c, indexName: '' }));\n}\n\n/** OData の文字列リテラルの中身をエスケープする（' → ''）。 */\nexport function escapeODataString(value: string): string {\n  return value.replace(/'/g, \"''\");\n}\n/** テナントの絞り込み（必要なら追加の条件を and でつなぐ）。 */\nexport function tenantFilter(tenantId: string, extra?: string): string {\n  if (!tenantId) throw new RangeError('tenantId が空です');\n  const base = `tenantId eq '${escapeODataString(tenantId)}'`;\n  return extra ? `${base} and (${extra})` : base;\n}\n/** 任意の文字列からキーに使える値を作る（base64url。同じ入力なら同じキー）。 */\nexport function chunkKey(tenantId: string, docId: string, chunkIndex: number): string {\n  return Buffer.from(`${tenantId}\\u0000${docId}\\u0000${chunkIndex}`, 'utf8').toString('base64url');\n}\n\nexport class SearchIndexingError extends Error {\n  constructor(readonly failed: { key: string; statusCode: number; errorMessage?: string }[]) {\n    super(`Azure AI Search への投入で ${failed.length} 件が失敗しました（例: ${failed[0]?.key} ${failed[0]?.statusCode} ${failed[0]?.errorMessage ?? ''}）`);\n    this.name = 'SearchIndexingError';\n  }\n}\n\ntype DocClient = Pick<SearchClient<SearchChunk>, 'mergeOrUploadDocuments' | 'search' | 'deleteDocuments'>;\n\n/** チャンクをまとめて投入する（同じ id は上書き）。 */\nexport async function upsertSearchChunks(client: Pick<DocClient, 'mergeOrUploadDocuments'>, chunks: SearchChunk[], o: { dimensions?: number; batchSize?: number; abortSignal?: AbortSignal } = {}): Promise<{ succeeded: number }> {\n  const batchSize = o.batchSize ?? 500;\n  if (batchSize < 1 || batchSize > 1000) throw new RangeError('batchSize は 1〜1000（1 要求の上限は 1,000 件・16 MB）');\n  for (const c of chunks) {\n    if (!/^[A-Za-z0-9_\\-=]{1,1024}$/.test(c.id)) throw new RangeError(`キーに使えない文字があります: ${c.id}（chunkKey で作る）`);\n    if (!c.tenantId) throw new RangeError(`tenantId が空です: ${c.id}`);\n    if (o.dimensions && c.embedding.length !== o.dimensions) throw new RangeError(`次元数が違います: ${c.id}（${c.embedding.length} ≠ ${o.dimensions}）`);\n  }\n  let succeeded = 0;\n  const failed: { key: string; statusCode: number; errorMessage?: string }[] = [];\n  for (let i = 0; i < chunks.length; i += batchSize) {\n    const r = await client.mergeOrUploadDocuments(chunks.slice(i, i + batchSize), { abortSignal: o.abortSignal });\n    for (const x of r.results) {\n      if (x.succeeded) succeeded++;\n      else failed.push({ key: x.key, statusCode: x.statusCode, errorMessage: x.errorMessage });\n    }\n  }\n  if (failed.length) throw new SearchIndexingError(failed);\n  return { succeeded };\n}\n\nexport interface HybridQuery {\n  tenantId: string;\n  /** 検索文（BM25 側）。空ならベクトルだけ。 */\n  text: string;\n  /** 検索文の埋め込み（インデックスと同じモデル・次元）。 */\n  embedding: number[];\n  /** 返す件数（既定 5・最大 50）。 */\n  topK?: number;\n  /** ベクトル側の候補数（既定 50。topK より大きくすると RRF の精度が上がる）。 */\n  kNearest?: number;\n  /** 追加の OData 条件（docId eq '...' など。値は escapeODataString で）。 */\n  filter?: string;\n  /** セマンティック ランカーの構成名（指定時だけ使う）。 */\n  semanticConfigurationName?: string;\n  abortSignal?: AbortSignal;\n}\n\nexport interface SearchHit {\n  id: string;\n  docId: string;\n  title: string;\n  content: string;\n  url?: string;\n  headings: string[];\n  /** RRF のスコア（ハイブリッドでは値の大きさに意味はなく、順位だけ）。 */\n  score: number;\n  /** セマンティック ランカーのスコア（0〜4）。 */\n  rerankerScore?: number;\n}\n\nconst SELECT = ['id', 'docId', 'title', 'content', 'url', 'headings'] as const;\n\n/** ハイブリッド検索（テキスト + ベクトル、任意でセマンティック再ランク）。テナントで必ず絞る。 */\nexport async function hybridSearch(client: Pick<DocClient, 'search'>, q: HybridQuery): Promise<SearchHit[]> {\n  const topK = q.topK ?? 5;\n  if (!Number.isInteger(topK) || topK < 1 || topK > 50) throw new RangeError('topK は 1〜50 の整数');\n  if (!q.embedding.length) throw new RangeError('embedding が空です');\n  const base: SearchOptions<SearchChunk, (typeof SELECT)[number]> = {\n    filter: tenantFilter(q.tenantId, q.filter),\n    top: topK,\n    select: SELECT,\n    vectorSearchOptions: {\n      queries: [{ kind: 'vector', vector: q.embedding, fields: ['embedding'], kNearestNeighborsCount: Math.max(topK, q.kNearest ?? 50) }],\n      // 先にテナントで絞ってから近傍を探す（後で絞ると件数が足りなくなる）\n      filterMode: 'preFilter',\n    },\n    abortSignal: q.abortSignal,\n  };\n  const options: SearchOptions<SearchChunk, (typeof SELECT)[number]> = q.semanticConfigurationName\n    ? { ...base, queryType: 'semantic', semanticSearchOptions: { configurationName: q.semanticConfigurationName, errorMode: 'partial' } }\n    : base;\n  const res = await client.search(q.text.trim() || '*', options);\n  const hits: SearchHit[] = [];\n  for await (const r of res.results) {\n    const d = r.document;\n    hits.push({ id: d.id, docId: d.docId, title: d.title, content: d.content, url: d.url ?? undefined, headings: d.headings ?? [], score: r.score, rerankerScore: r.rerankerScore });\n    if (hits.length >= topK) break;\n  }\n  return hits;\n}\n\n/** 文書の再取り込み前などに、その文書のチャンクを消す（テナントで絞ってからキーで削除）。 */\nexport async function deleteDocumentChunks(client: Pick<DocClient, 'search' | 'deleteDocuments'>, tenantId: string, docId: string): Promise<number> {\n  const res = await client.search('*', { filter: tenantFilter(tenantId, `docId eq '${escapeODataString(docId)}'`), select: ['id'] as const, top: 1000 });\n  const ids: string[] = [];\n  for await (const r of res.results) ids.push(r.document.id);\n  if (!ids.length) return 0;\n  await client.deleteDocuments('id', ids);\n  return ids.length;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "embeddings.ts",
+      "language": "typescript",
+      "code": "/**\n * RAG の取り込み: 文書を見出し付きのチャンクに分け、Vercel AI SDK 7 の embedMany でまとめて埋め込む。\n * - chunkDocument: Markdown の見出し（#〜######、コードフェンス内は除く）ごとに区切り、段落 → 文末 → 空白の順に切れ目を探して\n *   maxChars 以内・overlap 文字の重なりで分ける。各チャンクに見出しの階層（headings）と元テキスト上の位置（start / end）を持たせ、\n *   埋め込み用の文（embeddingText）には見出しを前置きする（「手順 > VPN」のような文脈が検索に効く）。\n * - embedTexts / embedChunks: batchSize 件ずつ embedMany を呼び（進捗・中断・並列数を制御）、次元数・数値の妥当性を確かめる。\n *   embedMany 自体もモデルの上限（maxEmbeddingsPerCall）で分割するが、ここでは 1 回の要求量と失敗時のやり直し単位を自分で決める。\n * 文字数基準（トークン数ではない）。日本語は 1 文字 ≒ 1〜2 トークンなので、埋め込みモデルの入力上限（例: 8,191 トークン）に余裕を持たせる。\n * ※ 見出しを扱わない単純な分割は既存の chunkText（biz-library）。こちらは見出しの保持と埋め込みまでを一続きで行う。\n */\nimport { embedMany, type EmbeddingModel } from 'ai';\n\nexport interface ChunkOptions {\n  /** 1 チャンクの最大文字数（見出しの前置きは含まない、既定 1,000）。 */\n  maxChars?: number;\n  /** 前のチャンクと重ねる文字数（既定 150。maxChars の半分未満）。 */\n  overlap?: number;\n  /** これより短い末尾の断片は直前のチャンクに足す（既定 50）。 */\n  minChars?: number;\n}\n\nexport interface DocumentChunk {\n  /** `${docId}#${index}`（ストアのキーにするときは各ストアの規則に合わせて変換する）。 */\n  id: string;\n  docId: string;\n  index: number;\n  /** 本文（見出し行を除く）。 */\n  text: string;\n  /** 見出しの階層（上位から）。 */\n  headings: string[];\n  /** 埋め込みに使う文（見出しを前置き）。 */\n  embeddingText: string;\n  /** 元テキスト上の位置（UTF-16）。出典の該当箇所の強調に使う。 */\n  start: number;\n  end: number;\n}\n\ninterface Section { headings: string[]; start: number; end: number }\n\n/** Markdown を見出しで区切る（コードフェンス内の # は見出しとみなさない）。 */\nfunction splitSections(text: string): Section[] {\n  const sections: Section[] = [];\n  const stack: { level: number; title: string }[] = [];\n  let cur: Section = { headings: [], start: 0, end: text.length };\n  let fence: string | null = null;\n  let pos = 0;\n  for (const line of text.split('\\n')) {\n    const lineStart = pos;\n    pos += line.length + 1;\n    const f = line.match(/^\\s{0,3}(`{3,}|~{3,})/);\n    if (f) {\n      if (!fence) fence = f[1]![0]!.repeat(f[1]!.length);\n      else if (line.trim().startsWith(fence)) fence = null;\n      continue;\n    }\n    if (fence) continue;\n    const h = line.match(/^\\s{0,3}(#{1,6})\\s+(.+?)\\s*#*\\s*$/);\n    if (!h) continue;\n    cur.end = lineStart;\n    sections.push(cur);\n    const level = h[1]!.length;\n    while (stack.length && stack.at(-1)!.level >= level) stack.pop();\n    stack.push({ level, title: h[2]! });\n    cur = { headings: stack.map((s) => s.title), start: Math.min(pos, text.length), end: text.length };\n  }\n  sections.push(cur);\n  return sections.filter((s) => text.slice(s.start, s.end).trim().length > 0);\n}\n\n/** [start, hardEnd] の後半で最も後ろの良い切れ目（段落 > 文末 > 空白）。なければ hardEnd。 */\nfunction boundary(text: string, start: number, hardEnd: number): number {\n  const min = start + Math.floor((hardEnd - start) / 2);\n  const w = text.slice(min, hardEnd);\n  const para = w.lastIndexOf('\\n\\n');\n  if (para >= 0) return min + para + 2;\n  let sentence = -1;\n  for (const m of w.matchAll(/[。！？!?]+[」』）)]?|\\.\\s|\\n/g)) sentence = m.index! + m[0].length;\n  if (sentence > 0) return min + sentence;\n  const space = w.lastIndexOf(' ');\n  return space >= 0 ? min + space + 1 : hardEnd;\n}\n\n/** 文書をチャンクに分ける。 */\nexport function chunkDocument(doc: { id: string; text: string; title?: string }, o: ChunkOptions = {}): DocumentChunk[] {\n  const max = o.maxChars ?? 1_000;\n  const overlap = o.overlap ?? 150;\n  const minChars = o.minChars ?? 50;\n  if (!Number.isInteger(max) || max < 50) throw new RangeError('maxChars は 50 以上の整数');\n  if (!Number.isInteger(overlap) || overlap < 0 || overlap >= max / 2) throw new RangeError('overlap は 0 以上 maxChars/2 未満の整数');\n  if (!doc.id) throw new RangeError('doc.id が空です');\n  const text = doc.text.replace(/\\r\\n?/g, '\\n');\n  const out: DocumentChunk[] = [];\n  for (const sec of splitSections(text)) {\n    const pieces: { start: number; end: number }[] = [];\n    let s = sec.start;\n    while (s < sec.end) {\n      while (s < sec.end && /\\s/.test(text[s]!)) s++;\n      if (s >= sec.end) break;\n      let e = Math.min(sec.end, s + max);\n      if (e < sec.end) e = boundary(text, s, e);\n      if (e < sec.end && /[\\ud800-\\udbff]/.test(text[e - 1]!)) e--; // サロゲートペアを割らない\n      pieces.push({ start: s, end: e });\n      if (e >= sec.end) break;\n      let next = e - overlap;\n      if (next <= s) next = e;\n      if (/[\\udc00-\\udfff]/.test(text[next] ?? '')) next++;\n      s = next;\n    }\n    // 短すぎる末尾は前に寄せる（最大長を少し超えてもよい）\n    if (pieces.length >= 2 && text.slice(pieces.at(-1)!.start, pieces.at(-1)!.end).trim().length < minChars) {\n      const last = pieces.pop()!;\n      pieces.at(-1)!.end = last.end;\n    }\n    const headings = doc.title && sec.headings[0] !== doc.title ? [doc.title, ...sec.headings] : sec.headings;\n    for (const p of pieces) {\n      const body = text.slice(p.start, p.end).trim();\n      if (!body) continue;\n      const index = out.length;\n      out.push({\n        id: `${doc.id}#${index}`, docId: doc.id, index, text: body, headings,\n        embeddingText: headings.length ? `${headings.join(' > ')}\\n${body}` : body,\n        start: p.start, end: p.start + text.slice(p.start, p.end).trimEnd().length,\n      });\n    }\n  }\n  return out;\n}\n\nexport class EmbeddingDimensionError extends Error {\n  constructor(readonly index: number, readonly expected: number, readonly actual: number) {\n    super(`埋め込みの次元数が想定と違います（${index} 件目: 期待 ${expected}・実際 ${actual}）。モデルとインデックスの次元をそろえてください`);\n    this.name = 'EmbeddingDimensionError';\n  }\n}\n\nexport interface EmbedOptions {\n  /** 期待する次元数（インデックスの列と同じ値）。省略時は最初の結果にそろっているかだけを確かめる。 */\n  dimensions?: number;\n  /** true なら dimensions をモデルに要求する（text-embedding-3 系など、次元を縮められるモデルだけ）。 */\n  requestDimensions?: boolean;\n  /** 1 回の embedMany に渡す件数（既定 96）。 */\n  batchSize?: number;\n  /** embedMany 内の並列数（既定 2。429 を避けたいなら 1）。 */\n  maxParallelCalls?: number;\n  /** 1 件の最大文字数（既定 8,000。超えたらエラー。分割の設定を見直す）。 */\n  maxCharsPerValue?: number;\n  maxRetries?: number;\n  abortSignal?: AbortSignal;\n  onProgress?: (done: number, total: number) => void;\n}\n\n/** 文字列の配列をバッチで埋め込む。順序は入力と同じ。 */\nexport async function embedTexts(model: EmbeddingModel, values: string[], o: EmbedOptions = {}): Promise<{ embeddings: number[][]; tokens: number }> {\n  const batchSize = o.batchSize ?? 96;\n  const maxChars = o.maxCharsPerValue ?? 8_000;\n  if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 2048) throw new RangeError('batchSize は 1〜2048 の整数');\n  values.forEach((v, i) => {\n    if (!v.trim()) throw new RangeError(`${i} 件目が空です（空文字はモデルが拒否する）`);\n    if (v.length > maxChars) throw new RangeError(`${i} 件目が長すぎます（${v.length} 文字 > ${maxChars}）`);\n  });\n  const embeddings: number[][] = [];\n  let tokens = 0;\n  let expected = o.dimensions;\n  for (let i = 0; i < values.length; i += batchSize) {\n    o.abortSignal?.throwIfAborted();\n    const batch = values.slice(i, i + batchSize);\n    const r = await embedMany({\n      model,\n      values: batch,\n      maxParallelCalls: o.maxParallelCalls ?? 2,\n      maxRetries: o.maxRetries,\n      abortSignal: o.abortSignal,\n      ...(o.requestDimensions && o.dimensions ? { dimensions: o.dimensions } : {}),\n    });\n    if (r.embeddings.length !== batch.length) throw new Error(`埋め込みの件数が合いません（${batch.length} 件中 ${r.embeddings.length} 件）`);\n    r.embeddings.forEach((e, j) => {\n      expected ??= e.length;\n      if (e.length !== expected) throw new EmbeddingDimensionError(i + j, expected, e.length);\n      if (!e.every(Number.isFinite)) throw new Error(`${i + j} 件目の埋め込みに数値でない値があります`);\n    });\n    embeddings.push(...r.embeddings);\n    tokens += r.usage?.tokens ?? 0;\n    o.onProgress?.(embeddings.length, values.length);\n  }\n  return { embeddings, tokens };\n}\n\n/** チャンクに埋め込みを付ける（embeddingText を使う）。 */\nexport async function embedChunks<C extends Pick<DocumentChunk, 'embeddingText'>>(model: EmbeddingModel, chunks: C[], o: EmbedOptions = {}): Promise<(C & { embedding: number[] })[]> {\n  const { embeddings } = await embedTexts(model, chunks.map((c) => c.embeddingText), o);\n  return chunks.map((c, i) => ({ ...c, embedding: embeddings[i]! }));\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * 使用例: Azure AI Search にチャンク用のインデックスを作り、取り込んでハイブリッド検索する。\n * 環境変数: AZURE_SEARCH_ENDPOINT（https://<service>.search.windows.net）。キー認証にするなら AZURE_SEARCH_API_KEY（サーバーだけに置く）。\n * キーがなければ DefaultAzureCredential（ローカルは az login、Azure 上はマネージド ID）で認証する。\n */\nimport { embed, type EmbeddingModel } from 'ai';\nimport { chunkDocument, embedChunks } from './embeddings';\nimport {\n  chunkKey, createChunkIndexClient, createChunkSearchClient, deleteDocumentChunks, ensureChunkIndex, escapeODataString, hybridSearch, upsertSearchChunks,\n} from './azureAiSearchStore';\n\nconst endpoint = process.env.AZURE_SEARCH_ENDPOINT!;\nconst indexName = 'rag-chunks';\nconst DIMENSIONS = 1536;\nconst client = createChunkSearchClient({ endpoint, indexName });\n\n/** デプロイ時に流す（同じ名前なら定義を更新する。次元数などベクトル フィールドの変更は作り直しが要る）。 */\nexport async function setup() {\n  await ensureChunkIndex(createChunkIndexClient({ endpoint }), { name: indexName, dimensions: DIMENSIONS, semanticConfigurationName: 'default' });\n}\n\n/** 1 文書を取り込み直す。 */\nexport async function ingestDocument(embeddingModel: EmbeddingModel, tenantId: string, doc: { id: string; title: string; text: string; url?: string }) {\n  const chunks = await embedChunks(embeddingModel, chunkDocument(doc), { dimensions: DIMENSIONS });\n  await deleteDocumentChunks(client, tenantId, doc.id);\n  await upsertSearchChunks(\n    client,\n    chunks.map((c) => ({ id: chunkKey(tenantId, doc.id, c.index), tenantId, docId: doc.id, chunkIndex: c.index, title: doc.title, content: c.text, url: doc.url ?? null, headings: c.headings, updatedAt: new Date(), embedding: c.embedding })),\n    { dimensions: DIMENSIONS },\n  );\n}\n\n/** 質問でハイブリッド検索する（tenantId はセッションから。docId で絞る例つき）。 */\nexport async function searchForQuestion(embeddingModel: EmbeddingModel, tenantId: string, question: string, docId?: string) {\n  const { embedding } = await embed({ model: embeddingModel, value: question });\n  return hybridSearch(client, {\n    tenantId,\n    text: question,\n    embedding,\n    topK: 8,\n    filter: docId ? `docId eq '${escapeODataString(docId)}'` : undefined,\n    semanticConfigurationName: 'default',\n  });\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "azureAiSearchStore.test.ts",
+      "language": "typescript",
+      "code": "import type { SearchClient } from '@azure/search-documents';\nimport { describe, expect, it, vi } from 'vitest';\nimport {\n  SearchIndexingError, buildChunkIndex, chunkKey, createChunkSearchClient, deleteDocumentChunks, ensureChunkIndex, escapeODataString,\n  hybridSearch, tenantFilter, upsertSearchChunks, type SearchChunk,\n} from './azureAiSearchStore';\n\ntype Client = SearchClient<SearchChunk>;\n/** 偽の SearchClient（呼び出しを記録し、用意した結果を返す）。 */\nfunction fakeClient(o: { hits?: Partial<SearchChunk>[]; failKeys?: string[] } = {}) {\n  const search = vi.fn(async (_text?: string, _opts?: unknown) => ({\n    results: (async function* () {\n      let i = 0;\n      for (const d of o.hits ?? []) yield { score: 1 / ++i, rerankerScore: 3.2, document: d };\n    })(),\n  }));\n  const mergeOrUploadDocuments = vi.fn(async (docs: SearchChunk[]) => ({\n    results: docs.map((d) => (o.failKeys?.includes(d.id) ? { key: d.id, succeeded: false, statusCode: 400, errorMessage: 'bad vector' } : { key: d.id, succeeded: true, statusCode: 201 })),\n  }));\n  const deleteDocuments = vi.fn(async () => ({ results: [] }));\n  const client = { search, mergeOrUploadDocuments, deleteDocuments } as unknown as Client;\n  return { client, search, mergeOrUploadDocuments, deleteDocuments };\n}\nconst chunk = (i: number, dims = 3): SearchChunk => ({ id: chunkKey('t1', 'doc', i), tenantId: 't1', docId: 'doc', chunkIndex: i, title: '手順', content: `本文${i}`, embedding: Array(dims).fill(0.1) });\n\ndescribe('buildChunkIndex', () => {\n  it('HNSW（cosine）のベクトル フィールドと filterable な tenantId を定義する', async () => {\n    const idx = buildChunkIndex({ name: 'rag-chunks', dimensions: 1536 });\n    const f = Object.fromEntries(idx.fields.map((x) => [x.name, x]));\n    expect(f.id).toMatchObject({ key: true });\n    expect(f.tenantId).toMatchObject({ filterable: true, searchable: false });\n    expect(f.content).toMatchObject({ searchable: true, analyzerName: 'ja.microsoft' });\n    expect(f.embedding).toMatchObject({ type: 'Collection(Edm.Single)', vectorSearchDimensions: 1536, vectorSearchProfileName: 'rag-hnsw-profile', hidden: true });\n    expect(idx.vectorSearch?.algorithms?.[0]).toMatchObject({ kind: 'hnsw', parameters: { metric: 'cosine' } });\n    expect(idx.vectorSearch?.profiles?.[0]).toEqual({ name: 'rag-hnsw-profile', algorithmConfigurationName: 'rag-hnsw' });\n    expect(idx.semanticSearch).toBeUndefined();\n    const sem = buildChunkIndex({ name: 'rag-chunks', dimensions: 3, semanticConfigurationName: 'default' });\n    expect(sem.semanticSearch?.configurations?.[0]?.prioritizedFields.contentFields).toEqual([{ name: 'content' }]);\n    const createOrUpdateIndex = vi.fn(async (i: unknown) => i);\n    await ensureChunkIndex({ createOrUpdateIndex } as never, { name: 'rag-chunks', dimensions: 3 });\n    expect(createOrUpdateIndex).toHaveBeenCalledOnce();\n  });\n\n  it('不正な名前・次元数は拒否する', () => {\n    expect(() => buildChunkIndex({ name: 'RAG_Index', dimensions: 3 })).toThrow(RangeError);\n    expect(() => buildChunkIndex({ name: 'rag', dimensions: 0 })).toThrow(RangeError);\n  });\n});\n\ndescribe('OData のエスケープとキー', () => {\n  it(\"' を '' にしてテナント条件を作り、注入を防ぐ\", () => {\n    expect(escapeODataString(\"o'reilly\")).toBe(\"o''reilly\");\n    expect(tenantFilter(\"t1' or tenantId ne '\")).toBe(\"tenantId eq 't1'' or tenantId ne '''\");\n    expect(tenantFilter('t1', \"docId eq 'd'\")).toBe(\"tenantId eq 't1' and (docId eq 'd')\");\n    expect(() => tenantFilter('')).toThrow(RangeError);\n  });\n  it('chunkKey はキーに使える文字だけで、同じ入力なら同じ値', () => {\n    const k = chunkKey('テナント/1', 'docs/手順.md', 3);\n    expect(k).toMatch(/^[A-Za-z0-9_-]+$/);\n    expect(chunkKey('テナント/1', 'docs/手順.md', 3)).toBe(k);\n    expect(chunkKey('a', 'b', 1)).not.toBe(chunkKey('a', 'b', 2));\n  });\n});\n\ndescribe('upsertSearchChunks', () => {\n  it('batchSize ごとに mergeOrUploadDocuments を呼ぶ', async () => {\n    const f = fakeClient();\n    const r = await upsertSearchChunks(f.client, Array.from({ length: 5 }, (_, i) => chunk(i)), { batchSize: 2, dimensions: 3 });\n    expect(r.succeeded).toBe(5);\n    expect(f.mergeOrUploadDocuments.mock.calls.map((c) => c[0].length)).toEqual([2, 2, 1]);\n  });\n  it('一部の失敗（207）も SearchIndexingError にする', async () => {\n    const f = fakeClient({ failKeys: [chunk(1).id] });\n    const err = await upsertSearchChunks(f.client, [chunk(0), chunk(1)]).catch((e: unknown) => e);\n    expect(err).toBeInstanceOf(SearchIndexingError);\n    expect((err as SearchIndexingError).failed).toEqual([{ key: chunk(1).id, statusCode: 400, errorMessage: 'bad vector' }]);\n  });\n  it('次元数の違い・キーの文字・空のテナントは送る前に拒否する', async () => {\n    const f = fakeClient();\n    await expect(upsertSearchChunks(f.client, [chunk(0, 4)], { dimensions: 3 })).rejects.toThrow('次元数');\n    await expect(upsertSearchChunks(f.client, [{ ...chunk(0), id: 'doc#0' }])).rejects.toThrow('キー');\n    await expect(upsertSearchChunks(f.client, [{ ...chunk(0), tenantId: '' }])).rejects.toThrow('tenantId');\n    await expect(upsertSearchChunks(f.client, [chunk(0)], { batchSize: 1001 })).rejects.toThrow(RangeError);\n    expect(f.mergeOrUploadDocuments).not.toHaveBeenCalled();\n  });\n});\n\ndescribe('hybridSearch', () => {\n  it('テキスト + ベクトルで、テナントの filter と preFilter を付けて検索する', async () => {\n    const f = fakeClient({ hits: [{ id: 'k1', docId: 'd1', title: 'VPN', content: '手順', url: null, headings: ['手順'] }] });\n    const hits = await hybridSearch(f.client, { tenantId: 't1', text: 'VPN 設定', embedding: [0.1, 0.2, 0.3], topK: 3 });\n    expect(hits).toEqual([{ id: 'k1', docId: 'd1', title: 'VPN', content: '手順', url: undefined, headings: ['手順'], score: 1, rerankerScore: 3.2 }]);\n    const [text, opts] = f.search.mock.calls[0]! as [string, Record<string, unknown>];\n    expect(text).toBe('VPN 設定');\n    expect(opts).toMatchObject({\n      filter: \"tenantId eq 't1'\",\n      top: 3,\n      vectorSearchOptions: { filterMode: 'preFilter', queries: [{ kind: 'vector', vector: [0.1, 0.2, 0.3], fields: ['embedding'], kNearestNeighborsCount: 50 }] },\n    });\n    expect(opts.select).not.toContain('embedding');\n    expect(opts.queryType).toBeUndefined();\n  });\n  it('semantic を指定したときだけ queryType: semantic にし、空のテキストは * にする', async () => {\n    const f = fakeClient();\n    await hybridSearch(f.client, { tenantId: 't1', text: ' ', embedding: [1], semanticConfigurationName: 'default', filter: \"docId eq 'd'\" });\n    const [text, opts] = f.search.mock.calls[0]! as [string, Record<string, unknown>];\n    expect(text).toBe('*');\n    expect(opts).toMatchObject({ queryType: 'semantic', semanticSearchOptions: { configurationName: 'default' }, filter: \"tenantId eq 't1' and (docId eq 'd')\" });\n  });\n  it('topK・embedding・tenantId の誤りは拒否する', async () => {\n    const f = fakeClient();\n    await expect(hybridSearch(f.client, { tenantId: 't', text: 'x', embedding: [1], topK: 0 })).rejects.toThrow(RangeError);\n    await expect(hybridSearch(f.client, { tenantId: 't', text: 'x', embedding: [] })).rejects.toThrow(RangeError);\n    await expect(hybridSearch(f.client, { tenantId: '', text: 'x', embedding: [1] })).rejects.toThrow(RangeError);\n  });\n});\n\ndescribe('deleteDocumentChunks / createChunkSearchClient', () => {\n  it('テナントと docId で絞ったキーだけを削除する', async () => {\n    const f = fakeClient({ hits: [{ id: 'k1' }, { id: 'k2' }] });\n    expect(await deleteDocumentChunks(f.client, 't1', \"d'1\")).toBe(2);\n    expect((f.search.mock.calls[0]![1] as { filter: string }).filter).toBe(\"tenantId eq 't1' and (docId eq 'd''1')\");\n    expect(f.deleteDocuments).toHaveBeenCalledWith('id', ['k1', 'k2']);\n  });\n  it('エンドポイントの形式を確かめる', () => {\n    expect(() => createChunkSearchClient({ endpoint: 'http://example.com', indexName: 'x', apiKey: 'k' })).toThrow('エンドポイント');\n    expect(createChunkSearchClient({ endpoint: 'https://my-search.search.windows.net', indexName: 'rag-chunks', apiKey: 'k' }).indexName).toBe('rag-chunks');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:45:08.518Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "チャンク用のインデックス（filterable な tenantId・日本語アナライザー・HNSW / cosine のベクトル フィールド・任意のセマンティック構成）を定義して作る。mergeOrUploadDocuments でバッチ投入し、一部だけ失敗した結果も例外にする。検索はテキストとベクトルのハイブリッドで、OData の $filter（値はエスケープ）と preFilter で必ずテナントに絞る。認証は既定で DefaultAzureCredential、環境変数のキーにも対応する。",
+    "useCases": [
+      "RAG のベクトルストアを新しい案件に組み込むときの土台として。",
+      "チャンク用のインデックス（filterable な tenantId・日本語アナライザー・HNSW / cosine のベクトル フィールド・任意のセマンティック構成）を定義して作る。mergeOrUploadDocuments でバッチ投入し、一部だけ失敗した結果も例外にする。検索はテキストとベクトルのハイブリッドで、OData の $filter（値はエスケープ）と preFilter で必ずテナントに絞る。認証は既定で DefaultAzureCredential、環境変数のキーにも対応する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "azureAiSearchStore.ts",
+      "RAG のベクトルストア",
+      "Azure AI Search でベクトル検索したい",
+      "Azure AI Search で RAG を作りたい",
+      "ハイブリッド検索をテナントごとに絞りたい",
+      "Azure AI Search のインデックスをコードで作りたい",
+      "セマンティック ランカーを使いたい",
+      "rag",
+      "azure-ai-search",
+      "vector-search",
+      "hybrid-search",
+      "semantic-ranker",
+      "multi-tenant",
+      "managed-identity"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@azure/search-documents",
+        "range": "^13.1.0",
+        "kind": "runtime",
+        "notes": "Azure AI Search のクライアント（SearchClient・SearchIndexClient）。"
+      },
+      {
+        "name": "@azure/identity",
+        "range": "^4.14.1",
+        "kind": "runtime",
+        "notes": "DefaultAzureCredential（キーなしの認証）。"
+      },
+      {
+        "name": "ai",
+        "range": "^7.0.184",
+        "kind": "runtime",
+        "notes": "Vercel AI SDK（同梱の embeddings.ts が embedMany に使う）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/search-documents @azure/identity ai。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "SearchChunk",
+        "declaration": "export interface SearchChunk {\n  /** キー。英数字・_・-・= だけ（chunkKey で作る）。 */\n  id: string;\n  tenantId: string;\n  docId: string;\n  chunkIndex: number;\n  title: string;\n  content: string;\n  url?: string | null;\n  /** 見出しの階層。 */\n  headings?: string[];\n  updatedAt?: Date;\n  embedding: number[];\n}"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "ChunkIndexOptions",
+        "declaration": "export interface ChunkIndexOptions {\n  name: string;\n  dimensions: number;\n  /** 日本語なら ja.microsoft（既定）か ja.lucene。 */\n  analyzer?: string;\n  /** セマンティック ランカーの構成名（付けると semanticSearch を定義する）。 */\n  semanticConfigurationName?: string;\n  /** HNSW のパラメーター（既定 m=4, efConstruction=400, efSearch=500）。 */\n  hnsw?: { m?: number; efConstruction?: number; efSearch?: number };\n}"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "VECTOR_PROFILE",
+        "declaration": "export const VECTOR_PROFILE"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "VECTOR_ALGORITHM",
+        "declaration": "export const VECTOR_ALGORITHM"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "buildChunkIndex",
+        "declaration": "export function buildChunkIndex(o: ChunkIndexOptions): SearchIndex;"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "ensureChunkIndex",
+        "declaration": "export async function ensureChunkIndex(indexClient: Pick<SearchIndexClient, 'createOrUpdateIndex'>, o: ChunkIndexOptions): Promise<SearchIndex>;"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "SearchConnection",
+        "declaration": "export interface SearchConnection {\n  /** https://<service>.search.windows.net */\n  endpoint: string;\n  indexName: string;\n  credential?: TokenCredential;\n  /** 指定（または環境変数 AZURE_SEARCH_API_KEY）があればキー認証。 */\n  apiKey?: string;\n}"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "createChunkSearchClient",
+        "declaration": "export function createChunkSearchClient(c: SearchConnection): SearchClient<SearchChunk>;"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "createChunkIndexClient",
+        "declaration": "export function createChunkIndexClient(c: Omit<SearchConnection, 'indexName'>): SearchIndexClient;"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "escapeODataString",
+        "declaration": "export function escapeODataString(value: string): string;"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "tenantFilter",
+        "declaration": "export function tenantFilter(tenantId: string, extra?: string): string;"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "chunkKey",
+        "declaration": "export function chunkKey(tenantId: string, docId: string, chunkIndex: number): string;"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "SearchIndexingError",
+        "declaration": "export class SearchIndexingError"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "upsertSearchChunks",
+        "declaration": "export async function upsertSearchChunks(client: Pick<DocClient, 'mergeOrUploadDocuments'>, chunks: SearchChunk[], o: { dimensions?: number; batchSize?: number; abortSignal?: AbortSignal } = {}): Promise<{ succeeded: number }>;"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "HybridQuery",
+        "declaration": "export interface HybridQuery {\n  tenantId: string;\n  /** 検索文（BM25 側）。空ならベクトルだけ。 */\n  text: string;\n  /** 検索文の埋め込み（インデックスと同じモデル・次元）。 */\n  embedding: number[];\n  /** 返す件数（既定 5・最大 50）。 */\n  topK?: number;\n  /** ベクトル側の候補数（既定 50。topK より大きくすると RRF の精度が上がる）。 */\n  kNearest?: number;\n  /** 追加の OData 条件（docId eq '...' など。値は escapeODataString で）。 */\n  filter?: string;\n  /** セマンティック ランカーの構成名（指定時だけ使う）。 */\n  semanticConfigurationName?: string;\n  abortSignal?: AbortSignal;\n}"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "SearchHit",
+        "declaration": "export interface SearchHit {\n  id: string;\n  docId: string;\n  title: string;\n  content: string;\n  url?: string;\n  headings: string[];\n  /** RRF のスコア（ハイブリッドでは値の大きさに意味はなく、順位だけ）。 */\n  score: number;\n  /** セマンティック ランカーのスコア（0〜4）。 */\n  rerankerScore?: number;\n}"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "hybridSearch",
+        "declaration": "export async function hybridSearch(client: Pick<DocClient, 'search'>, q: HybridQuery): Promise<SearchHit[]>;"
+      },
+      {
+        "file": "azureAiSearchStore.ts",
+        "name": "deleteDocumentChunks",
+        "declaration": "export async function deleteDocumentChunks(client: Pick<DocClient, 'search' | 'deleteDocuments'>, tenantId: string, docId: string): Promise<number>;"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "ChunkOptions",
+        "declaration": "export interface ChunkOptions {\n  /** 1 チャンクの最大文字数（見出しの前置きは含まない、既定 1,000）。 */\n  maxChars?: number;\n  /** 前のチャンクと重ねる文字数（既定 150。maxChars の半分未満）。 */\n  overlap?: number;\n  /** これより短い末尾の断片は直前のチャンクに足す（既定 50）。 */\n  minChars?: number;\n}"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "DocumentChunk",
+        "declaration": "export interface DocumentChunk {\n  /** `${docId}#${index}`（ストアのキーにするときは各ストアの規則に合わせて変換する）。 */\n  id: string;\n  docId: string;\n  index: number;\n  /** 本文（見出し行を除く）。 */\n  text: string;\n  /** 見出しの階層（上位から）。 */\n  headings: string[];\n  /** 埋め込みに使う文（見出しを前置き）。 */\n  embeddingText: string;\n  /** 元テキスト上の位置（UTF-16）。出典の該当箇所の強調に使う。 */\n  start: number;\n  end: number;\n}"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "chunkDocument",
+        "declaration": "export function chunkDocument(doc: { id: string; text: string; title?: string }, o: ChunkOptions = {}): DocumentChunk[];"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "EmbeddingDimensionError",
+        "declaration": "export class EmbeddingDimensionError"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "EmbedOptions",
+        "declaration": "export interface EmbedOptions {\n  /** 期待する次元数（インデックスの列と同じ値）。省略時は最初の結果にそろっているかだけを確かめる。 */\n  dimensions?: number;\n  /** true なら dimensions をモデルに要求する（text-embedding-3 系など、次元を縮められるモデルだけ）。 */\n  requestDimensions?: boolean;\n  /** 1 回の embedMany に渡す件数（既定 96）。 */\n  batchSize?: number;\n  /** embedMany 内の並列数（既定 2。429 を避けたいなら 1）。 */\n  maxParallelCalls?: number;\n  /** 1 件の最大文字数（既定 8,000。超えたらエラー。分割の設定を見直す）。 */\n  maxCharsPerValue?: number;\n  maxRetries?: number;\n  abortSignal?: AbortSignal;\n  onProgress?: (done: number, total: number) => void;\n}"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "embedTexts",
+        "declaration": "export async function embedTexts(model: EmbeddingModel, values: string[], o: EmbedOptions = {}): Promise<{ embeddings: number[][]; tokens: number }>;"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "embedChunks",
+        "declaration": "export async function embedChunks<C extends Pick<DocumentChunk, 'embeddingText'>>(model: EmbeddingModel, chunks: C[], o: EmbedOptions = {}): Promise<(C & { embedding: number[] })[]>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "azureAiSearchStore.ts、embeddings.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（azureAiSearchStore.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "Entra ID で使うにはサービスの API アクセス制御を RBAC（または両方）にし、Search Index Data Contributor / Reader などのロールを付ける。ベクトル フィールドの次元数やアナライザーは後から変えられず、インデックスの作り直しが要る。セマンティック ランカーは Basic 以上で、有効化と従量課金が必要。ハイブリッドの score は RRF の値で、しきい値には使えない（rerankerScore を使う）。テナントの絞り込みは filter に頼るので、クライアント側から filter を受け取らない。キーはサーバーだけに置き、ブラウザーに出さない。",
+      "同梱テスト（azureAiSearchStore.snippet-test.ts）で偽の SearchClient を使い、インデックス定義（キー・filterable・アナライザー・HNSW・プロファイル・セマンティック構成）、バッチの分け方と 207 の一部失敗、送る前の検証、ハイブリッド検索の filter・preFilter・select・queryType、OData のエスケープとキーの形式、削除の条件を確認。実際の Azure AI Search への接続は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（azureAiSearchStore.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/rag/azureAiSearchStore.ts",
+    "commit": null,
+    "sha256": "0b75b59f4b7eb7a83a9d253a1e31191309a94532034aa5d0fdffe319c37a8215",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azureAiSearchStore.ts",
+      "path": "scripts/catalog/stack-library/rag/azureAiSearchStore.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "embeddings.ts",
+      "path": "scripts/catalog/stack-library/rag/embeddings.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "fc1763dd2011917975a351cfbe6f5b1edc791205c8935cbb6f760acfc48a6c2a",
+    "checkedAt": "2026-11-28T10:54:04.083Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.083Z"
+      }
+    ]
+  }
+}

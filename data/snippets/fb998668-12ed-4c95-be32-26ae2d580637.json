@@ -1,0 +1,223 @@
+{
+  "schemaVersion": 2,
+  "id": "fb998668-12ed-4c95-be32-26ae2d580637",
+  "title": "AI チャットのモデルを環境変数で切り替える（Vercel AI SDK 7：Anthropic Claude / Azure OpenAI・キーなしの Entra ID・設定の検証）",
+  "description": "AI_PROVIDER で Anthropic（Claude）と Azure OpenAI を切り替えて Vercel AI SDK 7 の LanguageModel を作る。環境変数を zod で検証し、不足を変数名だけのエラーで知らせる。Azure はキーがなければ DefaultAzureCredential（マネージド ID）で認証し、モデル ID は環境変数で上書きできる（既定 claude-sonnet-5-5）。\n前提・注意: AI SDK 7 は Node.js 22 以上・ESM のみ。@ai-sdk/azure 4 系の azure(deployment) は Responses API（/openai/v1）を使い、apiKey を渡さないと AZURE_API_KEY を自動で読むため、ここでは明示して渡す。Entra 認証には実行 ID に Cognitive Services OpenAI User が必要。モデル ID（claude-sonnet-5-5 など）はアカウントで使えるものに合わせる。従量課金のため、ヘルスチェックなどで頻繁に呼ばない。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @ai-sdk/anthropic @ai-sdk/azure @azure/identity ai zod。\n検証: 同梱テスト（chatModel.snippet-test.ts）で環境変数の検証（既定値・上書き・不足と誤りのエラー文に値を含めないこと）と、偽の fetch で Anthropic の URL・x-api-key・モデル ID、Azure の v1 エンドポイント・Entra の Bearer トークンとスコープ・キー認証の api-key ヘッダーを確認。実際の Anthropic / Azure OpenAI への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "TypeScript",
+    "Vercel AI SDK",
+    "Anthropic",
+    "Azure OpenAI"
+  ],
+  "category": "Config",
+  "tags": [
+    "typescript",
+    "ai-sdk",
+    "AI チャット（Vercel AI SDK）",
+    "案件の土台",
+    "vercel-ai-sdk",
+    "anthropic",
+    "claude",
+    "azure-openai",
+    "managed-identity",
+    "env-config",
+    "zod",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "chatModel.ts",
+      "language": "typescript",
+      "code": "/**\n * AI チャットで使うモデルを環境変数から用意する（Vercel AI SDK 7）。Anthropic（Claude）と Azure OpenAI を切り替える。\n * - AI_PROVIDER=anthropic（既定）: ANTHROPIC_API_KEY が必須。ANTHROPIC_MODEL でモデル ID を上書き（既定 claude-sonnet-5-5）。\n * - AI_PROVIDER=azure: AZURE_OPENAI_RESOURCE_NAME（リソース名）と AZURE_OPENAI_DEPLOYMENT（デプロイ名）が必須。\n *   AZURE_OPENAI_API_KEY があればキーで、なければ Microsoft Entra ID（DefaultAzureCredential）で認証する（本番はキーなしを推奨）。\n *   Entra の場合、実行する ID に「Cognitive Services OpenAI User」が要る。\n * 注意: @ai-sdk/azure は apiKey を渡さないと AZURE_API_KEY を自動で読む。ここでは名前の衝突を避けるため明示して渡す。\n * 注意: @ai-sdk/azure 4 系の azure(deployment) は Responses API（/openai/v1/responses）を使う。古い api-version 固定の\n *       デプロイ URL が要る場合は AZURE_OPENAI_API_VERSION を設定する（useDeploymentBasedUrls も有効にする）。\n * サーバー専用（キーをクライアントへ出さない）。モデルは 1 回作って使い回す（getChatModel がキャッシュする）。\n */\nimport { createAnthropic } from '@ai-sdk/anthropic';\nimport { createAzure } from '@ai-sdk/azure';\nimport { DefaultAzureCredential, getBearerTokenProvider, type TokenCredential } from '@azure/identity';\nimport type { LanguageModel } from 'ai';\nimport { z } from 'zod';\n\nexport const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-5-5';\nexport const COGNITIVE_SERVICES_SCOPE = 'https://cognitiveservices.azure.com/.default';\n\nconst nonEmpty = (name: string) => z.string({ error: `${name} を設定してください` }).trim().min(1, `${name} を設定してください`);\nconst optional = z.string().trim().min(1).optional().catch(undefined);\n\nconst anthropicEnv = z.object({\n  AI_PROVIDER: z.literal('anthropic'),\n  ANTHROPIC_API_KEY: nonEmpty('ANTHROPIC_API_KEY'),\n  ANTHROPIC_MODEL: optional,\n  ANTHROPIC_BASE_URL: z.url({ protocol: /^https$/ }).optional(),\n});\nconst azureEnv = z.object({\n  AI_PROVIDER: z.literal('azure'),\n  AZURE_OPENAI_RESOURCE_NAME: nonEmpty('AZURE_OPENAI_RESOURCE_NAME').regex(/^[a-z0-9][a-z0-9-]{0,62}$/i, 'AZURE_OPENAI_RESOURCE_NAME はリソース名（英数字とハイフン）だけを書く（URL ではない）'),\n  AZURE_OPENAI_DEPLOYMENT: nonEmpty('AZURE_OPENAI_DEPLOYMENT'),\n  AZURE_OPENAI_API_KEY: optional,\n  AZURE_OPENAI_API_VERSION: optional,\n});\nconst envSchema = z.discriminatedUnion('AI_PROVIDER', [anthropicEnv, azureEnv]);\n\nexport type ChatModelConfig =\n  | { provider: 'anthropic'; apiKey: string; modelId: string; baseURL?: string }\n  | { provider: 'azure'; resourceName: string; deployment: string; apiKey?: string; apiVersion?: string };\n\nexport class ChatModelConfigError extends Error {\n  constructor(readonly issues: string[]) {\n    super(`AI モデルの設定が不正です: ${issues.join(' / ')}`);\n    this.name = 'ChatModelConfigError';\n  }\n}\n\n/** 環境変数を検証して設定にする。値（キー）はエラー文に含めない。 */\nexport function loadChatModelConfig(env: Record<string, string | undefined> = process.env): ChatModelConfig {\n  const provider = (env.AI_PROVIDER ?? 'anthropic').trim().toLowerCase();\n  const r = envSchema.safeParse({ ...env, AI_PROVIDER: provider });\n  if (!r.success) {\n    const issues = r.error.issues.map((i) => (i.path[0] === 'AI_PROVIDER' ? `AI_PROVIDER は anthropic か azure（指定: ${provider}）` : i.message));\n    throw new ChatModelConfigError([...new Set(issues)]);\n  }\n  const e = r.data;\n  return e.AI_PROVIDER === 'anthropic'\n    ? { provider: 'anthropic', apiKey: e.ANTHROPIC_API_KEY, modelId: e.ANTHROPIC_MODEL ?? DEFAULT_ANTHROPIC_MODEL, baseURL: e.ANTHROPIC_BASE_URL }\n    : { provider: 'azure', resourceName: e.AZURE_OPENAI_RESOURCE_NAME, deployment: e.AZURE_OPENAI_DEPLOYMENT, apiKey: e.AZURE_OPENAI_API_KEY, apiVersion: e.AZURE_OPENAI_API_VERSION };\n}\n\nexport interface ChatModel {\n  model: LanguageModel;\n  provider: ChatModelConfig['provider'];\n  /** ログ・保存用の識別子（Azure はデプロイ名）。 */\n  modelId: string;\n}\n\nexport interface CreateChatModelOptions {\n  /** Azure をキーなしで使うときの資格情報（既定 DefaultAzureCredential）。テストやマネージド ID の指定に使う。 */\n  credential?: TokenCredential;\n  /** テスト用。 */\n  fetch?: typeof fetch;\n}\n\n/** 設定からモデルを作る。 */\nexport function createChatModel(c: ChatModelConfig, o: CreateChatModelOptions = {}): ChatModel {\n  if (c.provider === 'anthropic') {\n    const anthropic = createAnthropic({ apiKey: c.apiKey, baseURL: c.baseURL, fetch: o.fetch });\n    return { model: anthropic(c.modelId), provider: 'anthropic', modelId: c.modelId };\n  }\n  const azure = createAzure({\n    resourceName: c.resourceName,\n    ...(c.apiKey\n      ? { apiKey: c.apiKey }\n      : { tokenProvider: getBearerTokenProvider(o.credential ?? new DefaultAzureCredential(), COGNITIVE_SERVICES_SCOPE) }),\n    ...(c.apiVersion ? { apiVersion: c.apiVersion, useDeploymentBasedUrls: true } : {}),\n    fetch: o.fetch,\n  });\n  return { model: azure(c.deployment), provider: 'azure', modelId: c.deployment };\n}\n\nlet cached: ChatModel | undefined;\n/** process.env から作ったモデルを返す（初回だけ作る）。設定の誤りは最初の呼び出しで ChatModelConfigError になる。 */\nexport function getChatModel(): ChatModel {\n  cached ??= createChatModel(loadChatModelConfig());\n  return cached;\n}\n/** テスト用: キャッシュを捨てる。 */\nexport function resetChatModelCache(): void {\n  cached = undefined;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * 使用例: 環境変数でプロバイダーを切り替える（lib/ai/chatModel.ts に置き、サーバー側だけで import する）。\n *\n * .env.local（Anthropic・既定）\n *   AI_PROVIDER=anthropic\n *   ANTHROPIC_API_KEY=...            # シークレットストアから注入する\n *   ANTHROPIC_MODEL=claude-sonnet-5-5 # 任意。上書きしたいときだけ\n *\n * .env.local（Azure OpenAI・キーなし）\n *   AI_PROVIDER=azure\n *   AZURE_OPENAI_RESOURCE_NAME=my-aoai   # https://my-aoai.openai.azure.com のリソース名\n *   AZURE_OPENAI_DEPLOYMENT=gpt-chat     # ポータルで付けたデプロイ名\n *   # AZURE_OPENAI_API_KEY=...           # 付けるとキー認証。付けなければ DefaultAzureCredential（az login / マネージド ID）\n */\nimport { generateText } from 'ai';\nimport { ChatModelConfigError, getChatModel } from './chatModel';\n\nexport async function healthCheck(): Promise<{ ok: boolean; provider?: string; modelId?: string; reason?: string }> {\n  try {\n    const { model, provider, modelId } = getChatModel();\n    // 起動確認は最小のトークンで（費用がかかる。頻繁に呼ばない）\n    await generateText({ model, prompt: 'ping', maxOutputTokens: 5, maxRetries: 0 });\n    return { ok: true, provider, modelId };\n  } catch (e) {\n    if (e instanceof ChatModelConfigError) return { ok: false, reason: e.issues.join(' / ') };\n    return { ok: false, reason: 'モデルへの接続に失敗しました' };\n  }\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "chatModel.test.ts",
+      "language": "typescript",
+      "code": "import type { TokenCredential } from '@azure/identity';\nimport { generateText } from 'ai';\nimport { describe, expect, it } from 'vitest';\nimport { ChatModelConfigError, DEFAULT_ANTHROPIC_MODEL, createChatModel, loadChatModelConfig } from './chatModel';\n\n/** 要求を記録して失敗させる偽の fetch（実際の API には接続しない）。 */\nfunction recordingFetch() {\n  const requests: { url: string; headers: Headers; body: Record<string, unknown> }[] = [];\n  const f = (async (input: RequestInfo | URL, init?: RequestInit) => {\n    requests.push({ url: String(input), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body ?? '{}')) });\n    return new Response(JSON.stringify({ error: { message: 'stop here' } }), { status: 400, headers: { 'content-type': 'application/json' } });\n  }) as typeof fetch;\n  return { f, requests };\n}\nconst credential = (): TokenCredential & { scopes: string[] } => {\n  const scopes: string[] = [];\n  return { scopes, getToken: async (s) => { scopes.push(...(Array.isArray(s) ? s : [s])); return { token: 'entra-token', expiresOnTimestamp: Date.now() + 3600_000 }; } };\n};\n\ndescribe('loadChatModelConfig', () => {\n  it('既定は Anthropic で、モデル ID を環境変数で上書きできる', () => {\n    expect(loadChatModelConfig({ ANTHROPIC_API_KEY: 'k' })).toEqual({ provider: 'anthropic', apiKey: 'k', modelId: DEFAULT_ANTHROPIC_MODEL, baseURL: undefined });\n    expect(loadChatModelConfig({ AI_PROVIDER: 'Anthropic', ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: 'claude-opus-5-5' })).toMatchObject({ modelId: 'claude-opus-5-5' });\n    expect(loadChatModelConfig({ ANTHROPIC_API_KEY: 'k', ANTHROPIC_MODEL: '' })).toMatchObject({ modelId: DEFAULT_ANTHROPIC_MODEL });\n  });\n\n  it('Azure はリソース名とデプロイ名が必須、キーは任意', () => {\n    expect(loadChatModelConfig({ AI_PROVIDER: 'azure', AZURE_OPENAI_RESOURCE_NAME: 'my-aoai', AZURE_OPENAI_DEPLOYMENT: 'chat' })).toEqual({\n      provider: 'azure', resourceName: 'my-aoai', deployment: 'chat', apiKey: undefined, apiVersion: undefined,\n    });\n  });\n\n  it('不足・誤りは変数名だけを並べたエラーにする（値は出さない）', () => {\n    const err = (env: Record<string, string>) => { try { loadChatModelConfig(env); } catch (e) { return e as ChatModelConfigError; } throw new Error('例外にならなかった'); };\n    expect(err({}).issues).toEqual(['ANTHROPIC_API_KEY を設定してください']);\n    const az = err({ AI_PROVIDER: 'azure', AZURE_OPENAI_RESOURCE_NAME: 'https://x.openai.azure.com', AZURE_OPENAI_API_KEY: 'secret-key' });\n    expect(az).toBeInstanceOf(ChatModelConfigError);\n    expect(az.issues.join()).toContain('AZURE_OPENAI_DEPLOYMENT');\n    expect(az.issues.join()).toContain('リソース名');\n    expect(az.message).not.toContain('secret-key');\n    expect(err({ AI_PROVIDER: 'openai' }).message).toContain('anthropic か azure');\n  });\n});\n\ndescribe('createChatModel', () => {\n  it('Anthropic: x-api-key で Messages API にモデル ID を送る', async () => {\n    const { f, requests } = recordingFetch();\n    const m = createChatModel({ provider: 'anthropic', apiKey: 'test-key', modelId: 'claude-sonnet-5-5' }, { fetch: f });\n    expect(m).toMatchObject({ provider: 'anthropic', modelId: 'claude-sonnet-5-5' });\n    await expect(generateText({ model: m.model, prompt: 'hi', maxRetries: 0 })).rejects.toThrow();\n    expect(requests[0]!.url).toBe('https://api.anthropic.com/v1/messages');\n    expect(requests[0]!.headers.get('x-api-key')).toBe('test-key');\n    expect(requests[0]!.body.model).toBe('claude-sonnet-5-5');\n  });\n\n  it('Azure: キーなしなら Entra のトークン（Cognitive Services のスコープ）で、リソースの v1 エンドポイントに送る', async () => {\n    const { f, requests } = recordingFetch();\n    const cred = credential();\n    const m = createChatModel({ provider: 'azure', resourceName: 'my-aoai', deployment: 'gpt-chat' }, { fetch: f, credential: cred });\n    expect(m).toMatchObject({ provider: 'azure', modelId: 'gpt-chat' });\n    await expect(generateText({ model: m.model, prompt: 'hi', maxRetries: 0 })).rejects.toThrow();\n    expect(requests[0]!.url).toMatch(/^https:\\/\\/my-aoai\\.openai\\.azure\\.com\\/openai\\/v1\\//);\n    expect(requests[0]!.headers.get('authorization')).toBe('Bearer entra-token');\n    expect(requests[0]!.headers.get('api-key')).toBeNull();\n    expect(requests[0]!.body.model).toBe('gpt-chat');\n    expect(cred.scopes).toContain('https://cognitiveservices.azure.com/.default');\n  });\n\n  it('Azure: キーがあれば api-key ヘッダーで送る', async () => {\n    const { f, requests } = recordingFetch();\n    const m = createChatModel({ provider: 'azure', resourceName: 'my-aoai', deployment: 'gpt-chat', apiKey: 'azure-key' }, { fetch: f });\n    await expect(generateText({ model: m.model, prompt: 'hi', maxRetries: 0 })).rejects.toThrow();\n    expect(requests[0]!.headers.get('api-key')).toBe('azure-key');\n    expect(requests[0]!.headers.get('authorization')).toBeNull();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "AI_PROVIDER で Anthropic（Claude）と Azure OpenAI を切り替えて Vercel AI SDK 7 の LanguageModel を作る。環境変数を zod で検証し、不足を変数名だけのエラーで知らせる。Azure はキーがなければ DefaultAzureCredential（マネージド ID）で認証し、モデル ID は環境変数で上書きできる（既定 claude-sonnet-5-5）。",
+    "useCases": [
+      "AI チャット（Vercel AI SDK）を新しい案件に組み込むときの土台として。",
+      "AI_PROVIDER で Anthropic（Claude）と Azure OpenAI を切り替えて Vercel AI SDK 7 の LanguageModel を作る。環境変数を zod で検証し、不足を変数名だけのエラーで知らせる。Azure はキーがなければ DefaultAzureCredential（マネージド ID）で認証し、モデル ID は環境変数で上書きできる（既定 claude-sonnet-5-5）。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "chatModel.ts",
+      "AI チャット（Vercel AI SDK）",
+      "Claude と Azure OpenAI を切り替えたい",
+      "AI SDK のモデルを環境変数で選びたい",
+      "Azure OpenAI を API キーなしで AI SDK から使いたい",
+      "AI のプロバイダーを差し替えられるようにしたい",
+      "vercel-ai-sdk",
+      "anthropic",
+      "claude",
+      "azure-openai",
+      "managed-identity",
+      "env-config",
+      "zod"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@ai-sdk/anthropic",
+        "range": "^4.0.111",
+        "kind": "runtime",
+        "notes": "Vercel AI SDK の Anthropic プロバイダー。"
+      },
+      {
+        "name": "@ai-sdk/azure",
+        "range": "^4.0.133",
+        "kind": "runtime",
+        "notes": "Vercel AI SDK の Azure OpenAI プロバイダー（azure(deployment) は Responses API）。"
+      },
+      {
+        "name": "@azure/identity",
+        "range": "^4.14.1",
+        "kind": "runtime",
+        "notes": "DefaultAzureCredential と getBearerTokenProvider。"
+      },
+      {
+        "name": "ai",
+        "range": "^7.0.184",
+        "kind": "runtime",
+        "notes": "Vercel AI SDK 本体（LanguageModel の型）。"
+      },
+      {
+        "name": "zod",
+        "range": "^4.6.0",
+        "kind": "runtime",
+        "notes": "環境変数の検証。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @ai-sdk/anthropic @ai-sdk/azure @azure/identity ai zod。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "chatModel.ts",
+        "name": "DEFAULT_ANTHROPIC_MODEL",
+        "declaration": "export const DEFAULT_ANTHROPIC_MODEL"
+      },
+      {
+        "file": "chatModel.ts",
+        "name": "COGNITIVE_SERVICES_SCOPE",
+        "declaration": "export const COGNITIVE_SERVICES_SCOPE"
+      },
+      {
+        "file": "chatModel.ts",
+        "name": "ChatModelConfig",
+        "declaration": "export type ChatModelConfig =\n  | { provider: 'anthropic'; apiKey: string; modelId: string; baseURL?: string }\n  | { provider: 'azure'; resourceName: string; deployment: string; apiKey?: string; apiVersion?: string };"
+      },
+      {
+        "file": "chatModel.ts",
+        "name": "ChatModelConfigError",
+        "declaration": "export class ChatModelConfigError"
+      },
+      {
+        "file": "chatModel.ts",
+        "name": "loadChatModelConfig",
+        "declaration": "export function loadChatModelConfig(env: Record<string, string | undefined> = process.env): ChatModelConfig;"
+      },
+      {
+        "file": "chatModel.ts",
+        "name": "ChatModel",
+        "declaration": "export interface ChatModel {\n  model: LanguageModel;\n  provider: ChatModelConfig['provider'];\n  /** ログ・保存用の識別子（Azure はデプロイ名）。 */\n  modelId: string;\n}"
+      },
+      {
+        "file": "chatModel.ts",
+        "name": "CreateChatModelOptions",
+        "declaration": "export interface CreateChatModelOptions {\n  /** Azure をキーなしで使うときの資格情報（既定 DefaultAzureCredential）。テストやマネージド ID の指定に使う。 */\n  credential?: TokenCredential;\n  /** テスト用。 */\n  fetch?: typeof fetch;\n}"
+      },
+      {
+        "file": "chatModel.ts",
+        "name": "createChatModel",
+        "declaration": "export function createChatModel(c: ChatModelConfig, o: CreateChatModelOptions = {}): ChatModel;"
+      },
+      {
+        "file": "chatModel.ts",
+        "name": "getChatModel",
+        "declaration": "export function getChatModel(): ChatModel;"
+      },
+      {
+        "file": "chatModel.ts",
+        "name": "resetChatModelCache",
+        "declaration": "export function resetChatModelCache(): void;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "chatModel.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（chatModel.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "AI SDK 7 は Node.js 22 以上・ESM のみ。@ai-sdk/azure 4 系の azure(deployment) は Responses API（/openai/v1）を使い、apiKey を渡さないと AZURE_API_KEY を自動で読むため、ここでは明示して渡す。Entra 認証には実行 ID に Cognitive Services OpenAI User が必要。モデル ID（claude-sonnet-5-5 など）はアカウントで使えるものに合わせる。従量課金のため、ヘルスチェックなどで頻繁に呼ばない。",
+      "同梱テスト（chatModel.snippet-test.ts）で環境変数の検証（既定値・上書き・不足と誤りのエラー文に値を含めないこと）と、偽の fetch で Anthropic の URL・x-api-key・モデル ID、Azure の v1 エンドポイント・Entra の Bearer トークンとスコープ・キー認証の api-key ヘッダーを確認。実際の Anthropic / Azure OpenAI への接続は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（chatModel.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/ai-chat/chatModel.ts",
+    "commit": null,
+    "sha256": "d0a8836ef03a92bf7d712d61583ce01f43c98db8cc5cba1da7f48cc12a8e10b8",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "chatModel.ts",
+      "path": "scripts/catalog/stack-library/ai-chat/chatModel.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "934def03e42027b46b665c44def2dee8681c15f94ff077009b88b2ab534f4773",
+    "checkedAt": "2026-11-28T10:54:04.144Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.144Z"
+      }
+    ]
+  }
+}

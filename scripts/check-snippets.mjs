@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { execFileSync, spawnSync } from 'node:child_process';
 const require = createRequire(import.meta.url);
 const tsc = require.resolve('typescript/bin/tsc');
-const FILE_NAME_RE = /^(?:[\w.-]+\.(?:ts|tsx|js|jsx|css|json|py|sh|ps1|sql|go|ya?ml|toml|md|rs|java|kt|rb|php|cs|swift|c|cpp|h|hpp|html|scss|tf|hcl|bicep|conf|service|timer)|Dockerfile(?:\.[\w-]+)?)$/;
+const FILE_NAME_RE = /^(?:[\w.-]+\.(?:ts|tsx|js|jsx|css|json|py|sh|ps1|sql|go|ya?ml|toml|md|rs|java|kt|rb|php|cs|swift|c|cpp|h|hpp|html|scss|tf|hcl|bicep|prisma|conf|service|timer)|Dockerfile(?:\.[\w-]+)?)$/;
 const dir = await mkdtemp(resolve('.snippet-check-'));
 try {
   const snippets = await Promise.all(
@@ -14,9 +14,14 @@ try {
   );
   const ids = new Set();
   const tsFiles = [];
+  // Next.js の型（next/types/global.d.ts）は NodeJS.ProcessEnv に NODE_ENV を必須で足すなど、グローバルを書き換える。
+  // 同じプログラムに入れると、Next.js を使わないスニペットの型検査が壊れるので、Next.js 系を import するものは別のプログラムで検査する。
+  const nextTsFiles = [];
+  const NEXT_IMPORT_RE = /\bfrom\s+['"](?:next(?:\/[^'"]*)?|next-auth(?:\/[^'"]*)?|next-intl(?:\/[^'"]*)?|@clerk\/nextjs(?:\/[^'"]*)?|@sentry\/nextjs(?:\/[^'"]*)?)['"]/;
   const pyFiles = [];
   const otherFiles = [];
   for (const [i, s] of snippets.entries()) {
+    const usesNext = s.files.some((f) => /\.tsx?$/.test(f.name) && NEXT_IMPORT_RE.test(f.code));
     if (
       !s.id ||
       s.filename !== `${s.id}.json` ||
@@ -39,13 +44,14 @@ try {
       names.add(f.name);
       const p = join(dir, String(i), f.name);
       await writeFile(p, f.code);
-      if (/\.tsx?$/.test(f.name)) tsFiles.push(p);
+      if (/\.tsx?$/.test(f.name)) (usesNext ? nextTsFiles : tsFiles).push(p);
       if (/\.py$/.test(f.name)) pyFiles.push(p);
       otherFiles.push({ name: f.name, path: p, title: s.title });
     }
   }
-  if (tsFiles.length) {
-    const tsconfigPath = join(dir, 'tsconfig.json');
+  const typecheck = async (files, name) => {
+    if (!files.length) return;
+    const tsconfigPath = join(dir, name);
     await writeFile(
       tsconfigPath,
       JSON.stringify(
@@ -62,14 +68,16 @@ try {
             module: 'esnext',
             jsx: 'react-jsx',
           },
-          files: tsFiles.map((p) => relative(dir, p).split('\\').join('/')),
+          files: files.map((p) => relative(dir, p).split('\\').join('/')),
         },
         null,
         2,
       ),
     );
     execFileSync(process.execPath, [tsc, '-p', tsconfigPath], { stdio: 'inherit', cwd: dir });
-  }
+  };
+  await typecheck(tsFiles, 'tsconfig.json');
+  await typecheck(nextTsFiles, 'tsconfig.next.json');
   let pyChecked = 0;
   if (pyFiles.length) {
     const run = (cmd, args) =>
@@ -174,7 +182,7 @@ try {
     syntaxChecked[ext] = (syntaxChecked[ext] || 0) + 1;
   }
   console.log(
-    `${snippets.length} snippets: metadata checked; TypeScript=${tsFiles.length}; Python=${pyChecked}/${pyFiles.length}; syntax=${JSON.stringify(syntaxChecked)}${syntaxSkipped.size ? `; skipped(no toolchain)=${[...syntaxSkipped].join(',')}` : ''}`,
+    `${snippets.length} snippets: metadata checked; TypeScript=${tsFiles.length}+${nextTsFiles.length}(Next.js); Python=${pyChecked}/${pyFiles.length}; syntax=${JSON.stringify(syntaxChecked)}${syntaxSkipped.size ? `; skipped(no toolchain)=${[...syntaxSkipped].join(',')}` : ''}`,
   );
 } finally {
   await rm(dir, { recursive: true, force: true });

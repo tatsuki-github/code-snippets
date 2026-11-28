@@ -1,0 +1,248 @@
+{
+  "schemaVersion": 2,
+  "id": "ea862a08-8515-4e95-9f9f-f0ac2d8c398b",
+  "title": "Cloudflare D1 のリポジトリ（D1 の prepare / bind・first / all / run・batch のトランザクション・キーセットのカーソルページング・UNIQUE 違反の判定・版による楽観ロック・migrations の SQL）",
+  "description": "D1ItemRepository で items とタグの表を読み書きする。prepare と bind（未定義の値を渡さない）、first / all / run、複数の文を batch で 1 つのトランザクションにする作成・更新、作成日時＋ID のキーセットのカーソルページング、json_each でページ内の item のタグを 1 つの bind でまとめて読むこと（bind の上限 100 を超えない）、UNIQUE / 外部キー違反のエラーの判定、版の列による楽観ロックをまとめる。表の定義は migrations 用の 0001_init.sql。\n前提・注意: D1 には BEGIN / COMMIT がなく、batch に渡した文の並びが 1 つのトランザクションになる（途中の文の結果を見て分岐はできないので、更新は EXISTS の条件を付けた文を並べ、最後の UPDATE の changes で判定する）。bind に undefined を渡すとエラーになるので null にそろえる。DELETE ... LIMIT は使えない。外部キーは既定で有効（ON DELETE CASCADE が効く）。エラーは文字列（D1_ERROR: UNIQUE constraint failed ...）で判定するしかなく、文言が変わると判定が外れる。1 回のクエリの bind は 100 個まで。0001_init.sql は wrangler d1 migrations apply で適用する（ファイル名は migrations_dir に合わせる）。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @cloudflare/workers-types。\n検証: 同梱テスト（vitest。node:sqlite で 0001_init.sql を実行し、prepare / bind / batch を記録する偽の D1。batch は BEGIN / ROLLBACK で 1 トランザクションに、undefined の bind は拒否、エラーは D1_ERROR の接頭辞つき）で作成と取得、同名の UNIQUE 違反の判定、所有者ごとの分離、カーソルのページング（件数が割り切れる場合・同じ時刻の行の順序・limit の丸め・タグの読み込みを 1 つの bind に）、不正なカーソル、部分更新と版の不一致、batch の途中で失敗したとき（UNIQUE・CHECK 制約）の巻き戻し、他人の item の更新、タグの数・長さの上限、削除とタグの CASCADE、発行した SQL と bind の数を確認。Node 22（node:sqlite は実験的）で実行。本物の D1（wrangler dev・本番）での動作は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Cloudflare Workers",
+    "TypeScript",
+    "D1",
+    "SQLite"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "cloudflare-workers",
+    "Cloudflare Workers（Hono / D1）",
+    "案件の土台",
+    "cloudflare-workers",
+    "d1",
+    "sqlite",
+    "repository-pattern",
+    "cursor-pagination",
+    "keyset-pagination",
+    "transaction",
+    "batch",
+    "optimistic-locking",
+    "migrations",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "d1Repository.ts",
+      "language": "typescript",
+      "code": "/**\n * Cloudflare D1 の型付きリポジトリ（items と item_tags）。prepare + bind、first / all / run、batch でのまとめ書き込み。\n *\n * - 読み取り: get は items と item_tags の 2 文を batch で 1 往復にまとめる。list は (created_at, id) のキーセット方式の\n *   カーソルでページングし、タグは json_each(?) で 1 つの bind 値にまとめて取る（D1 の bind 値の上限 100 個を超えない）。\n * - 書き込み: create / update は items とタグの文を batch で送る。D1 の batch は 1 つのトランザクションとして実行され、\n *   どれかが失敗すると全体が取り消される（トランザクション相当。BEGIN / COMMIT は D1 では書けない）。\n *   update のタグの文は「その所有者の item が存在するときだけ」効くよう EXISTS で条件をつける（他人の item のタグを触らない）。\n * - 楽観ロック: version 列。expectedVersion を渡すと WHERE version = ? で更新し、合わなければ VersionConflictError。\n * - 制約違反: UNIQUE(owner_id, name) は DuplicateItemError に変換する（isUniqueConstraintError でメッセージから判定）。\n *\n * 前提: マイグレーション 0001_init.sql（wrangler d1 migrations apply <DB 名>）。D1 は外部キーを既定で有効にしている。\n * 注意: D1 は undefined を bind できない（D1_TYPE_ERROR）ので、省略値は null にしてから渡す。1 文の結果は最大 100 MB・\n * 1 リクエストの実行時間にも上限があるので、大量の削除・移行は分割する。読み取りの整合性が要るなら db.withSession() を使う。\n */\nimport type { D1Database, D1PreparedStatement } from '@cloudflare/workers-types';\n\nexport type Item = {\n  id: string;\n  ownerId: string;\n  name: string;\n  description: string | null;\n  tags: string[];\n  version: number;\n  createdAt: string;\n  updatedAt: string;\n};\n\nexport type CreateItemInput = { name: string; description?: string | null; tags?: string[] };\nexport type UpdateItemInput = { name?: string; description?: string | null; tags?: string[] };\nexport type Page<T> = { items: T[]; nextCursor: string | null };\n\ntype ItemRow = {\n  id: string;\n  owner_id: string;\n  name: string;\n  description: string | null;\n  version: number;\n  created_at: string;\n  updated_at: string;\n};\ntype TagRow = { item_id: string; tag: string };\n\nexport class DuplicateItemError extends Error {\n  constructor(name: string) {\n    super(`同じ名前の item がすでにある: ${name}`);\n    this.name = 'DuplicateItemError';\n  }\n}\n\nexport class VersionConflictError extends Error {\n  constructor() {\n    super('他の更新が先に入った（version が一致しない）');\n    this.name = 'VersionConflictError';\n  }\n}\n\nexport class InvalidCursorError extends Error {\n  constructor() {\n    super('cursor が不正');\n    this.name = 'InvalidCursorError';\n  }\n}\n\nexport const MAX_PAGE_SIZE = 100;\nexport const MAX_TAGS = 20;\n\n/** D1 / SQLite の UNIQUE 制約違反か（例: \"D1_ERROR: UNIQUE constraint failed: items.owner_id, items.name: SQLITE_CONSTRAINT\"）。 */\nexport function isUniqueConstraintError(err: unknown): boolean {\n  return constraintMessage(err).includes('UNIQUE constraint failed');\n}\n\n/** 外部キー制約違反か。 */\nexport function isForeignKeyError(err: unknown): boolean {\n  return constraintMessage(err).includes('FOREIGN KEY constraint failed');\n}\n\nfunction constraintMessage(err: unknown): string {\n  const parts: string[] = [];\n  for (let e: unknown = err, depth = 0; e instanceof Error && depth < 3; e = e.cause, depth++) parts.push(e.message);\n  return parts.join(' | ');\n}\n\nexport function encodeCursor(item: Pick<Item, 'createdAt' | 'id'>): string {\n  return btoa(JSON.stringify([item.createdAt, item.id])).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');\n}\n\nexport function decodeCursor(cursor: string): { createdAt: string; id: string } {\n  try {\n    const json = atob(cursor.replace(/-/g, '+').replace(/_/g, '/'));\n    const value: unknown = JSON.parse(json);\n    if (Array.isArray(value) && value.length === 2 && value.every((v) => typeof v === 'string' && v.length > 0 && v.length <= 64)) {\n      const [createdAt, id] = value as [string, string];\n      if (!Number.isNaN(Date.parse(createdAt))) return { createdAt, id };\n    }\n  } catch {\n    // 下で投げる\n  }\n  throw new InvalidCursorError();\n}\n\nconst ITEM_COLUMNS = 'id, owner_id, name, description, version, created_at, updated_at';\n\nfunction normalizeTags(tags: string[] | undefined): string[] {\n  const out = [...new Set((tags ?? []).map((t) => t.trim()).filter(Boolean))];\n  if (out.length > MAX_TAGS) throw new RangeError(`タグは ${MAX_TAGS} 個まで`);\n  if (out.some((t) => t.length > 50)) throw new RangeError('タグは 50 文字まで');\n  return out.sort();\n}\n\nfunction toItem(row: ItemRow, tags: string[]): Item {\n  return {\n    id: row.id,\n    ownerId: row.owner_id,\n    name: row.name,\n    description: row.description,\n    tags,\n    version: row.version,\n    createdAt: row.created_at,\n    updatedAt: row.updated_at,\n  };\n}\n\nexport type D1ItemRepositoryOptions = {\n  /** 時刻（テストで固定する）。ISO 8601 の文字列で保存するので、並び順は文字列の比較で決まる。 */\n  now?: () => Date;\n  newId?: () => string;\n};\n\nexport class D1ItemRepository {\n  private readonly now: () => Date;\n  private readonly newId: () => string;\n\n  constructor(\n    private readonly db: D1Database,\n    options: D1ItemRepositoryOptions = {},\n  ) {\n    this.now = options.now ?? (() => new Date());\n    this.newId = options.newId ?? (() => crypto.randomUUID());\n  }\n\n  /** 1 件取得。なければ（他人のものも）null。 */\n  async get(ownerId: string, id: string): Promise<Item | null> {\n    const [itemRes, tagRes] = await this.db.batch<ItemRow | TagRow>([\n      this.db.prepare(`SELECT ${ITEM_COLUMNS} FROM items WHERE id = ?1 AND owner_id = ?2`).bind(id, ownerId),\n      this.db\n        .prepare('SELECT t.item_id, t.tag FROM item_tags t JOIN items i ON i.id = t.item_id WHERE i.id = ?1 AND i.owner_id = ?2 ORDER BY t.tag')\n        .bind(id, ownerId),\n    ]);\n    const row = itemRes?.results[0] as ItemRow | undefined;\n    if (!row) return null;\n    return toItem(row, (tagRes?.results as TagRow[] | undefined ?? []).map((t) => t.tag));\n  }\n\n  /** 作成日時の古い順に limit 件。cursor は前のページの nextCursor。 */\n  async list(ownerId: string, options: { limit?: number; cursor?: string | null } = {}): Promise<Page<Item>> {\n    const limit = Math.min(Math.max(Math.trunc(options.limit ?? 20), 1), MAX_PAGE_SIZE);\n    const after = options.cursor ? decodeCursor(options.cursor) : null;\n    const stmt = after\n      ? this.db\n          .prepare(\n            `SELECT ${ITEM_COLUMNS} FROM items WHERE owner_id = ?1 AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))\n             ORDER BY created_at, id LIMIT ?4`,\n          )\n          .bind(ownerId, after.createdAt, after.id, limit + 1)\n      : this.db.prepare(`SELECT ${ITEM_COLUMNS} FROM items WHERE owner_id = ?1 ORDER BY created_at, id LIMIT ?2`).bind(ownerId, limit + 1);\n    const { results } = await stmt.all<ItemRow>();\n    const rows = results.slice(0, limit);\n    const tags = await this.tagsOf(rows.map((r) => r.id));\n    const items = rows.map((r) => toItem(r, tags.get(r.id) ?? []));\n    const last = items.at(-1);\n    return { items, nextCursor: results.length > limit && last ? encodeCursor(last) : null };\n  }\n\n  /** 作成。同じ所有者に同名があれば DuplicateItemError。item とタグは 1 つの batch（全部入るか、何も入らないか）。 */\n  async create(ownerId: string, input: CreateItemInput): Promise<Item> {\n    const tags = normalizeTags(input.tags);\n    const id = this.newId();\n    const ts = this.now().toISOString();\n    const statements: D1PreparedStatement[] = [\n      this.db\n        .prepare('INSERT INTO items (id, owner_id, name, description, version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)')\n        .bind(id, ownerId, input.name, input.description ?? null, ts),\n      ...tags.map((tag) => this.db.prepare('INSERT INTO item_tags (item_id, tag) VALUES (?1, ?2)').bind(id, tag)),\n    ];\n    try {\n      await this.db.batch(statements);\n    } catch (err) {\n      if (isUniqueConstraintError(err)) throw new DuplicateItemError(input.name);\n      throw err;\n    }\n    return { id, ownerId, name: input.name, description: input.description ?? null, tags, version: 1, createdAt: ts, updatedAt: ts };\n  }\n\n  /**\n   * 部分更新。渡した項目だけを変える（tags を渡すと置き換え）。なければ null、版が違えば VersionConflictError、同名なら DuplicateItemError。\n   */\n  async update(ownerId: string, id: string, patch: UpdateItemInput, options: { expectedVersion?: number } = {}): Promise<Item | null> {\n    const { expectedVersion } = options;\n    // ?1 = id, ?2 = owner, ?3 = expectedVersion（null なら版を見ない）。以降の番号は SET の値。\n    const guard = 'id = ?1 AND owner_id = ?2 AND (?3 IS NULL OR version = ?3)';\n    const base: (string | number | null)[] = [id, ownerId, expectedVersion ?? null];\n    const statements: D1PreparedStatement[] = [];\n    if (patch.tags !== undefined) {\n      // タグの文は UPDATE より前に置き、更新前の状態（所有者・版）を条件にする。batch は 1 トランザクションなので、\n      // 条件が合えば全部、合わなければ何も変わらない（他人の item や古い版のタグを触らない）。\n      const owned = `EXISTS (SELECT 1 FROM items WHERE ${guard})`;\n      statements.push(this.db.prepare(`DELETE FROM item_tags WHERE item_id = ?1 AND ${owned}`).bind(...base));\n      for (const tag of normalizeTags(patch.tags)) {\n        statements.push(this.db.prepare(`INSERT INTO item_tags (item_id, tag) SELECT ?1, ?4 WHERE ${owned}`).bind(...base, tag));\n      }\n    }\n    const values: (string | null)[] = [];\n    const sets: string[] = [];\n    const set = (column: string, value: string | null) => {\n      values.push(value);\n      sets.push(`${column} = ?${base.length + values.length}`);\n    };\n    if (patch.name !== undefined) set('name', patch.name);\n    if (patch.description !== undefined) set('description', patch.description);\n    set('updated_at', this.now().toISOString());\n    statements.push(this.db.prepare(`UPDATE items SET ${sets.join(', ')}, version = version + 1 WHERE ${guard}`).bind(...base, ...values));\n\n    let changes = 0;\n    try {\n      const results = await this.db.batch(statements);\n      changes = results.at(-1)?.meta.changes ?? 0;\n    } catch (err) {\n      if (isUniqueConstraintError(err) && patch.name !== undefined) throw new DuplicateItemError(patch.name);\n      throw err;\n    }\n    if (changes === 0) {\n      if (expectedVersion !== undefined && (await this.exists(ownerId, id))) throw new VersionConflictError();\n      return null;\n    }\n    return this.get(ownerId, id);\n  }\n\n  /** 削除（タグは ON DELETE CASCADE）。消したら true。 */\n  async delete(ownerId: string, id: string): Promise<boolean> {\n    const res = await this.db.prepare('DELETE FROM items WHERE id = ?1 AND owner_id = ?2').bind(id, ownerId).run();\n    return res.meta.changes > 0;\n  }\n\n  /** 所有者の件数（first の列名指定の例）。 */\n  async count(ownerId: string): Promise<number> {\n    return (await this.db.prepare('SELECT COUNT(*) AS n FROM items WHERE owner_id = ?1').bind(ownerId).first<number>('n')) ?? 0;\n  }\n\n  private async exists(ownerId: string, id: string): Promise<boolean> {\n    return (await this.db.prepare('SELECT 1 AS ok FROM items WHERE id = ?1 AND owner_id = ?2').bind(id, ownerId).first('ok')) !== null;\n  }\n\n  private async tagsOf(ids: string[]): Promise<Map<string, string[]>> {\n    const map = new Map<string, string[]>();\n    if (ids.length === 0) return map;\n    const { results } = await this.db\n      .prepare('SELECT item_id, tag FROM item_tags WHERE item_id IN (SELECT value FROM json_each(?1)) ORDER BY item_id, tag')\n      .bind(JSON.stringify(ids))\n      .all<TagRow>();\n    for (const r of results) map.set(r.item_id, [...(map.get(r.item_id) ?? []), r.tag]);\n    return map;\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "0001_init.sql",
+      "language": "sql",
+      "code": "-- Migration number: 0001 \t items と item_tags（d1Repository.ts 用）\n-- 置き場所: migrations/0001_init.sql（wrangler.json の d1_databases[].migrations_dir）\n-- 作成: npx wrangler d1 migrations create <DB 名> init → 中身をこのファイルに置き換える\n-- 適用: npx wrangler d1 migrations apply <DB 名> --local（確認）→ --remote（本番）\n-- 注意: D1 はマイグレーションを 1 トランザクションで実行するので BEGIN / COMMIT は書かない。\n--       適用済みのファイルは書き換えず、変更は 0002_*.sql として足す。外部キーは D1 では既定で有効。\n\nCREATE TABLE items (\n  id          TEXT    PRIMARY KEY NOT NULL,\n  owner_id    TEXT    NOT NULL,\n  name        TEXT    NOT NULL CHECK (length(name) BETWEEN 1 AND 100),\n  description TEXT    CHECK (description IS NULL OR length(description) <= 2000),\n  version     INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),\n  created_at  TEXT    NOT NULL, -- ISO 8601（UTC・ミリ秒つき）。文字列の比較で並ぶ\n  updated_at  TEXT    NOT NULL,\n  UNIQUE (owner_id, name)\n);\n\n-- 一覧（owner_id で絞り、created_at, id の順に並べるキーセット方式のページング）\nCREATE INDEX idx_items_owner_created ON items (owner_id, created_at, id);\n\nCREATE TABLE item_tags (\n  item_id TEXT NOT NULL REFERENCES items (id) ON DELETE CASCADE,\n  tag     TEXT NOT NULL CHECK (length(tag) BETWEEN 1 AND 50),\n  PRIMARY KEY (item_id, tag)\n) WITHOUT ROWID;\n\n-- タグからの逆引き（WHERE tag = ? で item を探す場合）\nCREATE INDEX idx_item_tags_tag ON item_tags (tag, item_id);\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * 使用例: Worker の中で D1ItemRepository を使う（fetch ハンドラーを直接書く最小の形）。\n *\n * wrangler.json に d1_databases を書き（binding: \"DB\", migrations_dir: \"migrations\"）、\n * migrations/0001_init.sql を置いて `npx wrangler d1 migrations apply <DB 名> --local` → `--remote` で適用する。\n * 所有者 ID は認証済みの利用者から取る（ここでは手前の認証が付けたヘッダーを読む例。直接公開する Worker では JWT を検証する）。\n */\nimport type { D1Database } from '@cloudflare/workers-types';\nimport { D1ItemRepository, DuplicateItemError, InvalidCursorError, VersionConflictError } from './d1Repository';\n\ntype Env = { DB: D1Database };\n\nconst json = (body: unknown, status = 200) => Response.json(body, { status });\n\nexport default {\n  async fetch(request: Request, env: Env): Promise<Response> {\n    const url = new URL(request.url);\n    const ownerId = request.headers.get('x-authenticated-user');\n    if (!ownerId) return json({ error: '認証が必要' }, 401);\n    const repo = new D1ItemRepository(env.DB);\n    try {\n      if (url.pathname === '/items' && request.method === 'GET') {\n        return json(await repo.list(ownerId, { limit: Number(url.searchParams.get('limit') ?? 20), cursor: url.searchParams.get('cursor') }));\n      }\n      if (url.pathname === '/items' && request.method === 'POST') {\n        const body = (await request.json()) as { name: string; tags?: string[] };\n        return json(await repo.create(ownerId, { name: body.name, tags: body.tags }), 201);\n      }\n      const match = url.pathname.match(/^\\/items\\/([\\w-]{1,64})$/);\n      if (match?.[1] && request.method === 'PATCH') {\n        const ifMatch = request.headers.get('if-match');\n        const item = await repo.update(ownerId, match[1], (await request.json()) as { name?: string }, {\n          expectedVersion: ifMatch ? Number(ifMatch.replace(/\"/g, '')) : undefined,\n        });\n        return item ? json(item) : json({ error: '見つからない' }, 404);\n      }\n      return json({ error: '見つからない' }, 404);\n    } catch (err) {\n      if (err instanceof DuplicateItemError) return json({ error: err.message }, 409);\n      if (err instanceof VersionConflictError) return json({ error: err.message }, 412);\n      if (err instanceof InvalidCursorError || err instanceof RangeError) return json({ error: err.message }, 400);\n      console.error('D1 の操作に失敗', err);\n      return json({ error: 'サーバー内部でエラーが発生した' }, 500);\n    }\n  },\n};\n",
+      "role": "example"
+    },
+    {
+      "name": "d1Repository.test.ts",
+      "language": "typescript",
+      "code": "/**\n * d1Repository のテスト。偽の D1Database（SQL 文と bind の値を記録し、node:sqlite のメモリ DB で実際に実行する）に\n * 同梱のマイグレーション 0001_init.sql を流して、SQL・batch の原子性・ページング・制約違反の変換を確かめる。\n * 本物の D1 には接続しない（node:sqlite は Node.js 22.5 以上。実験的機能の警告が出る）。\n */\nimport { readFileSync } from 'node:fs';\nimport { DatabaseSync } from 'node:sqlite';\nimport type { D1Database } from '@cloudflare/workers-types';\nimport { beforeEach, describe, expect, it } from 'vitest';\nimport {\n  D1ItemRepository,\n  DuplicateItemError,\n  InvalidCursorError,\n  VersionConflictError,\n  decodeCursor,\n  encodeCursor,\n  isForeignKeyError,\n  isUniqueConstraintError,\n} from './d1Repository';\n\ntype Call = { sql: string; binds: unknown[]; batch: number | null };\n\n/** D1 の振る舞い（batch は 1 トランザクション・undefined は bind できない・エラーは D1_ERROR: 接頭辞）を真似る偽物。 */\nclass FakeD1 {\n  readonly calls: Call[] = [];\n  readonly sqlite = new DatabaseSync(':memory:');\n  private batchNo = 0;\n\n  constructor(schema: string) {\n    this.sqlite.exec('PRAGMA foreign_keys = ON');\n    this.sqlite.exec(schema);\n  }\n\n  prepare(sql: string) {\n    return new FakeStatement(this, sql, []);\n  }\n\n  async batch(statements: FakeStatement[]) {\n    const no = ++this.batchNo;\n    this.sqlite.exec('BEGIN');\n    try {\n      const results = statements.map((s) => s.execute(no));\n      this.sqlite.exec('COMMIT');\n      return results;\n    } catch (err) {\n      this.sqlite.exec('ROLLBACK');\n      throw err;\n    }\n  }\n\n  asD1(): D1Database {\n    return this as unknown as D1Database;\n  }\n\n  /** batch ごとの SQL（空白を詰めたもの） */\n  batches(): string[][] {\n    const map = new Map<number, string[]>();\n    for (const c of this.calls) if (c.batch !== null) map.set(c.batch, [...(map.get(c.batch) ?? []), c.sql.replace(/\\s+/g, ' ')]);\n    return [...map.values()];\n  }\n}\n\nclass FakeStatement {\n  constructor(\n    private readonly db: FakeD1,\n    readonly sql: string,\n    readonly binds: unknown[],\n  ) {}\n\n  bind(...values: unknown[]) {\n    for (const v of values) if (v === undefined) throw new Error(\"D1_TYPE_ERROR: Type 'undefined' not supported for value 'undefined'\");\n    return new FakeStatement(this.db, this.sql, values.map((v) => (typeof v === 'boolean' ? Number(v) : v)));\n  }\n\n  execute(batch: number | null) {\n    this.db.calls.push({ sql: this.sql, binds: this.binds, batch });\n    try {\n      const st = this.db.sqlite.prepare(this.sql);\n      const params = this.binds as (string | number | null)[];\n      if (st.columns().length > 0) {\n        const results = st.all(...params).map((r) => ({ ...r }));\n        return { success: true, results, meta: { changes: 0, last_row_id: 0, duration: 0 } };\n      }\n      const info = st.run(...params);\n      return { success: true, results: [], meta: { changes: Number(info.changes), last_row_id: Number(info.lastInsertRowid), duration: 0 } };\n    } catch (err) {\n      const message = err instanceof Error ? err.message : String(err);\n      throw new Error(`D1_ERROR: ${message}: SQLITE_CONSTRAINT`, { cause: err });\n    }\n  }\n\n  async all() {\n    return this.execute(null);\n  }\n\n  async run() {\n    return this.execute(null);\n  }\n\n  async first(column?: string) {\n    const row = this.execute(null).results[0] as Record<string, unknown> | undefined;\n    if (!row) return null;\n    return column ? (row[column] ?? null) : row;\n  }\n}\n\nconst schema = readFileSync(new URL('./0001_init.sql', import.meta.url), 'utf8');\n\ndescribe('D1ItemRepository', () => {\n  let db: FakeD1;\n  let repo: D1ItemRepository;\n  let seq: number;\n  let tick: number;\n\n  beforeEach(() => {\n    db = new FakeD1(schema);\n    seq = 0;\n    tick = 0;\n    const base = Date.parse('2026-01-01T00:00:00.000Z');\n    repo = new D1ItemRepository(db.asD1(), {\n      now: () => new Date(base + ++tick * 1000),\n      newId: () => `id-${String(++seq).padStart(3, '0')}`,\n    });\n  });\n\n  it('作成は item とタグを 1 つの batch で入れ、bind の値を記録できる', async () => {\n    const item = await repo.create('u1', { name: 'ノート', tags: ['b', 'a', 'a', ' '] });\n    expect(item).toMatchObject({ id: 'id-001', ownerId: 'u1', name: 'ノート', description: null, tags: ['a', 'b'], version: 1 });\n    expect(db.batches()).toEqual([\n      [\n        'INSERT INTO items (id, owner_id, name, description, version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)',\n        'INSERT INTO item_tags (item_id, tag) VALUES (?1, ?2)',\n        'INSERT INTO item_tags (item_id, tag) VALUES (?1, ?2)',\n      ],\n    ]);\n    expect(db.calls[0]?.binds).toEqual(['id-001', 'u1', 'ノート', null, '2026-01-01T00:00:01.000Z']);\n    expect(await repo.get('u1', item.id)).toEqual(item);\n  });\n\n  it('同名は DuplicateItemError で、batch 全体が取り消される（タグも残らない）', async () => {\n    await repo.create('u1', { name: 'same' });\n    await expect(repo.create('u1', { name: 'same', tags: ['x'] })).rejects.toBeInstanceOf(DuplicateItemError);\n    expect(db.sqlite.prepare('SELECT COUNT(*) AS n FROM item_tags').get()).toEqual({ n: 0 });\n    await expect(repo.create('u2', { name: 'same' })).resolves.toMatchObject({ ownerId: 'u2' });\n    expect(await repo.count('u1')).toBe(1);\n  });\n\n  it('batch の途中の失敗（CHECK 制約）でも先の文は取り消される', async () => {\n    await expect(repo.create('u1', { name: 'x'.repeat(101) })).rejects.toThrow(/CHECK constraint failed/);\n    expect(await repo.count('u1')).toBe(0);\n  });\n\n  it('get は他人の item を null にする', async () => {\n    const item = await repo.create('u1', { name: 'a', tags: ['t'] });\n    expect(await repo.get('u2', item.id)).toBeNull();\n    expect(await repo.get('u1', 'missing')).toBeNull();\n  });\n\n  it('カーソルのページング（作成日時＋ID の順・最後のページは nextCursor が null）', async () => {\n    for (let i = 0; i < 5; i++) await repo.create('u1', { name: `n${i}`, tags: i % 2 ? ['odd'] : [] });\n    await repo.create('u2', { name: 'other' });\n    const p1 = await repo.list('u1', { limit: 2 });\n    const p2 = await repo.list('u1', { limit: 2, cursor: p1.nextCursor });\n    const p3 = await repo.list('u1', { limit: 2, cursor: p2.nextCursor });\n    expect([...p1.items, ...p2.items, ...p3.items].map((i) => i.name)).toEqual(['n0', 'n1', 'n2', 'n3', 'n4']);\n    expect(p3.nextCursor).toBeNull();\n    expect(p1.items[1]?.tags).toEqual(['odd']);\n    // タグは json_each で 1 つの bind 値にまとめる\n    const tagQuery = db.calls.filter((c) => c.sql.includes('json_each')).at(-1);\n    expect(tagQuery?.binds).toEqual([JSON.stringify([p3.items[0]?.id])]);\n    // 件数ちょうどなら空ページを作らない・limit は 1〜100 に丸める\n    expect((await repo.list('u1', { limit: 5 })).nextCursor).toBeNull();\n    expect((await repo.list('u1', { limit: 0 })).items).toHaveLength(1);\n    expect(db.calls.at(-2)?.binds.at(-1)).toBe(2);\n    await repo.list('u1', { limit: 1000 });\n    expect(db.calls.at(-2)?.binds.at(-1)).toBe(101);\n  });\n\n  it('同じ時刻の行も ID で順序が決まる', async () => {\n    const fixed = new D1ItemRepository(db.asD1(), { now: () => new Date('2026-02-01T00:00:00.000Z'), newId: () => `z-${++seq}` });\n    for (let i = 0; i < 3; i++) await fixed.create('u3', { name: `s${i}` });\n    const a = await fixed.list('u3', { limit: 1 });\n    const b = await fixed.list('u3', { limit: 5, cursor: a.nextCursor });\n    expect([...a.items, ...b.items].map((i) => i.name)).toEqual(['s0', 's1', 's2']);\n  });\n\n  it('不正なカーソルは InvalidCursorError', async () => {\n    for (const c of ['!!', btoa('[1,2]'), btoa('[\"not-a-date\",\"x\"]'), btoa('{}')]) {\n      await expect(repo.list('u1', { cursor: c })).rejects.toBeInstanceOf(InvalidCursorError);\n    }\n    const c = encodeCursor({ createdAt: '2026-01-01T00:00:00.000Z', id: 'a/b+c' });\n    expect(c).not.toMatch(/[+/=]/);\n    expect(decodeCursor(c)).toEqual({ createdAt: '2026-01-01T00:00:00.000Z', id: 'a/b+c' });\n  });\n\n  it('部分更新は渡した項目だけを変え、version を進める', async () => {\n    const item = await repo.create('u1', { name: 'a', description: '説明', tags: ['x'] });\n    const updated = await repo.update('u1', item.id, { name: 'b' });\n    expect(updated).toMatchObject({ name: 'b', description: '説明', tags: ['x'], version: 2 });\n    expect(updated?.updatedAt).not.toBe(item.updatedAt);\n    expect((await repo.update('u1', item.id, { description: null, tags: ['y', 'z'] }))?.tags).toEqual(['y', 'z']);\n    expect((await repo.get('u1', item.id))?.description).toBeNull();\n  });\n\n  it('楽観ロック: 版が古ければ VersionConflictError で、タグも変わらない', async () => {\n    const item = await repo.create('u1', { name: 'a', tags: ['keep'] });\n    await repo.update('u1', item.id, { name: 'b' }, { expectedVersion: 1 });\n    await expect(repo.update('u1', item.id, { name: 'c', tags: ['lost'] }, { expectedVersion: 1 })).rejects.toBeInstanceOf(VersionConflictError);\n    expect(await repo.get('u1', item.id)).toMatchObject({ name: 'b', tags: ['keep'], version: 2 });\n    await expect(repo.update('u1', item.id, { tags: ['ok'] }, { expectedVersion: 2 })).resolves.toMatchObject({ tags: ['ok'], version: 3 });\n  });\n\n  it('他人の item の更新は null で、タグにも触れない', async () => {\n    const item = await repo.create('u1', { name: 'a', tags: ['mine'] });\n    expect(await repo.update('u2', item.id, { tags: ['hacked'] })).toBeNull();\n    expect((await repo.get('u1', item.id))?.tags).toEqual(['mine']);\n    expect(await repo.update('u1', 'missing', { name: 'x' }, { expectedVersion: 1 })).toBeNull();\n  });\n\n  it('更新で同名にすると DuplicateItemError（タグの置き換えも取り消される）', async () => {\n    await repo.create('u1', { name: 'a' });\n    const b = await repo.create('u1', { name: 'b', tags: ['old'] });\n    await expect(repo.update('u1', b.id, { name: 'a', tags: ['new'] })).rejects.toBeInstanceOf(DuplicateItemError);\n    expect((await repo.get('u1', b.id))?.tags).toEqual(['old']);\n  });\n\n  it('削除はタグも消える（ON DELETE CASCADE）', async () => {\n    const item = await repo.create('u1', { name: 'a', tags: ['t'] });\n    expect(await repo.delete('u2', item.id)).toBe(false);\n    expect(await repo.delete('u1', item.id)).toBe(true);\n    expect(await repo.delete('u1', item.id)).toBe(false);\n    expect(db.sqlite.prepare('SELECT COUNT(*) AS n FROM item_tags').get()).toEqual({ n: 0 });\n  });\n\n  it('タグの数・長さの上限', async () => {\n    await expect(repo.create('u1', { name: 'a', tags: Array.from({ length: 21 }, (_, i) => `t${i}`) })).rejects.toBeInstanceOf(RangeError);\n    await expect(repo.create('u1', { name: 'a', tags: ['x'.repeat(51)] })).rejects.toBeInstanceOf(RangeError);\n  });\n\n  it('制約違反の判定（cause の中も見る）', () => {\n    expect(isUniqueConstraintError(new Error('D1_ERROR: UNIQUE constraint failed: items.owner_id, items.name: SQLITE_CONSTRAINT'))).toBe(true);\n    expect(isUniqueConstraintError(new Error('wrapped', { cause: new Error('UNIQUE constraint failed: x') }))).toBe(true);\n    expect(isUniqueConstraintError(new Error('D1_ERROR: no such table: items'))).toBe(false);\n    expect(isUniqueConstraintError('UNIQUE constraint failed')).toBe(false);\n    expect(isForeignKeyError(new Error('D1_ERROR: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT'))).toBe(true);\n  });\n\n  it('偽の D1 も undefined の bind を拒否する（D1 と同じ）', () => {\n    expect(() => db.prepare('SELECT 1').bind(undefined)).toThrow(/D1_TYPE_ERROR/);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:42:06.606Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "D1ItemRepository で items とタグの表を読み書きする。prepare と bind（未定義の値を渡さない）、first / all / run、複数の文を batch で 1 つのトランザクションにする作成・更新、作成日時＋ID のキーセットのカーソルページング、json_each でページ内の item のタグを 1 つの bind でまとめて読むこと（bind の上限 100 を超えない）、UNIQUE / 外部キー違反のエラーの判定、版の列による楽観ロックをまとめる。表の定義は migrations 用の 0001_init.sql。",
+    "useCases": [
+      "Cloudflare Workers（Hono / D1）を新しい案件に組み込むときの土台として。",
+      "D1ItemRepository で items とタグの表を読み書きする。prepare と bind（未定義の値を渡さない）、first / all / run、複数の文を batch で 1 つのトランザクションにする作成・更新、作成日時＋ID のキーセットのカーソルページング、json_each でページ内の item のタグを 1 つの bind でまとめて読むこと（bind の上限 100 を超えない）、UNIQUE / 外部キー違反のエラーの判定、版の列による楽観ロックをまとめる。表の定義は migrations 用の 0001_init.sql。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "d1Repository.ts",
+      "Cloudflare Workers（Hono / D1）",
+      "Cloudflare D1 でデータを読み書きしたい",
+      "D1 で batch のトランザクションを使いたい",
+      "D1 でカーソルのページングをしたい",
+      "D1 の UNIQUE 制約違反を判定したい",
+      "D1 の migrations の SQL が欲しい",
+      "cloudflare-workers",
+      "d1",
+      "sqlite",
+      "repository-pattern",
+      "cursor-pagination",
+      "keyset-pagination",
+      "transaction",
+      "batch",
+      "optimistic-locking",
+      "migrations"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@cloudflare/workers-types",
+        "range": "^5.20261128.0",
+        "kind": "runtime",
+        "notes": "D1Database・D1PreparedStatement の型（import type だけ。npm install -D で入れる）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @cloudflare/workers-types。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "d1Repository.ts",
+        "name": "Item",
+        "declaration": "export type Item = {\n  id: string;\n  ownerId: string;\n  name: string;\n  description: string | null;\n  tags: string[];\n  version: number;\n  createdAt: string;\n  updatedAt: string;\n};"
+      },
+      {
+        "file": "d1Repository.ts",
+        "name": "CreateItemInput",
+        "declaration": "export type CreateItemInput = { name: string; description?: string | null; tags?: string[] };"
+      },
+      {
+        "file": "d1Repository.ts",
+        "name": "UpdateItemInput",
+        "declaration": "export type UpdateItemInput = { name?: string; description?: string | null; tags?: string[] };"
+      },
+      {
+        "file": "d1Repository.ts",
+        "name": "Page",
+        "declaration": "export type Page<T> = { items: T[]; nextCursor: string | null };"
+      },
+      {
+        "file": "d1Repository.ts",
+        "name": "DuplicateItemError",
+        "declaration": "export class DuplicateItemError"
+      },
+      {
+        "file": "d1Repository.ts",
+        "name": "VersionConflictError",
+        "declaration": "export class VersionConflictError"
+      },
+      {
+        "file": "d1Repository.ts",
+        "name": "InvalidCursorError",
+        "declaration": "export class InvalidCursorError"
+      },
+      {
+        "file": "d1Repository.ts",
+        "name": "MAX_PAGE_SIZE",
+        "declaration": "export const MAX_PAGE_SIZE"
+      },
+      {
+        "file": "d1Repository.ts",
+        "name": "MAX_TAGS",
+        "declaration": "export const MAX_TAGS"
+      },
+      {
+        "file": "d1Repository.ts",
+        "name": "isUniqueConstraintError",
+        "declaration": "export function isUniqueConstraintError(err: unknown): boolean;"
+      },
+      {
+        "file": "d1Repository.ts",
+        "name": "isForeignKeyError",
+        "declaration": "export function isForeignKeyError(err: unknown): boolean;"
+      },
+      {
+        "file": "d1Repository.ts",
+        "name": "encodeCursor",
+        "declaration": "export function encodeCursor(item: Pick<Item, 'createdAt' | 'id'>): string;"
+      },
+      {
+        "file": "d1Repository.ts",
+        "name": "decodeCursor",
+        "declaration": "export function decodeCursor(cursor: string): { createdAt: string; id: string };"
+      },
+      {
+        "file": "d1Repository.ts",
+        "name": "D1ItemRepositoryOptions",
+        "declaration": "export type D1ItemRepositoryOptions = {\n  /** 時刻（テストで固定する）。ISO 8601 の文字列で保存するので、並び順は文字列の比較で決まる。 */\n  now?: () => Date;\n  newId?: () => string;\n};"
+      },
+      {
+        "file": "d1Repository.ts",
+        "name": "D1ItemRepository",
+        "declaration": "export class D1ItemRepository"
+      },
+      {
+        "file": "0001_init.sql",
+        "name": "0001_init",
+        "declaration": "# 0001_init.sql"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "d1Repository.ts、0001_init.sql を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（d1Repository.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "D1 には BEGIN / COMMIT がなく、batch に渡した文の並びが 1 つのトランザクションになる（途中の文の結果を見て分岐はできないので、更新は EXISTS の条件を付けた文を並べ、最後の UPDATE の changes で判定する）。bind に undefined を渡すとエラーになるので null にそろえる。DELETE ... LIMIT は使えない。外部キーは既定で有効（ON DELETE CASCADE が効く）。エラーは文字列（D1_ERROR: UNIQUE constraint failed ...）で判定するしかなく、文言が変わると判定が外れる。1 回のクエリの bind は 100 個まで。0001_init.sql は wrangler d1 migrations apply で適用する（ファイル名は migrations_dir に合わせる）。",
+      "同梱テスト（vitest。node:sqlite で 0001_init.sql を実行し、prepare / bind / batch を記録する偽の D1。batch は BEGIN / ROLLBACK で 1 トランザクションに、undefined の bind は拒否、エラーは D1_ERROR の接頭辞つき）で作成と取得、同名の UNIQUE 違反の判定、所有者ごとの分離、カーソルのページング（件数が割り切れる場合・同じ時刻の行の順序・limit の丸め・タグの読み込みを 1 つの bind に）、不正なカーソル、部分更新と版の不一致、batch の途中で失敗したとき（UNIQUE・CHECK 制約）の巻き戻し、他人の item の更新、タグの数・長さの上限、削除とタグの CASCADE、発行した SQL と bind の数を確認。Node 22（node:sqlite は実験的）で実行。本物の D1（wrangler dev・本番）での動作は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（d1Repository.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/workers/d1Repository.ts",
+    "commit": null,
+    "sha256": "69e5bc8ebcbd3204e378c7167f31f94c090f1d3fb8e2dd2a4129a06a5a5be195",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "d1Repository.ts",
+      "path": "scripts/catalog/stack-library/workers/d1Repository.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "0001_init.sql",
+      "path": "scripts/catalog/stack-library/workers/0001_init.sql",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "9d64ff4ae7329b289d556fae540f500030f64199e8307cd29694065a2502542e",
+    "checkedAt": "2026-11-28T10:54:04.139Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.139Z"
+      }
+    ]
+  }
+}

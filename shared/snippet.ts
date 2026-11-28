@@ -2,7 +2,7 @@ import { z } from "zod";
 import semver from "semver";
 /** Implementation/example file names. Preview remains limited to TS/JSX/CSS/JSON in preview.ts. */
 export const SNIPPET_FILE_EXT =
-  "(?:tsx?|jsx?|css|json|py|sh|ps1|sql|go|ya?ml|toml|md|rs|java|kt|rb|php|cs|swift|c|cpp|h|hpp|html|scss|tf|hcl|bicep|conf|service|timer)";
+  "(?:tsx?|jsx?|css|json|py|sh|ps1|sql|go|ya?ml|toml|md|rs|java|kt|rb|php|cs|swift|c|cpp|h|hpp|html|scss|tf|hcl|bicep|prisma|conf|service|timer)";
 export const snippetFileNameRe = new RegExp(
   `^(?:[\\w.-]+\\.${SNIPPET_FILE_EXT}|Dockerfile(?:\\.[\\w-]+)?)$`,
 );

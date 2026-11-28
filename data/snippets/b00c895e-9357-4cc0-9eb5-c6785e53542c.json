@@ -1,0 +1,216 @@
+{
+  "schemaVersion": 2,
+  "id": "b00c895e-9357-4cc0-9eb5-c6785e53542c",
+  "title": "useActionState 用の Server Action の土台（Next.js 16・zod 4：FormData の検証・項目ごとのエラー・認可の差し込み口・二重送信の判定・revalidatePath / redirect・例外の伏せ字）",
+  "description": "FormData をオブジェクトに直して zod で検証し、useActionState が受け取る { ok, fieldErrors, message, values } を返す Server Action を createFormAction で作る。認可（authorize）→ 検証 → 二重送信の判定 → 本処理 → revalidatePath → redirect の順に行い、redirect / notFound は unstable_rethrow で投げ直し、想定外の例外は利用者に中身を見せない。使用例に useActionState・useFormStatus のフォームを含む。\n前提・注意: Server Action は公開 HTTP エンドポイントと同じなので、proxy の保護に頼らず authorize で毎回認証・権限を確かめる。'use server' のファイルからは async 関数しか export できないため、作ったアクションは async 関数で包んで export する。本文の上限は serverActions.bodySizeLimit（既定 1MB）。同梱の二重送信の判定（createMemoryDedupe）は 1 プロセス内だけで効き、複数インスタンスでは Redis や DB の一意制約で置き換える。React 19 は送信後にフォームを初期化するので、失敗時は values を defaultValue に戻す。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install next zod。\n検証: 同梱テスト（serverAction.test.ts）で next/cache と next/navigation を vi.mock し、FormData の変換（配列・空文字・未選択のファイル・内部キー）、検証エラーと書き戻し値（omitValues）、authorize の ActionError、revalidatePath の重複除去、try の外での redirect と handler 内の redirect の投げ直し、外部 URL の拒否、例外の伏せ字、二重送信の判定と失敗時の解放を確認。実際の Next.js での送信と画面（使用例のフォーム）は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Next.js",
+    "React",
+    "TypeScript",
+    "zod"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "nextjs",
+    "Next.js App Router",
+    "案件の土台",
+    "server-actions",
+    "use-action-state",
+    "use-form-status",
+    "zod",
+    "form-validation",
+    "revalidate-path",
+    "idempotency",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "serverAction.ts",
+      "language": "typescript",
+      "code": "/**\n * useActionState 用の Server Action を作る土台（Next.js 16 App Router・zod 4）。\n * - FormData をオブジェクトに直し（同名キーは配列、空文字は undefined、空のファイルは捨てる）、zod で検証する。\n * - 状態の形は { ok, fieldErrors, message, values }。values は失敗時にフォームへ書き戻す入力値（React 19 は送信後にフォームを初期化するため）。\n * - 認可チェック（authorize）→ 検証 → 二重送信の判定（hidden の submissionId）→ 本処理 → revalidatePath → redirect の順に行う。本処理が失敗したら id を解放し、やり直せるようにする。\n * - 本処理の想定外の例外は利用者に中身を見せず、一般的な文言を返す（ログには残す）。ActionError だけは文言をそのまま返す。\n * - redirect / notFound などの Next.js の制御用の例外は unstable_rethrow で必ず投げ直す（try/catch で握りつぶさない）。\n *\n * 置き場所: lib/form-action.ts など、'use server' を付けない サーバー専用モジュール（プロジェクトでは先頭に import 'server-only' を足す）。\n * 'use server' のファイルからは async 関数しか export できないので、アクションは\n *   const run = createFormAction({...});\n *   export async function submitContact(prev: FormState, fd: FormData) { return run(prev, fd); }\n * のように async 関数で包んで export する。\n * 注意:\n * - Server Action は公開 HTTP エンドポイントと同じ。proxy のログイン保護に頼らず、authorize で毎回 認証・権限を確かめる。\n * - 本文サイズの上限は next.config の experimental.serverActions.bodySizeLimit（既定 1MB）。ファイルを受けるなら上げる。\n * - Origin と Host の照合（CSRF 対策）は Next.js が行う。リバースプロキシ越しなら serverActions.allowedOrigins を設定する。\n * - 二重送信の判定の既定（createMemoryDedupe）は 1 プロセス内だけで効く。複数インスタンス・サーバーレスでは Redis や DB の一意制約で実装する。\n */\nimport { revalidatePath } from 'next/cache';\nimport { redirect, unstable_rethrow } from 'next/navigation';\nimport { z } from 'zod';\n\n/** useActionState に渡す状態。 */\nexport type FormState<Field extends string = string> = {\n  ok: boolean;\n  /** 項目ごとのエラー文言（zod の issue の message）。 */\n  fieldErrors: Partial<Record<Field, string[]>>;\n  /** フォーム全体への文言（成功・失敗の両方）。なければ null。 */\n  message: string | null;\n  /** 失敗時に defaultValue へ戻すための入力値（文字列だけ。omitValues の項目とファイルは含めない）。 */\n  values: Partial<Record<Field, string | string[]>>;\n};\n\nexport const initialFormState: FormState = { ok: false, fieldErrors: {}, message: null, values: {} };\n\n/** 利用者にそのまま見せてよい失敗（権限なし・在庫切れなど）。message は画面に出る。 */\nexport class ActionError extends Error {\n  constructor(message: string, readonly fieldErrors: Record<string, string[]> = {}) {\n    super(message);\n    this.name = 'ActionError';\n  }\n}\n\n/** 二重送信の判定。seen は同じ id の 2 回目以降に true を返す。release は本処理が失敗したとき、やり直せるように id を忘れる。 */\nexport type Dedupe = { seen(id: string): Promise<boolean> | boolean; release?(id: string): Promise<void> | void };\n\n/** 1 プロセス内だけの二重送信の判定（開発・単一インスタンス向け）。ttlMs を過ぎた id は忘れる。 */\nexport function createMemoryDedupe(ttlMs = 10 * 60_000, now: () => number = Date.now): Dedupe {\n  const ids = new Map<string, number>();\n  return {\n    seen(id) {\n      const t = now();\n      for (const [k, exp] of ids) if (exp <= t) ids.delete(k);\n      if (ids.has(id)) return true;\n      ids.set(id, t + ttlMs);\n      return false;\n    },\n    release(id) {\n      ids.delete(id);\n    },\n  };\n}\n\nexport const SUBMISSION_ID_FIELD = '_submissionId';\n\nexport type FormDataOptions = {\n  /** 空文字を undefined にする（既定 true）。z.string().optional() が空欄で通るようにする。 */\n  emptyAsUndefined?: boolean;\n  /** 常に配列として扱うキー（チェックボックスなど。1 個だけ選ばれても配列になる）。 */\n  arrayKeys?: readonly string[];\n};\n\n/**\n * FormData を検証前のオブジェクトにする。'$ACTION_' で始まる Next.js の内部キーと SUBMISSION_ID_FIELD は除く。\n * 同名のキーが複数あれば配列、ファイルは File のまま（大きさ 0 のファイル＝未選択は捨てる）。\n */\nexport function formDataToObject(formData: FormData, opts: FormDataOptions = {}): Record<string, unknown> {\n  const emptyAsUndefined = opts.emptyAsUndefined ?? true;\n  const arrays = new Set(opts.arrayKeys ?? []);\n  const out: Record<string, unknown> = {};\n  for (const key of new Set(formData.keys())) {\n    if (key.startsWith('$ACTION_') || key === SUBMISSION_ID_FIELD) continue;\n    const values = formData\n      .getAll(key)\n      .filter((v) => !(typeof v !== 'string' && v.size === 0 && v.name === ''))\n      .filter((v) => !(typeof v === 'string' && emptyAsUndefined && v === ''));\n    if (arrays.has(key)) out[key] = values;\n    else if (values.length === 0) out[key] = undefined;\n    else out[key] = values.length === 1 ? values[0] : values;\n  }\n  return out;\n}\n\n/** 書き戻し用の入力値（文字列だけ）。 */\nfunction echoValues(formData: FormData, omit: ReadonlySet<string>): Record<string, string | string[]> {\n  const out: Record<string, string | string[]> = {};\n  for (const key of new Set(formData.keys())) {\n    if (key.startsWith('$ACTION_') || key === SUBMISSION_ID_FIELD || omit.has(key)) continue;\n    const strings = formData.getAll(key).filter((v): v is string => typeof v === 'string');\n    if (strings.length) out[key] = strings.length === 1 ? strings[0]! : strings;\n  }\n  return out;\n}\n\n/** 本処理の戻り値。どれも省略可。 */\nexport type ActionResult = { message?: string; redirectTo?: string; revalidate?: string[] } | void;\n\nexport type FormActionOptions<Schema extends z.ZodType<Record<string, unknown>>, Ctx> = {\n  schema: Schema;\n  /**\n   * 認証・権限の確認。権限がなければ ActionError を投げる（文言が画面に出る）。返した値は handler の ctx になる。\n   * 例: const session = await auth(); if (!session) throw new ActionError('ログインしてください'); return session;\n   */\n  authorize?: () => Promise<Ctx> | Ctx;\n  handler: (data: z.output<Schema>, ctx: Ctx) => Promise<ActionResult> | ActionResult;\n  /** 成功時の既定の文言。 */\n  successMessage?: string;\n  /** 成功時に必ず再検証するパス（handler の revalidate と合わせて実行する）。 */\n  revalidate?: string[];\n  /** 書き戻さない項目（password など）。 */\n  omitValues?: readonly string[];\n  /** 二重送信の判定。フォームに hidden の SUBMISSION_ID_FIELD があるときだけ使う。 */\n  dedupe?: Dedupe;\n  formData?: FormDataOptions;\n  /** 想定外の例外の記録（既定 console.error）。利用者には genericError の文言だけ返す。 */\n  onError?: (error: unknown) => void;\n  genericError?: string;\n};\n\n/** zod の検証エラーを項目ごとの文言にする（入れ子のパスは 'a.b' で連結）。 */\nexport function toFieldErrors(error: z.ZodError): Record<string, string[]> {\n  const out: Record<string, string[]> = {};\n  for (const issue of error.issues) {\n    const key = issue.path.length ? issue.path.map(String).join('.') : '_form';\n    (out[key] ??= []).push(issue.message);\n  }\n  return out;\n}\n\n/** (prevState, formData) => Promise<FormState> の Server Action 本体を作る。 */\nexport function createFormAction<Schema extends z.ZodType<Record<string, unknown>>, Ctx = undefined>(\n  opts: FormActionOptions<Schema, Ctx>,\n): (prev: FormState, formData: FormData) => Promise<FormState> {\n  const omit = new Set(opts.omitValues ?? []);\n  const generic = opts.genericError ?? '処理中にエラーが発生しました。時間をおいて、もう一度お試しください。';\n  const onError = opts.onError ?? ((e: unknown) => console.error('[server-action]', e));\n\n  return async (_prev, formData) => {\n    const values = echoValues(formData, omit);\n    const fail = (message: string | null, fieldErrors: Record<string, string[]> = {}): FormState => ({ ok: false, fieldErrors, message, values });\n    let redirectTo: string | undefined;\n    let state: FormState;\n    let claimed: string | undefined;\n    try {\n      const ctx = (opts.authorize ? await opts.authorize() : undefined) as Ctx;\n\n      const parsed = opts.schema.safeParse(formDataToObject(formData, opts.formData));\n      if (!parsed.success) {\n        const fieldErrors = toFieldErrors(parsed.error);\n        const { _form, ...rest } = fieldErrors;\n        return fail(_form?.join(' ') ?? '入力内容を確認してください。', rest);\n      }\n\n      // 検証に通ってから id を記録する（入力の誤りを直した再送信を二重送信と見なさない）\n      const submissionId = formData.get(SUBMISSION_ID_FIELD);\n      if (opts.dedupe && typeof submissionId === 'string' && submissionId) {\n        if (await opts.dedupe.seen(submissionId)) return fail('同じ内容はすでに送信されています。');\n        claimed = submissionId;\n      }\n\n      const result = (await opts.handler(parsed.data, ctx)) || {};\n      for (const path of new Set([...(opts.revalidate ?? []), ...(result.revalidate ?? [])])) revalidatePath(path);\n      redirectTo = result.redirectTo;\n      state = { ok: true, fieldErrors: {}, message: result.message ?? opts.successMessage ?? null, values: {} };\n    } catch (error) {\n      // handler の中で呼んだ redirect() / notFound() などはここで投げ直す\n      unstable_rethrow(error);\n      if (claimed) await opts.dedupe?.release?.(claimed);\n      if (error instanceof ActionError) return fail(error.message, error.fieldErrors);\n      onError(error);\n      return fail(generic);\n    }\n    // redirect() は例外で抜けるので try の外で呼ぶ。外部 URL へは飛ばさない（オープンリダイレクト対策）\n    if (redirectTo) {\n      if (!redirectTo.startsWith('/') || redirectTo.startsWith('//') || redirectTo.startsWith('/\\\\')) {\n        throw new Error(`redirectTo はサイト内のパス（/ で始まる）にしてください: ${redirectTo}`);\n      }\n      redirect(redirectTo);\n    }\n    return state;\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.tsx",
+      "language": "tsx",
+      "code": "/**\n * 使用例: 問い合わせフォーム。実際は 2 つのファイルに分ける。\n *\n * ── app/contact/actions.ts（先頭に 'use server'。async 関数だけを export する）──\n *   'use server';\n *   import { contactAction } from './contact-action';   // ↓ の「サーバー側」部分を置いたモジュール\n *   export async function submitContact(prev: FormState, formData: FormData) { return contactAction(prev, formData); }\n *\n * ── app/contact/ContactForm.tsx（先頭に 'use client'）──\n *   ↓ の「クライアント側」部分。page.tsx（Server Component）から <ContactForm action={submitContact} /> で渡す。\n */\nimport { useActionState, useEffect, useState } from 'react';\nimport { useFormStatus } from 'react-dom';\nimport { z } from 'zod';\nimport { ActionError, SUBMISSION_ID_FIELD, createFormAction, createMemoryDedupe, initialFormState, type FormState } from './serverAction';\n\n// ───────── サーバー側 ─────────\n\nconst contactSchema = z.object({\n  name: z.string({ error: 'お名前を入力してください' }).trim().min(1, 'お名前を入力してください').max(100),\n  email: z.email({ error: 'メールアドレスの形式が正しくありません' }),\n  topics: z.array(z.enum(['estimate', 'support', 'other'])).min(1, '1 つ以上選んでください'),\n  body: z.string({ error: '内容を入力してください' }).min(10, '10 文字以上で入力してください').max(4000),\n});\n\n/** 例: セッションの取得（Auth.js の auth() など）に置き換える。 */\nasync function getSession(): Promise<{ userId: string } | null> {\n  return { userId: 'u_123' };\n}\n\nexport const contactAction = createFormAction({\n  schema: contactSchema,\n  formData: { arrayKeys: ['topics'] },\n  authorize: async () => {\n    const session = await getSession();\n    if (!session) throw new ActionError('ログインしてから送信してください。');\n    return session;\n  },\n  dedupe: createMemoryDedupe(),\n  handler: async (data, session) => {\n    // await db.insert(inquiries).values({ ...data, userId: session.userId });\n    void data;\n    void session;\n    return { revalidate: ['/contact/history'], redirectTo: '/contact/thanks' };\n  },\n});\n\n// ───────── クライアント側 ─────────\n\nfunction SubmitButton() {\n  // useFormStatus は <form> の子コンポーネントの中で呼ぶ（同じコンポーネントでは pending にならない）\n  const { pending } = useFormStatus();\n  return (\n    <button type=\"submit\" disabled={pending} aria-busy={pending}>\n      {pending ? '送信中…' : '送信する'}\n    </button>\n  );\n}\n\nfunction FieldError({ id, errors }: { id: string; errors?: string[] }) {\n  if (!errors?.length) return null;\n  return (\n    <p id={id} role=\"alert\" className=\"text-sm text-red-600\">\n      {errors.join(' ')}\n    </p>\n  );\n}\n\nexport function ContactForm({ action }: { action: (prev: FormState, formData: FormData) => Promise<FormState> }) {\n  const [state, formAction, pending] = useActionState(action, initialFormState);\n  // 送信 1 回ごとの id。描画のたびに作るとハイドレーションで食い違うので、マウント後と結果が返るたびに作り直す\n  // （JavaScript が動く前の送信は id が空になり、サーバーは二重送信の判定を飛ばす）\n  const [submissionId, setSubmissionId] = useState('');\n  useEffect(() => setSubmissionId(crypto.randomUUID()), [state]);\n  const value = (k: string) => (typeof state.values[k] === 'string' ? (state.values[k] as string) : undefined);\n  const topics = ([] as string[]).concat(state.values.topics ?? []);\n\n  return (\n    <form action={formAction} noValidate>\n      <input type=\"hidden\" name={SUBMISSION_ID_FIELD} value={submissionId} />\n      {state.message && <p role={state.ok ? 'status' : 'alert'}>{state.message}</p>}\n\n      <label>\n        お名前\n        <input name=\"name\" defaultValue={value('name')} aria-invalid={!!state.fieldErrors.name} aria-describedby=\"name-error\" />\n      </label>\n      <FieldError id=\"name-error\" errors={state.fieldErrors.name} />\n\n      <label>\n        メールアドレス\n        <input name=\"email\" type=\"email\" defaultValue={value('email')} aria-invalid={!!state.fieldErrors.email} aria-describedby=\"email-error\" />\n      </label>\n      <FieldError id=\"email-error\" errors={state.fieldErrors.email} />\n\n      <fieldset aria-describedby=\"topics-error\">\n        <legend>種類</legend>\n        {(['estimate', 'support', 'other'] as const).map((t) => (\n          <label key={t}>\n            <input type=\"checkbox\" name=\"topics\" value={t} defaultChecked={topics.includes(t)} /> {t}\n          </label>\n        ))}\n      </fieldset>\n      <FieldError id=\"topics-error\" errors={state.fieldErrors.topics} />\n\n      <label>\n        内容\n        <textarea name=\"body\" defaultValue={value('body')} aria-invalid={!!state.fieldErrors.body} aria-describedby=\"body-error\" />\n      </label>\n      <FieldError id=\"body-error\" errors={state.fieldErrors.body} />\n\n      <SubmitButton />\n      {pending && <span className=\"sr-only\">送信しています</span>}\n    </form>\n  );\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "serverAction.test.ts",
+      "language": "typescript",
+      "code": "import { beforeEach, describe, expect, it, vi } from 'vitest';\nimport { z } from 'zod';\n\n// Next.js の実行環境なしで動かすため、next/cache と next/navigation を偽物にする\nclass RedirectSignal extends Error {\n  digest: string;\n  constructor(readonly url: string) {\n    super('NEXT_REDIRECT');\n    this.digest = `NEXT_REDIRECT;replace;${url};307;`;\n  }\n}\nvi.mock('next/cache', () => ({ revalidatePath: vi.fn() }));\nvi.mock('next/navigation', () => ({\n  redirect: vi.fn((url: string) => {\n    throw new RedirectSignal(url);\n  }),\n  unstable_rethrow: vi.fn((e: unknown) => {\n    if (typeof (e as { digest?: unknown })?.digest === 'string' && (e as { digest: string }).digest.startsWith('NEXT_')) throw e;\n  }),\n}));\n\nconst { revalidatePath } = await import('next/cache');\nconst { redirect } = await import('next/navigation');\nconst { ActionError, SUBMISSION_ID_FIELD, createFormAction, createMemoryDedupe, formDataToObject, initialFormState } = await import('./serverAction');\n\nconst schema = z.object({\n  name: z.string({ error: '必須' }).min(1),\n  email: z.email({ error: 'メール形式' }),\n  tags: z.array(z.string()).default([]),\n  note: z.string().optional(),\n});\nconst fd = (entries: [string, string | File][]) => {\n  const f = new FormData();\n  for (const [k, v] of entries) f.append(k, v);\n  return f;\n};\nconst valid = () => fd([['name', '山田'], ['email', 'a@example.com'], ['password', 'secret']]);\n\nbeforeEach(() => vi.clearAllMocks());\n\ndescribe('formDataToObject', () => {\n  it('同名キーは配列、空文字は undefined、未選択のファイルと内部キーは捨てる', () => {\n    const f = fd([['a', '1'], ['a', '2'], ['b', ''], ['$ACTION_ID_x', 'y'], [SUBMISSION_ID_FIELD, 'id'], ['file', new File([], '')], ['one', 'x']]);\n    expect(formDataToObject(f, { arrayKeys: ['one'] })).toEqual({ a: ['1', '2'], b: undefined, file: undefined, one: ['x'] });\n    expect(formDataToObject(fd([['b', '']]), { emptyAsUndefined: false })).toEqual({ b: '' });\n  });\n  it('選ばれたファイルは File のまま渡す', () => {\n    const out = formDataToObject(fd([['file', new File(['abc'], 'a.txt', { type: 'text/plain' })]]));\n    expect(out.file).toBeInstanceOf(File);\n  });\n});\n\ndescribe('createFormAction', () => {\n  it('検証エラーは項目ごとの文言と書き戻し値を返す（omitValues は返さない・handler は呼ばない）', async () => {\n    const handler = vi.fn();\n    const action = createFormAction({ schema, handler, omitValues: ['password'] });\n    const state = await action(initialFormState, fd([['name', ''], ['email', 'bad'], ['password', 'secret']]));\n    expect(state.ok).toBe(false);\n    expect(state.fieldErrors.name).toEqual(['必須']);\n    expect(state.fieldErrors.email).toEqual(['メール形式']);\n    expect(state.message).toBe('入力内容を確認してください。');\n    expect(state.values).toEqual({ name: '', email: 'bad' });\n    expect(handler).not.toHaveBeenCalled();\n  });\n\n  it('成功時は handler に検証後の値と ctx を渡し、revalidatePath を重複なく呼ぶ', async () => {\n    const handler = vi.fn(async () => ({ message: '保存しました', revalidate: ['/items', '/items/1'] }));\n    const action = createFormAction({ schema, handler, authorize: () => ({ userId: 'u1' }), revalidate: ['/items'] });\n    const state = await action(initialFormState, valid());\n    expect(state).toEqual({ ok: true, fieldErrors: {}, message: '保存しました', values: {} });\n    expect(handler).toHaveBeenCalledWith({ name: '山田', email: 'a@example.com', tags: [] }, { userId: 'u1' });\n    expect(vi.mocked(revalidatePath).mock.calls.map((c) => c[0])).toEqual(['/items', '/items/1']);\n  });\n\n  it('redirectTo があれば try の外で redirect を呼ぶ（Next.js の例外が外へ出る）', async () => {\n    const action = createFormAction({ schema, handler: () => ({ redirectTo: '/done' }) });\n    await expect(action(initialFormState, valid())).rejects.toBeInstanceOf(RedirectSignal);\n    expect(redirect).toHaveBeenCalledWith('/done');\n  });\n\n  it('handler の中の redirect() も握りつぶさない', async () => {\n    const action = createFormAction({ schema, handler: () => redirect('/inside') });\n    await expect(action(initialFormState, valid())).rejects.toMatchObject({ url: '/inside' });\n  });\n\n  it('外部 URL への redirectTo は拒む', async () => {\n    const action = createFormAction({ schema, handler: () => ({ redirectTo: '//evil.example' }) });\n    await expect(action(initialFormState, valid())).rejects.toThrow(/サイト内のパス/);\n    expect(redirect).not.toHaveBeenCalled();\n  });\n\n  it('authorize の ActionError は文言をそのまま返し、検証も handler も行わない', async () => {\n    const handler = vi.fn();\n    const action = createFormAction({ schema, handler, authorize: () => { throw new ActionError('ログインしてください'); } });\n    const state = await action(initialFormState, fd([['name', '']]));\n    expect(state).toMatchObject({ ok: false, message: 'ログインしてください', fieldErrors: {} });\n    expect(handler).not.toHaveBeenCalled();\n  });\n\n  it('想定外の例外は中身を見せず一般的な文言を返し、onError に渡す', async () => {\n    const onError = vi.fn();\n    const action = createFormAction({ schema, onError, handler: () => { throw new Error('DB password=xxx'); } });\n    const state = await action(initialFormState, valid());\n    expect(state.ok).toBe(false);\n    expect(state.message).not.toContain('password');\n    expect(onError).toHaveBeenCalledOnce();\n  });\n\n  it('同じ submissionId の 2 回目は二重送信として handler を呼ばない', async () => {\n    const handler = vi.fn();\n    const action = createFormAction({ schema, handler, dedupe: createMemoryDedupe() });\n    const form = () => { const f = valid(); f.set(SUBMISSION_ID_FIELD, 'sub-1'); return f; };\n    expect((await action(initialFormState, form())).ok).toBe(true);\n    const second = await action(initialFormState, form());\n    expect(second).toMatchObject({ ok: false, message: '同じ内容はすでに送信されています。' });\n    expect(handler).toHaveBeenCalledTimes(1);\n  });\n\n  it('検証エラーや本処理の失敗では id を記録しない（直して再送信できる）', async () => {\n    let fail = true;\n    const action = createFormAction({ schema, dedupe: createMemoryDedupe(), onError: () => {}, handler: () => { if (fail) throw new Error('一時的'); } });\n    const bad = fd([['name', ''], [SUBMISSION_ID_FIELD, 'sub-2']]);\n    expect((await action(initialFormState, bad)).ok).toBe(false);\n    const good = () => { const f = valid(); f.set(SUBMISSION_ID_FIELD, 'sub-2'); return f; };\n    expect((await action(initialFormState, good())).message).toMatch(/エラーが発生/);\n    fail = false;\n    expect((await action(initialFormState, good())).ok).toBe(true);\n  });\n\n  it('createMemoryDedupe は ttl を過ぎた id を忘れる', () => {\n    let t = 0;\n    const d = createMemoryDedupe(1000, () => t);\n    expect(d.seen('a')).toBe(false);\n    expect(d.seen('a')).toBe(true);\n    t = 1000;\n    expect(d.seen('a')).toBe(false);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "FormData をオブジェクトに直して zod で検証し、useActionState が受け取る { ok, fieldErrors, message, values } を返す Server Action を createFormAction で作る。認可（authorize）→ 検証 → 二重送信の判定 → 本処理 → revalidatePath → redirect の順に行い、redirect / notFound は unstable_rethrow で投げ直し、想定外の例外は利用者に中身を見せない。使用例に useActionState・useFormStatus のフォームを含む。",
+    "useCases": [
+      "Next.js App Routerを新しい案件に組み込むときの土台として。",
+      "FormData をオブジェクトに直して zod で検証し、useActionState が受け取る { ok, fieldErrors, message, values } を返す Server Action を createFormAction で作る。認可（authorize）→ 検証 → 二重送信の判定 → 本処理 → revalidatePath → redirect の順に行い、redirect / notFound は unstable_rethrow で投げ直し、想定外の例外は利用者に中身を見せない。使用例に useActionState・useFormStatus のフォームを含む。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "serverAction.ts",
+      "Next.js App Router",
+      "Server Action でフォームを検証したい",
+      "useActionState でエラーを項目ごとに出したい",
+      "Server Action の二重送信を防ぎたい",
+      "送信後に revalidatePath して redirect したい",
+      "フォームの入力値を失敗時に戻したい",
+      "server-actions",
+      "use-action-state",
+      "use-form-status",
+      "zod",
+      "form-validation",
+      "revalidate-path",
+      "idempotency"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "next",
+        "range": "^16.4.6",
+        "kind": "runtime",
+        "notes": "next/cache の revalidatePath と next/navigation の redirect・unstable_rethrow。"
+      },
+      {
+        "name": "zod",
+        "range": "^4.6.7",
+        "kind": "runtime",
+        "notes": "入力の検証（zod 4）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install next zod。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "serverAction.ts",
+        "name": "FormState",
+        "declaration": "export type FormState<Field extends string = string> = {\n  ok: boolean;\n  /** 項目ごとのエラー文言（zod の issue の message）。 */\n  fieldErrors: Partial<Record<Field, string[]>>;\n  /** フォーム全体への文言（成功・失敗の両方）。なければ null。 */\n  message: string | null;\n  /** 失敗時に defaultValue へ戻すための入力値（文字列だけ。omitValues の項目とファイルは含めない）。 */\n  values: Partial<Record<Field, string | string[]>>;\n};"
+      },
+      {
+        "file": "serverAction.ts",
+        "name": "initialFormState",
+        "declaration": "export const initialFormState: FormState"
+      },
+      {
+        "file": "serverAction.ts",
+        "name": "ActionError",
+        "declaration": "export class ActionError"
+      },
+      {
+        "file": "serverAction.ts",
+        "name": "Dedupe",
+        "declaration": "export type Dedupe = { seen(id: string): Promise<boolean> | boolean; release?(id: string): Promise<void> | void };"
+      },
+      {
+        "file": "serverAction.ts",
+        "name": "createMemoryDedupe",
+        "declaration": "export function createMemoryDedupe(ttlMs = 10 * 60_000, now: () => number = Date.now): Dedupe;"
+      },
+      {
+        "file": "serverAction.ts",
+        "name": "SUBMISSION_ID_FIELD",
+        "declaration": "export const SUBMISSION_ID_FIELD"
+      },
+      {
+        "file": "serverAction.ts",
+        "name": "FormDataOptions",
+        "declaration": "export type FormDataOptions = {\n  /** 空文字を undefined にする（既定 true）。z.string().optional() が空欄で通るようにする。 */\n  emptyAsUndefined?: boolean;\n  /** 常に配列として扱うキー（チェックボックスなど。1 個だけ選ばれても配列になる）。 */\n  arrayKeys?: readonly string[];\n};"
+      },
+      {
+        "file": "serverAction.ts",
+        "name": "formDataToObject",
+        "declaration": "export function formDataToObject(formData: FormData, opts: FormDataOptions = {}): Record<string, unknown>;"
+      },
+      {
+        "file": "serverAction.ts",
+        "name": "ActionResult",
+        "declaration": "export type ActionResult = { message?: string; redirectTo?: string; revalidate?: string[] } | void;"
+      },
+      {
+        "file": "serverAction.ts",
+        "name": "FormActionOptions",
+        "declaration": "export type FormActionOptions<Schema extends z.ZodType<Record<string, unknown>>, Ctx> = {\n  schema: Schema;\n  /**\n   * 認証・権限の確認。権限がなければ ActionError を投げる（文言が画面に出る）。返した値は handler の ctx になる。\n   * 例: const session = await auth(); if (!session) throw new ActionError('ログインしてください'); return session;\n   */\n  authorize?: () => Promise<Ctx> | Ctx;\n  handler: (data: z.output<Schema>, ctx: Ctx) => Promise<ActionResult> | ActionResult;\n  /** 成功時の既定の文言。 */\n  successMessage?: string;\n  /** 成功時に必ず再検証するパス（handler の revalidate と合わせて実行する）。 */\n  revalidate?: string[];\n  /** 書き戻さない項目（password など）。 */\n  omitValues?: readonly string[];\n  /** 二重送信の判定。フォームに hidden の SUBMISSION_ID_FIELD があるときだけ使う。 */\n  dedupe?: Dedupe;\n  formData?: FormDataOptions;\n  /** 想定外の例外の記録（既定 console.error）。利用者には genericError の文言だけ返す。 */\n  onError?: (error: unknown) => void;\n  genericError?: string;\n};"
+      },
+      {
+        "file": "serverAction.ts",
+        "name": "toFieldErrors",
+        "declaration": "export function toFieldErrors(error: z.ZodError): Record<string, string[]>;"
+      },
+      {
+        "file": "serverAction.ts",
+        "name": "createFormAction",
+        "declaration": "export function createFormAction<Schema extends z.ZodType<Record<string, unknown>>, Ctx = undefined>(\n  opts: FormActionOptions<Schema, Ctx>,\n): (prev: FormState, formData: FormData) => Promise<FormState>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.tsx"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "serverAction.ts を配置する（import のパスを調整する）。",
+      "example.tsx を参考に組み込む。",
+      "同梱のテスト（serverAction.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "Server Action は公開 HTTP エンドポイントと同じなので、proxy の保護に頼らず authorize で毎回認証・権限を確かめる。'use server' のファイルからは async 関数しか export できないため、作ったアクションは async 関数で包んで export する。本文の上限は serverActions.bodySizeLimit（既定 1MB）。同梱の二重送信の判定（createMemoryDedupe）は 1 プロセス内だけで効き、複数インスタンスでは Redis や DB の一意制約で置き換える。React 19 は送信後にフォームを初期化するので、失敗時は values を defaultValue に戻す。",
+      "同梱テスト（serverAction.test.ts）で next/cache と next/navigation を vi.mock し、FormData の変換（配列・空文字・未選択のファイル・内部キー）、検証エラーと書き戻し値（omitValues）、authorize の ActionError、revalidatePath の重複除去、try の外での redirect と handler 内の redirect の投げ直し、外部 URL の拒否、例外の伏せ字、二重送信の判定と失敗時の解放を確認。実際の Next.js での送信と画面（使用例のフォーム）は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（serverAction.test.ts）を実行する。",
+      "example.tsx の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/nextjs/serverAction.ts",
+    "commit": null,
+    "sha256": "64f6cd97bc588e4103941f02b692841414783b18d9a4748c65e1200866937122",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "serverAction.ts",
+      "path": "scripts/catalog/stack-library/nextjs/serverAction.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "bb9b2f9f6f1b97b1c07ea7d48b346d21769e4d76b080fff6b6b972f7cc0fb9d9",
+    "checkedAt": "2026-11-28T10:54:04.114Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.114Z"
+      }
+    ]
+  }
+}

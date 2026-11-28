@@ -1,0 +1,291 @@
+{
+  "schemaVersion": 2,
+  "id": "dc7d3a0c-ab85-4df7-95b2-4eff95a71a55",
+  "title": "Sentry を Next.js に組み込む（@sentry/nextjs 11：instrumentation.ts の register と onRequestError、instrumentation-client.ts、withSentryConfig、個人情報を落とす beforeSend）",
+  "description": "@sentry/nextjs 11 の init オプションを runtime（nodejs / edge / browser）ごとに作り、instrumentation.ts の register・onRequestError と instrumentation-client.ts から呼ぶ一式。DSN・environment・release・tracesSampleRate は環境変数から決め、dataCollection で集める範囲を絞ったうえで beforeSend / beforeBreadcrumb / beforeSendTransaction で Cookie・Authorization・メールアドレス・トークンなどを落とす。next.config は withSentryConfig（@sentry/nextjs/config）でソースマップのアップロードとリリース名を設定する。\n前提・注意: 11 系では sendDefaultPii の代わりに dataCollection で集める範囲を決め、既定はかなり多く集める（ヘッダー・Cookie・本文・ユーザー情報）ので、このスニペットでは最小限にしている。withSentryConfig は @sentry/nextjs/config から読む。ブラウザでは process.env.NEXT_PUBLIC_* を 1 つずつ直接参照しないとビルド時に置き換わらない（clientEnv()）。tracesSampleRate は性能計測の件数で課金に効くので本番は低く（既定 0.1）。SENTRY_AUTH_TOKEN は CI の秘密情報にし、ソースマップはアップロード後に消す。tunnelRoute（/monitoring）を使うなら proxy.ts の認証から外す。DSN はブラウザに公開されるので Allowed Domains を設定する。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @sentry/nextjs。\n検証: 同梱テスト（sentryNextjs.test.ts）で、個人情報の除去（メール・Bearer / Basic・JWT・秘密のクエリ・Cookie と認証ヘッダー・本文・ユーザー・例外のメッセージ・extra / contexts / tags・パンくず・トランザクションの span）と誤検知（telemetry など）、runtime ごとのオプション（DSN の使い分け・environment / release の優先順・サンプリング率の検証・dataCollection）、register の runtime 判定、next.config のアップロード有無を確認（Sentry.init と withSentryConfig は偽物）。実際の Sentry への送信・ソースマップのアップロードは未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Next.js",
+    "TypeScript",
+    "Sentry"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "observability",
+    "監視（Sentry / Application Insights / OpenTelemetry）",
+    "案件の土台",
+    "sentry",
+    "error-tracking",
+    "instrumentation",
+    "pii",
+    "source-maps",
+    "tracing",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "sentryNextjs.ts",
+      "language": "typescript",
+      "code": "/**\n * @sentry/nextjs 11 を Next.js（App Router）に組み込む。init のオプションを runtime（nodejs / edge / browser）ごとに作り、\n * instrumentation.ts の register・onRequestError と instrumentation-client.ts から呼ぶ。\n * - DSN は環境変数（サーバー: SENTRY_DSN、ブラウザ: NEXT_PUBLIC_SENTRY_DSN）。未設定なら送らない（enabled: false）。\n * - environment / release は環境変数（SENTRY_ENVIRONMENT・SENTRY_RELEASE、Vercel なら VERCEL_ENV・VERCEL_GIT_COMMIT_SHA）。\n * - tracesSampleRate は本番 0.1・それ以外 1.0 が既定（SENTRY_TRACES_SAMPLE_RATE で上書き）。性能の計測は件数で課金されるので本番で 1.0 にしない。\n * - 11 系の dataCollection で集める範囲を絞り（ユーザー情報・Cookie・本文・ヘッダーは許可したものだけ）、\n *   さらに beforeSend などで Cookie・Authorization・メールアドレスなどを落とす（./sentryScrub）。\n * 注意: ブラウザ側は process.env.NEXT_PUBLIC_* をビルド時に文字列へ置き換えるため、process.env を丸ごと渡しても値は入らない。\n *   clientEnv() のように 1 つずつ直接参照する。ソースマップのアップロードは next.config（./sentryNextConfig）で行う。\n */\nimport * as Sentry from '@sentry/nextjs';\nimport { scrubBreadcrumb, scrubEvent, scrubTransaction } from './sentryScrub';\n\nexport type SentryRuntime = 'nodejs' | 'edge' | 'browser';\ntype Env = Record<string, string | undefined>;\ntype InitOptions = Parameters<typeof Sentry.init>[0];\n\n/** 0〜1 の数を読む。範囲外・数でなければ既定。 */\nexport function parseSampleRate(raw: string | undefined, fallback: number): number {\n  if (raw === undefined || raw.trim() === '') return fallback;\n  const n = Number(raw);\n  return Number.isFinite(n) && n >= 0 && n <= 1 ? n : fallback;\n}\n\n/** 環境（production / preview / development など）。 */\nexport function resolveEnvironment(env: Env): string {\n  return env.SENTRY_ENVIRONMENT ?? env.NEXT_PUBLIC_SENTRY_ENVIRONMENT ?? env.VERCEL_ENV ?? env.NEXT_PUBLIC_VERCEL_ENV ?? env.NODE_ENV ?? 'development';\n}\n\n/** リリース名（ソースマップと紐づける。next.config の release.name と同じにする）。 */\nexport function resolveRelease(env: Env): string | undefined {\n  return env.SENTRY_RELEASE ?? env.NEXT_PUBLIC_SENTRY_RELEASE ?? env.VERCEL_GIT_COMMIT_SHA ?? env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA ?? undefined;\n}\n\n/** Sentry に送ってよい要求ヘッダー（それ以外は集めない）。 */\nexport const SAFE_REQUEST_HEADERS = ['user-agent', 'accept', 'accept-language', 'content-type', 'content-length', 'referer', 'x-request-id', 'traceparent'];\n\n/** よくある、追っても仕方のないエラー（ブラウザ拡張・ネットワーク切断・中断）。 */\nexport const IGNORE_ERRORS: (string | RegExp)[] = [\n  'ResizeObserver loop limit exceeded',\n  'ResizeObserver loop completed with undelivered notifications',\n  /^AbortError/,\n  'Non-Error promise rejection captured',\n  /chrome-extension:\\/\\//,\n];\n\n/** runtime ごとの init のオプションを作る（テストできるように Sentry.init から切り離す）。 */\nexport function sentryOptions(runtime: SentryRuntime, env: Env): InitOptions {\n  const dsn = runtime === 'browser' ? env.NEXT_PUBLIC_SENTRY_DSN : (env.SENTRY_DSN ?? env.NEXT_PUBLIC_SENTRY_DSN);\n  const environment = resolveEnvironment(env);\n  const isProd = environment === 'production';\n  const sampleRaw = runtime === 'browser' ? env.NEXT_PUBLIC_SENTRY_TRACES_SAMPLE_RATE : env.SENTRY_TRACES_SAMPLE_RATE;\n  return {\n    dsn,\n    enabled: Boolean(dsn),\n    environment,\n    release: resolveRelease(env),\n    tracesSampleRate: parseSampleRate(sampleRaw, isProd ? 0.1 : 1.0),\n    // 11 系は sendDefaultPii の代わりに dataCollection で集める範囲を決める（既定はかなり多く集める）。最小限にする\n    dataCollection: {\n      userInfo: false,\n      cookies: false,\n      httpHeaders: { request: { allow: SAFE_REQUEST_HEADERS }, response: { allow: ['content-type', 'content-length'] } },\n      httpBodies: [],\n      urlQueryParams: true, // 値の中の鍵・トークンは SDK が伏せる。さらに beforeSend で伏せる\n      genAI: { inputs: false, outputs: false },\n      mcp: { inputs: false, outputs: false },\n      databaseQueryData: false,\n      stackFrameVariables: false,\n    },\n    // 本番では SDK の内部ログを出さない\n    debug: env.SENTRY_DEBUG === 'true' && !isProd,\n    ignoreErrors: IGNORE_ERRORS,\n    maxBreadcrumbs: 50,\n    beforeSend: (event) => scrubEvent(event),\n    beforeSendTransaction: (event) => scrubTransaction(event),\n    beforeBreadcrumb: (breadcrumb) => scrubBreadcrumb(breadcrumb),\n    initialScope: { tags: { runtime } },\n  };\n}\n\n/** ブラウザで使う環境変数（NEXT_PUBLIC_* を 1 つずつ直接参照して、ビルド時の置き換えを効かせる）。 */\nexport function clientEnv(): Env {\n  return {\n    NEXT_PUBLIC_SENTRY_DSN: process.env.NEXT_PUBLIC_SENTRY_DSN,\n    NEXT_PUBLIC_SENTRY_ENVIRONMENT: process.env.NEXT_PUBLIC_SENTRY_ENVIRONMENT,\n    NEXT_PUBLIC_SENTRY_RELEASE: process.env.NEXT_PUBLIC_SENTRY_RELEASE,\n    NEXT_PUBLIC_SENTRY_TRACES_SAMPLE_RATE: process.env.NEXT_PUBLIC_SENTRY_TRACES_SAMPLE_RATE,\n    NEXT_PUBLIC_VERCEL_ENV: process.env.NEXT_PUBLIC_VERCEL_ENV,\n    NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA: process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_SHA,\n    NODE_ENV: process.env.NODE_ENV,\n  };\n}\n\n/**\n * instrumentation.ts の register() から呼ぶ。NEXT_RUNTIME（nodejs / edge）に合わせて init する。\n * @sentry/nextjs は package.json の条件付き export で runtime ごとの SDK に解決されるので、同じ import でよい。\n */\nexport function registerSentry(env: Env = process.env): void {\n  const runtime = env.NEXT_RUNTIME;\n  if (runtime !== 'nodejs' && runtime !== 'edge') return;\n  Sentry.init(sentryOptions(runtime, env));\n}\n\n/** instrumentation.ts で `export const onRequestError = onRequestError` とする（Server Component・Route Handler・proxy の例外を送る）。 */\nexport const onRequestError = Sentry.captureRequestError;\n\n/** instrumentation-client.ts の先頭で呼ぶ。 */\nexport function initSentryClient(env: Env = clientEnv()): void {\n  Sentry.init(sentryOptions('browser', env));\n}\n\n/** instrumentation-client.ts で `export const onRouterTransitionStart = onRouterTransitionStart` とする（画面遷移の計測）。 */\nexport const onRouterTransitionStart = Sentry.captureRouterTransitionStart;\n\n/** ログイン後に呼ぶ。メール・名前は送らず、自前の不透明な ID だけを付ける。ログアウトで null を渡す。 */\nexport function setSentryUser(userId: string | null): void {\n  Sentry.setUser(userId ? { id: userId } : null);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "sentryScrub.ts",
+      "language": "typescript",
+      "code": "/**\n * Sentry に送る前に、イベント・パンくず・トランザクションから個人情報と秘密情報を落とす（beforeSend / beforeBreadcrumb / beforeSendTransaction 用）。\n * - 落とすもの: Cookie、Authorization・Set-Cookie・API キーなどのヘッダー、password / token / secret などのキーの値、\n *   文字列中のメールアドレス・Bearer トークン・JWT らしき文字列、ユーザーの email / ip_address / username（id だけ残す）、URL のクエリの秘密っぽい値。\n * - SDK の dataCollection で集める範囲を絞っても、例外のメッセージ・fetch のパンくず・独自の extra には個人情報が入りうるので、ここで落とす。\n * 実行時に @sentry/nextjs を読み込まない（型だけ）。ブラウザ・Node.js・Edge のどこでも動く。\n */\nimport type { Breadcrumb, ErrorEvent, init } from '@sentry/nextjs';\n\n/** @sentry/nextjs は TransactionEvent を export しないので、init のオプションから取り出す。 */\nexport type TransactionEvent = Parameters<NonNullable<NonNullable<Parameters<typeof init>[0]>['beforeSendTransaction']>>[0];\n\nexport const FILTERED = '[Filtered]';\n\n/** 値を落とすキー（区切り - _ と大文字小文字を無視した部分一致）。 */\nconst SENSITIVE_PARTS = ['password', 'passwd', 'secret', 'token', 'apikey', 'authorization', 'cookie', 'credential', 'privatekey', 'creditcard', 'cardnumber', 'mynumber'];\n/** 値を落とすキー（単語として一致。telemetry の tel のような誤検知を避ける）。 */\nconst SENSITIVE_WORDS = new Set(['email', 'mail', 'phone', 'tel', 'mobile', 'ssn', 'cvv', 'cvc', 'address', 'session', 'birthday', 'dob']);\n/** 丸ごと落とすヘッダー。 */\nconst SENSITIVE_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key', 'api-key', 'x-auth-token', 'x-csrf-token', 'x-forwarded-for', 'x-real-ip', 'cf-connecting-ip', 'true-client-ip']);\n\nconst EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;\nconst BEARER = /\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]+/gi;\nconst JWT = /\\beyJ[A-Za-z0-9_-]{5,}\\.[A-Za-z0-9_-]{5,}\\.[A-Za-z0-9_-]*/g;\n/** 秘密っぽいクエリ（?token=...&api_key=...）。 */\nconst SECRET_QUERY = /([?&](?:[^=&#]*(?:token|key|secret|password|code|signature|sig|session)[^=&#]*)=)[^&#]*/gi;\n\nexport function isSensitiveKey(key: string): boolean {\n  const flat = key.toLowerCase().replace(/[-_.\\s]/g, '');\n  if (SENSITIVE_PARTS.some((s) => flat.includes(s))) return true;\n  // userEmail / phone_number / ip-address → ['user', 'email'] などの単語に分ける\n  const words = key.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/);\n  return words.some((w) => SENSITIVE_WORDS.has(w));\n}\n\n/** 文字列中のメール・トークン・秘密のクエリを伏せる。 */\nexport function scrubString(s: string): string {\n  return s.replace(BEARER, `$1 ${FILTERED}`).replace(JWT, FILTERED).replace(EMAIL, FILTERED).replace(SECRET_QUERY, `$1${FILTERED}`);\n}\n\n/** オブジェクトを再帰的にたどり、秘密のキーの値を伏せ、文字列を scrubString する（深さ・件数に上限）。 */\nexport function scrubValue(value: unknown, depth = 0): unknown {\n  if (typeof value === 'string') return scrubString(value);\n  if (value === null || typeof value !== 'object') return value;\n  if (depth > 8) return FILTERED;\n  if (Array.isArray(value)) return value.slice(0, 100).map((v) => scrubValue(v, depth + 1));\n  const out: Record<string, unknown> = {};\n  for (const [k, v] of Object.entries(value)) out[k] = isSensitiveKey(k) ? FILTERED : scrubValue(v, depth + 1);\n  return out;\n}\n\nexport function scrubHeaders(headers: Record<string, string> | undefined): Record<string, string> | undefined {\n  if (!headers) return headers;\n  const out: Record<string, string> = {};\n  for (const [k, v] of Object.entries(headers)) {\n    if (SENSITIVE_HEADERS.has(k.toLowerCase())) continue;\n    out[k] = isSensitiveKey(k) ? FILTERED : scrubString(v);\n  }\n  return out;\n}\n\ntype QueryString = NonNullable<NonNullable<ErrorEvent['request']>['query_string']>;\nfunction scrubQuery(q: QueryString): QueryString {\n  if (typeof q === 'string') return scrubString(q.startsWith('?') ? q : `?${q}`).replace(/^\\?/, '');\n  if (Array.isArray(q)) return q.map(([k, v]) => [k, isSensitiveKey(k) || /token|key|secret|code|sig/i.test(k) ? FILTERED : scrubString(v)] as [string, string]);\n  return Object.fromEntries(Object.entries(q).map(([k, v]) => [k, isSensitiveKey(k) || /token|key|secret|code|sig/i.test(k) ? FILTERED : scrubString(v)]));\n}\n\n/** イベント共通の処理（エラーとトランザクションの両方）。元のイベントを書き換えて返す。 */\nfunction scrubCommon<E extends ErrorEvent | TransactionEvent>(event: E): E {\n  if (event.request) {\n    const r = event.request;\n    delete r.cookies;\n    r.headers = scrubHeaders(r.headers);\n    if (r.url) r.url = scrubString(r.url);\n    if (r.query_string !== undefined) r.query_string = scrubQuery(r.query_string);\n    if (r.data !== undefined) r.data = scrubValue(r.data);\n    delete r.env;\n  }\n  if (event.user) {\n    // id（自前の不透明な ID）だけ残す。メール・IP・ユーザー名は送らない\n    event.user = event.user.id !== undefined ? { id: event.user.id } : {};\n  }\n  if (event.message) event.message = scrubString(event.message);\n  if (event.transaction) event.transaction = scrubString(event.transaction);\n  if (event.extra) event.extra = scrubValue(event.extra) as typeof event.extra;\n  if (event.contexts) event.contexts = scrubValue(event.contexts) as typeof event.contexts;\n  if (event.tags) event.tags = scrubValue(event.tags) as typeof event.tags;\n  if (event.breadcrumbs) event.breadcrumbs = event.breadcrumbs.map((b: Breadcrumb) => scrubBreadcrumb(b)).filter((b): b is Breadcrumb => b !== null);\n  return event;\n}\n\n/** beforeSend: エラー イベントから個人情報を落とす。 */\nexport function scrubEvent(event: ErrorEvent): ErrorEvent {\n  scrubCommon(event);\n  for (const ex of event.exception?.values ?? []) {\n    if (ex.value) ex.value = scrubString(ex.value);\n  }\n  return event;\n}\n\n/** beforeSendTransaction: トランザクション（性能の計測）の URL・属性から個人情報を落とす。 */\nexport function scrubTransaction(event: TransactionEvent): TransactionEvent {\n  scrubCommon(event);\n  for (const span of event.spans ?? []) {\n    if (span.description) span.description = scrubString(span.description);\n    if (span.data) span.data = scrubValue(span.data) as typeof span.data;\n  }\n  return event;\n}\n\n/** beforeBreadcrumb: パンくず（console・fetch・UI のクリック）を伏せる。console.debug は捨てる。 */\nexport function scrubBreadcrumb(b: Breadcrumb): Breadcrumb | null {\n  if (b.category === 'console' && b.level === 'debug') return null;\n  return {\n    ...b,\n    ...(b.message !== undefined && { message: scrubString(b.message) }),\n    ...(b.data !== undefined && { data: scrubValue(b.data) as Breadcrumb['data'] }),\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "sentryNextConfig.ts",
+      "language": "typescript",
+      "code": "/**\n * next.config.ts で Sentry のビルド設定（ソースマップのアップロード・リリース名・広告ブロッカー回避の tunnel）を足す。\n * - withSentryConfig は @sentry/nextjs/config から読む（11 系。本体の @sentry/nextjs を next.config で読み込まない）。\n * - SENTRY_AUTH_TOKEN（CI の秘密情報）・SENTRY_ORG・SENTRY_PROJECT がないときはアップロードしない（ローカルのビルドが落ちない）。\n * - アップロード後に .map を消し、本番でソースマップを公開しない。\n * 注意: tunnelRoute を使うと /monitoring への POST が Next.js のサーバーを通る（転送量・関数の実行回数が増える）。\n *   proxy.ts で認証をかけているなら matcher から /monitoring を外す。\n */\nimport { withSentryConfig, type SentryBuildOptions } from '@sentry/nextjs/config';\n\ntype Env = Record<string, string | undefined>;\n\nexport function sentryBuildOptions(env: Env = process.env): SentryBuildOptions {\n  const canUpload = Boolean(env.SENTRY_AUTH_TOKEN && env.SENTRY_ORG && env.SENTRY_PROJECT);\n  const release = env.SENTRY_RELEASE ?? env.VERCEL_GIT_COMMIT_SHA;\n  return {\n    org: env.SENTRY_ORG,\n    project: env.SENTRY_PROJECT,\n    authToken: env.SENTRY_AUTH_TOKEN,\n    // CI ではログを出し、ローカルでは静かにする\n    silent: env.CI !== 'true',\n    telemetry: false,\n    widenClientFileUpload: true,\n    tunnelRoute: env.SENTRY_TUNNEL_ROUTE === 'false' ? undefined : '/monitoring',\n    sourcemaps: { disable: !canUpload, deleteSourcemapsAfterUpload: true },\n    release: release ? { name: release } : undefined,\n  };\n}\n\n/** next.config.ts の export default をこれで包む。 */\nexport function withSentry<C>(nextConfig: C, env: Env = process.env): C {\n  return withSentryConfig(nextConfig, sentryBuildOptions(env));\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.tsx",
+      "language": "tsx",
+      "code": "/**\n * @sentry/nextjs 11 の組み込み例（Next.js 16 App Router）。1 ファイルにまとめてあるが、実際は下のコメントのファイルに分けて置く。\n * sentryNextjs.ts・sentryScrub.ts・sentryNextConfig.ts は lib/sentry/ などに置く。\n *\n * 環境変数:\n *   SENTRY_DSN / NEXT_PUBLIC_SENTRY_DSN（同じ DSN。DSN はブラウザに公開される（送信しかできない）。他所からの偽の送信を減らすため、プロジェクトの Allowed Domains を設定する）\n *   SENTRY_ENVIRONMENT=production、SENTRY_RELEASE / NEXT_PUBLIC_SENTRY_RELEASE（同じ値。CI でコミット SHA を入れる）\n *   SENTRY_AUTH_TOKEN / SENTRY_ORG / SENTRY_PROJECT（CI だけ。ソースマップのアップロード）\n */\nimport * as Sentry from '@sentry/nextjs';\nimport { useEffect } from 'react';\nimport { initSentryClient, onRequestError as sentryOnRequestError, onRouterTransitionStart as sentryOnRouterTransitionStart, registerSentry, setSentryUser } from './sentryNextjs';\nimport { withSentry } from './sentryNextConfig';\n\n// --- instrumentation.ts（プロジェクト直下か src/）---\n//   import { registerSentry, onRequestError as sentryOnRequestError } from './lib/sentry/sentryNextjs'\nexport async function register() {\n  registerSentry(); // NEXT_RUNTIME が nodejs / edge のときに init する\n}\nexport const onRequestError = sentryOnRequestError;\n\n// --- instrumentation-client.ts（プロジェクト直下か src/。ブラウザで最初に実行される）---\n//   initSentryClient()\n//   export const onRouterTransitionStart = sentryOnRouterTransitionStart\nexport function clientEntry() {\n  initSentryClient();\n}\nexport const onRouterTransitionStart = sentryOnRouterTransitionStart;\n\n// --- next.config.ts ---\n//   import type { NextConfig } from 'next'\n//   import { withSentry } from './lib/sentry/sentryNextConfig'\n//   const nextConfig: NextConfig = { reactStrictMode: true }\n//   export default withSentry(nextConfig)\nexport const nextConfig = withSentry({ reactStrictMode: true });\n\n// --- app/global-error.tsx（先頭に 'use client'。ルートのレイアウトで起きた描画エラーを送る）---\nexport function GlobalError({ error }: { error: Error & { digest?: string } }) {\n  useEffect(() => {\n    Sentry.captureException(error);\n  }, [error]);\n  return (\n    <html lang=\"ja\">\n      <body>\n        <h1>問題が発生しました</h1>\n        {/* digest はサーバーのログと突き合わせる ID。例外のメッセージは画面に出さない */}\n        {error.digest && <p>お問い合わせの際はこの番号をお伝えください: {error.digest}</p>}\n      </body>\n    </html>\n  );\n}\n\n// --- ログイン直後（'use client' のコンポーネントで）: 不透明な ID だけを付ける ---\nexport function useSentryUser(userId: string | null) {\n  useEffect(() => setSentryUser(userId), [userId]);\n}\n\n// --- 任意の処理を計測・例外を送る（Route Handler など）---\nexport async function importCsv(rows: string[][]) {\n  return Sentry.startSpan({ name: 'import-csv', op: 'task', attributes: { 'rows.count': rows.length } }, async () => {\n    try {\n      return rows.length;\n    } catch (e) {\n      Sentry.captureException(e, { tags: { feature: 'import' } }); // extra に行の中身（個人情報）を入れない\n      throw e;\n    }\n  });\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "sentryNextjs.test.ts",
+      "language": "typescript",
+      "code": "import { beforeEach, describe, expect, it, vi } from 'vitest';\nimport type { Breadcrumb, ErrorEvent } from '@sentry/nextjs';\nimport { FILTERED, isSensitiveKey, scrubBreadcrumb, scrubEvent, scrubString, scrubTransaction, scrubValue, type TransactionEvent } from './sentryScrub';\n\n// Sentry.init などは偽物にする（送信しない）。オプションの組み立てと個人情報の除去は本物を確かめる。\nconst init = vi.fn();\nconst setUser = vi.fn();\nvi.mock('@sentry/nextjs', () => ({ init, setUser, captureRequestError: vi.fn(), captureRouterTransitionStart: vi.fn() }));\nconst { parseSampleRate, registerSentry, sentryOptions, setSentryUser, initSentryClient } = await import('./sentryNextjs');\n\nconst errorEvent = (over: Partial<ErrorEvent> = {}): ErrorEvent => ({ type: undefined, ...over });\n\ndescribe('scrubString', () => {\n  it('メール・Bearer / Basic・JWT・秘密のクエリを伏せる', () => {\n    expect(scrubString('user taro.yamada+x@example.co.jp failed')).toBe(`user ${FILTERED} failed`);\n    expect(scrubString('Authorization: Bearer abc.def-123')).toBe(`Authorization: Bearer ${FILTERED}`);\n    expect(scrubString('Basic dXNlcjpwYXNz')).toBe(`Basic ${FILTERED}`);\n    expect(scrubString('token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig_part')).toBe(`token ${FILTERED}`);\n    expect(scrubString('/cb?code=XYZ&state=ok&api_key=K#top')).toBe(`/cb?code=${FILTERED}&state=ok&api_key=${FILTERED}#top`);\n    expect(scrubString('ふつうの文')).toBe('ふつうの文');\n  });\n});\n\ndescribe('isSensitiveKey / scrubValue', () => {\n  it('秘密・個人情報のキーを判定する（telemetry のような誤検知はしない）', () => {\n    for (const k of ['password', 'X-API-KEY', 'accessToken', 'client_secret', 'userEmail', 'phone_number', 'ip-address', 'sessionId', 'set-cookie']) expect(isSensitiveKey(k), k).toBe(true);\n    for (const k of ['telemetry', 'hotel', 'status', 'orderId', 'mailbox_count']) expect(isSensitiveKey(k), k).toBe(false);\n  });\n  it('入れ子のオブジェクト・配列をたどって伏せ、深すぎる所は打ち切る', () => {\n    expect(scrubValue({ a: { password: 'p', note: 'mail a@b.co', list: [{ token: 't' }, 'x@y.jp'] }, n: 1 })).toEqual({\n      a: { password: FILTERED, note: `mail ${FILTERED}`, list: [{ token: FILTERED }, FILTERED] },\n      n: 1,\n    });\n    let deep: Record<string, unknown> = { v: 1 };\n    for (let i = 0; i < 12; i++) deep = { d: deep };\n    expect(JSON.stringify(scrubValue(deep))).toContain(FILTERED);\n  });\n});\n\ndescribe('scrubEvent（beforeSend）', () => {\n  it('Cookie・認証ヘッダー・IP のヘッダーを消し、本文・クエリ・URL を伏せる', () => {\n    const e = scrubEvent(errorEvent({\n      request: {\n        url: 'https://app.example.com/reset?token=abc&page=2',\n        cookies: { sid: 's' },\n        headers: { Authorization: 'Bearer t', Cookie: 'sid=s', 'X-Forwarded-For': '203.0.113.1', 'User-Agent': 'UA', 'X-Csrf-Token': 'c' },\n        data: { email: 'a@b.co', password: 'p', items: 3 },\n        query_string: 'token=abc&page=2',\n        env: { SECRET: 'x' },\n      },\n    }));\n    expect(e.request).toEqual({\n      url: `https://app.example.com/reset?token=${FILTERED}&page=2`,\n      headers: { 'User-Agent': 'UA' },\n      data: { email: FILTERED, password: FILTERED, items: 3 },\n      query_string: `token=${FILTERED}&page=2`,\n    });\n  });\n  it('query_string がオブジェクト・配列でも伏せる', () => {\n    expect(scrubEvent(errorEvent({ request: { query_string: { code: 'c', q: 'x@y.jp', page: '1' } } })).request?.query_string).toEqual({ code: FILTERED, q: FILTERED, page: '1' });\n    expect(scrubEvent(errorEvent({ request: { query_string: [['sig', 's'], ['page', '1']] } })).request?.query_string).toEqual([['sig', FILTERED], ['page', '1']]);\n  });\n  it('ユーザーは id だけ残す（email・ip_address・username を消す）', () => {\n    expect(scrubEvent(errorEvent({ user: { id: 'u_1', email: 'a@b.co', ip_address: '203.0.113.1', username: 'taro' } })).user).toEqual({ id: 'u_1' });\n    expect(scrubEvent(errorEvent({ user: { email: 'a@b.co' } })).user).toEqual({});\n  });\n  it('例外のメッセージ・message・extra・contexts・tags・パンくずを伏せる', () => {\n    const e = scrubEvent(errorEvent({\n      message: 'failed for a@b.co',\n      exception: { values: [{ type: 'Error', value: 'invalid token eyJabcdefgh.eyJabcdefgh.sig for x@y.jp' }] },\n      extra: { apiKey: 'k', count: 1 },\n      contexts: { order: { customer_email: 'c@d.jp', total: 100 } },\n      tags: { feature: 'checkout', mail: 'a@b.co' },\n      breadcrumbs: [{ category: 'console', level: 'debug', message: 'x' }, { category: 'fetch', data: { url: '/api?token=t' } }],\n    }));\n    expect(e.message).toBe(`failed for ${FILTERED}`);\n    expect(e.exception?.values?.[0]?.value).toBe(`invalid token ${FILTERED} for ${FILTERED}`);\n    expect(e.extra).toEqual({ apiKey: FILTERED, count: 1 });\n    expect(e.contexts).toEqual({ order: { customer_email: FILTERED, total: 100 } });\n    expect(e.tags).toEqual({ feature: 'checkout', mail: FILTERED });\n    expect(e.breadcrumbs).toEqual([{ category: 'fetch', data: { url: `/api?token=${FILTERED}` } }]);\n  });\n  it('request も user もないイベントはそのまま通す', () => {\n    expect(scrubEvent(errorEvent({ level: 'error' }))).toEqual({ type: undefined, level: 'error' });\n  });\n});\n\ndescribe('scrubTransaction / scrubBreadcrumb', () => {\n  it('トランザクションの名前・span の説明と属性を伏せる', () => {\n    const t = scrubTransaction({\n      type: 'transaction',\n      transaction: 'GET /users/a@b.co',\n      spans: [{ span_id: '1', trace_id: '2', start_timestamp: 0, description: 'GET https://api/x?api_key=K', data: { 'http.query': 'token=t', authorization: 'Bearer x' } }],\n    } as unknown as TransactionEvent);\n    expect(t.transaction).toBe(`GET /users/${FILTERED}`);\n    expect(t.spans?.[0]?.description).toBe(`GET https://api/x?api_key=${FILTERED}`);\n    expect(t.spans?.[0]?.data).toMatchObject({ authorization: FILTERED });\n  });\n  it('console.debug は捨て、それ以外は message と data を伏せる', () => {\n    expect(scrubBreadcrumb({ category: 'console', level: 'debug', message: 'x' })).toBeNull();\n    const b: Breadcrumb = { category: 'ui.click', message: 'clicked a@b.co', data: { password: 'p' } };\n    expect(scrubBreadcrumb(b)).toEqual({ category: 'ui.click', message: `clicked ${FILTERED}`, data: { password: FILTERED } });\n    expect(scrubBreadcrumb({ category: 'navigation' })).toEqual({ category: 'navigation' });\n  });\n});\n\ndescribe('sentryOptions', () => {\n  it('DSN がなければ送らない。本番の tracesSampleRate は既定 0.1', () => {\n    expect(sentryOptions('nodejs', { NODE_ENV: 'production' })).toMatchObject({ enabled: false, environment: 'production', tracesSampleRate: 0.1 });\n    expect(sentryOptions('nodejs', { SENTRY_DSN: 'https://k@o1.ingest.sentry.io/1', NODE_ENV: 'development' })).toMatchObject({ enabled: true, tracesSampleRate: 1 });\n  });\n  it('ブラウザは NEXT_PUBLIC_ の DSN だけを使う（サーバーの DSN を漏らさない）', () => {\n    expect(sentryOptions('browser', { SENTRY_DSN: 'https://server' })).toMatchObject({ dsn: undefined, enabled: false });\n    expect(sentryOptions('browser', { NEXT_PUBLIC_SENTRY_DSN: 'https://public' })).toMatchObject({ dsn: 'https://public', enabled: true });\n  });\n  it('environment と release の優先順（SENTRY_* → Vercel → NODE_ENV）', () => {\n    expect(sentryOptions('edge', { SENTRY_ENVIRONMENT: 'staging', VERCEL_ENV: 'preview', VERCEL_GIT_COMMIT_SHA: 'abc' })).toMatchObject({ environment: 'staging', release: 'abc' });\n    expect(sentryOptions('edge', { VERCEL_ENV: 'preview', SENTRY_RELEASE: 'v1.2.3', VERCEL_GIT_COMMIT_SHA: 'abc' })).toMatchObject({ environment: 'preview', release: 'v1.2.3' });\n  });\n  it('個人情報を集めない設定と beforeSend を付ける', () => {\n    const o = sentryOptions('nodejs', { SENTRY_DSN: 'x' })!;\n    expect(o).toMatchObject({ dataCollection: { userInfo: false, cookies: false, httpBodies: [] } });\n    const sent = o.beforeSend!(errorEvent({ user: { id: '1', email: 'a@b.co' } }), {});\n    expect(sent).toEqual({ type: undefined, user: { id: '1' } });\n  });\n  it('parseSampleRate は 0〜1 以外・数でないなら既定', () => {\n    expect(parseSampleRate('0.25', 1)).toBe(0.25);\n    expect(parseSampleRate('0', 1)).toBe(0);\n    expect(parseSampleRate('1.5', 0.1)).toBe(0.1);\n    expect(parseSampleRate('abc', 0.1)).toBe(0.1);\n    expect(parseSampleRate(' ', 0.1)).toBe(0.1);\n  });\n});\n\ndescribe('registerSentry / initSentryClient / setSentryUser', () => {\n  beforeEach(() => vi.clearAllMocks());\n  it('NEXT_RUNTIME が nodejs / edge のときだけ init する', () => {\n    registerSentry({ NEXT_RUNTIME: 'nodejs', SENTRY_DSN: 'x' });\n    registerSentry({ NEXT_RUNTIME: 'edge', SENTRY_DSN: 'x' });\n    registerSentry({});\n    expect(init).toHaveBeenCalledTimes(2);\n    expect(init.mock.calls[1]![0]).toMatchObject({ initialScope: { tags: { runtime: 'edge' } } });\n  });\n  it('ブラウザの init と、ユーザーは id だけ付ける', () => {\n    initSentryClient({ NEXT_PUBLIC_SENTRY_DSN: 'https://public' });\n    expect(init.mock.calls[0]![0]).toMatchObject({ dsn: 'https://public', initialScope: { tags: { runtime: 'browser' } } });\n    setSentryUser('u_1');\n    setSentryUser(null);\n    expect(setUser.mock.calls).toEqual([[{ id: 'u_1' }], [null]]);\n  });\n});\n\ndescribe('sentryBuildOptions（next.config）', () => {\n  it('認証トークンなどがなければソースマップのアップロードを止める', async () => {\n    vi.doMock('@sentry/nextjs/config', () => ({ withSentryConfig: (c: unknown) => c }));\n    const { sentryBuildOptions } = await import('./sentryNextConfig');\n    expect(sentryBuildOptions({}).sourcemaps).toEqual({ disable: true, deleteSourcemapsAfterUpload: true });\n    expect(sentryBuildOptions({ SENTRY_AUTH_TOKEN: 't', SENTRY_ORG: 'o', SENTRY_PROJECT: 'p', VERCEL_GIT_COMMIT_SHA: 'abc' })).toMatchObject({\n      sourcemaps: { disable: false }, release: { name: 'abc' }, tunnelRoute: '/monitoring',\n    });\n    expect(sentryBuildOptions({ SENTRY_TUNNEL_ROUTE: 'false' }).tunnelRoute).toBeUndefined();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "@sentry/nextjs 11 の init オプションを runtime（nodejs / edge / browser）ごとに作り、instrumentation.ts の register・onRequestError と instrumentation-client.ts から呼ぶ一式。DSN・environment・release・tracesSampleRate は環境変数から決め、dataCollection で集める範囲を絞ったうえで beforeSend / beforeBreadcrumb / beforeSendTransaction で Cookie・Authorization・メールアドレス・トークンなどを落とす。next.config は withSentryConfig（@sentry/nextjs/config）でソースマップのアップロードとリリース名を設定する。",
+    "useCases": [
+      "監視（Sentry / Application Insights / OpenTelemetry）を新しい案件に組み込むときの土台として。",
+      "@sentry/nextjs 11 の init オプションを runtime（nodejs / edge / browser）ごとに作り、instrumentation.ts の register・onRequestError と instrumentation-client.ts から呼ぶ一式。DSN・environment・release・tracesSampleRate は環境変数から決め、dataCollection で集める範囲を絞ったうえで beforeSend / beforeBreadcrumb / beforeSendTransaction で Cookie・Authorization・メールアドレス・トークンなどを落とす。next.config は withSentryConfig（@sentry/nextjs/config）でソースマップのアップロードとリリース名を設定する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "sentryNextjs.ts",
+      "監視（Sentry / Application Insights / OpenTelemetry）",
+      "Next.js のエラーを Sentry に送りたい",
+      "Sentry に個人情報を送らないようにしたい",
+      "instrumentation.ts で Sentry を初期化",
+      "Sentry のソースマップをアップロード",
+      "beforeSend でメールアドレスを消す",
+      "sentry",
+      "error-tracking",
+      "instrumentation",
+      "pii",
+      "source-maps",
+      "tracing"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@sentry/nextjs",
+        "range": "^11.20.0",
+        "kind": "runtime",
+        "notes": "Sentry の Next.js SDK（条件付き export で Node.js / Edge / ブラウザの SDK に解決。next.config 用は @sentry/nextjs/config）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @sentry/nextjs。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "sentryNextjs.ts",
+        "name": "SentryRuntime",
+        "declaration": "export type SentryRuntime = 'nodejs' | 'edge' | 'browser';"
+      },
+      {
+        "file": "sentryNextjs.ts",
+        "name": "parseSampleRate",
+        "declaration": "export function parseSampleRate(raw: string | undefined, fallback: number): number;"
+      },
+      {
+        "file": "sentryNextjs.ts",
+        "name": "resolveEnvironment",
+        "declaration": "export function resolveEnvironment(env: Env): string;"
+      },
+      {
+        "file": "sentryNextjs.ts",
+        "name": "resolveRelease",
+        "declaration": "export function resolveRelease(env: Env): string | undefined;"
+      },
+      {
+        "file": "sentryNextjs.ts",
+        "name": "SAFE_REQUEST_HEADERS",
+        "declaration": "export const SAFE_REQUEST_HEADERS"
+      },
+      {
+        "file": "sentryNextjs.ts",
+        "name": "IGNORE_ERRORS",
+        "declaration": "export const IGNORE_ERRORS: (string | RegExp)[]"
+      },
+      {
+        "file": "sentryNextjs.ts",
+        "name": "sentryOptions",
+        "declaration": "export function sentryOptions(runtime: SentryRuntime, env: Env): InitOptions;"
+      },
+      {
+        "file": "sentryNextjs.ts",
+        "name": "clientEnv",
+        "declaration": "export function clientEnv(): Env;"
+      },
+      {
+        "file": "sentryNextjs.ts",
+        "name": "registerSentry",
+        "declaration": "export function registerSentry(env: Env = process.env): void;"
+      },
+      {
+        "file": "sentryNextjs.ts",
+        "name": "onRequestError",
+        "declaration": "export const onRequestError"
+      },
+      {
+        "file": "sentryNextjs.ts",
+        "name": "initSentryClient",
+        "declaration": "export function initSentryClient(env: Env = clientEnv()): void;"
+      },
+      {
+        "file": "sentryNextjs.ts",
+        "name": "onRouterTransitionStart",
+        "declaration": "export const onRouterTransitionStart"
+      },
+      {
+        "file": "sentryNextjs.ts",
+        "name": "setSentryUser",
+        "declaration": "export function setSentryUser(userId: string | null): void;"
+      },
+      {
+        "file": "sentryScrub.ts",
+        "name": "TransactionEvent",
+        "declaration": "export type TransactionEvent = Parameters<NonNullable<NonNullable<Parameters<typeof init>[0]>['beforeSendTransaction']>>[0];"
+      },
+      {
+        "file": "sentryScrub.ts",
+        "name": "FILTERED",
+        "declaration": "export const FILTERED"
+      },
+      {
+        "file": "sentryScrub.ts",
+        "name": "isSensitiveKey",
+        "declaration": "export function isSensitiveKey(key: string): boolean;"
+      },
+      {
+        "file": "sentryScrub.ts",
+        "name": "scrubString",
+        "declaration": "export function scrubString(s: string): string;"
+      },
+      {
+        "file": "sentryScrub.ts",
+        "name": "scrubValue",
+        "declaration": "export function scrubValue(value: unknown, depth = 0): unknown;"
+      },
+      {
+        "file": "sentryScrub.ts",
+        "name": "scrubHeaders",
+        "declaration": "export function scrubHeaders(headers: Record<string, string> | undefined): Record<string, string> | undefined;"
+      },
+      {
+        "file": "sentryScrub.ts",
+        "name": "scrubEvent",
+        "declaration": "export function scrubEvent(event: ErrorEvent): ErrorEvent;"
+      },
+      {
+        "file": "sentryScrub.ts",
+        "name": "scrubTransaction",
+        "declaration": "export function scrubTransaction(event: TransactionEvent): TransactionEvent;"
+      },
+      {
+        "file": "sentryScrub.ts",
+        "name": "scrubBreadcrumb",
+        "declaration": "export function scrubBreadcrumb(b: Breadcrumb): Breadcrumb | null;"
+      },
+      {
+        "file": "sentryNextConfig.ts",
+        "name": "sentryBuildOptions",
+        "declaration": "export function sentryBuildOptions(env: Env = process.env): SentryBuildOptions;"
+      },
+      {
+        "file": "sentryNextConfig.ts",
+        "name": "withSentry",
+        "declaration": "export function withSentry<C>(nextConfig: C, env: Env = process.env): C;"
+      }
+    ],
+    "exampleFiles": [
+      "example.tsx"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "sentryNextjs.ts、sentryScrub.ts、sentryNextConfig.ts を配置する（import のパスを調整する）。",
+      "example.tsx を参考に組み込む。",
+      "同梱のテスト（sentryNextjs.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "11 系では sendDefaultPii の代わりに dataCollection で集める範囲を決め、既定はかなり多く集める（ヘッダー・Cookie・本文・ユーザー情報）ので、このスニペットでは最小限にしている。withSentryConfig は @sentry/nextjs/config から読む。ブラウザでは process.env.NEXT_PUBLIC_* を 1 つずつ直接参照しないとビルド時に置き換わらない（clientEnv()）。tracesSampleRate は性能計測の件数で課金に効くので本番は低く（既定 0.1）。SENTRY_AUTH_TOKEN は CI の秘密情報にし、ソースマップはアップロード後に消す。tunnelRoute（/monitoring）を使うなら proxy.ts の認証から外す。DSN はブラウザに公開されるので Allowed Domains を設定する。",
+      "同梱テスト（sentryNextjs.test.ts）で、個人情報の除去（メール・Bearer / Basic・JWT・秘密のクエリ・Cookie と認証ヘッダー・本文・ユーザー・例外のメッセージ・extra / contexts / tags・パンくず・トランザクションの span）と誤検知（telemetry など）、runtime ごとのオプション（DSN の使い分け・environment / release の優先順・サンプリング率の検証・dataCollection）、register の runtime 判定、next.config のアップロード有無を確認（Sentry.init と withSentryConfig は偽物）。実際の Sentry への送信・ソースマップのアップロードは未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（sentryNextjs.test.ts）を実行する。",
+      "example.tsx の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/observability/sentryNextjs.ts",
+    "commit": null,
+    "sha256": "946801ecbebd14deda45635f082896efeec28bdee4a38ccdf88915b48efcfbf6",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "sentryNextjs.ts",
+      "path": "scripts/catalog/stack-library/observability/sentryNextjs.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "sentryScrub.ts",
+      "path": "scripts/catalog/stack-library/observability/sentryScrub.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "sentryNextConfig.ts",
+      "path": "scripts/catalog/stack-library/observability/sentryNextConfig.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "fa54d98fab2c7f64f2a750e8232932cdd7fa71196937940c492a8b4a0688913d",
+    "checkedAt": "2026-11-28T10:54:04.135Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.135Z"
+      }
+    ]
+  }
+}

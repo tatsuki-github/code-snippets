@@ -1,0 +1,359 @@
+{
+  "schemaVersion": 2,
+  "id": "2a181d17-897d-4437-ba68-16da2c22b1b9",
+  "title": "Drizzle のマイグレーション実行と冪等なシード（node-postgres migrator・advisory lock で二重適用を防ぐ・lock_timeout・onConflictDoUpdate / DoNothing・drizzle-kit generate の SQL と _journal.json の例）",
+  "description": "drizzle-kit generate が出した SQL を drizzle-orm/node-postgres/migrator でデプロイ時に適用するスクリプト（複数インスタンスの同時起動に備えた advisory lock、ロック待ち・1 文の上限、失敗時のロールバックとロックの解放）と、一意キーで upsert / do nothing して何度実行しても同じ結果になる開発用シード。drizzle-kit 0.31 が実際に生成したマイグレーション SQL と meta/_journal.json を同梱する。\n前提・注意: Drizzle の migrator は「最後に適用した when より新しい」マイグレーションだけを流す（ハッシュでは比べない）ので、ブランチで作った古い日時のマイグレーションを後からマージすると適用されない。全件を 1 トランザクションで流すため、CREATE INDEX CONCURRENTLY などは別の手順にする。接続は DDL 権限のある直接接続（pooler の transaction モードは不可）。シードは本番で既定では拒否し、実在の個人情報を書かない。0000_initial_schema.sql と _journal.json は drizzle/ と drizzle/meta/ に置く（フォルダー構成は使用例を参照）。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install pg drizzle-orm zod。\n検証: 同梱テスト（drizzleMigrateSeed.test.ts）で、偽の pg Client と一時フォルダーに置いた同梱の SQL・_journal.json を使い、advisory lock の取得 → BEGIN → 4 表の作成 → 記録 → COMMIT → 解放の順、適用済みなら DDL を流さないこと、失敗時の ROLLBACK・解放・切断、設定の誤り（SQL を埋め込む値）の接続前の拒否、シードの on conflict の SQL・トランザクション・本番での拒否を確認。SQL は drizzle-kit 0.31.11 の generate で生成。実際の PostgreSQL への適用は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "PostgreSQL",
+    "Drizzle ORM",
+    "node-postgres",
+    "TypeScript",
+    "Zod"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "postgres",
+    "Postgres（Drizzle / Prisma）",
+    "案件の土台",
+    "drizzle",
+    "migration",
+    "drizzle-kit",
+    "seed",
+    "upsert",
+    "on-conflict",
+    "advisory-lock",
+    "deploy",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "drizzleMigrateSeed.ts",
+      "language": "typescript",
+      "code": "/**\n * drizzle-kit generate が出したマイグレーション（drizzle/0000_*.sql と drizzle/meta/_journal.json）を、\n * drizzle-orm/node-postgres/migrator でアプリ側から適用する（CI / デプロイ前のジョブ / コンテナ起動時）。\n * - 複数のインスタンスが同時に起動しても二重に適用しないよう、セッション単位の advisory lock を取ってから migrate する。\n * - lock_timeout で「長いロック待ちでテーブルを止める」事故を防ぐ。DDL が待たされたら失敗させて再実行する。\n * - 適用済みの記録は drizzle.__drizzle_migrations（drizzle.config.ts の migrations と同じ値にする）。\n * - Drizzle の migrator は「最後に適用した when より新しいもの」だけを流す。ブランチをまたいで古い when の\n *   マイグレーションを後から足すと適用されないので、マージ後に generate し直す。\n * - 1 つのトランザクションで全件を流す（途中で失敗すれば全部戻る）。CREATE INDEX CONCURRENTLY のように\n *   トランザクション内で実行できない文は、別の手順で流す。\n * 接続には DDL 権限のある直接接続（pooler の transaction モードではない）を使う。\n */\nimport { Client, type ClientConfig } from 'pg';\nimport { drizzle } from 'drizzle-orm/node-postgres';\nimport { migrate } from 'drizzle-orm/node-postgres/migrator';\n\nexport interface RunMigrationsOptions {\n  /** 例: process.env.DATABASE_URL（マイグレーション用の直接接続）。 */\n  connectionString?: string;\n  /** 接続済みでない pg の Client を渡す（テスト・独自設定用）。渡したときは connectionString より優先。 */\n  client?: Pick<Client, 'connect' | 'query' | 'end'>;\n  /** drizzle-kit の out（既定 ./drizzle）。meta/_journal.json を含むフォルダー。 */\n  migrationsFolder?: string;\n  migrationsTable?: string;\n  migrationsSchema?: string;\n  /** advisory lock のキー（アプリごとに固定の整数）。同じ DB を共有する別アプリと衝突させない。 */\n  lockKey?: number;\n  /** 他のインスタンスのマイグレーション終了（advisory lock）を待つ上限（既定 '5min'）。 */\n  advisoryLockTimeout?: string;\n  /** DDL がテーブルのロックを待つ上限（既定 '10s'）。超えたら失敗させ、空いている時間に再実行する。 */\n  lockTimeout?: string;\n  /** 1 文の上限（既定 '5min'）。大きな表の作り直しがあるなら延ばす。 */\n  statementTimeout?: string;\n  ssl?: ClientConfig['ssl'];\n  log?: (message: string) => void;\n}\n\nconst DURATION = /^\\d+(ms|s|min|h)?$/;\n\nexport async function runMigrations(options: RunMigrationsOptions): Promise<void> {\n  const {\n    migrationsFolder = './drizzle',\n    migrationsTable = '__drizzle_migrations',\n    migrationsSchema = 'drizzle',\n    lockKey = 72_530_001,\n    advisoryLockTimeout = '5min',\n    lockTimeout = '10s',\n    statementTimeout = '5min',\n    log = (m) => console.info(m),\n  } = options;\n  if (!Number.isSafeInteger(lockKey)) throw new RangeError('lockKey は整数にしてください');\n  for (const v of [advisoryLockTimeout, lockTimeout, statementTimeout]) {\n    if (!DURATION.test(v)) throw new Error(`時間は 10s や 5min の形で指定してください: ${v}`);\n  }\n  if (!options.client && !options.connectionString) throw new Error('connectionString（DATABASE_URL）を指定してください');\n\n  const client = options.client ?? new Client({ connectionString: options.connectionString, ssl: options.ssl, application_name: 'migrate' });\n  await client.connect();\n  let locked = false;\n  try {\n    // SET はパラメーターを取れないため、上で形式を検証した値だけを埋め込む\n    await client.query(`set lock_timeout = '${advisoryLockTimeout}'`);\n    log('マイグレーションのロックを待っています…');\n    await client.query('select pg_advisory_lock($1)', [lockKey]);\n    locked = true;\n    await client.query(`set lock_timeout = '${lockTimeout}'`);\n    await client.query(`set statement_timeout = '${statementTimeout}'`);\n    const started = Date.now();\n    await migrate(drizzle({ client: client as Client }), { migrationsFolder, migrationsTable, migrationsSchema });\n    log(`マイグレーションを適用しました（${Date.now() - started} ms）`);\n  } finally {\n    try {\n      if (locked) await client.query('select pg_advisory_unlock($1)', [lockKey]);\n    } finally {\n      await client.end();\n    }\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "drizzleSeed.ts",
+      "language": "typescript",
+      "code": "/**\n * 開発・検証環境の初期データを入れる、何度実行しても同じ結果になる（冪等な）シード。\n * - organizations は slug、users は email、projects は (organization_id, name) を一意キーにして onConflictDoUpdate。\n * - memberships は (organization_id, user_id) で onConflictDoNothing（既存のロールは上書きしない）。\n * - すべてを 1 トランザクションで入れる（途中で失敗したら何も残さない）。\n * - 本番では既定で実行を拒否する（allowProduction: true のときだけ）。実在の個人情報をシードに書かない。\n */\nimport { sql } from 'drizzle-orm';\nimport { z } from 'zod';\nimport type { NodePgDatabase } from 'drizzle-orm/node-postgres';\nimport * as schema from './drizzleSchema';\nimport { memberships, organizations, projects, users } from './drizzleSchema';\n\nexport const SeedData = z.object({\n  organizations: z\n    .array(\n      z.object({\n        slug: z.string().regex(/^[a-z0-9]+(-[a-z0-9]+)*$/, 'slug は英小文字・数字・ハイフン'),\n        name: z.string().min(1),\n        members: z.array(z.object({ email: z.email(), role: z.enum(schema.MEMBERSHIP_ROLES).default('member') })).default([]),\n        projects: z.array(z.object({ name: z.string().min(1).max(120), description: z.string().nullish() })).default([]),\n      }),\n    )\n    .default([]),\n  users: z.array(z.object({ email: z.email().transform((e) => e.toLowerCase()), displayName: z.string().nullish() })).default([]),\n});\nexport type SeedDataInput = z.input<typeof SeedData>;\n\nexport interface SeedResult {\n  organizations: number;\n  users: number;\n  memberships: number;\n  projects: number;\n}\n\nexport async function seed(\n  db: NodePgDatabase<typeof schema>,\n  input: SeedDataInput,\n  options: { env?: string; allowProduction?: boolean } = {},\n): Promise<SeedResult> {\n  const env = options.env ?? process.env.NODE_ENV;\n  if (env === 'production' && !options.allowProduction) throw new Error('本番環境ではシードを実行しません（allowProduction: true で明示する）');\n  const data = SeedData.parse(input);\n\n  return db.transaction(async (tx) => {\n    const result: SeedResult = { organizations: 0, users: 0, memberships: 0, projects: 0 };\n    const userIds = new Map<string, string>();\n    for (const u of data.users) {\n      const [row] = await tx\n        .insert(users)\n        .values({ email: u.email, displayName: u.displayName ?? null })\n        // excluded は「入れようとした値」。表示名だけ最新にする\n        .onConflictDoUpdate({ target: users.email, set: { displayName: sql`excluded.display_name`, updatedAt: sql`now()` } })\n        .returning({ id: users.id });\n      userIds.set(u.email, row!.id);\n      result.users++;\n    }\n\n    for (const o of data.organizations) {\n      const [org] = await tx\n        .insert(organizations)\n        .values({ slug: o.slug, name: o.name })\n        .onConflictDoUpdate({ target: organizations.slug, set: { name: sql`excluded.name`, updatedAt: sql`now()` } })\n        .returning({ id: organizations.id });\n      result.organizations++;\n\n      for (const m of o.members) {\n        const userId = userIds.get(m.email.toLowerCase());\n        if (!userId) throw new Error(`members の ${m.email} が users にありません`);\n        const inserted = await tx\n          .insert(memberships)\n          .values({ organizationId: org!.id, userId, role: m.role })\n          .onConflictDoNothing({ target: [memberships.organizationId, memberships.userId] })\n          .returning({ id: memberships.id });\n        result.memberships += inserted.length;\n      }\n\n      for (const p of o.projects) {\n        await tx\n          .insert(projects)\n          .values({ organizationId: org!.id, name: p.name, description: p.description ?? null })\n          .onConflictDoUpdate({\n            target: [projects.organizationId, projects.name],\n            set: { description: sql`excluded.description`, updatedAt: sql`now()` },\n          });\n        result.projects++;\n      }\n    }\n    return result;\n  });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "drizzleSchema.ts",
+      "language": "typescript",
+      "code": "/**\n * Drizzle ORM（drizzle-orm 0.45 の pg-core）で書く、マルチテナントの業務スキーマの土台。\n * - organizations（テナント）/ users / memberships（所属とロール）/ projects（テナントに属する業務データ）。\n * - 主キーは uuid（gen_random_uuid()。PostgreSQL 13 以上は拡張なしで使える）。時刻は timestamptz。\n * - updated_at は Drizzle の $onUpdate で「Drizzle 経由の update」のときだけ更新する。SQL を直接流す運用もあるなら\n *   DB 側のトリガー（既存スニペット updated_at_trigger）も併用する。\n * - メールアドレスは小文字で保存する（check 制約）。入力側で toLowerCase してから入れる。\n * 置き場所の例: src/db/schema.ts（drizzle.config.ts の schema と合わせる）。\n * 注意: 列やテーブルの名前を変えると drizzle-kit generate が「削除して追加」と判断することがある。生成された SQL を必ず読む。\n */\nimport { relations, sql } from 'drizzle-orm';\nimport { check, index, pgEnum, pgTable, text, timestamp, unique, uniqueIndex, uuid } from 'drizzle-orm/pg-core';\n\n/** 所属のロール。追加はできるが、値の削除・改名は enum の作り直しになるので慎重に。 */\nexport const membershipRole = pgEnum('membership_role', ['owner', 'admin', 'member']);\nexport const projectStatus = pgEnum('project_status', ['active', 'archived']);\n\nexport const MEMBERSHIP_ROLES = membershipRole.enumValues;\nexport type MembershipRole = (typeof MEMBERSHIP_ROLES)[number];\nexport type ProjectStatus = (typeof projectStatus.enumValues)[number];\n\n/** 作成・更新日時。テーブルごとに列を作るため、関数で毎回新しい列ビルダーを返す。 */\nconst timestamps = () => ({\n  createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),\n  updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' })\n    .notNull()\n    .defaultNow()\n    .$onUpdate(() => new Date()),\n});\n\nexport const organizations = pgTable(\n  'organizations',\n  {\n    id: uuid('id').primaryKey().defaultRandom(),\n    name: text('name').notNull(),\n    /** URL に使う識別子（英小文字・数字・ハイフン）。 */\n    slug: text('slug').notNull(),\n    ...timestamps(),\n  },\n  (t) => [\n    uniqueIndex('organizations_slug_key').on(t.slug),\n    check('organizations_slug_format', sql`${t.slug} ~ '^[a-z0-9]+(-[a-z0-9]+)*$'`),\n  ],\n);\n\nexport const users = pgTable(\n  'users',\n  {\n    id: uuid('id').primaryKey().defaultRandom(),\n    email: text('email').notNull(),\n    displayName: text('display_name'),\n    ...timestamps(),\n  },\n  (t) => [uniqueIndex('users_email_key').on(t.email), check('users_email_lowercase', sql`${t.email} = lower(${t.email})`)],\n);\n\nexport const memberships = pgTable(\n  'memberships',\n  {\n    id: uuid('id').primaryKey().defaultRandom(),\n    organizationId: uuid('organization_id')\n      .notNull()\n      .references(() => organizations.id, { onDelete: 'cascade' }),\n    userId: uuid('user_id')\n      .notNull()\n      .references(() => users.id, { onDelete: 'cascade' }),\n    role: membershipRole('role').notNull().default('member'),\n    ...timestamps(),\n  },\n  (t) => [\n    // 同じテナントに同じ人を二重に所属させない（onConflictDoNothing の対象にもなる）\n    unique('memberships_organization_user_key').on(t.organizationId, t.userId),\n    // 「自分の所属テナント一覧」を引くための索引（organization_id 側は複合ユニークの先頭列で足りる）\n    index('memberships_user_id_idx').on(t.userId),\n  ],\n);\n\nexport const projects = pgTable(\n  'projects',\n  {\n    id: uuid('id').primaryKey().defaultRandom(),\n    organizationId: uuid('organization_id')\n      .notNull()\n      .references(() => organizations.id, { onDelete: 'cascade' }),\n    name: text('name').notNull(),\n    description: text('description'),\n    status: projectStatus('status').notNull().default('active'),\n    /** 作成者が退会しても案件は残す（set null）。 */\n    createdById: uuid('created_by_id').references(() => users.id, { onDelete: 'set null' }),\n    ...timestamps(),\n  },\n  (t) => [\n    unique('projects_organization_name_key').on(t.organizationId, t.name),\n    // テナント内の一覧（状態で絞り、新しい順）に効く複合索引\n    index('projects_organization_status_created_idx').on(t.organizationId, t.status, t.createdAt.desc()),\n    // 外部キーの参照元には索引を張る（users の削除時の set null が全表走査にならないように）\n    index('projects_created_by_id_idx').on(t.createdById),\n  ],\n);\n\nexport const organizationsRelations = relations(organizations, ({ many }) => ({\n  memberships: many(memberships),\n  projects: many(projects),\n}));\n\nexport const usersRelations = relations(users, ({ many }) => ({\n  memberships: many(memberships),\n  createdProjects: many(projects),\n}));\n\nexport const membershipsRelations = relations(memberships, ({ one }) => ({\n  organization: one(organizations, { fields: [memberships.organizationId], references: [organizations.id] }),\n  user: one(users, { fields: [memberships.userId], references: [users.id] }),\n}));\n\nexport const projectsRelations = relations(projects, ({ one }) => ({\n  organization: one(organizations, { fields: [projects.organizationId], references: [organizations.id] }),\n  createdBy: one(users, { fields: [projects.createdById], references: [users.id] }),\n}));\n\nexport type Organization = typeof organizations.$inferSelect;\nexport type NewOrganization = typeof organizations.$inferInsert;\nexport type User = typeof users.$inferSelect;\nexport type NewUser = typeof users.$inferInsert;\nexport type Membership = typeof memberships.$inferSelect;\nexport type NewMembership = typeof memberships.$inferInsert;\nexport type Project = typeof projects.$inferSelect;\nexport type NewProject = typeof projects.$inferInsert;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "0000_initial_schema.sql",
+      "language": "sql",
+      "code": "CREATE TYPE \"public\".\"membership_role\" AS ENUM('owner', 'admin', 'member');--> statement-breakpoint\nCREATE TYPE \"public\".\"project_status\" AS ENUM('active', 'archived');--> statement-breakpoint\nCREATE TABLE \"memberships\" (\n\t\"id\" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,\n\t\"organization_id\" uuid NOT NULL,\n\t\"user_id\" uuid NOT NULL,\n\t\"role\" \"membership_role\" DEFAULT 'member' NOT NULL,\n\t\"created_at\" timestamp with time zone DEFAULT now() NOT NULL,\n\t\"updated_at\" timestamp with time zone DEFAULT now() NOT NULL,\n\tCONSTRAINT \"memberships_organization_user_key\" UNIQUE(\"organization_id\",\"user_id\")\n);\n--> statement-breakpoint\nCREATE TABLE \"organizations\" (\n\t\"id\" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,\n\t\"name\" text NOT NULL,\n\t\"slug\" text NOT NULL,\n\t\"created_at\" timestamp with time zone DEFAULT now() NOT NULL,\n\t\"updated_at\" timestamp with time zone DEFAULT now() NOT NULL,\n\tCONSTRAINT \"organizations_slug_format\" CHECK (\"organizations\".\"slug\" ~ '^[a-z0-9]+(-[a-z0-9]+)*$')\n);\n--> statement-breakpoint\nCREATE TABLE \"projects\" (\n\t\"id\" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,\n\t\"organization_id\" uuid NOT NULL,\n\t\"name\" text NOT NULL,\n\t\"description\" text,\n\t\"status\" \"project_status\" DEFAULT 'active' NOT NULL,\n\t\"created_by_id\" uuid,\n\t\"created_at\" timestamp with time zone DEFAULT now() NOT NULL,\n\t\"updated_at\" timestamp with time zone DEFAULT now() NOT NULL,\n\tCONSTRAINT \"projects_organization_name_key\" UNIQUE(\"organization_id\",\"name\")\n);\n--> statement-breakpoint\nCREATE TABLE \"users\" (\n\t\"id\" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,\n\t\"email\" text NOT NULL,\n\t\"display_name\" text,\n\t\"created_at\" timestamp with time zone DEFAULT now() NOT NULL,\n\t\"updated_at\" timestamp with time zone DEFAULT now() NOT NULL,\n\tCONSTRAINT \"users_email_lowercase\" CHECK (\"users\".\"email\" = lower(\"users\".\"email\"))\n);\n--> statement-breakpoint\nALTER TABLE \"memberships\" ADD CONSTRAINT \"memberships_organization_id_organizations_id_fk\" FOREIGN KEY (\"organization_id\") REFERENCES \"public\".\"organizations\"(\"id\") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint\nALTER TABLE \"memberships\" ADD CONSTRAINT \"memberships_user_id_users_id_fk\" FOREIGN KEY (\"user_id\") REFERENCES \"public\".\"users\"(\"id\") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint\nALTER TABLE \"projects\" ADD CONSTRAINT \"projects_organization_id_organizations_id_fk\" FOREIGN KEY (\"organization_id\") REFERENCES \"public\".\"organizations\"(\"id\") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint\nALTER TABLE \"projects\" ADD CONSTRAINT \"projects_created_by_id_users_id_fk\" FOREIGN KEY (\"created_by_id\") REFERENCES \"public\".\"users\"(\"id\") ON DELETE set null ON UPDATE no action;--> statement-breakpoint\nCREATE INDEX \"memberships_user_id_idx\" ON \"memberships\" USING btree (\"user_id\");--> statement-breakpoint\nCREATE UNIQUE INDEX \"organizations_slug_key\" ON \"organizations\" USING btree (\"slug\");--> statement-breakpoint\nCREATE INDEX \"projects_organization_status_created_idx\" ON \"projects\" USING btree (\"organization_id\",\"status\",\"created_at\" DESC NULLS LAST);--> statement-breakpoint\nCREATE INDEX \"projects_created_by_id_idx\" ON \"projects\" USING btree (\"created_by_id\");--> statement-breakpoint\nCREATE UNIQUE INDEX \"users_email_key\" ON \"users\" USING btree (\"email\");",
+      "role": "implementation"
+    },
+    {
+      "name": "_journal.json",
+      "language": "json",
+      "code": "{\n  \"version\": \"7\",\n  \"dialect\": \"postgresql\",\n  \"entries\": [\n    {\n      \"idx\": 0,\n      \"version\": \"7\",\n      \"when\": 1795861162812,\n      \"tag\": \"0000_initial_schema\",\n      \"breakpoints\": true\n    }\n  ]\n}",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * 使用例: scripts/db/migrate.ts と scripts/db/seed.ts を置き、package.json に次を足す。\n *   \"db:generate\": \"drizzle-kit generate\",\n *   \"db:migrate\":  \"tsx --env-file=.env scripts/db/migrate.ts\",\n *   \"db:seed\":     \"tsx --env-file=.env scripts/db/seed.ts\"\n * フォルダー構成（drizzle-kit generate が作るもの）:\n *   drizzle/0000_initial_schema.sql   … 同梱の 0000_initial_schema.sql と同じ形（文の区切りは --> statement-breakpoint）\n *   drizzle/meta/_journal.json        … 同梱の _journal.json と同じ形（migrator はこれを見て順に流す）\n *   drizzle/meta/0000_snapshot.json   … 次回の generate が差分を取るのに使う（消さない・手で直さない）\n * 生成された SQL は手で直してもよい（データ移行の UPDATE を足すなど）が、適用済みのファイルは書き換えない。\n * デプロイでは「マイグレーション → アプリの起動」の順にし、古いアプリが新しいスキーマでも動くよう、\n * 列の削除・改名は 2 回のリリースに分ける（追加 → 移行 → 旧列の削除）。\n */\nimport { Pool } from 'pg';\nimport { drizzle } from 'drizzle-orm/node-postgres';\nimport * as schema from './drizzleSchema';\nimport { runMigrations } from './drizzleMigrateSeed';\nimport { seed } from './drizzleSeed';\n\n// scripts/db/migrate.ts\nexport async function migrateMain(): Promise<void> {\n  await runMigrations({\n    connectionString: process.env.DATABASE_URL_DIRECT ?? process.env.DATABASE_URL,\n    migrationsFolder: './drizzle',\n    ssl: process.env.DATABASE_SSL_MODE === 'disable' ? false : { rejectUnauthorized: true },\n  });\n}\n\n// scripts/db/seed.ts（架空のデータだけを書く）\nexport async function seedMain(): Promise<void> {\n  // アプリでは drizzleClient の getDb() を使ってよい。ここでは単独で動くよう Pool を直接作る\n  const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 1 });\n  try {\n    const result = await seed(drizzle({ client: pool, schema }), {\n      users: [\n        { email: 'owner@example.com', displayName: '管理者（サンプル）' },\n        { email: 'member@example.com', displayName: 'メンバー（サンプル）' },\n      ],\n      organizations: [\n        {\n          slug: 'demo',\n          name: 'デモ組織',\n          members: [\n            { email: 'owner@example.com', role: 'owner' },\n            { email: 'member@example.com', role: 'member' },\n          ],\n          projects: [{ name: 'サンプル案件', description: '開発用のデータ' }],\n        },\n      ],\n    });\n    console.info('シード完了', result);\n  } finally {\n    await pool.end();\n  }\n}\n\n// 実行するファイルの末尾に書く:\n// migrateMain().catch((e) => { console.error(e); process.exit(1); });\n",
+      "role": "example"
+    },
+    {
+      "name": "drizzleMigrateSeed.test.ts",
+      "language": "typescript",
+      "code": "import { describe, it, expect, afterAll } from 'vitest';\nimport { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';\nimport { tmpdir } from 'node:os';\nimport { join } from 'node:path';\nimport { drizzle } from 'drizzle-orm/node-postgres';\nimport type { Client, Pool } from 'pg';\nimport * as schema from './drizzleSchema';\nimport { runMigrations } from './drizzleMigrateSeed';\nimport { seed } from './drizzleSeed';\n\ntype Call = { text: string; params: unknown[] };\n\n/** DB に接続しない偽の pg Client（名前に Pool を含めない＝Drizzle はこの接続のまま BEGIN する）。 */\nclass FakeClient {\n  calls: Call[] = [];\n  connected = false;\n  ended = false;\n  constructor(private respond: (c: Call) => unknown[] | Error = () => []) {}\n  async connect() {\n    this.connected = true;\n  }\n  async end() {\n    this.ended = true;\n  }\n  async query(cfg: unknown, params?: unknown[]) {\n    const text = typeof cfg === 'string' ? cfg : (cfg as { text: string }).text;\n    const call = { text, params: params ?? [] };\n    this.calls.push(call);\n    const r = this.respond(call);\n    if (r instanceof Error) throw r;\n    return { rows: r, rowCount: r.length, command: '', fields: [] };\n  }\n}\n\nconst here = (f: string) => readFileSync(new URL(`./${f}`, import.meta.url), 'utf8');\nconst dir = mkdtempSync(join(tmpdir(), 'drizzle-migrations-'));\nmkdirSync(join(dir, 'meta'));\nwriteFileSync(join(dir, 'meta', '_journal.json'), here('_journal.json'));\nwriteFileSync(join(dir, '0000_initial_schema.sql'), here('0000_initial_schema.sql'));\nafterAll(() => rmSync(dir, { recursive: true, force: true }));\n\ndescribe('runMigrations', () => {\n  it('advisory lock を取り、同梱の SQL を 1 トランザクションで流し、記録して解放する', async () => {\n    const client = new FakeClient();\n    const logs: string[] = [];\n    await runMigrations({ client: client as unknown as Client, migrationsFolder: dir, log: (m) => logs.push(m) });\n    const texts = client.calls.map((c) => c.text.trim());\n    const lock = texts.indexOf('select pg_advisory_lock($1)');\n    const begin = texts.indexOf('begin');\n    expect(lock).toBeGreaterThan(-1);\n    expect(texts.slice(0, lock)).toEqual([\"set lock_timeout = '5min'\"]);\n    expect(begin).toBeGreaterThan(lock);\n    expect(texts.filter((t) => t.startsWith('CREATE TABLE \"'))).toHaveLength(4);\n    expect(texts.some((t) => t.startsWith('insert into \"drizzle\".\"__drizzle_migrations\"'))).toBe(true);\n    expect(texts.at(-2)).toBe('commit');\n    expect(texts.at(-1)).toBe('select pg_advisory_unlock($1)');\n    expect(client.ended).toBe(true);\n    expect(logs.at(-1)).toMatch(/適用しました/);\n  });\n\n  it('適用済み（記録の created_at が新しい）なら DDL を流さない', async () => {\n    const client = new FakeClient((c) => (c.text.includes('order by created_at desc') ? [{ id: 1, hash: 'h', created_at: String(9e15) }] : []));\n    await runMigrations({ client: client as unknown as Client, migrationsFolder: dir, log: () => {} });\n    expect(client.calls.some((c) => c.text.trim().startsWith('CREATE TABLE \"'))).toBe(false);\n  });\n\n  it('途中で失敗したらロールバックし、ロックを解放して接続を閉じる', async () => {\n    const client = new FakeClient((c) => (c.text.trim().startsWith('CREATE TABLE \"projects\"') ? Object.assign(new Error('lock timeout'), { code: '55P03' }) : []));\n    await expect(runMigrations({ client: client as unknown as Client, migrationsFolder: dir, log: () => {} })).rejects.toThrow();\n    const texts = client.calls.map((c) => c.text.trim());\n    expect(texts).toContain('rollback');\n    expect(texts.at(-1)).toBe('select pg_advisory_unlock($1)');\n    expect(client.ended).toBe(true);\n  });\n\n  it('設定の誤りは接続前に拒否する', async () => {\n    await expect(runMigrations({})).rejects.toThrow(/connectionString/);\n    const client = new FakeClient();\n    await expect(runMigrations({ client: client as unknown as Client, lockTimeout: \"1s'; drop table x; --\" })).rejects.toThrow();\n    expect(client.connected).toBe(false);\n  });\n});\n\ndescribe('seed', () => {\n  const ID = '44444444-4444-4444-8444-444444444444';\n  const makeDb = (client: FakeClient) => drizzle({ client: client as unknown as Pool, schema });\n\n  it('一意キーで upsert / do nothing する SQL を 1 トランザクションで流す', async () => {\n    const client = new FakeClient((c) => (/returning/.test(c.text) ? [[ID]] : []));\n    const result = await seed(\n      makeDb(client),\n      {\n        users: [{ email: 'Owner@Example.com' }],\n        organizations: [{ slug: 'demo', name: 'デモ', members: [{ email: 'owner@example.com', role: 'owner' }], projects: [{ name: '案件A' }] }],\n      },\n      { env: 'development' },\n    );\n    expect(result).toEqual({ users: 1, organizations: 1, memberships: 1, projects: 1 });\n    const texts = client.calls.map((c) => c.text);\n    expect(texts[0]).toBe('begin');\n    expect(texts.at(-1)).toBe('commit');\n    expect(texts.find((t) => t.startsWith('insert into \"users\"'))).toContain('on conflict (\"email\") do update set \"display_name\" = excluded.display_name');\n    expect(texts.find((t) => t.startsWith('insert into \"organizations\"'))).toContain('on conflict (\"slug\") do update set \"name\" = excluded.name');\n    expect(texts.find((t) => t.startsWith('insert into \"memberships\"'))).toContain('on conflict (\"organization_id\",\"user_id\") do nothing');\n    expect(texts.find((t) => t.startsWith('insert into \"projects\"'))).toContain('on conflict (\"organization_id\",\"name\") do update');\n    expect(client.calls.find((c) => c.text.startsWith('insert into \"users\"'))!.params).toContain('owner@example.com');\n  });\n\n  it('本番では拒否し、users にないメンバーは失敗させる', async () => {\n    await expect(seed(makeDb(new FakeClient()), {}, { env: 'production' })).rejects.toThrow(/本番/);\n    const client = new FakeClient((c) => (/returning/.test(c.text) ? [[ID]] : []));\n    await expect(\n      seed(makeDb(client), { organizations: [{ slug: 'demo', name: 'デモ', members: [{ email: 'nobody@example.com' }] }] }, { env: 'test' }),\n    ).rejects.toThrow(/users にありません/);\n    expect(client.calls.at(-1)!.text).toBe('rollback');\n    await expect(seed(makeDb(new FakeClient()), { organizations: [{ slug: 'Bad Slug', name: 'x' }] }, { env: 'test' })).rejects.toThrow();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:42:06.606Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "drizzle-kit generate が出した SQL を drizzle-orm/node-postgres/migrator でデプロイ時に適用するスクリプト（複数インスタンスの同時起動に備えた advisory lock、ロック待ち・1 文の上限、失敗時のロールバックとロックの解放）と、一意キーで upsert / do nothing して何度実行しても同じ結果になる開発用シード。drizzle-kit 0.31 が実際に生成したマイグレーション SQL と meta/_journal.json を同梱する。",
+    "useCases": [
+      "Postgres（Drizzle / Prisma）を新しい案件に組み込むときの土台として。",
+      "drizzle-kit generate が出した SQL を drizzle-orm/node-postgres/migrator でデプロイ時に適用するスクリプト（複数インスタンスの同時起動に備えた advisory lock、ロック待ち・1 文の上限、失敗時のロールバックとロックの解放）と、一意キーで upsert / do nothing して何度実行しても同じ結果になる開発用シード。drizzle-kit 0.31 が実際に生成したマイグレーション SQL と meta/_journal.json を同梱する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "drizzleMigrateSeed.ts",
+      "Postgres（Drizzle / Prisma）",
+      "Drizzle のマイグレーションをデプロイ時に流したい",
+      "マイグレーションの同時実行を防ぎたい",
+      "冪等なシードを書きたい",
+      "onConflictDoUpdate の使い方",
+      "drizzle-kit generate の出力の形",
+      "開発用の初期データを入れたい",
+      "drizzle",
+      "migration",
+      "drizzle-kit",
+      "seed",
+      "upsert",
+      "on-conflict",
+      "advisory-lock",
+      "deploy"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "pg",
+        "range": "^8.23.1",
+        "kind": "runtime",
+        "notes": "node-postgres。型は @types/pg（npm install -D @types/pg）。"
+      },
+      {
+        "name": "drizzle-orm",
+        "range": "^0.45.4",
+        "kind": "runtime",
+        "notes": "Drizzle ORM（migrator・クエリビルダー）。"
+      },
+      {
+        "name": "zod",
+        "range": "^4.6.7",
+        "kind": "runtime",
+        "notes": "シードデータの検証。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install pg drizzle-orm zod。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "drizzleMigrateSeed.ts",
+        "name": "RunMigrationsOptions",
+        "declaration": "export interface RunMigrationsOptions {\n  /** 例: process.env.DATABASE_URL（マイグレーション用の直接接続）。 */\n  connectionString?: string;\n  /** 接続済みでない pg の Client を渡す（テスト・独自設定用）。渡したときは connectionString より優先。 */\n  client?: Pick<Client, 'connect' | 'query' | 'end'>;\n  /** drizzle-kit の out（既定 ./drizzle）。meta/_journal.json を含むフォルダー。 */\n  migrationsFolder?: string;\n  migrationsTable?: string;\n  migrationsSchema?: string;\n  /** advisory lock のキー（アプリごとに固定の整数）。同じ DB を共有する別アプリと衝突させない。 */\n  lockKey?: number;\n  /** 他のインスタンスのマイグレーション終了（advisory lock）を待つ上限（既定 '5min'）。 */\n  advisoryLockTimeout?: string;\n  /** DDL がテーブルのロックを待つ上限（既定 '10s'）。超えたら失敗させ、空いている時間に再実行する。 */\n  lockTimeout?: string;\n  /** 1 文の上限（既定 '5min'）。大きな表の作り直しがあるなら延ばす。 */\n  statementTimeout?: string;\n  ssl?: ClientConfig['ssl'];\n  log?: (message: string) => void;\n}"
+      },
+      {
+        "file": "drizzleMigrateSeed.ts",
+        "name": "runMigrations",
+        "declaration": "export async function runMigrations(options: RunMigrationsOptions): Promise<void>;"
+      },
+      {
+        "file": "drizzleSeed.ts",
+        "name": "SeedData",
+        "declaration": "export const SeedData"
+      },
+      {
+        "file": "drizzleSeed.ts",
+        "name": "SeedDataInput",
+        "declaration": "export type SeedDataInput = z.input<typeof SeedData>;"
+      },
+      {
+        "file": "drizzleSeed.ts",
+        "name": "SeedResult",
+        "declaration": "export interface SeedResult {\n  organizations: number;\n  users: number;\n  memberships: number;\n  projects: number;\n}"
+      },
+      {
+        "file": "drizzleSeed.ts",
+        "name": "seed",
+        "declaration": "export async function seed(\n  db: NodePgDatabase<typeof schema>,\n  input: SeedDataInput,\n  options: { env?: string; allowProduction?: boolean } = {},\n): Promise<SeedResult>;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "membershipRole",
+        "declaration": "export const membershipRole"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "projectStatus",
+        "declaration": "export const projectStatus"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "MEMBERSHIP_ROLES",
+        "declaration": "export const MEMBERSHIP_ROLES"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "MembershipRole",
+        "declaration": "export type MembershipRole = (typeof MEMBERSHIP_ROLES)[number];"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "ProjectStatus",
+        "declaration": "export type ProjectStatus = (typeof projectStatus.enumValues)[number];"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "organizations",
+        "declaration": "export const organizations"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "users",
+        "declaration": "export const users"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "memberships",
+        "declaration": "export const memberships"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "projects",
+        "declaration": "export const projects"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "organizationsRelations",
+        "declaration": "export const organizationsRelations"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "usersRelations",
+        "declaration": "export const usersRelations"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "membershipsRelations",
+        "declaration": "export const membershipsRelations"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "projectsRelations",
+        "declaration": "export const projectsRelations"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "Organization",
+        "declaration": "export type Organization = typeof organizations.$inferSelect;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "NewOrganization",
+        "declaration": "export type NewOrganization = typeof organizations.$inferInsert;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "User",
+        "declaration": "export type User = typeof users.$inferSelect;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "NewUser",
+        "declaration": "export type NewUser = typeof users.$inferInsert;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "Membership",
+        "declaration": "export type Membership = typeof memberships.$inferSelect;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "NewMembership",
+        "declaration": "export type NewMembership = typeof memberships.$inferInsert;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "Project",
+        "declaration": "export type Project = typeof projects.$inferSelect;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "NewProject",
+        "declaration": "export type NewProject = typeof projects.$inferInsert;"
+      },
+      {
+        "file": "0000_initial_schema.sql",
+        "name": "0000_initial_schema",
+        "declaration": "# 0000_initial_schema.sql"
+      },
+      {
+        "file": "_journal.json",
+        "name": "_journal",
+        "declaration": "# _journal.json"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "drizzleMigrateSeed.ts、drizzleSeed.ts、drizzleSchema.ts、0000_initial_schema.sql、_journal.json を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（drizzleMigrateSeed.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "Drizzle の migrator は「最後に適用した when より新しい」マイグレーションだけを流す（ハッシュでは比べない）ので、ブランチで作った古い日時のマイグレーションを後からマージすると適用されない。全件を 1 トランザクションで流すため、CREATE INDEX CONCURRENTLY などは別の手順にする。接続は DDL 権限のある直接接続（pooler の transaction モードは不可）。シードは本番で既定では拒否し、実在の個人情報を書かない。0000_initial_schema.sql と _journal.json は drizzle/ と drizzle/meta/ に置く（フォルダー構成は使用例を参照）。",
+      "同梱テスト（drizzleMigrateSeed.test.ts）で、偽の pg Client と一時フォルダーに置いた同梱の SQL・_journal.json を使い、advisory lock の取得 → BEGIN → 4 表の作成 → 記録 → COMMIT → 解放の順、適用済みなら DDL を流さないこと、失敗時の ROLLBACK・解放・切断、設定の誤り（SQL を埋め込む値）の接続前の拒否、シードの on conflict の SQL・トランザクション・本番での拒否を確認。SQL は drizzle-kit 0.31.11 の generate で生成。実際の PostgreSQL への適用は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（drizzleMigrateSeed.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/postgres/drizzleMigrateSeed.ts",
+    "commit": null,
+    "sha256": "62f47dccd9d9353bf185be27c25f604d3e06f1ec9ea6365397192ed71764baf1",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "drizzleMigrateSeed.ts",
+      "path": "scripts/catalog/stack-library/postgres/drizzleMigrateSeed.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "drizzleSeed.ts",
+      "path": "scripts/catalog/stack-library/postgres/drizzleSeed.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "drizzleSchema.ts",
+      "path": "scripts/catalog/stack-library/postgres/drizzleSchema.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "0000_initial_schema.sql",
+      "path": "scripts/catalog/stack-library/postgres/0000_initial_schema.sql",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "_journal.json",
+      "path": "scripts/catalog/stack-library/postgres/_journal.json",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "56ae35a1cdb3c5331d3a82388c3e28104e34ea2a899782bd989e7168e33b6477",
+    "checkedAt": "2026-11-28T10:54:04.070Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.070Z"
+      }
+    ]
+  }
+}

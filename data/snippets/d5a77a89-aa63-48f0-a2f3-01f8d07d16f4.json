@@ -1,0 +1,392 @@
+{
+  "schemaVersion": 2,
+  "id": "d5a77a89-aa63-48f0-a2f3-01f8d07d16f4",
+  "title": "FastAPI の CRUD ルーター（APIRouter・Pydantic 2：Create / 部分更新 / Read のモデル・カーソルのページング・所有者ごとの 404 と 409・ETag と If-Match の楽観ロック・Depends で差し込むリポジトリの Protocol とメモリ実装）",
+  "description": "create_items_router() で items 資源の一覧・作成・取得・部分更新・削除の APIRouter を作る。Pydantic の ItemCreate / ItemUpdate（送った項目だけ変える）/ ItemRead（内部項目を出さない）、作成日時＋ID のカーソルのページング、他人のものは 404・同名は 409・版の不一致は 412、所有者 ID は認証の依存から受け取り、リポジトリは Protocol と Depends で差し替える（開発・テスト用のメモリ実装つき）。\n前提・注意: このファイルは from __future__ import annotations を使わない（関数内で作る Annotated の依存が文字列の注釈になると、FastAPI がクエリ引数と誤認する）。メモリ実装はプロセス内だけで再起動で消え、複数ワーカーでは共有されない。本番は Protocol を DB で実装し、(owner_id, name) の UNIQUE 制約と UPDATE ... WHERE version = ? で一意性と版を守る。エラーの本文は HTTPException の detail なので、problem+json にするなら fastapi_app のハンドラーと組み合わせる。\n動作環境: Python 3.10 以上。pip install fastapi pydantic。\n検証: 同梱テスト（TestClient・httpx）で作成と Location / ETag、内部項目の非公開、入力の検証（空・長すぎ・余計な項目・UUID・limit の範囲）、所有者ごとの 404、同名の 409（他人は可・自分自身は可）、部分更新と null の扱い、If-Match の 412 と必須化の 428、カーソルのページング（割り切れる件数・status の絞り込み）、不正なカーソルの 400、dependency_overrides での差し替えを確認。FastAPI 0.165.0・Pydantic 2.14・Python 3.13 で実行。DB を使う実装は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Python",
+    "FastAPI",
+    "Pydantic"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "fastapi",
+    "FastAPI",
+    "案件の土台",
+    "fastapi",
+    "python",
+    "crud",
+    "apirouter",
+    "pagination",
+    "cursor-pagination",
+    "partial-update",
+    "optimistic-locking",
+    "etag",
+    "repository-pattern",
+    "dependency-injection",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "fastapi_crud_router.py",
+      "language": "python",
+      "code": "\"\"\"APIRouter の CRUD（FastAPI 0.165 / Pydantic 2）。例として「items」資源を所有者ごとに扱う。\n\n- モデル: ItemCreate（作成）/ ItemUpdate（PATCH の部分更新。送られた項目だけ変える）/ ItemRead（応答）。\n  保存形の ItemRecord は owner_id や internal_note などの内部項目を持つが、response_model=ItemRead で応答には出さない。\n- ページング: 作成日時＋ID のカーソル（不透明な base64url 文字列）。limit は 1〜100。並びは作成の古い順。\n- エラー: 存在しない・他人のもの → 404（存在を漏らさない）、同じ所有者で同名 → 409、If-Match の版が古い → 412、\n  カーソルが不正 → 400。エラーの本文は HTTPException の detail（fastapi_app の problem+json ハンドラーと組み合わせられる）。\n- 依存: リポジトリは ItemRepository（Protocol）で受け、Depends(get_item_repository) で差し込む。\n  既定は app.state.item_repository を返す。テストや別実装は app.dependency_overrides で差し替える。\n  所有者 ID は create_items_router(get_owner_id=...) で渡す依存から取る（認証と組み合わせる。fastapi_auth の Principal.subject など）。\n- 楽観ロック: 応答に ETag（版番号）を付け、PATCH / DELETE は If-Match があれば版を確かめる（require_if_match=True で必須にできる）。\n\nInMemoryItemRepository は開発・テスト用（プロセス内のみ・再起動で消える）。本番は同じ Protocol を DB で実装する\n（name の一意性は (owner_id, name) の UNIQUE 制約、版は UPDATE ... WHERE version = :expected で確かめる）。\n\nルート関数の注釈（Owner など）は関数内で作るため、このファイルでは from __future__ import annotations を使わない\n（文字列の注釈になると FastAPI が依存を解決できず、クエリ引数として扱ってしまう）。\n\"\"\"\nimport asyncio\nimport base64\nimport binascii\nimport json\nimport uuid\nfrom collections.abc import Callable\nfrom dataclasses import dataclass, field, replace\nfrom datetime import UTC, datetime\nfrom typing import Annotated, Any, Literal, Protocol\n\nfrom fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status\nfrom pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator\n\nItemStatus = Literal[\"active\", \"archived\"]\nItemName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]\nItemDescription = Annotated[str, StringConstraints(max_length=2000)]\n\nMAX_PAGE_SIZE = 100\n\n\n# --- モデル -------------------------------------------------------------------------------------\n\n\nclass ItemCreate(BaseModel):\n    model_config = ConfigDict(extra=\"forbid\")\n\n    name: ItemName\n    description: ItemDescription | None = None\n    status: ItemStatus = \"active\"\n\n\nclass ItemUpdate(BaseModel):\n    \"\"\"部分更新。送られた項目だけを変える（model_fields_set）。description は null で消せるが、name・status に null は不可。\"\"\"\n\n    model_config = ConfigDict(extra=\"forbid\")\n\n    name: ItemName | None = None\n    description: ItemDescription | None = None\n    status: ItemStatus | None = None\n\n    @model_validator(mode=\"after\")\n    def _check(self) -> \"ItemUpdate\":\n        if not self.model_fields_set:\n            raise ValueError(\"更新する項目を 1 つ以上指定する\")\n        for name in (\"name\", \"status\"):\n            if name in self.model_fields_set and getattr(self, name) is None:\n                raise ValueError(f\"{name} に null は指定できない\")\n        return self\n\n    def changes(self) -> dict[str, Any]:\n        return self.model_dump(exclude_unset=True)\n\n\nclass ItemRead(BaseModel):\n    model_config = ConfigDict(from_attributes=True)\n\n    id: uuid.UUID\n    name: str\n    description: str | None\n    status: ItemStatus\n    version: int = Field(description=\"楽観ロック用の版。ETag と同じ値\")\n    created_at: datetime\n    updated_at: datetime\n\n\nclass ItemPage(BaseModel):\n    items: list[ItemRead]\n    next_cursor: str | None = Field(description=\"次のページのカーソル。最後のページなら null\")\n\n\n@dataclass\nclass ItemRecord:\n    \"\"\"保存形。owner_id と internal_note は応答に出さない内部項目。\"\"\"\n\n    id: uuid.UUID\n    owner_id: str\n    name: str\n    description: str | None\n    status: ItemStatus\n    created_at: datetime\n    updated_at: datetime\n    version: int = 1\n    internal_note: str | None = None\n\n\n# --- リポジトリ ---------------------------------------------------------------------------------\n\n\nclass DuplicateItemError(Exception):\n    \"\"\"同じ所有者に同名の item がある。\"\"\"\n\n\nclass VersionConflictError(Exception):\n    \"\"\"expected_version と保存されている版が違う（他の更新が先に入った）。\"\"\"\n\n\nCursor = tuple[datetime, uuid.UUID]\n\n\nclass ItemRepository(Protocol):\n    async def get(self, owner_id: str, item_id: uuid.UUID) -> ItemRecord | None: ...\n\n    async def list(self, owner_id: str, *, limit: int, after: Cursor | None = None,\n                   status: ItemStatus | None = None) -> list[ItemRecord]:\n        \"\"\"(created_at, id) の昇順で、after より後を最大 limit 件。\"\"\"\n        ...\n\n    async def create(self, owner_id: str, data: ItemCreate) -> ItemRecord: ...\n\n    async def update(self, owner_id: str, item_id: uuid.UUID, changes: dict[str, Any], *,\n                     expected_version: int | None = None) -> ItemRecord | None:\n        \"\"\"なければ None。版が違えば VersionConflictError、同名なら DuplicateItemError。\"\"\"\n        ...\n\n    async def delete(self, owner_id: str, item_id: uuid.UUID, *, expected_version: int | None = None) -> bool: ...\n\n\n@dataclass\nclass InMemoryItemRepository:\n    \"\"\"メモリ上の実装（開発・テスト用）。asyncio.Lock で読み書きをまとめる。\"\"\"\n\n    now: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))\n    _items: dict[uuid.UUID, ItemRecord] = field(default_factory=dict)\n    _lock: asyncio.Lock = field(default_factory=asyncio.Lock)\n\n    async def get(self, owner_id: str, item_id: uuid.UUID) -> ItemRecord | None:\n        rec = self._items.get(item_id)\n        return replace(rec) if rec and rec.owner_id == owner_id else None\n\n    async def list(self, owner_id: str, *, limit: int, after: Cursor | None = None,\n                   status: ItemStatus | None = None) -> list[ItemRecord]:\n        rows = sorted((r for r in self._items.values() if r.owner_id == owner_id and (status is None or r.status == status)),\n                      key=lambda r: (r.created_at, r.id))\n        if after is not None:\n            rows = [r for r in rows if (r.created_at, r.id) > after]\n        return [replace(r) for r in rows[:limit]]\n\n    async def create(self, owner_id: str, data: ItemCreate) -> ItemRecord:\n        async with self._lock:\n            self._ensure_unique(owner_id, data.name, None)\n            ts = self.now()\n            rec = ItemRecord(id=uuid.uuid4(), owner_id=owner_id, name=data.name, description=data.description,\n                             status=data.status, created_at=ts, updated_at=ts)\n            self._items[rec.id] = rec\n            return replace(rec)\n\n    async def update(self, owner_id: str, item_id: uuid.UUID, changes: dict[str, Any], *,\n                     expected_version: int | None = None) -> ItemRecord | None:\n        async with self._lock:\n            rec = self._items.get(item_id)\n            if rec is None or rec.owner_id != owner_id:\n                return None\n            if expected_version is not None and rec.version != expected_version:\n                raise VersionConflictError\n            if \"name\" in changes:\n                self._ensure_unique(owner_id, changes[\"name\"], item_id)\n            updated = replace(rec, **changes, version=rec.version + 1, updated_at=self.now())\n            self._items[item_id] = updated\n            return replace(updated)\n\n    async def delete(self, owner_id: str, item_id: uuid.UUID, *, expected_version: int | None = None) -> bool:\n        async with self._lock:\n            rec = self._items.get(item_id)\n            if rec is None or rec.owner_id != owner_id:\n                return False\n            if expected_version is not None and rec.version != expected_version:\n                raise VersionConflictError\n            del self._items[item_id]\n            return True\n\n    def _ensure_unique(self, owner_id: str, name: str, exclude: uuid.UUID | None) -> None:\n        if any(r.owner_id == owner_id and r.name == name and r.id != exclude for r in self._items.values()):\n            raise DuplicateItemError(name)\n\n\ndef get_item_repository(request: Request) -> ItemRepository:\n    \"\"\"既定のリポジトリ（app.state.item_repository）。差し替えは app.dependency_overrides[get_item_repository]。\"\"\"\n    repo = getattr(request.app.state, \"item_repository\", None)\n    if repo is None:\n        raise RuntimeError(\"app.state.item_repository が未設定（lifespan で用意するか dependency_overrides で差し替える）\")\n    return repo\n\n\n# --- カーソルと ETag ----------------------------------------------------------------------------\n\n\ndef encode_cursor(rec: ItemRecord) -> str:\n    raw = json.dumps([rec.created_at.isoformat(), str(rec.id)], separators=(\",\", \":\")).encode()\n    return base64.urlsafe_b64encode(raw).decode().rstrip(\"=\")\n\n\ndef decode_cursor(cursor: str) -> Cursor:\n    try:\n        raw = base64.urlsafe_b64decode(cursor + \"=\" * (-len(cursor) % 4))\n        ts, item_id = json.loads(raw)\n        parsed = datetime.fromisoformat(ts)\n        if parsed.tzinfo is None:\n            raise ValueError(\"タイムゾーンがない\")\n        return parsed, uuid.UUID(item_id)\n    except (binascii.Error, ValueError, TypeError, UnicodeDecodeError):\n        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=\"cursor が不正\") from None\n\n\ndef etag_of(rec: ItemRecord) -> str:\n    return f'\"{rec.version}\"'\n\n\ndef parse_if_match(value: str | None) -> int | None:\n    \"\"\"If-Match: \"3\" / W/\"3\" → 3。* や未指定は None（版を確かめない）。\"\"\"\n    if value is None or value.strip() == \"*\":\n        return None\n    v = value.strip().removeprefix(\"W/\").strip('\"')\n    if not v.isdigit():\n        raise HTTPException(status.HTTP_412_PRECONDITION_FAILED, detail=\"If-Match の値が不正\")\n    return int(v)\n\n\n# --- ルーター -----------------------------------------------------------------------------------\n\n\ndef create_items_router(*, get_owner_id: Callable[..., Any], prefix: str = \"/items\", tags: list[str] | None = None,\n                        require_if_match: bool = False) -> APIRouter:\n    \"\"\"items の CRUD ルーターを作る。get_owner_id は所有者 ID（str）を返す依存（未認証なら 401 を投げる）。\"\"\"\n    router = APIRouter(prefix=prefix, tags=tags or [\"items\"])\n    Owner = Annotated[str, Depends(get_owner_id)]\n    Repo = Annotated[ItemRepository, Depends(get_item_repository)]\n    IfMatch = Annotated[str | None, Header(alias=\"If-Match\")]\n\n    def expected_version(if_match: str | None) -> int | None:\n        if require_if_match and if_match is None:\n            raise HTTPException(status.HTTP_428_PRECONDITION_REQUIRED, detail=\"If-Match ヘッダーが必要\")\n        return parse_if_match(if_match)\n\n    def not_found() -> HTTPException:\n        return HTTPException(status.HTTP_404_NOT_FOUND, detail=\"item が見つからない\")\n\n    @router.get(\"\", response_model=ItemPage, summary=\"一覧（カーソルのページング）\")\n    async def list_items(owner: Owner, repo: Repo,\n                         limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = 20,\n                         cursor: Annotated[str | None, Query(max_length=512)] = None,\n                         status_: Annotated[ItemStatus | None, Query(alias=\"status\")] = None) -> ItemPage:\n        after = decode_cursor(cursor) if cursor else None\n        rows = await repo.list(owner, limit=limit + 1, after=after, status=status_)  # 1 件多く取って次の有無を知る\n        page = rows[:limit]\n        next_cursor = encode_cursor(page[-1]) if len(rows) > limit else None\n        return ItemPage(items=[ItemRead.model_validate(r) for r in page], next_cursor=next_cursor)\n\n    @router.post(\"\", response_model=ItemRead, status_code=status.HTTP_201_CREATED, summary=\"作成\",\n                 responses={409: {\"description\": \"同名の item がある\"}})\n    async def create_item(body: ItemCreate, owner: Owner, repo: Repo, request: Request, response: Response) -> ItemRead:\n        try:\n            rec = await repo.create(owner, body)\n        except DuplicateItemError:\n            raise HTTPException(status.HTTP_409_CONFLICT, detail=\"同じ名前の item がすでにある\") from None\n        response.headers[\"Location\"] = str(request.url_for(\"get_item\", item_id=str(rec.id)))\n        response.headers[\"ETag\"] = etag_of(rec)\n        return ItemRead.model_validate(rec)\n\n    @router.get(\"/{item_id}\", response_model=ItemRead, name=\"get_item\", summary=\"1 件取得\",\n                responses={404: {\"description\": \"見つからない\"}})\n    async def get_item(item_id: uuid.UUID, owner: Owner, repo: Repo, response: Response) -> ItemRead:\n        rec = await repo.get(owner, item_id)\n        if rec is None:\n            raise not_found()\n        response.headers[\"ETag\"] = etag_of(rec)\n        return ItemRead.model_validate(rec)\n\n    @router.patch(\"/{item_id}\", response_model=ItemRead, summary=\"部分更新\",\n                  responses={404: {\"description\": \"見つからない\"}, 409: {\"description\": \"同名の item がある\"},\n                             412: {\"description\": \"If-Match の版が古い\"}})\n    async def update_item(item_id: uuid.UUID, body: ItemUpdate, owner: Owner, repo: Repo, response: Response,\n                          if_match: IfMatch = None) -> ItemRead:\n        try:\n            rec = await repo.update(owner, item_id, body.changes(), expected_version=expected_version(if_match))\n        except DuplicateItemError:\n            raise HTTPException(status.HTTP_409_CONFLICT, detail=\"同じ名前の item がすでにある\") from None\n        except VersionConflictError:\n            raise HTTPException(status.HTTP_412_PRECONDITION_FAILED, detail=\"他の更新が先に入った。読み直してから更新する\") from None\n        if rec is None:\n            raise not_found()\n        response.headers[\"ETag\"] = etag_of(rec)\n        return ItemRead.model_validate(rec)\n\n    @router.delete(\"/{item_id}\", status_code=status.HTTP_204_NO_CONTENT, summary=\"削除\",\n                   responses={404: {\"description\": \"見つからない\"}, 412: {\"description\": \"If-Match の版が古い\"}})\n    async def delete_item(item_id: uuid.UUID, owner: Owner, repo: Repo, if_match: IfMatch = None) -> Response:\n        try:\n            deleted = await repo.delete(owner, item_id, expected_version=expected_version(if_match))\n        except VersionConflictError:\n            raise HTTPException(status.HTTP_412_PRECONDITION_FAILED, detail=\"他の更新が先に入った\") from None\n        if not deleted:\n            raise not_found()\n        return Response(status_code=status.HTTP_204_NO_CONTENT)\n\n    return router\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"使用例: items の CRUD ルーターを認証と組み合わせて載せる。\n\n所有者 ID は認証済みの利用者から取る。ここでは fastapi_auth の get_principal を使う例を示す\n（使わない場合は、401 を投げて所有者 ID を返す任意の依存を渡す）。\n呼び出し例:\n    GET    /api/v1/items?limit=20&status=active        → {\"items\": [...], \"next_cursor\": \"...\"}\n    GET    /api/v1/items?cursor=<next_cursor>\n    POST   /api/v1/items  {\"name\": \"見積書テンプレート\"}   → 201、Location と ETag\n    PATCH  /api/v1/items/<id>  If-Match: \"1\"  {\"status\": \"archived\"}  → 200（版が古ければ 412）\n    DELETE /api/v1/items/<id>  If-Match: \"2\"           → 204\n\"\"\"\nfrom contextlib import AsyncExitStack\nfrom typing import Annotated, Any\n\nfrom fastapi import Depends\n\nfrom fastapi_app import Settings, create_app\nfrom fastapi_auth import JWTVerifier, OIDCSettings, Principal, get_principal\nfrom fastapi_crud_router import InMemoryItemRepository, create_items_router\n\n\ndef owner_id(principal: Annotated[Principal, Depends(get_principal)]) -> str:\n    # テナントを分けるなら f\"{principal.claims['tid']}:{principal.subject}\" のように組み合わせる\n    return principal.subject\n\n\nasync def resources(settings: Settings, stack: AsyncExitStack) -> dict[str, Any]:\n    return {}\n\n\napp = create_app(\n    routers=[create_items_router(get_owner_id=owner_id, require_if_match=True)],\n    resources=resources,\n)\n# 本番は ItemRepository を DB で実装して差し替える（Protocol に合わせるだけで、ルーターは変えない）\napp.state.item_repository = InMemoryItemRepository()\napp.state.jwt_verifier = JWTVerifier(OIDCSettings())  # 環境変数 OIDC_ISSUER / OIDC_AUDIENCE / OIDC_JWKS_URL から読む\n",
+      "role": "example"
+    },
+    {
+      "name": "test_fastapi_crud_router.py",
+      "language": "python",
+      "code": "\"\"\"fastapi_crud_router のテスト。TestClient で CRUD・部分更新・ページング・404 / 409 / 412・内部項目の非公開を確かめる。\"\"\"\nfrom __future__ import annotations\n\nimport asyncio\nimport uuid\nfrom datetime import UTC, datetime, timedelta\nfrom typing import Annotated\n\nimport pytest\nfrom fastapi import FastAPI, Header, HTTPException\nfrom fastapi.testclient import TestClient\n\nfrom fastapi_crud_router import (\n    InMemoryItemRepository, ItemCreate, ItemRepository, create_items_router, decode_cursor, get_item_repository,\n)\n\n\ndef owner_from_header(x_user: Annotated[str | None, Header()] = None) -> str:\n    \"\"\"テスト用の所有者。本番は認証の依存（Principal.subject など）を渡す。\"\"\"\n    if not x_user:\n        raise HTTPException(401, detail=\"未認証\")\n    return x_user\n\n\nclass Clock:\n    def __init__(self) -> None:\n        self.t = datetime(2026, 1, 1, tzinfo=UTC)\n\n    def __call__(self) -> datetime:\n        self.t += timedelta(seconds=1)\n        return self.t\n\n\n@pytest.fixture()\ndef repo() -> InMemoryItemRepository:\n    return InMemoryItemRepository(now=Clock())\n\n\ndef make_client(repo: ItemRepository, **kwargs) -> TestClient:\n    app = FastAPI()\n    app.state.item_repository = repo\n    app.include_router(create_items_router(get_owner_id=owner_from_header, **kwargs), prefix=\"/api\")\n    return TestClient(app)\n\n\n@pytest.fixture()\ndef client(repo: InMemoryItemRepository) -> TestClient:\n    return make_client(repo)\n\n\nA = {\"X-User\": \"user-a\"}\nB = {\"X-User\": \"user-b\"}\n\n\ndef test_作成と取得_内部項目は出さない(client: TestClient, repo: InMemoryItemRepository):\n    r = client.post(\"/api/items\", json={\"name\": \"  ノート  \", \"description\": \"説明\"}, headers=A)\n    assert r.status_code == 201\n    body = r.json()\n    assert body[\"name\"] == \"ノート\" and body[\"status\"] == \"active\" and body[\"version\"] == 1\n    assert set(body) == {\"id\", \"name\", \"description\", \"status\", \"version\", \"created_at\", \"updated_at\"}\n    assert r.headers[\"location\"] == f\"http://testserver/api/items/{body['id']}\"\n    assert r.headers[\"etag\"] == '\"1\"'\n    # 内部項目を入れても応答には出ない\n    repo._items[uuid.UUID(body[\"id\"])].internal_note = \"社内メモ\"\n    got = client.get(f\"/api/items/{body['id']}\", headers=A)\n    assert got.status_code == 200 and \"社内メモ\" not in got.text and \"owner_id\" not in got.json()\n\n\ndef test_入力の検証(client: TestClient):\n    assert client.post(\"/api/items\", json={\"name\": \"\"}, headers=A).status_code == 422\n    assert client.post(\"/api/items\", json={\"name\": \"x\" * 101}, headers=A).status_code == 422\n    assert client.post(\"/api/items\", json={\"name\": \"a\", \"owner_id\": \"user-b\"}, headers=A).status_code == 422  # 余計な項目は拒否\n    assert client.post(\"/api/items\", json={\"name\": \"a\", \"status\": \"deleted\"}, headers=A).status_code == 422\n    assert client.get(\"/api/items/not-a-uuid\", headers=A).status_code == 422\n    assert client.get(\"/api/items?limit=0\", headers=A).status_code == 422\n    assert client.get(\"/api/items?limit=101\", headers=A).status_code == 422\n\n\ndef test_未認証は依存が_401(client: TestClient):\n    assert client.get(\"/api/items\").status_code == 401\n\n\ndef test_同名は_409_他人の同名は可(client: TestClient):\n    assert client.post(\"/api/items\", json={\"name\": \"same\"}, headers=A).status_code == 201\n    r = client.post(\"/api/items\", json={\"name\": \"same\"}, headers=A)\n    assert r.status_code == 409 and r.json()[\"detail\"] == \"同じ名前の item がすでにある\"\n    assert client.post(\"/api/items\", json={\"name\": \"same\"}, headers=B).status_code == 201\n\n\ndef test_他人の_item_は_404(client: TestClient):\n    item = client.post(\"/api/items\", json={\"name\": \"a\"}, headers=A).json()\n    assert client.get(f\"/api/items/{item['id']}\", headers=B).status_code == 404\n    assert client.patch(f\"/api/items/{item['id']}\", json={\"name\": \"b\"}, headers=B).status_code == 404\n    assert client.delete(f\"/api/items/{item['id']}\", headers=B).status_code == 404\n    assert client.get(f\"/api/items/{uuid.uuid4()}\", headers=A).status_code == 404\n\n\ndef test_部分更新は送った項目だけ変える(client: TestClient):\n    item = client.post(\"/api/items\", json={\"name\": \"a\", \"description\": \"残す\"}, headers=A).json()\n    r = client.patch(f\"/api/items/{item['id']}\", json={\"status\": \"archived\"}, headers=A)\n    assert r.status_code == 200\n    assert r.json()[\"description\"] == \"残す\" and r.json()[\"status\"] == \"archived\" and r.json()[\"version\"] == 2\n    assert r.json()[\"updated_at\"] > item[\"updated_at\"]\n    # description は null で消せる\n    assert client.patch(f\"/api/items/{item['id']}\", json={\"description\": None}, headers=A).json()[\"description\"] is None\n    # name に null・空の本文は 422\n    assert client.patch(f\"/api/items/{item['id']}\", json={\"name\": None}, headers=A).status_code == 422\n    assert client.patch(f\"/api/items/{item['id']}\", json={}, headers=A).status_code == 422\n\n\ndef test_更新で同名にすると_409(client: TestClient):\n    client.post(\"/api/items\", json={\"name\": \"a\"}, headers=A)\n    b = client.post(\"/api/items\", json={\"name\": \"b\"}, headers=A).json()\n    assert client.patch(f\"/api/items/{b['id']}\", json={\"name\": \"a\"}, headers=A).status_code == 409\n    assert client.patch(f\"/api/items/{b['id']}\", json={\"name\": \"b\"}, headers=A).status_code == 200  # 自分自身と同名は可\n\n\ndef test_If_Match_の楽観ロック(client: TestClient):\n    item = client.post(\"/api/items\", json={\"name\": \"a\"}, headers=A).json()\n    url = f\"/api/items/{item['id']}\"\n    assert client.patch(url, json={\"name\": \"b\"}, headers={**A, \"If-Match\": '\"1\"'}).status_code == 200\n    r = client.patch(url, json={\"name\": \"c\"}, headers={**A, \"If-Match\": '\"1\"'})\n    assert r.status_code == 412\n    assert client.patch(url, json={\"name\": \"c\"}, headers={**A, \"If-Match\": 'W/\"2\"'}).status_code == 200\n    assert client.patch(url, json={\"name\": \"d\"}, headers={**A, \"If-Match\": \"abc\"}).status_code == 412\n    assert client.delete(url, headers={**A, \"If-Match\": '\"2\"'}).status_code == 412\n    assert client.delete(url, headers={**A, \"If-Match\": \"*\"}).status_code == 204\n    assert client.get(url, headers=A).status_code == 404\n\n\ndef test_If_Match_を必須にできる(repo: InMemoryItemRepository):\n    c = make_client(repo, require_if_match=True)\n    item = c.post(\"/api/items\", json={\"name\": \"a\"}, headers=A).json()\n    assert c.patch(f\"/api/items/{item['id']}\", json={\"name\": \"b\"}, headers=A).status_code == 428\n    assert c.delete(f\"/api/items/{item['id']}\", headers=A).status_code == 428\n\n\ndef test_カーソルのページング(client: TestClient):\n    ids = [client.post(\"/api/items\", json={\"name\": f\"n{i}\", \"status\": \"archived\" if i % 3 == 0 else \"active\"}, headers=A).json()[\"id\"]\n           for i in range(7)]\n    client.post(\"/api/items\", json={\"name\": \"other\"}, headers=B)\n    seen: list[str] = []\n    cursor = None\n    pages = 0\n    while True:\n        q = \"/api/items?limit=3\" + (f\"&cursor={cursor}\" if cursor else \"\")\n        page = client.get(q, headers=A).json()\n        seen += [i[\"id\"] for i in page[\"items\"]]\n        pages += 1\n        cursor = page[\"next_cursor\"]\n        if cursor is None:\n            break\n    assert seen == ids and pages == 3\n    # ちょうど割り切れるときは最後に空ページを作らない\n    page = client.get(\"/api/items?limit=7\", headers=A).json()\n    assert len(page[\"items\"]) == 7 and page[\"next_cursor\"] is None\n    # status で絞る\n    archived = client.get(\"/api/items?status=archived\", headers=A).json()[\"items\"]\n    assert [i[\"name\"] for i in archived] == [\"n0\", \"n3\", \"n6\"]\n\n\n@pytest.mark.parametrize(\"cursor\", [\"!!!\", \"bm90LWpzb24\", \"WyJ4IiwieSJd\", \"WyIyMDI2LTAxLTAxVDAwOjAwOjAwIiwgImEiXQ\"])\ndef test_不正なカーソルは_400(client: TestClient, cursor: str):\n    r = client.get(f\"/api/items?cursor={cursor}\", headers=A)\n    assert r.status_code == 400 and r.json()[\"detail\"] == \"cursor が不正\"\n\n\ndef test_dependency_overrides_で差し替える():\n    app = FastAPI()\n    other = InMemoryItemRepository()\n    app.include_router(create_items_router(get_owner_id=lambda: \"fixed-owner\"))\n    app.dependency_overrides[get_item_repository] = lambda: other\n    c = TestClient(app)\n    assert c.post(\"/items\", json={\"name\": \"x\"}).status_code == 201\n    assert len(other._items) == 1\n\n\ndef test_リポジトリ未設定は分かる例外():\n    app = FastAPI()\n    app.include_router(create_items_router(get_owner_id=lambda: \"o\"))\n    with pytest.raises(RuntimeError, match=\"item_repository\"):\n        TestClient(app).get(\"/items\")\n\n\ndef test_メモリ実装は返した値を書き換えても保存側に影響しない():\n    async def run() -> None:\n        repo = InMemoryItemRepository()\n        rec = await repo.create(\"o\", ItemCreate(name=\"a\"))\n        rec.name = \"書き換え\"\n        got = await repo.get(\"o\", rec.id)\n        assert got is not None and got.name == \"a\"\n\n    asyncio.run(run())\n\n\ndef test_カーソルの往復():\n    with pytest.raises(HTTPException):\n        decode_cursor(\"\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "create_items_router() で items 資源の一覧・作成・取得・部分更新・削除の APIRouter を作る。Pydantic の ItemCreate / ItemUpdate（送った項目だけ変える）/ ItemRead（内部項目を出さない）、作成日時＋ID のカーソルのページング、他人のものは 404・同名は 409・版の不一致は 412、所有者 ID は認証の依存から受け取り、リポジトリは Protocol と Depends で差し替える（開発・テスト用のメモリ実装つき）。",
+    "useCases": [
+      "FastAPIを新しい案件に組み込むときの土台として。",
+      "create_items_router() で items 資源の一覧・作成・取得・部分更新・削除の APIRouter を作る。Pydantic の ItemCreate / ItemUpdate（送った項目だけ変える）/ ItemRead（内部項目を出さない）、作成日時＋ID のカーソルのページング、他人のものは 404・同名は 409・版の不一致は 412、所有者 ID は認証の依存から受け取り、リポジトリは Protocol と Depends で差し替える（開発・テスト用のメモリ実装つき）。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "fastapi_crud_router.py",
+      "FastAPI",
+      "FastAPI で CRUD の API を作りたい",
+      "FastAPI で PATCH の部分更新をしたい",
+      "FastAPI でカーソルのページングをしたい",
+      "FastAPI のリポジトリを Depends で差し替えたい",
+      "FastAPI の応答で内部の項目を隠したい",
+      "fastapi",
+      "python",
+      "crud",
+      "apirouter",
+      "pagination",
+      "cursor-pagination",
+      "partial-update",
+      "optimistic-locking",
+      "etag",
+      "repository-pattern",
+      "dependency-injection"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "asyncio",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "base64",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "binascii",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "json",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "uuid",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "collections.abc",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "datetime",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "fastapi",
+        "range": ">=0.165",
+        "kind": "runtime",
+        "notes": "pip install fastapi。APIRouter・Depends・Query・Header。"
+      },
+      {
+        "name": "pydantic",
+        "range": ">=2.10",
+        "kind": "runtime",
+        "notes": "pip install pydantic。fastapi に同梱（StringConstraints・model_validator・from_attributes）。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install fastapi pydantic。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "ItemCreate",
+        "declaration": "class ItemCreate"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "ItemUpdate",
+        "declaration": "class ItemUpdate"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "_check",
+        "declaration": "def _check(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "changes",
+        "declaration": "def changes(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "ItemRead",
+        "declaration": "class ItemRead"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "ItemPage",
+        "declaration": "class ItemPage"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "ItemRecord",
+        "declaration": "class ItemRecord"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "DuplicateItemError",
+        "declaration": "class DuplicateItemError"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "VersionConflictError",
+        "declaration": "class VersionConflictError"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "ItemRepository",
+        "declaration": "class ItemRepository"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "get",
+        "declaration": "def get(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "list",
+        "declaration": "def list(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "create",
+        "declaration": "def create(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "update",
+        "declaration": "def update(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "delete",
+        "declaration": "def delete(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "InMemoryItemRepository",
+        "declaration": "class InMemoryItemRepository"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "get",
+        "declaration": "def get(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "list",
+        "declaration": "def list(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "create",
+        "declaration": "def create(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "update",
+        "declaration": "def update(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "delete",
+        "declaration": "def delete(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "_ensure_unique",
+        "declaration": "def _ensure_unique(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "get_item_repository",
+        "declaration": "def get_item_repository(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "encode_cursor",
+        "declaration": "def encode_cursor(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "decode_cursor",
+        "declaration": "def decode_cursor(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "etag_of",
+        "declaration": "def etag_of(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "parse_if_match",
+        "declaration": "def parse_if_match(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "create_items_router",
+        "declaration": "def create_items_router(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "expected_version",
+        "declaration": "def expected_version(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "not_found",
+        "declaration": "def not_found(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "list_items",
+        "declaration": "def list_items(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "create_item",
+        "declaration": "def create_item(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "get_item",
+        "declaration": "def get_item(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "update_item",
+        "declaration": "def update_item(...)"
+      },
+      {
+        "file": "fastapi_crud_router.py",
+        "name": "delete_item",
+        "declaration": "def delete_item(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "fastapi_crud_router.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_fastapi_crud_router.py）を同じフォルダーに置き、pytest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "このファイルは from __future__ import annotations を使わない（関数内で作る Annotated の依存が文字列の注釈になると、FastAPI がクエリ引数と誤認する）。メモリ実装はプロセス内だけで再起動で消え、複数ワーカーでは共有されない。本番は Protocol を DB で実装し、(owner_id, name) の UNIQUE 制約と UPDATE ... WHERE version = ? で一意性と版を守る。エラーの本文は HTTPException の detail なので、problem+json にするなら fastapi_app のハンドラーと組み合わせる。",
+      "同梱テスト（TestClient・httpx）で作成と Location / ETag、内部項目の非公開、入力の検証（空・長すぎ・余計な項目・UUID・limit の範囲）、所有者ごとの 404、同名の 409（他人は可・自分自身は可）、部分更新と null の扱い、If-Match の 412 と必須化の 428、カーソルのページング（割り切れる件数・status の絞り込み）、不正なカーソルの 400、dependency_overrides での差し替えを確認。FastAPI 0.165.0・Pydantic 2.14・Python 3.13 で実行。DB を使う実装は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・pytest を実行する。",
+      "同梱のテスト（test_fastapi_crud_router.py）を実行する（pip install fastapi pydantic pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/fastapi/fastapi_crud_router.py",
+    "commit": null,
+    "sha256": "6dd36706c4a8743f487081ff25c8bfa7b6721d95b43561d19e9ad78c0d56e812",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "fastapi_crud_router.py",
+      "path": "scripts/catalog/stack-library/fastapi/fastapi_crud_router.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "2afdcd105d01cad34bd7b329ab81f80d4b0052030bfb1fa3082c6469cb475a8b",
+    "checkedAt": "2026-11-28T10:53:53.674Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（18 passed, 1 warning）。外部サービス（JWKS など）は差し替えて未接続",
+        "command": "npm run catalog:test-databricks -- --library=stack-library",
+        "checkedAt": "2026-11-28T10:53:53.674Z"
+      }
+    ]
+  }
+}

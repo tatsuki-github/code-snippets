@@ -1,0 +1,206 @@
+{
+  "schemaVersion": 2,
+  "id": "355b8368-3f3a-4bfc-8536-6eae80decaa0",
+  "title": "useRealtimeTable（Supabase Realtime の postgres_changes を状態に反映：INSERT / UPDATE / DELETE・filter・再接続時の取り直しと取得中の変更の適用・unmount で removeChannel）と presence の useRoomPresence",
+  "description": "Supabase Realtime の postgres_changes を購読し、テーブルの行を React の状態に保つフック。購読が SUBSCRIBED になるたびに一覧を取り直して切断中の取りこぼしを埋め、取り直しの最中に届いた変更はその結果の上に適用し直す。主キーでの置き換え・削除、並べ替え、filter の安全な組み立て、アンマウント・条件の変更での removeChannel と遅れた結果の破棄を行う。同じ部屋を開いている利用者を presence で返す useRoomPresence を含む。\n前提・注意: テーブルを supabase_realtime の publication に追加する必要がある。RLS が効き、ログイン中の利用者が select できる行の変更だけが届く。DELETE には filter が効かず、old には主キーしか入らない（replica identity full で全列）。変更の配信は行ごとに RLS を評価するので、購読者が多い表では負荷が高い（多いなら Broadcast を検討）。fetchRows は filter と同じ条件で絞る。client は描画ごとに変えない（変えると購読し直す）。presence の meta は同じ部屋の全員に配られるので個人情報を入れない。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install react @supabase/supabase-js。\n検証: 同梱テスト（useRealtimeTable.test.ts、jsdom と @testing-library/react の renderHook）で、偽の channel を使い、applyChange の各イベント・他テナントの DELETE・重複 INSERT、filter の組み立てと拒否、SUBSCRIBED での取得と変更の反映・unmount での removeChannel、エラー後の再接続での取り直しと取得中の変更の適用、取得の失敗・unmount 後に返った結果の破棄と AbortSignal、enabled と filter の変更での購読し直し、presence の track と sync での参加者の一覧を確認。実際の Supabase Realtime への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "React",
+    "Supabase",
+    "TypeScript"
+  ],
+  "category": "Hooks",
+  "tags": [
+    "typescript",
+    "supabase",
+    "Supabase",
+    "案件の土台",
+    "supabase-realtime",
+    "postgres-changes",
+    "presence",
+    "react-hook",
+    "live-update",
+    "websocket",
+    "reconnect",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "useRealtimeTable.ts",
+      "language": "typescript",
+      "code": "'use client';\n/**\n * Supabase Realtime の postgres_changes を購読し、テーブルの行を React の状態に反映するフック（と presence の例）。\n * - 購読が SUBSCRIBED になるたびに fetchRows で取り直す（初回と、切断からの再接続時の取りこぼしを埋める）。\n *   取り直しの最中に届いた変更は控えておき、取得結果の上に適用し直す。\n * - INSERT / UPDATE は主キーで置き換え、DELETE は主キーで取り除く。sort を渡すと並べ直す。\n * - アンマウント・条件の変更で removeChannel し、遅れて返ってきた取得結果は捨てる（AbortSignal も渡す）。\n * 前提・注意:\n * - テーブルを supabase_realtime の publication に入れる（alter publication supabase_realtime add table public.projects;）。\n * - RLS が効く（ログイン中の利用者が select できる行の変更だけが届く）。ブラウザーのクライアント（publishable キー）で使う。\n * - DELETE には filter が効かず、old には主キーしか入らない（replica identity full にすれば全列）。主キーで消すだけなので\n *   他テナントの DELETE が届いても一覧にない行は変わらない。\n * - 変更の配信は「行ごとに RLS を評価」するため、購読者が多い表では負荷が高い。多いなら Broadcast を検討する。\n */\nimport { useCallback, useEffect, useRef, useState } from 'react';\nimport type { RealtimeChannel, RealtimePostgresChangesPayload, SupabaseClient } from '@supabase/supabase-js';\n\nexport type RowLike = Record<string, unknown>;\n/** フックが使うクライアントの部分（テストでは偽物を渡せる）。 */\nexport type RealtimeClientLike = Pick<SupabaseClient, 'channel' | 'removeChannel'>;\nexport type RealtimeStatus = 'connecting' | 'live' | 'reconnecting' | 'error' | 'closed';\n\n/** postgres_changes の filter（列=eq.値）を安全に組み立てる。 */\nexport function eqFilter(column: string, value: string | number): string {\n  if (!/^[a-z_][a-z0-9_]*$/i.test(column)) throw new Error(`列名が不正です: ${column}`);\n  const v = String(value);\n  if (/[,()]/.test(v)) throw new Error('filter の値に , ( ) は使えません');\n  return `${column}=eq.${v}`;\n}\n\n/** 変更 1 件を行の配列に反映する（純粋関数）。 */\nexport function applyChange<Row extends RowLike>(rows: Row[], payload: RealtimePostgresChangesPayload<Row>, primaryKey: keyof Row & string): Row[] {\n  if (payload.eventType === 'DELETE') {\n    const id = (payload.old as Partial<Row>)[primaryKey];\n    return id === undefined ? rows : rows.filter((r) => r[primaryKey] !== id);\n  }\n  const row = payload.new as Row;\n  const i = rows.findIndex((r) => r[primaryKey] === row[primaryKey]);\n  if (i === -1) return [...rows, row];\n  const next = rows.slice();\n  next[i] = row;\n  return next;\n}\n\nexport interface UseRealtimeTableOptions<Row extends RowLike> {\n  client: RealtimeClientLike;\n  table: string;\n  schema?: string;\n  /** 例: eqFilter('organization_id', orgId)。fetchRows の絞り込みと必ずそろえる。 */\n  filter?: string;\n  /** 初回と再接続時の取得。購読と同じ条件で絞る。 */\n  fetchRows: (signal: AbortSignal) => Promise<Row[]>;\n  primaryKey?: keyof Row & string;\n  sort?: (a: Row, b: Row) => number;\n  /** false の間は購読しない（ログイン前など）。 */\n  enabled?: boolean;\n  onError?: (error: Error) => void;\n}\n\nexport interface UseRealtimeTableResult<Row> {\n  rows: Row[];\n  status: RealtimeStatus;\n  error: Error | null;\n  /** 手動で取り直す（画面の再表示時など）。 */\n  refetch: () => void;\n}\n\nexport function useRealtimeTable<Row extends RowLike>(options: UseRealtimeTableOptions<Row>): UseRealtimeTableResult<Row> {\n  const { client, table, schema = 'public', filter, primaryKey = 'id' as keyof Row & string, enabled = true } = options;\n  const [rows, setRows] = useState<Row[]>([]);\n  const [status, setStatus] = useState<RealtimeStatus>('connecting');\n  const [error, setError] = useState<Error | null>(null);\n  // 毎回変わる関数は ref で最新を持ち、購読のやり直しを起こさない\n  const latest = useRef(options);\n  latest.current = options;\n  const refetchRef = useRef<() => void>(() => {});\n\n  useEffect(() => {\n    if (!enabled) {\n      setStatus('closed');\n      return;\n    }\n    let disposed = false;\n    let controller: AbortController | null = null;\n    let buffer: RealtimePostgresChangesPayload<Row>[] | null = null;\n    let everLive = false;\n    const sorted = (list: Row[]) => (latest.current.sort ? list.slice().sort(latest.current.sort) : list);\n    const fail = (e: unknown) => {\n      const err = e instanceof Error ? e : new Error(String(e));\n      setError(err);\n      latest.current.onError?.(err);\n    };\n\n    const load = async () => {\n      controller?.abort();\n      const ac = new AbortController();\n      controller = ac;\n      buffer = [];\n      try {\n        const fetched = await latest.current.fetchRows(ac.signal);\n        if (disposed || ac.signal.aborted) return;\n        const pending = buffer ?? [];\n        buffer = null;\n        setRows(sorted(pending.reduce((acc, p) => applyChange(acc, p, primaryKey), fetched)));\n        setError(null);\n      } catch (e) {\n        buffer = null;\n        if (!disposed && !ac.signal.aborted) fail(e);\n      }\n    };\n    refetchRef.current = () => void load();\n\n    const channelName = `rt:${schema}:${table}:${filter ?? '*'}:${Math.random().toString(36).slice(2, 10)}`;\n    const channel: RealtimeChannel = client\n      .channel(channelName)\n      .on<Row>('postgres_changes', { event: '*', schema, table, ...(filter ? { filter } : {}) }, (payload) => {\n        if (disposed) return;\n        if (buffer) buffer.push(payload);\n        setRows((prev) => sorted(applyChange(prev, payload, primaryKey)));\n      })\n      .subscribe((state, err) => {\n        if (disposed) return;\n        if (state === 'SUBSCRIBED') {\n          everLive = true;\n          setStatus('live');\n          void load();\n        } else if (state === 'CHANNEL_ERROR' || state === 'TIMED_OUT') {\n          // realtime-js が自動で再接続し、つながれば再び SUBSCRIBED が来る\n          setStatus(everLive ? 'reconnecting' : 'error');\n          if (err) fail(err);\n        } else if (state === 'CLOSED') {\n          setStatus('closed');\n        }\n      });\n\n    return () => {\n      disposed = true;\n      controller?.abort();\n      refetchRef.current = () => {};\n      void client.removeChannel(channel);\n    };\n  }, [client, table, schema, filter, primaryKey, enabled]);\n\n  const refetch = useCallback(() => refetchRef.current(), []);\n  return { rows, status, error, refetch };\n}\n\nexport interface PresenceMember<Meta> {\n  key: string;\n  metas: Meta[];\n}\n\n/**\n * presence の例: 同じ room を開いている利用者の一覧。key には利用者の ID を使う（同じ人の複数タブは metas にまとまる）。\n * meta に個人情報を入れない（同じ room の全員に配られる）。private チャンネルにするなら realtime.messages の RLS が要る。\n */\nexport function useRoomPresence<Meta extends RowLike>(options: { client: RealtimeClientLike; room: string; key: string; meta: Meta; enabled?: boolean }): PresenceMember<Meta>[] {\n  const { client, room, key, enabled = true } = options;\n  const [members, setMembers] = useState<PresenceMember<Meta>[]>([]);\n  const metaRef = useRef(options.meta);\n  metaRef.current = options.meta;\n\n  useEffect(() => {\n    if (!enabled) return;\n    let disposed = false;\n    const channel = client.channel(`presence:${room}`, { config: { presence: { key, enabled: true } } });\n    channel\n      .on('presence', { event: 'sync' }, () => {\n        if (disposed) return;\n        const state = channel.presenceState<Meta>();\n        setMembers(\n          Object.entries(state)\n            .map(([k, metas]) => ({ key: k, metas: metas.map(({ presence_ref: _ref, ...m }) => m as unknown as Meta) }))\n            .sort((a, b) => a.key.localeCompare(b.key)),\n        );\n      })\n      .subscribe((state) => {\n        if (state === 'SUBSCRIBED' && !disposed) void channel.track(metaRef.current);\n      });\n    return () => {\n      disposed = true;\n      // チャンネルを外せば presence からも抜ける（他の参加者には leave が届く）\n      void client.removeChannel(channel);\n    };\n  }, [client, room, key, enabled]);\n\n  return members;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.tsx",
+      "language": "tsx",
+      "code": "/**\n * 使用例: テナントの案件一覧をリアルタイムに更新し、同じ画面を開いている人を表示する（クライアント コンポーネント）。\n * 事前に SQL エディターで:\n *   alter publication supabase_realtime add table public.projects;\n *   -- DELETE で全列がほしいなら（WAL が増える）: alter table public.projects replica identity full;\n * RLS: projects の select ポリシーで、所属テナントの行だけが見えるようにしておく（届く変更もそれで絞られる）。\n */\n'use client';\nimport type { SupabaseClient } from '@supabase/supabase-js';\nimport { eqFilter, useRealtimeTable, useRoomPresence } from './useRealtimeTable';\n\ntype ProjectRow = { id: string; organization_id: string; name: string; status: 'active' | 'archived'; created_at: string };\n\n/**\n * supabase はブラウザー用のクライアント（@supabase/ssr の createBrowserClient。supabaseClients スニペットの\n * createSupabaseBrowserClient）。描画のたびに別のものを渡すと購読し直すので、useMemo などで固定して渡す。\n */\nexport function LiveProjects(props: { supabase: SupabaseClient; organizationId: string; userId: string; displayName: string }) {\n  const { supabase, organizationId, userId, displayName } = props;\n  const { rows, status, error, refetch } = useRealtimeTable<ProjectRow>({\n    client: supabase,\n    table: 'projects',\n    filter: eqFilter('organization_id', organizationId),\n    fetchRows: async (signal) => {\n      const { data, error } = await supabase\n        .from('projects')\n        .select('id, organization_id, name, status, created_at')\n        .eq('organization_id', organizationId)\n        .order('created_at', { ascending: false })\n        .limit(200)\n        .abortSignal(signal);\n      if (error) throw error;\n      return data as ProjectRow[];\n    },\n    sort: (a, b) => b.created_at.localeCompare(a.created_at),\n  });\n  const viewers = useRoomPresence({ client: supabase, room: `org:${organizationId}:projects`, key: userId, meta: { name: displayName } });\n\n  return (\n    <section>\n      <p>\n        {status === 'live' ? '同期中' : status === 'reconnecting' ? '再接続中…' : status}\n        {error && <button onClick={refetch}>再読み込み</button>}\n      </p>\n      <p>閲覧中: {viewers.map((v) => v.metas[0]?.name ?? v.key).join('、')}</p>\n      <ul>\n        {rows.map((p) => (\n          <li key={p.id}>\n            {p.name}（{p.status}）\n          </li>\n        ))}\n      </ul>\n    </section>\n  );\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "useRealtimeTable.test.ts",
+      "language": "typescript",
+      "code": "// @vitest-environment jsdom\nimport { describe, it, expect, vi } from 'vitest';\nimport { act, renderHook, waitFor } from '@testing-library/react';\nimport { applyChange, eqFilter, useRealtimeTable, useRoomPresence, type RealtimeClientLike } from './useRealtimeTable';\n\ntype Row = { id: string; name: string };\ntype Status = 'SUBSCRIBED' | 'CHANNEL_ERROR' | 'TIMED_OUT' | 'CLOSED';\n\n/** 偽の RealtimeChannel。on で登録された関数を覚え、テストから変更・状態を流す。 */\nfunction fakeClient() {\n  const channels: FakeChannel[] = [];\n  class FakeChannel {\n    handlers: { type: string; filter: Record<string, unknown>; cb: (p?: unknown) => void }[] = [];\n    statusCb: ((s: Status, e?: Error) => void) | undefined;\n    tracked: unknown[] = [];\n    presence: Record<string, ({ presence_ref: string } & Record<string, unknown>)[]> = {};\n    removed = false;\n    constructor(public name: string, public opts?: unknown) {}\n    on(type: string, filter: Record<string, unknown>, cb: (p?: unknown) => void) {\n      this.handlers.push({ type, filter, cb });\n      return this;\n    }\n    subscribe(cb: (s: Status, e?: Error) => void) {\n      this.statusCb = cb;\n      return this;\n    }\n    presenceState() {\n      return this.presence;\n    }\n    async track(meta: unknown) {\n      this.tracked.push(meta);\n      return 'ok';\n    }\n    emit(type: string, payload?: unknown) {\n      for (const h of this.handlers.filter((x) => x.type === type)) h.cb(payload);\n    }\n  }\n  const client = {\n    channel: vi.fn((name: string, opts?: unknown) => {\n      const c = new FakeChannel(name, opts);\n      channels.push(c);\n      return c;\n    }),\n    removeChannel: vi.fn(async (c: FakeChannel) => {\n      c.removed = true;\n      return 'ok' as const;\n    }),\n  };\n  return { client: client as unknown as RealtimeClientLike, raw: client, channels };\n}\nconst change = (eventType: 'INSERT' | 'UPDATE' | 'DELETE', row: Partial<Row>) => ({\n  schema: 'public',\n  table: 'projects',\n  commit_timestamp: '',\n  errors: [],\n  eventType,\n  new: eventType === 'DELETE' ? {} : row,\n  old: eventType === 'DELETE' ? row : {},\n});\nconst deferred = <T,>() => {\n  let resolve!: (v: T) => void;\n  const promise = new Promise<T>((r) => (resolve = r));\n  return { promise, resolve };\n};\n\ndescribe('applyChange / eqFilter', () => {\n  it('INSERT は追加、UPDATE は置き換え、DELETE は主キーで削除', () => {\n    let rows: Row[] = [{ id: '1', name: 'a' }];\n    rows = applyChange(rows, change('INSERT', { id: '2', name: 'b' }) as never, 'id');\n    rows = applyChange(rows, change('UPDATE', { id: '1', name: 'a2' }) as never, 'id');\n    expect(rows).toEqual([{ id: '1', name: 'a2' }, { id: '2', name: 'b' }]);\n    rows = applyChange(rows, change('DELETE', { id: '2' }) as never, 'id');\n    expect(rows).toEqual([{ id: '1', name: 'a2' }]);\n    // 一覧にない行の DELETE（他テナントなど）は何も変えない\n    expect(applyChange(rows, change('DELETE', { id: 'x' }) as never, 'id')).toEqual(rows);\n    // 既にある行の INSERT（取り直しと重なった）は置き換え\n    expect(applyChange(rows, change('INSERT', { id: '1', name: 'a3' }) as never, 'id')).toEqual([{ id: '1', name: 'a3' }]);\n  });\n  it('filter を安全に組み立てる', () => {\n    expect(eqFilter('organization_id', 'abc')).toBe('organization_id=eq.abc');\n    expect(() => eqFilter('bad;col', 'x')).toThrow();\n    expect(() => eqFilter('id', '1,2')).toThrow();\n  });\n});\n\ndescribe('useRealtimeTable', () => {\n  it('SUBSCRIBED で取得し、変更を反映し、unmount で removeChannel', async () => {\n    const { client, raw, channels } = fakeClient();\n    const fetchRows = vi.fn(async () => [{ id: '1', name: 'a' }]);\n    const { result, unmount } = renderHook(() =>\n      useRealtimeTable<Row>({ client, table: 'projects', filter: 'org_id=eq.o1', fetchRows, sort: (a, b) => a.id.localeCompare(b.id) }),\n    );\n    const ch = channels[0]!;\n    expect(ch.handlers[0]!.filter).toEqual({ event: '*', schema: 'public', table: 'projects', filter: 'org_id=eq.o1' });\n    expect(result.current.status).toBe('connecting');\n    act(() => ch.statusCb!('SUBSCRIBED'));\n    await waitFor(() => expect(result.current.rows).toEqual([{ id: '1', name: 'a' }]));\n    expect(result.current.status).toBe('live');\n\n    act(() => ch.emit('postgres_changes', change('INSERT', { id: '0', name: 'z' })));\n    act(() => ch.emit('postgres_changes', change('UPDATE', { id: '1', name: 'a2' })));\n    expect(result.current.rows).toEqual([{ id: '0', name: 'z' }, { id: '1', name: 'a2' }]);\n    act(() => ch.emit('postgres_changes', change('DELETE', { id: '0' })));\n    expect(result.current.rows).toEqual([{ id: '1', name: 'a2' }]);\n\n    unmount();\n    expect(raw.removeChannel).toHaveBeenCalledWith(ch);\n  });\n\n  it('再接続（エラーの後の SUBSCRIBED）で取り直し、取得中に届いた変更を上に適用する', async () => {\n    const { client, channels } = fakeClient();\n    let call = 0;\n    const second = deferred<Row[]>();\n    const fetchRows = vi.fn(async () => (++call === 1 ? [{ id: '1', name: 'a' }] : second.promise));\n    const onError = vi.fn();\n    const { result } = renderHook(() => useRealtimeTable<Row>({ client, table: 'projects', fetchRows, onError }));\n    const ch = channels[0]!;\n    act(() => ch.statusCb!('SUBSCRIBED'));\n    await waitFor(() => expect(result.current.rows).toHaveLength(1));\n\n    act(() => ch.statusCb!('CHANNEL_ERROR', new Error('socket closed')));\n    expect(result.current.status).toBe('reconnecting');\n    expect(onError).toHaveBeenCalled();\n\n    act(() => ch.statusCb!('SUBSCRIBED'));\n    // 取得の途中で届いた変更\n    act(() => ch.emit('postgres_changes', change('INSERT', { id: '3', name: 'c' })));\n    await act(async () => second.resolve([{ id: '1', name: 'a' }, { id: '2', name: 'b' }]));\n    expect(fetchRows).toHaveBeenCalledTimes(2);\n    expect(result.current.rows.map((r) => r.id)).toEqual(['1', '2', '3']);\n    expect(result.current.status).toBe('live');\n    expect(result.current.error).toBeNull();\n  });\n\n  it('取得の失敗は error に入り、unmount 後に返った結果は捨てる', async () => {\n    const { client, channels } = fakeClient();\n    const fetchRows = vi.fn(async () => Promise.reject(new Error('permission denied')));\n    const { result } = renderHook(() => useRealtimeTable<Row>({ client, table: 'projects', fetchRows }));\n    act(() => channels[0]!.statusCb!('SUBSCRIBED'));\n    await waitFor(() => expect(result.current.error?.message).toBe('permission denied'));\n\n    const slow = deferred<Row[]>();\n    const f2 = fakeClient();\n    let signal: AbortSignal | undefined;\n    const hook = renderHook(() =>\n      useRealtimeTable<Row>({\n        client: f2.client,\n        table: 'projects',\n        fetchRows: (s) => {\n          signal = s;\n          return slow.promise;\n        },\n      }),\n    );\n    act(() => f2.channels[0]!.statusCb!('SUBSCRIBED'));\n    hook.unmount();\n    expect(signal?.aborted).toBe(true);\n    await act(async () => slow.resolve([{ id: '9', name: 'late' }]));\n    expect(hook.result.current.rows).toEqual([]);\n  });\n\n  it('enabled: false なら購読しない。filter が変われば購読し直す', () => {\n    const { client, raw, channels } = fakeClient();\n    const fetchRows = async () => [];\n    const { rerender, result } = renderHook((p: { enabled: boolean; filter: string }) => useRealtimeTable<Row>({ client, table: 'projects', fetchRows, ...p }), {\n      initialProps: { enabled: false, filter: 'org_id=eq.a' },\n    });\n    expect(raw.channel).not.toHaveBeenCalled();\n    expect(result.current.status).toBe('closed');\n    rerender({ enabled: true, filter: 'org_id=eq.a' });\n    rerender({ enabled: true, filter: 'org_id=eq.b' });\n    expect(channels).toHaveLength(2);\n    expect(channels[0]!.removed).toBe(true);\n    expect(channels[1]!.handlers[0]!.filter.filter).toBe('org_id=eq.b');\n  });\n});\n\ndescribe('useRoomPresence', () => {\n  it('SUBSCRIBED で自分を track し、sync で参加者の一覧を返す', () => {\n    const { client, raw, channels } = fakeClient();\n    const { result, unmount } = renderHook(() => useRoomPresence({ client, room: 'org:1', key: 'user-a', meta: { name: 'A' } }));\n    const ch = channels[0]!;\n    expect(ch.name).toBe('presence:org:1');\n    expect(ch.opts).toEqual({ config: { presence: { key: 'user-a', enabled: true } } });\n    act(() => ch.statusCb!('SUBSCRIBED'));\n    expect(ch.tracked).toEqual([{ name: 'A' }]);\n    ch.presence = { 'user-b': [{ presence_ref: 'r2', name: 'B' }], 'user-a': [{ presence_ref: 'r1', name: 'A' }] };\n    act(() => ch.emit('presence'));\n    expect(result.current).toEqual([\n      { key: 'user-a', metas: [{ name: 'A' }] },\n      { key: 'user-b', metas: [{ name: 'B' }] },\n    ]);\n    unmount();\n    expect(raw.removeChannel).toHaveBeenCalledWith(ch);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Supabase Realtime の postgres_changes を購読し、テーブルの行を React の状態に保つフック。購読が SUBSCRIBED になるたびに一覧を取り直して切断中の取りこぼしを埋め、取り直しの最中に届いた変更はその結果の上に適用し直す。主キーでの置き換え・削除、並べ替え、filter の安全な組み立て、アンマウント・条件の変更での removeChannel と遅れた結果の破棄を行う。同じ部屋を開いている利用者を presence で返す useRoomPresence を含む。",
+    "useCases": [
+      "Supabaseを新しい案件に組み込むときの土台として。",
+      "Supabase Realtime の postgres_changes を購読し、テーブルの行を React の状態に保つフック。購読が SUBSCRIBED になるたびに一覧を取り直して切断中の取りこぼしを埋め、取り直しの最中に届いた変更はその結果の上に適用し直す。主キーでの置き換え・削除、並べ替え、filter の安全な組み立て、アンマウント・条件の変更での removeChannel と遅れた結果の破棄を行う。同じ部屋を開いている利用者を presence で返す useRoomPresence を含む。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "useRealtimeTable.ts",
+      "Supabase",
+      "Supabase のリアルタイムで一覧を更新したい",
+      "postgres_changes を React で購読",
+      "テーブルの変更を画面に即時反映",
+      "Supabase Realtime の再接続で取りこぼしたくない",
+      "誰が見ているかを表示したい",
+      "presence の使い方",
+      "supabase-realtime",
+      "postgres-changes",
+      "presence",
+      "react-hook",
+      "live-update",
+      "websocket",
+      "reconnect"
+    ],
+    "runtime": "browser",
+    "ssr": "client-only",
+    "dependencies": [
+      {
+        "name": "react",
+        "range": "^19.3.0",
+        "kind": "runtime",
+        "notes": "useEffect・useState などを使う。"
+      },
+      {
+        "name": "@supabase/supabase-js",
+        "range": "^2.119.2",
+        "kind": "runtime",
+        "notes": "型（SupabaseClient・RealtimeChannel・RealtimePostgresChangesPayload）だけを import する。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install react @supabase/supabase-js。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "useRealtimeTable.ts",
+        "name": "RowLike",
+        "declaration": "export type RowLike = Record<string, unknown>;"
+      },
+      {
+        "file": "useRealtimeTable.ts",
+        "name": "RealtimeClientLike",
+        "declaration": "export type RealtimeClientLike = Pick<SupabaseClient, 'channel' | 'removeChannel'>;"
+      },
+      {
+        "file": "useRealtimeTable.ts",
+        "name": "RealtimeStatus",
+        "declaration": "export type RealtimeStatus = 'connecting' | 'live' | 'reconnecting' | 'error' | 'closed';"
+      },
+      {
+        "file": "useRealtimeTable.ts",
+        "name": "eqFilter",
+        "declaration": "export function eqFilter(column: string, value: string | number): string;"
+      },
+      {
+        "file": "useRealtimeTable.ts",
+        "name": "applyChange",
+        "declaration": "export function applyChange<Row extends RowLike>(rows: Row[], payload: RealtimePostgresChangesPayload<Row>, primaryKey: keyof Row & string): Row[];"
+      },
+      {
+        "file": "useRealtimeTable.ts",
+        "name": "UseRealtimeTableOptions",
+        "declaration": "export interface UseRealtimeTableOptions<Row extends RowLike> {\n  client: RealtimeClientLike;\n  table: string;\n  schema?: string;\n  /** 例: eqFilter('organization_id', orgId)。fetchRows の絞り込みと必ずそろえる。 */\n  filter?: string;\n  /** 初回と再接続時の取得。購読と同じ条件で絞る。 */\n  fetchRows: (signal: AbortSignal) => Promise<Row[]>;\n  primaryKey?: keyof Row & string;\n  sort?: (a: Row, b: Row) => number;\n  /** false の間は購読しない（ログイン前など）。 */\n  enabled?: boolean;\n  onError?: (error: Error) => void;\n}"
+      },
+      {
+        "file": "useRealtimeTable.ts",
+        "name": "UseRealtimeTableResult",
+        "declaration": "export interface UseRealtimeTableResult<Row> {\n  rows: Row[];\n  status: RealtimeStatus;\n  error: Error | null;\n  /** 手動で取り直す（画面の再表示時など）。 */\n  refetch: () => void;\n}"
+      },
+      {
+        "file": "useRealtimeTable.ts",
+        "name": "useRealtimeTable",
+        "declaration": "export function useRealtimeTable<Row extends RowLike>(options: UseRealtimeTableOptions<Row>): UseRealtimeTableResult<Row>;"
+      },
+      {
+        "file": "useRealtimeTable.ts",
+        "name": "PresenceMember",
+        "declaration": "export interface PresenceMember<Meta> {\n  key: string;\n  metas: Meta[];\n}"
+      },
+      {
+        "file": "useRealtimeTable.ts",
+        "name": "useRoomPresence",
+        "declaration": "export function useRoomPresence<Meta extends RowLike>(options: { client: RealtimeClientLike; room: string; key: string; meta: Meta; enabled?: boolean }): PresenceMember<Meta>[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.tsx"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "useRealtimeTable.ts を配置する（import のパスを調整する）。",
+      "example.tsx を参考に組み込む。",
+      "同梱のテスト（useRealtimeTable.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "テーブルを supabase_realtime の publication に追加する必要がある。RLS が効き、ログイン中の利用者が select できる行の変更だけが届く。DELETE には filter が効かず、old には主キーしか入らない（replica identity full で全列）。変更の配信は行ごとに RLS を評価するので、購読者が多い表では負荷が高い（多いなら Broadcast を検討）。fetchRows は filter と同じ条件で絞る。client は描画ごとに変えない（変えると購読し直す）。presence の meta は同じ部屋の全員に配られるので個人情報を入れない。",
+      "同梱テスト（useRealtimeTable.test.ts、jsdom と @testing-library/react の renderHook）で、偽の channel を使い、applyChange の各イベント・他テナントの DELETE・重複 INSERT、filter の組み立てと拒否、SUBSCRIBED での取得と変更の反映・unmount での removeChannel、エラー後の再接続での取り直しと取得中の変更の適用、取得の失敗・unmount 後に返った結果の破棄と AbortSignal、enabled と filter の変更での購読し直し、presence の track と sync での参加者の一覧を確認。実際の Supabase Realtime への接続は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（useRealtimeTable.test.ts）を実行する。",
+      "example.tsx の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/supabase/useRealtimeTable.ts",
+    "commit": null,
+    "sha256": "ebd4d7b682fc8a9f788c26c75a98c53051a3ffcd04a5c866fd4315587039a6f1",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "useRealtimeTable.ts",
+      "path": "scripts/catalog/stack-library/supabase/useRealtimeTable.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "62ba2ea50ad19ceaf942d6e9171ffb41f7bb7a58b950839dedc257ed8d8ee816",
+    "checkedAt": "2026-11-28T10:54:04.073Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.073Z"
+      }
+    ]
+  }
+}
