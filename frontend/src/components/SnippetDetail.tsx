@@ -49,7 +49,6 @@ export function SnippetDetail({
         <>
           <div className="detail-header">
             <div>
-              <div className="eyebrow">SNIPPET DETAIL</div>
               <h2>{current.title}</h2>
               <p>{current.description || "説明はありません"}</p>
               <div className="chips">
@@ -69,21 +68,6 @@ export function SnippetDetail({
               <FiStar />
             </button>
           </div>
-          <p className="verification-status">
-            検証記録:{" "}
-            {current.verificationStatus === "current"
-              ? "登録コードに対する記録あり（詳細は導入ガイド参照）"
-              : current.verificationStatus === "stale"
-                ? "コード・利用条件の変更後に再検証が必要"
-                : "未確認"}
-          </p>
-          <ReuseSummary value={current.reuse} />
-          <button
-            className="ai-guide-button"
-            onClick={() => void copyGuide(current.id)}
-          >
-            <FiCopy /> AI向け導入ガイドをコピー
-          </button>
           <div className="view-switch" role="group" aria-label="表示切り替え">
             <button
               aria-pressed={view === "code"}
@@ -175,6 +159,21 @@ export function SnippetDetail({
               <FiTrash2 /> 削除
             </button>
           </div>
+          <p className="verification-status">
+            検証記録:{" "}
+            {current.verificationStatus === "current"
+              ? "登録コードに対する記録あり（詳細は導入ガイド参照）"
+              : current.verificationStatus === "stale"
+                ? "コード・利用条件の変更後に再検証が必要"
+                : "未確認"}
+          </p>
+          <button
+            className="ai-guide-button"
+            onClick={() => void copyGuide(current.id)}
+          >
+            <FiCopy /> AI向け導入ガイドをコピー
+          </button>
+          <ReuseSummary value={current.reuse} />
         </>
       ) : (
         <div className="empty detail-empty">

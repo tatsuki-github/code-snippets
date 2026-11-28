@@ -162,19 +162,7 @@ export function App() {
           }}
         />
         <main>
-          <div className="intro">
-            <div>
-              <div className="eyebrow">YOUR WORKSPACE / LIBRARY</div>
-              <h1>
-                スニペット<span>ライブラリ</span>
-              </h1>
-              <p>よく使うコードを、いつでもすぐそばに。</p>
-            </div>
-            <div className="count">
-              <strong>{items.length.toString().padStart(2, "0")}</strong>
-              <span>TOTAL SNIPPETS</span>
-            </div>
-          </div>
+          <h1 className="visually-hidden">スニペットライブラリ</h1>
           <div className="content">
             <SnippetList
               {...{ items, list, selected, order, setOrder, newSnippet }}

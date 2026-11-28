@@ -16,7 +16,6 @@ export function LibraryHeader({
         </span>
         <span>
           snippet<span className="brand-accent">.</span>
-          <small>YOUR CODE LIBRARY</small>
         </span>
       </div>
       <div className="search">
