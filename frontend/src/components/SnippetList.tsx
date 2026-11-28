@@ -77,9 +77,6 @@ export function SnippetList({
             }}
           >
             <div className="card-top">
-              <span className="file-icon">
-                <FiCode />
-              </span>
               <span className="card-category">{s.category}</span>
               {s.favorite && <FiStar className="starred" />}
             </div>
