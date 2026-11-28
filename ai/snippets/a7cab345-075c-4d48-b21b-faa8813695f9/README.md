@@ -1,8 +1,8 @@
 # プロンプト配布版の内容ハッシュと同じ版の上書き防止
 
 ID: a7cab345-075c-4d48-b21b-faa8813695f9
-Revision: 1
-Fingerprint: d1013a81b2a0d0bcc27fa569419e8bf3544bbb490abeed5264e9867c56c6f711
+Revision: 2
+Fingerprint: b24b4086f81be1d2323bb7103ef1e59cb1c1216b6b2614b5c790d8451f1ae599
 
 ## 用途
 プロンプトとモデル設定を同じ版として固定し、後から違う内容を同じ版名で公開する操作を拒否します。
@@ -49,7 +49,7 @@ Runtime: node; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典

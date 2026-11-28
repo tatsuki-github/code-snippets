@@ -1,0 +1,155 @@
+{
+  "schemaVersion": 2,
+  "id": "d5a2fa90-fe37-4bf7-8197-8fbdd6cb4494",
+  "title": "生成 AI のモデル切り替え（429・5xx・タイムアウトで次のモデルへ・続けて失敗したモデルのクールダウン）",
+  "description": "主モデルが過負荷・障害のとき、優先順に次のモデルへ回す。入力の誤り（400・401 など）は打ち切り、続けて失敗したモデルは一定時間後回しにする。呼び出しは関数で渡すので SDK に依存しない。\n前提・注意: モデルごとに出力の癖・上限トークン・ツール対応が違うので、切り替え先でも同じ出力検証を通す。課金・データ送信先が変わるプロバイダ間の切り替えは、契約と個人情報の扱いを確認してから。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "生成AI",
+    "LLM",
+    "フォールバック",
+    "可用性",
+    "生成AI",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "modelFallback.ts",
+      "language": "typescript",
+      "code": "/**\n * 生成 AI のモデル切り替え（フォールバック）。主モデルが 429・5xx・タイムアウトのとき、次のモデルへ回す。\n * 続けて失敗したモデルは一定時間（クールダウン）飛ばす。特定の SDK に依存せず、呼び出しは関数で渡す。\n */\nexport type ModelCall<T> = (model: string, signal: AbortSignal) => Promise<T>;\nexport type FallbackOptions = {\n  /** 優先順のモデル名 */\n  models: string[];\n  /** 1 回の呼び出しのタイムアウト（ms）。既定 30 秒 */\n  timeoutMs?: number;\n  /** 失敗が続いたモデルを飛ばす時間（ms）。既定 60 秒 */\n  cooldownMs?: number;\n  /** この回数続けて失敗したらクールダウン。既定 2 */\n  failuresBeforeCooldown?: number;\n  /** 次のモデルへ回してよい失敗か。既定は retryableError（429・5xx・タイムアウト・接続エラー） */\n  isRetryable?: (error: unknown) => boolean;\n  now?: () => number;\n};\nexport class AllModelsFailedError extends Error {\n  constructor(readonly attempts: { model: string; error: unknown }[]) {\n    super(`すべてのモデルが失敗しました: ${attempts.map((a) => a.model).join(', ')}`);\n  }\n}\n\n/** HTTP ステータスを持つエラー（SDK のエラーは status / statusCode を持つことが多い）の判定 */\nexport function retryableError(error: unknown): boolean {\n  const e = error as { status?: number; statusCode?: number; name?: string; code?: string };\n  const status = e?.status ?? e?.statusCode;\n  if (typeof status === 'number') return status === 408 || status === 409 || status === 425 || status === 429 || status >= 500;\n  if (e?.name === 'AbortError' || e?.name === 'TimeoutError') return true;\n  return typeof e?.code === 'string' && ['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EAI_AGAIN', 'UND_ERR_SOCKET'].includes(e.code);\n}\n\nexport class ModelFallback {\n  private readonly failures = new Map<string, { count: number; until: number }>();\n  constructor(private readonly o: FallbackOptions) {\n    if (!o.models.length) throw new Error('models が空です');\n  }\n  /** 今クールダウン中のモデル */\n  coolingDown(): string[] {\n    const t = (this.o.now ?? Date.now)();\n    return this.o.models.filter((m) => (this.failures.get(m)?.until ?? 0) > t);\n  }\n  async run<T>(call: ModelCall<T>): Promise<{ value: T; model: string; attempts: { model: string; error: unknown }[] }> {\n    const now = this.o.now ?? Date.now;\n    const isRetryable = this.o.isRetryable ?? retryableError;\n    const attempts: { model: string; error: unknown }[] = [];\n    // クールダウン中を後ろへ回す（全部がクールダウン中でも、順に試して復帰を確かめる）\n    const cooling = new Set(this.coolingDown());\n    const order = [...this.o.models.filter((m) => !cooling.has(m)), ...this.o.models.filter((m) => cooling.has(m))];\n    for (const model of order) {\n      const ctl = new AbortController();\n      const timer = setTimeout(() => ctl.abort(Object.assign(new Error('timeout'), { name: 'TimeoutError' })), this.o.timeoutMs ?? 30_000);\n      try {\n        const value = await call(model, ctl.signal);\n        this.failures.delete(model);\n        return { value, model, attempts };\n      } catch (error) {\n        const timedOut = ctl.signal.aborted;\n        const err = timedOut ? Object.assign(new Error('timeout'), { name: 'TimeoutError' }) : error;\n        attempts.push({ model, error: err });\n        if (!isRetryable(err)) throw error; // 入力の誤り（400・401 など）は他のモデルでも同じなので打ち切る\n        const f = this.failures.get(model) ?? { count: 0, until: 0 };\n        f.count++;\n        if (f.count >= (this.o.failuresBeforeCooldown ?? 2)) f.until = now() + (this.o.cooldownMs ?? 60_000);\n        this.failures.set(model, f);\n      } finally {\n        clearTimeout(timer);\n      }\n    }\n    throw new AllModelsFailedError(attempts);\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { ModelFallback } from './modelFallback';\n\nconst llm = new ModelFallback({ models: ['claude-sonnet-5-5', 'claude-haiku-5-5'], timeoutMs: 20_000 });\n\n// 呼び出しは SDK に合わせて書く（signal を渡すとタイムアウトで中断できる）\nasync function summarize(text: string) {\n  const { value, model } = await llm.run(async (name, signal) => {\n    const res = await fetch('https://api.anthropic.com/v1/messages', {\n      method: 'POST',\n      signal,\n      headers: { 'x-api-key': process.env.ANTHROPIC_API_KEY!, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },\n      body: JSON.stringify({ model: name, max_tokens: 512, messages: [{ role: 'user', content: `要約して: ${text}` }] }),\n    });\n    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });\n    return res.json();\n  });\n  console.log('使ったモデル:', model);\n  return value;\n}\nvoid summarize;\n",
+      "role": "example"
+    },
+    {
+      "name": "modelFallback.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { AllModelsFailedError, ModelFallback, retryableError } from './modelFallback';\n\nconst http = (status: number) => Object.assign(new Error(`HTTP ${status}`), { status });\n\ndescribe('modelFallback', () => {\n  it('主モデルが 429 / 503 なら次のモデルへ。成功したモデルと失敗の記録を返す', async () => {\n    const f = new ModelFallback({ models: ['a', 'b', 'c'] });\n    const r = await f.run(async (m) => { if (m !== 'c') throw http(m === 'a' ? 429 : 503); return 'ok'; });\n    expect(r.model).toBe('c');\n    expect(r.attempts.map((a) => a.model)).toEqual(['a', 'b']);\n  });\n  it('400 / 401 は他のモデルでも同じなので、すぐ投げ直す', async () => {\n    const f = new ModelFallback({ models: ['a', 'b'] });\n    const seen: string[] = [];\n    await expect(f.run(async (m) => { seen.push(m); throw http(400); })).rejects.toMatchObject({ status: 400 });\n    expect(seen).toEqual(['a']);\n  });\n  it('全部失敗したら AllModelsFailedError（試行の一覧つき）', async () => {\n    const f = new ModelFallback({ models: ['a', 'b'] });\n    const e = await f.run(async () => { throw http(500); }).catch((x) => x);\n    expect(e).toBeInstanceOf(AllModelsFailedError);\n    expect(e.attempts).toHaveLength(2);\n  });\n  it('続けて失敗したモデルはクールダウン中は後回しになり、時間が過ぎたら先頭に戻る', async () => {\n    let t = 0;\n    const f = new ModelFallback({ models: ['a', 'b'], cooldownMs: 1000, failuresBeforeCooldown: 2, now: () => t });\n    const bad = async (m: string) => { if (m === 'a') throw http(503); return m; };\n    await f.run(bad); await f.run(bad); // a が 2 回連続で失敗\n    expect(f.coolingDown()).toEqual(['a']);\n    const order: string[] = [];\n    await f.run(async (m) => { order.push(m); return m; });\n    expect(order).toEqual(['b']); // a は試さない\n    t = 1000;\n    expect(f.coolingDown()).toEqual([]);\n    const order2: string[] = [];\n    await f.run(async (m) => { order2.push(m); return m; });\n    expect(order2).toEqual(['a']);\n  });\n  it('成功すると失敗回数がリセットされる（1 回ずつの失敗ではクールダウンしない）', async () => {\n    let n = 0;\n    const f = new ModelFallback({ models: ['a', 'b'], failuresBeforeCooldown: 2 });\n    for (let i = 0; i < 4; i++) await f.run(async (m) => { if (m === 'a' && n++ % 2 === 0) throw http(500); return m; });\n    expect(f.coolingDown()).toEqual([]);\n  });\n  it('タイムアウトは次のモデルへ回す（signal で中断される）', async () => {\n    const f = new ModelFallback({ models: ['slow', 'fast'], timeoutMs: 20 });\n    const r = await f.run((m, signal) => m === 'fast' ? Promise.resolve('ok') : new Promise((_, rej) => signal.addEventListener('abort', () => rej(signal.reason))));\n    expect(r.model).toBe('fast');\n    expect((r.attempts[0]!.error as Error).name).toBe('TimeoutError');\n  });\n  it('retryableError の判定', () => {\n    for (const s of [408, 429, 500, 502, 529]) expect(retryableError(http(s))).toBe(true);\n    for (const s of [400, 401, 403, 404, 422]) expect(retryableError(http(s))).toBe(false);\n    expect(retryableError({ code: 'ECONNRESET' })).toBe(true);\n    expect(retryableError(new Error('x'))).toBe(false);\n    expect(retryableError(null)).toBe(false);\n  });\n  it('models が空なら例外', () => {\n    expect(() => new ModelFallback({ models: [] })).toThrow();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T22:18:17.376Z",
+  "updatedAt": "2026-11-28T22:18:17.376Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "主モデルが過負荷・障害のとき、優先順に次のモデルへ回す。入力の誤り（400・401 など）は打ち切り、続けて失敗したモデルは一定時間後回しにする。呼び出しは関数で渡すので SDK に依存しない。",
+    "useCases": [
+      "生成 AI のモデル切り替え（429・5xx・タイムアウトで次のモデルへ・続けて失敗したモデルのクールダウン）が必要な案件の実装で。",
+      "主モデルが過負荷・障害のとき、優先順に次のモデルへ回す。入力の誤り（400・401 など）は打ち切り、続けて失敗したモデルは一定時間後回しにする。呼び出しは関数で渡すので SDK に依存しない。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "modelFallback",
+      "生成AI",
+      "LLM フォールバック モデル切り替え",
+      "モデル フォールバック",
+      "LLM 冗長化",
+      "429 リトライ モデル",
+      "プロバイダ切り替え",
+      "クールダウン",
+      "LLM",
+      "フォールバック",
+      "可用性",
+      "生成AI"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "modelFallback.ts",
+        "name": "ModelCall",
+        "declaration": "export type ModelCall<T> = (model: string, signal: AbortSignal) => Promise<T>;"
+      },
+      {
+        "file": "modelFallback.ts",
+        "name": "FallbackOptions",
+        "declaration": "export type FallbackOptions = {\n  /** 優先順のモデル名 */\n  models: string[];\n  /** 1 回の呼び出しのタイムアウト（ms）。既定 30 秒 */\n  timeoutMs?: number;\n  /** 失敗が続いたモデルを飛ばす時間（ms）。既定 60 秒 */\n  cooldownMs?: number;\n  /** この回数続けて失敗したらクールダウン。既定 2 */\n  failuresBeforeCooldown?: number;\n  /** 次のモデルへ回してよい失敗か。既定は retryableError（429・5xx・タイムアウト・接続エラー） */\n  isRetryable?: (error: unknown) => boolean;\n  now?: () => number;\n};"
+      },
+      {
+        "file": "modelFallback.ts",
+        "name": "AllModelsFailedError",
+        "declaration": "export class AllModelsFailedError"
+      },
+      {
+        "file": "modelFallback.ts",
+        "name": "retryableError",
+        "declaration": "export function retryableError(error: unknown): boolean;"
+      },
+      {
+        "file": "modelFallback.ts",
+        "name": "ModelFallback",
+        "declaration": "export class ModelFallback"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル modelFallback.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "モデルごとに出力の癖・上限トークン・ツール対応が違うので、切り替え先でも同じ出力検証を通す。課金・データ送信先が変わるプロバイダ間の切り替えは、契約と個人情報の扱いを確認してから。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（modelFallback.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/modelFallback.ts",
+    "commit": null,
+    "sha256": "321f18d29f3693b6c49194a5dc5b9eb8021ca420f2354b5e585a91e7ff866a10",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "modelFallback.ts",
+      "path": "scripts/catalog/biz-library/modelFallback.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "e6e8c918442e3130d7e35b8a3fec001cfbe189d9d7db8e61018d10f1134c2e0c",
+    "checkedAt": "2026-11-28T22:20:17.567Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T22:20:17.567Z"
+      }
+    ]
+  }
+}

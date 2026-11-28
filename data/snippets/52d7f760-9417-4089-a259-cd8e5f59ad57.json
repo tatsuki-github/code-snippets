@@ -1,0 +1,196 @@
+{
+  "schemaVersion": 2,
+  "id": "52d7f760-9417-4089-a259-cd8e5f59ad57",
+  "title": "通知設定の解決（イベント×チャネル・利用者→組織→既定の優先・必須通知・夜間の静音時間）",
+  "description": "この人に、このイベントを、どのチャネル（メール・プッシュ・SMS・アプリ内・Slack）で送るかを決める。セキュリティ通知など切れない通知、利用者・組織・システムの優先順、タイムゾーンつきの静音時間（push / sms を朝まで保留）、保存前の設定の整形を含む。\n前提・注意: 保留した通知を朝に送る処理（キューとスケジューラ）は含まない。マーケティング通知は法令（特定電子メール法など）の同意・配信停止の要件を別途満たす。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "通知",
+    "設定",
+    "プッシュ通知",
+    "メール",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "notificationPrefs.ts",
+      "language": "typescript",
+      "code": "/**\n * 通知設定の解決（イベント × チャネル）。「この人に、このイベントを、どのチャネルで送るか」を決める。\n * 優先順: 必須（セキュリティなど。利用者が切れない）> 利用者の設定 > 組織の既定 > システムの既定。\n * 夜間の静音時間（日本時間などタイムゾーン指定）は、緊急でない通知を朝まで保留にする。外部ライブラリ不要。\n */\nexport type Channel = 'email' | 'push' | 'sms' | 'inapp' | 'slack';\nexport type EventType = string;\nexport type ChannelMap = Partial<Record<Channel, boolean>>;\nexport type Prefs = Record<EventType, ChannelMap>;\nexport type QuietHours = { start: string; end: string; timezone: string }; // 'HH:mm'。start > end なら日をまたぐ（22:00〜07:00）\nexport type EventDef = { channels: Channel[]; mandatory?: boolean; urgent?: boolean };\nexport type Decision = { channels: Channel[]; deferUntilQuietEnds: Channel[] };\n\nfunction minutesOf(hhmm: string): number {\n  const m = /^([01]\\d|2[0-3]):([0-5]\\d)$/.exec(hhmm);\n  if (!m) throw new RangeError(`HH:mm で指定してください: ${hhmm}`);\n  return Number(m[1]) * 60 + Number(m[2]);\n}\n/** now が静音時間に入っているか（タイムゾーンは Intl で解決。夏時間・日またぎに対応） */\nexport function inQuietHours(now: Date, q: QuietHours): boolean {\n  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: q.timezone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(now);\n  const cur = Number(parts.find((p) => p.type === 'hour')!.value) * 60 + Number(parts.find((p) => p.type === 'minute')!.value);\n  const s = minutesOf(q.start), e = minutesOf(q.end);\n  if (s === e) return false;\n  return s < e ? cur >= s && cur < e : cur >= s || cur < e;\n}\n\n/**\n * 送るチャネルを決める。\n * - mandatory のイベントは、利用者が切っていても defaults のチャネルすべてへ送る\n * - それ以外は、利用者の設定 → 組織の既定 → システムの既定の順に、チャネルごとに最初に見つかった値を使う\n * - 静音時間中は、urgent でない通知のうち push / sms を保留にする（メール・アプリ内は静かなので送る）\n */\nexport function resolveNotification(\n  event: EventType,\n  ctx: { defs: Record<EventType, EventDef>; org?: Prefs; user?: Prefs; quiet?: QuietHours; now?: Date },\n): Decision {\n  const def = ctx.defs[event];\n  if (!def) throw new Error(`未定義のイベントです: ${event}`);\n  const enabled = def.channels.filter((ch) => {\n    if (def.mandatory) return true;\n    const u = ctx.user?.[event]?.[ch];\n    if (u !== undefined) return u;\n    return ctx.org?.[event]?.[ch] ?? true; // システムの既定: defs に載っているチャネルは有効\n  });\n  const quiet = !def.urgent && !def.mandatory && ctx.quiet && inQuietHours(ctx.now ?? new Date(), ctx.quiet);\n  const deferred: Channel[] = quiet ? enabled.filter((ch) => ch === 'push' || ch === 'sms') : [];\n  return { channels: enabled.filter((ch) => !deferred.includes(ch)), deferUntilQuietEnds: deferred };\n}\n\n/** 利用者が保存しようとした設定から、切れないイベントの変更を取り除く（画面と API の両方で通す） */\nexport function sanitizeUserPrefs(prefs: Prefs, defs: Record<EventType, EventDef>): Prefs {\n  const out: Prefs = {};\n  for (const [event, map] of Object.entries(prefs)) {\n    const def = defs[event];\n    if (!def || def.mandatory) continue;\n    const clean: ChannelMap = {};\n    for (const ch of def.channels) if (typeof map[ch] === 'boolean') clean[ch] = map[ch];\n    out[event] = clean;\n  }\n  return out;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { resolveNotification, sanitizeUserPrefs, type EventDef } from './notificationPrefs';\n\nconst defs: Record<string, EventDef> = {\n  'security.login-new-device': { channels: ['email', 'push'], mandatory: true },\n  'order.shipped': { channels: ['email', 'push', 'inapp'] },\n  'marketing.sale': { channels: ['email'] },\n};\nconst user = sanitizeUserPrefs({ 'order.shipped': { push: false }, 'security.login-new-device': { email: false } }, defs);\n// セキュリティ通知の変更は取り除かれ、出荷通知の push だけ切れる\n\nconst quiet = { start: '22:00', end: '07:00', timezone: 'Asia/Tokyo' };\nconsole.log(resolveNotification('order.shipped', { defs, user, quiet, now: new Date('2026-04-01T14:30:00Z') })); // 日本時間 23:30\n// { channels: ['email', 'inapp'], deferUntilQuietEnds: [] }（push は利用者が切っている）\nconsole.log(resolveNotification('security.login-new-device', { defs, user, quiet, now: new Date('2026-04-01T14:30:00Z') })); // email + push（夜でも送る）\n",
+      "role": "example"
+    },
+    {
+      "name": "notificationPrefs.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { inQuietHours, resolveNotification, sanitizeUserPrefs, type EventDef } from './notificationPrefs';\n\nconst defs: Record<string, EventDef> = {\n  sec: { channels: ['email', 'push'], mandatory: true },\n  ship: { channels: ['email', 'push', 'inapp'] },\n  alarm: { channels: ['push', 'sms'], urgent: true },\n};\nconst quiet = { start: '22:00', end: '07:00', timezone: 'Asia/Tokyo' };\nconst jst = (h: number, m = 0) => new Date(Date.UTC(2026, 3, 1, h, m) - 9 * 3600_000); // 日本時間 h:m\n\ndescribe('notificationPrefs', () => {\n  it('静音時間: 22:00〜07:00（日またぎ）。境界は開始を含み終了を含まない', () => {\n    expect(inQuietHours(jst(21, 59), quiet)).toBe(false);\n    expect(inQuietHours(jst(22, 0), quiet)).toBe(true);\n    expect(inQuietHours(jst(3, 0), quiet)).toBe(true);\n    expect(inQuietHours(jst(6, 59), quiet)).toBe(true);\n    expect(inQuietHours(jst(7, 0), quiet)).toBe(false);\n    expect(inQuietHours(jst(12, 0), { start: '12:00', end: '13:00', timezone: 'Asia/Tokyo' })).toBe(true); // 日をまたがない\n    expect(inQuietHours(jst(12, 0), { start: '08:00', end: '08:00', timezone: 'Asia/Tokyo' })).toBe(false);\n    expect(() => inQuietHours(new Date(), { start: '25:00', end: '07:00', timezone: 'Asia/Tokyo' })).toThrow(RangeError);\n  });\n  it('タイムゾーンで判定する（UTC の昼でも日本は夜）', () => {\n    const t = new Date('2026-04-01T14:00:00Z'); // JST 23:00\n    expect(inQuietHours(t, quiet)).toBe(true);\n    expect(inQuietHours(t, { ...quiet, timezone: 'UTC' })).toBe(false);\n  });\n  it('既定は全チャネル。利用者の設定が組織の既定より優先、組織の既定がシステムより優先', () => {\n    expect(resolveNotification('ship', { defs }).channels).toEqual(['email', 'push', 'inapp']);\n    expect(resolveNotification('ship', { defs, org: { ship: { push: false } } }).channels).toEqual(['email', 'inapp']);\n    expect(resolveNotification('ship', { defs, org: { ship: { push: false } }, user: { ship: { push: true, email: false } } }).channels).toEqual(['push', 'inapp']);\n  });\n  it('必須の通知は利用者・組織が切っていても送り、夜も保留しない', () => {\n    const d = resolveNotification('sec', { defs, user: { sec: { email: false, push: false } }, org: { sec: { email: false } }, quiet, now: jst(23) });\n    expect(d).toEqual({ channels: ['email', 'push'], deferUntilQuietEnds: [] });\n  });\n  it('夜は push / sms を保留し、メールとアプリ内は送る。緊急は保留しない', () => {\n    expect(resolveNotification('ship', { defs, quiet, now: jst(23) })).toEqual({ channels: ['email', 'inapp'], deferUntilQuietEnds: ['push'] });\n    expect(resolveNotification('ship', { defs, quiet, now: jst(9) }).deferUntilQuietEnds).toEqual([]);\n    expect(resolveNotification('alarm', { defs, quiet, now: jst(23) })).toEqual({ channels: ['push', 'sms'], deferUntilQuietEnds: [] });\n  });\n  it('未定義のイベントは例外', () => {\n    expect(() => resolveNotification('nope', { defs })).toThrow();\n  });\n  it('保存前の整形: 必須・未定義のイベントと、定義に無いチャネル・真偽値以外を落とす', () => {\n    const out = sanitizeUserPrefs(\n      { sec: { email: false }, ship: { push: false, sms: true, email: 'no' as unknown as boolean }, ghost: { email: true } },\n      defs,\n    );\n    expect(out).toEqual({ ship: { push: false } });\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T22:18:17.376Z",
+  "updatedAt": "2026-11-28T22:19:45.202Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "この人に、このイベントを、どのチャネル（メール・プッシュ・SMS・アプリ内・Slack）で送るかを決める。セキュリティ通知など切れない通知、利用者・組織・システムの優先順、タイムゾーンつきの静音時間（push / sms を朝まで保留）、保存前の設定の整形を含む。",
+    "useCases": [
+      "通知設定の解決（イベント×チャネル・利用者→組織→既定の優先・必須通知・夜間の静音時間）が必要な案件の実装で。",
+      "この人に、このイベントを、どのチャネル（メール・プッシュ・SMS・アプリ内・Slack）で送るかを決める。セキュリティ通知など切れない通知、利用者・組織・システムの優先順、タイムゾーンつきの静音時間（push / sms を朝まで保留）、保存前の設定の整形を含む。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "notificationPrefs",
+      "外部連携",
+      "通知 設定 ユーザー別",
+      "通知設定",
+      "通知 オプトアウト",
+      "静音時間",
+      "おやすみモード",
+      "通知チャネル",
+      "notification preferences",
+      "配信停止 設定",
+      "通知",
+      "設定",
+      "プッシュ通知",
+      "メール"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "notificationPrefs.ts",
+        "name": "Channel",
+        "declaration": "export type Channel = 'email' | 'push' | 'sms' | 'inapp' | 'slack';"
+      },
+      {
+        "file": "notificationPrefs.ts",
+        "name": "EventType",
+        "declaration": "export type EventType = string;"
+      },
+      {
+        "file": "notificationPrefs.ts",
+        "name": "ChannelMap",
+        "declaration": "export type ChannelMap = Partial<Record<Channel, boolean>>;"
+      },
+      {
+        "file": "notificationPrefs.ts",
+        "name": "Prefs",
+        "declaration": "export type Prefs = Record<EventType, ChannelMap>;"
+      },
+      {
+        "file": "notificationPrefs.ts",
+        "name": "QuietHours",
+        "declaration": "export type QuietHours = { start: string; end: string; timezone: string };"
+      },
+      {
+        "file": "notificationPrefs.ts",
+        "name": "EventDef",
+        "declaration": "export type EventDef = { channels: Channel[]; mandatory?: boolean; urgent?: boolean };"
+      },
+      {
+        "file": "notificationPrefs.ts",
+        "name": "Decision",
+        "declaration": "export type Decision = { channels: Channel[]; deferUntilQuietEnds: Channel[] };"
+      },
+      {
+        "file": "notificationPrefs.ts",
+        "name": "inQuietHours",
+        "declaration": "export function inQuietHours(now: Date, q: QuietHours): boolean;"
+      },
+      {
+        "file": "notificationPrefs.ts",
+        "name": "resolveNotification",
+        "declaration": "export function resolveNotification(\n  event: EventType,\n  ctx: { defs: Record<EventType, EventDef>; org?: Prefs; user?: Prefs; quiet?: QuietHours; now?: Date },\n): Decision;"
+      },
+      {
+        "file": "notificationPrefs.ts",
+        "name": "sanitizeUserPrefs",
+        "declaration": "export function sanitizeUserPrefs(prefs: Prefs, defs: Record<EventType, EventDef>): Prefs;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル notificationPrefs.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "保留した通知を朝に送る処理（キューとスケジューラ）は含まない。マーケティング通知は法令（特定電子メール法など）の同意・配信停止の要件を別途満たす。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（notificationPrefs.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/notificationPrefs.ts",
+    "commit": null,
+    "sha256": "8d9fcc63c335e3a482ecc426e3f2da3f721eac00cb1e7ba1472237e57ee01734",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "notificationPrefs.ts",
+      "path": "scripts/catalog/biz-library/notificationPrefs.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "3cc3535b3335963c83dc63a6edb887ff9c1541ad9faba2024d3bc3c8cafc43f4",
+    "checkedAt": "2026-11-28T22:20:17.566Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T22:20:17.566Z"
+      }
+    ]
+  },
+  "verificationHistory": [
+    {
+      "fingerprint": "fd4be38ad2638b37c7a431e5ae1ae2ed856b4e3456aceffa4f0a3e2ade1cfa19",
+      "checkedAt": "2026-11-28T22:19:37.508Z",
+      "checks": [
+        {
+          "kind": "unit",
+          "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+          "command": "npm run catalog:test-snippets",
+          "checkedAt": "2026-11-28T22:19:37.508Z"
+        }
+      ]
+    }
+  ]
+}

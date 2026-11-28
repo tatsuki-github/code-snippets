@@ -1,0 +1,163 @@
+{
+  "schemaVersion": 2,
+  "id": "df69297d-43da-4d25-9df3-3937fdd243c5",
+  "title": "冪等なメッセージ消費（受信箱パターン・重複配信の排除・処理中のリース・失敗時の再処理）",
+  "description": "Kafka・RabbitMQ・SQS・Pub/Sub など少なくとも 1 回届く配信で、同じメッセージ ID の二重処理を防ぐ。処理中・完了を記録し、失敗したら記録を消して再配信でやり直せる。保存先は InboxStore を実装して差し替える。\n前提・注意: メモリ版は単一プロセス用。複数台では DB の一意制約や Redis で InboxStore を実装する。副作用と完了記録を同じトランザクションに入れられない場合、handler 自身も冪等にする（完了記録の直前で落ちると再実行される）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "メッセージキュー",
+    "冪等",
+    "Kafka",
+    "RabbitMQ",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "idempotentConsumer.ts",
+      "language": "typescript",
+      "code": "/**\n * 冪等なメッセージ消費（受信箱パターン）。Kafka・RabbitMQ・SQS・Pub/Sub など「少なくとも 1 回」届く配信で、\n * 同じメッセージ ID の二重処理を防ぐ。処理中・完了を記録し、失敗したら次の配信でやり直せる。\n * 保存先は InboxStore を実装して差し替える（DB の一意制約・Redis SET NX など）。\n */\nexport type InboxState = 'processing' | 'done';\nexport interface InboxStore {\n  /** 原子的に: 無い・期限切れの processing なら processing にして true。既に done / 有効な processing なら false */\n  begin(id: string, now: number, leaseMs: number): boolean;\n  complete(id: string, now: number): void;\n  /** 失敗時: 次の配信で再処理できるように記録を消す */\n  abort(id: string): void;\n}\nexport class MemoryInboxStore implements InboxStore {\n  private readonly rows = new Map<string, { state: InboxState; until: number }>();\n  constructor(private readonly doneTtlMs = 7 * 24 * 3600_000) {}\n  begin(id: string, now: number, leaseMs: number): boolean {\n    const r = this.rows.get(id);\n    if (r && r.until > now) return false;\n    this.rows.set(id, { state: 'processing', until: now + leaseMs });\n    return true;\n  }\n  complete(id: string, now: number) {\n    this.rows.set(id, { state: 'done', until: now + this.doneTtlMs });\n  }\n  abort(id: string) {\n    this.rows.delete(id);\n  }\n  get size() {\n    return this.rows.size;\n  }\n}\n\nexport type ConsumeResult<T> = { status: 'processed'; value: T } | { status: 'duplicate' };\n/**\n * 1 件を処理する。重複なら handler を呼ばず duplicate を返す（ブローカーには ack してよい）。\n * handler が例外を投げたら記録を消して再スローする（nack して再配信させる）。\n * 注意: 副作用が DB など同じトランザクションに入らない場合、handler 自身も冪等にしておく（完了記録の直前で落ちると再実行される）。\n */\nexport async function consumeOnce<T>(\n  store: InboxStore,\n  messageId: string,\n  handler: () => Promise<T>,\n  opts: { leaseMs?: number; now?: () => number } = {},\n): Promise<ConsumeResult<T>> {\n  if (!messageId) throw new Error('messageId が空です（ブローカーのメッセージ ID か、本文のビジネスキーを使う）');\n  const now = opts.now ?? Date.now;\n  if (!store.begin(messageId, now(), opts.leaseMs ?? 60_000)) return { status: 'duplicate' };\n  try {\n    const value = await handler();\n    store.complete(messageId, now());\n    return { status: 'processed', value };\n  } catch (e) {\n    store.abort(messageId);\n    throw e;\n  }\n}\n\n/** メッセージ ID が無いブローカー向け: 本文から決定的な ID を作る（キー順を揃えた JSON のハッシュ代わりの文字列） */\nexport function businessKey(parts: Record<string, string | number>): string {\n  return Object.keys(parts).sort().map((k) => `${k}=${encodeURIComponent(String(parts[k]))}`).join('&');\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { MemoryInboxStore, businessKey, consumeOnce } from './idempotentConsumer';\n\nconst inbox = new MemoryInboxStore(); // 本番は DB の一意制約や Redis で InboxStore を実装する\n\n// SQS / Kafka のコンシューマ: 同じ注文イベントが 2 回届いても在庫引当は 1 回だけ\nasync function onMessage(msg: { orderId: string; eventSeq: number }) {\n  const r = await consumeOnce(inbox, businessKey({ orderId: msg.orderId, seq: msg.eventSeq }), async () => {\n    console.log('在庫を引き当てる', msg.orderId);\n    return 'ok';\n  });\n  return r.status; // 'processed' | 'duplicate'（どちらも ack してよい）\n}\nconsole.log(await onMessage({ orderId: 'A-1', eventSeq: 1 }), await onMessage({ orderId: 'A-1', eventSeq: 1 }));\n",
+      "role": "example"
+    },
+    {
+      "name": "idempotentConsumer.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { MemoryInboxStore, businessKey, consumeOnce } from './idempotentConsumer';\n\ndescribe('idempotentConsumer', () => {\n  it('同じ ID は 2 回目から duplicate で handler を呼ばない', async () => {\n    const s = new MemoryInboxStore();\n    let n = 0;\n    const h = async () => ++n;\n    expect(await consumeOnce(s, 'm1', h)).toEqual({ status: 'processed', value: 1 });\n    expect(await consumeOnce(s, 'm1', h)).toEqual({ status: 'duplicate' });\n    expect(await consumeOnce(s, 'm2', h)).toEqual({ status: 'processed', value: 2 });\n  });\n  it('処理中の同時配信は片方だけ実行する', async () => {\n    const s = new MemoryInboxStore();\n    let n = 0;\n    const slow = async () => { n++; await new Promise((r) => setTimeout(r, 10)); };\n    const [a, b] = await Promise.all([consumeOnce(s, 'm', slow), consumeOnce(s, 'm', slow)]);\n    expect([a.status, b.status].sort()).toEqual(['duplicate', 'processed']);\n    expect(n).toBe(1);\n  });\n  it('handler が失敗したら記録を消して再スロー。次の配信でやり直せる', async () => {\n    const s = new MemoryInboxStore();\n    await expect(consumeOnce(s, 'm', async () => { throw new Error('boom'); })).rejects.toThrow('boom');\n    expect(s.size).toBe(0);\n    expect(await consumeOnce(s, 'm', async () => 'ok')).toEqual({ status: 'processed', value: 'ok' });\n  });\n  it('処理中のまま落ちても、リースが切れたら別の配信が処理できる。完了は TTL まで有効', async () => {\n    const s = new MemoryInboxStore(1000);\n    let t = 0;\n    const now = () => t;\n    // processing のまま（complete も abort もされない）を再現\n    expect(s.begin('m', 0, 100)).toBe(true);\n    t = 50;\n    expect(await consumeOnce(s, 'm', async () => 1, { now })).toEqual({ status: 'duplicate' });\n    t = 100;\n    expect(await consumeOnce(s, 'm', async () => 1, { now })).toEqual({ status: 'processed', value: 1 });\n    t = 1099;\n    expect(await consumeOnce(s, 'm', async () => 2, { now })).toEqual({ status: 'duplicate' });\n    t = 1100;\n    expect(await consumeOnce(s, 'm', async () => 2, { now })).toEqual({ status: 'processed', value: 2 });\n  });\n  it('空の ID は例外。businessKey はキー順に依らず同じ', async () => {\n    await expect(consumeOnce(new MemoryInboxStore(), '', async () => 1)).rejects.toThrow();\n    expect(businessKey({ b: 1, a: 'x y' })).toBe(businessKey({ a: 'x y', b: 1 }));\n    expect(businessKey({ a: 'x y' })).toBe('a=x%20y');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T22:18:17.376Z",
+  "updatedAt": "2026-11-28T22:18:17.376Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Kafka・RabbitMQ・SQS・Pub/Sub など少なくとも 1 回届く配信で、同じメッセージ ID の二重処理を防ぐ。処理中・完了を記録し、失敗したら記録を消して再配信でやり直せる。保存先は InboxStore を実装して差し替える。",
+    "useCases": [
+      "冪等なメッセージ消費（受信箱パターン・重複配信の排除・処理中のリース・失敗時の再処理）が必要な案件の実装で。",
+      "Kafka・RabbitMQ・SQS・Pub/Sub など少なくとも 1 回届く配信で、同じメッセージ ID の二重処理を防ぐ。処理中・完了を記録し、失敗したら記録を消して再配信でやり直せる。保存先は InboxStore を実装して差し替える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "idempotentConsumer",
+      "インフラ",
+      "Kafka コンシューマ",
+      "RabbitMQ キュー",
+      "メッセージ 重複排除 コンシューマ",
+      "受信箱パターン",
+      "inbox pattern",
+      "二重処理防止",
+      "at-least-once",
+      "冪等コンシューマ",
+      "メッセージブローカー",
+      "メッセージキュー",
+      "冪等",
+      "Kafka",
+      "RabbitMQ"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "idempotentConsumer.ts",
+        "name": "InboxState",
+        "declaration": "export type InboxState = 'processing' | 'done';"
+      },
+      {
+        "file": "idempotentConsumer.ts",
+        "name": "InboxStore",
+        "declaration": "export interface InboxStore {\n  /** 原子的に: 無い・期限切れの processing なら processing にして true。既に done / 有効な processing なら false */\n  begin(id: string, now: number, leaseMs: number): boolean;\n  complete(id: string, now: number): void;\n  /** 失敗時: 次の配信で再処理できるように記録を消す */\n  abort(id: string): void;\n}"
+      },
+      {
+        "file": "idempotentConsumer.ts",
+        "name": "MemoryInboxStore",
+        "declaration": "export class MemoryInboxStore"
+      },
+      {
+        "file": "idempotentConsumer.ts",
+        "name": "ConsumeResult",
+        "declaration": "export type ConsumeResult<T> = { status: 'processed'; value: T } | { status: 'duplicate' };"
+      },
+      {
+        "file": "idempotentConsumer.ts",
+        "name": "consumeOnce",
+        "declaration": "export async function consumeOnce<T>(\n  store: InboxStore,\n  messageId: string,\n  handler: () => Promise<T>,\n  opts: { leaseMs?: number; now?: () => number } = {},\n): Promise<ConsumeResult<T>>;"
+      },
+      {
+        "file": "idempotentConsumer.ts",
+        "name": "businessKey",
+        "declaration": "export function businessKey(parts: Record<string, string | number>): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル idempotentConsumer.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "メモリ版は単一プロセス用。複数台では DB の一意制約や Redis で InboxStore を実装する。副作用と完了記録を同じトランザクションに入れられない場合、handler 自身も冪等にする（完了記録の直前で落ちると再実行される）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（idempotentConsumer.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/idempotentConsumer.ts",
+    "commit": null,
+    "sha256": "606a1fc4700d333fe2eb3c960546c2b590a6307b75bb4590ac857cdae9a7a136",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "idempotentConsumer.ts",
+      "path": "scripts/catalog/biz-library/idempotentConsumer.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "7bb0ebeae74976c73b48d6ed890ac8a9d858072988e7c719aceba3f6acc5a16b",
+    "checkedAt": "2026-11-28T22:20:17.567Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T22:20:17.567Z"
+      }
+    ]
+  }
+}
