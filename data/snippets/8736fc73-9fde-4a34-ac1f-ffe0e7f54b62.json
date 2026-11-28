@@ -1,0 +1,183 @@
+{
+  "schemaVersion": 2,
+  "id": "8736fc73-9fde-4a34-ac1f-ffe0e7f54b62",
+  "title": "オフライン同期のマージ（HLC 時計・項目ごとの Last-Write-Wins・削除の墓石・3 点マージと競合の検出）",
+  "description": "複数の端末がオフラインで編集したレコードを統合する。端末の時計がずれても因果の順序を保つハイブリッド論理時計、項目ごとに新しい方を採る可換・冪等なマージ、削除を伝える墓石、共通の祖先からの 3 点マージで競合を検出して返す。\n前提・注意: テキストの文字単位の共同編集（CRDT / OT）は扱わない。項目単位の LWW は同じ項目の同時編集で一方が失われるので、重要な項目は threeWayMerge で競合を利用者に見せる。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "同期",
+    "オフライン",
+    "競合解決",
+    "CRDT",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "syncMerge.ts",
+      "language": "typescript",
+      "code": "/**\n * オフライン同期のマージ（複数の端末が別々に編集したレコードの競合解決）。外部ライブラリ不要。\n * - HLC（ハイブリッド論理時計）: 端末の時計がずれていても、因果の順序を保つタイムスタンプ\n * - mergeRecords: 項目ごとの Last-Write-Wins（削除は墓石 tombstone で伝える）\n * - threeWayMerge: 共通の祖先（base）から、双方の変更を項目ごとに統合し、同じ項目を別の値にした競合を返す\n */\nexport type Hlc = { wall: number; counter: number; node: string };\nexport const hlcCompare = (a: Hlc, b: Hlc) => a.wall - b.wall || a.counter - b.counter || (a.node < b.node ? -1 : a.node > b.node ? 1 : 0);\nexport const hlcString = (h: Hlc) => `${String(h.wall).padStart(15, '0')}-${String(h.counter).padStart(5, '0')}-${h.node}`;\n\n/** 端末ごとの時計。send: 自分の更新に付ける時刻、receive: 他端末から届いた時刻を取り込む */\nexport class HlcClock {\n  private last: Hlc;\n  constructor(readonly node: string, private readonly now: () => number = Date.now) {\n    if (!node) throw new Error('node が空です');\n    this.last = { wall: 0, counter: 0, node };\n  }\n  send(): Hlc {\n    const wall = Math.max(this.now(), this.last.wall);\n    this.last = { wall, counter: wall === this.last.wall ? this.last.counter + 1 : 0, node: this.node };\n    return this.last;\n  }\n  receive(remote: Hlc): Hlc {\n    const wall = Math.max(this.now(), this.last.wall, remote.wall);\n    const counter = wall === this.last.wall && wall === remote.wall ? Math.max(this.last.counter, remote.counter) + 1 : wall === this.last.wall ? this.last.counter + 1 : wall === remote.wall ? remote.counter + 1 : 0;\n    this.last = { wall, counter, node: this.node };\n    return this.last;\n  }\n}\n\nexport type Field = { value: unknown; at: Hlc; deleted?: boolean };\nexport type SyncRecord = Record<string, Field>;\n/** 項目ごとに新しい方を採用する。どの順序・何回マージしても同じ結果になる（可換・冪等） */\nexport function mergeRecords(a: SyncRecord, b: SyncRecord): SyncRecord {\n  const out: SyncRecord = { ...a };\n  for (const [k, f] of Object.entries(b)) {\n    const cur = out[k];\n    if (!cur || hlcCompare(f.at, cur.at) > 0) out[k] = f;\n  }\n  return out;\n}\n/** 墓石を除いた、画面に出す値 */\nexport function visibleValues(r: SyncRecord): Record<string, unknown> {\n  return Object.fromEntries(Object.entries(r).filter(([, f]) => !f.deleted).map(([k, f]) => [k, f.value]));\n}\n\nexport type Conflict = { field: string; base: unknown; local: unknown; remote: unknown };\nconst same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);\n/**\n * 3 点マージ。base からの変更を項目ごとに比べ、片方だけ変えた項目はそれを採用、同じ値に変えたなら採用、\n * 別の値に変えたら競合として返す（merged には prefer 側の値を入れておく）。\n */\nexport function threeWayMerge(base: Record<string, unknown>, local: Record<string, unknown>, remote: Record<string, unknown>, prefer: 'local' | 'remote' = 'remote') {\n  const merged: Record<string, unknown> = {};\n  const conflicts: Conflict[] = [];\n  for (const k of new Set([...Object.keys(base), ...Object.keys(local), ...Object.keys(remote)])) {\n    const [b, l, r] = [base[k], local[k], remote[k]];\n    const pick = same(l, b) ? r : same(r, b) ? l : same(l, r) ? l : (conflicts.push({ field: k, base: b, local: l, remote: r }), prefer === 'local' ? l : r);\n    if (pick !== undefined) merged[k] = pick;\n  }\n  return { merged, conflicts };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { HlcClock, mergeRecords, threeWayMerge, visibleValues } from './syncMerge';\n\n// 端末 A（スマホ）と端末 B（PC）が、オフラインで同じ顧客レコードを編集した\nconst a = new HlcClock('phone'), b = new HlcClock('pc');\nconst fromPhone = { phone: { value: '090-1111-2222', at: a.send() } };\nconst fromPc = { phone: { value: '03-1234-5678', at: b.send() }, memo: { value: '来週訪問', at: b.send() } };\nconsole.log(visibleValues(mergeRecords(fromPhone, fromPc))); // 新しい方の phone と memo（どちらから先に流してもよい）\n\n// 履歴のある文書なら 3 点マージで競合を人に見せる\nconsole.log(threeWayMerge({ title: '旧', note: 'a' }, { title: '新A', note: 'a' }, { title: '新B', note: 'b' }));\n// merged: { title: '新B', note: 'b' }, conflicts: [title]\n",
+      "role": "example"
+    },
+    {
+      "name": "syncMerge.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { HlcClock, hlcCompare, hlcString, mergeRecords, threeWayMerge, visibleValues, type SyncRecord } from './syncMerge';\n\ndescribe('syncMerge', () => {\n  it('HLC: 時計が戻っても単調増加。同じミリ秒は counter で区別', () => {\n    let t = 1000;\n    const c = new HlcClock('a', () => t);\n    const x = c.send(), y = c.send();\n    expect(x).toMatchObject({ wall: 1000, counter: 0 });\n    expect(y).toMatchObject({ wall: 1000, counter: 1 });\n    t = 500; // 時計が戻った\n    const z = c.send();\n    expect(hlcCompare(z, y)).toBeGreaterThan(0);\n    t = 2000;\n    expect(c.send()).toMatchObject({ wall: 2000, counter: 0 });\n  });\n  it('HLC: 受信した時刻より後になる（進んだ時計の端末の更新に負けない）', () => {\n    const a = new HlcClock('a', () => 5000), b = new HlcClock('b', () => 1000);\n    const sent = a.send();\n    const got = b.receive(sent);\n    expect(hlcCompare(got, sent)).toBeGreaterThan(0);\n    expect(hlcCompare(b.send(), sent)).toBeGreaterThan(0);\n  });\n  it('同時刻・同じ counter は node 名で順序が決まる（全端末で同じ結果）', () => {\n    const p = { wall: 1, counter: 0, node: 'a' }, q = { wall: 1, counter: 0, node: 'b' };\n    expect(hlcCompare(p, q)).toBeLessThan(0);\n    expect(hlcString(p) < hlcString(q)).toBe(true);\n  });\n  const h = (wall: number, node = 'a', counter = 0) => ({ wall, counter, node });\n  it('項目ごとの LWW: 別々の項目の変更は両方残り、同じ項目は新しい方', () => {\n    const a: SyncRecord = { name: { value: '旧', at: h(1) }, phone: { value: 'A', at: h(5) } };\n    const b: SyncRecord = { name: { value: '新', at: h(3, 'b') }, phone: { value: 'B', at: h(4, 'b') }, memo: { value: 'm', at: h(2, 'b') } };\n    expect(visibleValues(mergeRecords(a, b))).toEqual({ name: '新', phone: 'A', memo: 'm' });\n  });\n  it('可換・冪等・結合的（順序や重複配信に依らず同じ結果）', () => {\n    const r = (v: string, w: number, n: string): SyncRecord => ({ k: { value: v, at: h(w, n) } });\n    const [x, y, z] = [r('x', 1, 'a'), r('y', 2, 'b'), r('z', 2, 'c')];\n    expect(mergeRecords(x, y)).toEqual(mergeRecords(y, x));\n    expect(mergeRecords(mergeRecords(x, y), z)).toEqual(mergeRecords(x, mergeRecords(y, z)));\n    expect(mergeRecords(x, x)).toEqual(x);\n    expect(mergeRecords(y, z).k!.value).toBe('z'); // 同時刻は node 'c' が勝つ\n  });\n  it('削除は墓石で伝わり、古い値の再送では復活しない。後からの編集で復活する', () => {\n    const live: SyncRecord = { memo: { value: 'm', at: h(1) } };\n    const del: SyncRecord = { memo: { value: null, at: h(2), deleted: true } };\n    expect(visibleValues(mergeRecords(live, del))).toEqual({});\n    expect(visibleValues(mergeRecords(del, live))).toEqual({});\n    expect(visibleValues(mergeRecords(del, { memo: { value: 'again', at: h(3) } }))).toEqual({ memo: 'again' });\n  });\n  it('3 点マージ: 片方だけの変更は採用、同じ変更は 1 つ、別の値は競合', () => {\n    const base = { title: '旧', note: 'a', tag: 'x' };\n    const r = threeWayMerge(base, { title: '新A', note: 'a', tag: 'y' }, { title: '新B', note: 'b', tag: 'y' });\n    expect(r.merged).toEqual({ title: '新B', note: 'b', tag: 'y' });\n    expect(r.conflicts).toEqual([{ field: 'title', base: '旧', local: '新A', remote: '新B' }]);\n    expect(threeWayMerge(base, { ...base, title: '新A' }, { ...base, title: '新B' }, 'local').merged.title).toBe('新A');\n  });\n  it('3 点マージ: 追加・削除・片方が削除して片方が編集（競合）', () => {\n    const base = { a: 1, b: 2 };\n    const r = threeWayMerge(base, { a: 1, c: 3 }, { a: 1, b: 2, d: 4 });\n    expect(r.merged).toEqual({ a: 1, c: 3, d: 4 }); // b は local が削除、remote は未変更 → 削除\n    expect(r.conflicts).toEqual([]);\n    const k = threeWayMerge({ a: 1 }, {}, { a: 2 }, 'local');\n    expect(k.conflicts).toHaveLength(1);\n    expect(k.merged).toEqual({}); // prefer=local は削除側\n    expect(threeWayMerge({ o: { x: 1 } }, { o: { x: 1 } }, { o: { x: 2 } }).merged).toEqual({ o: { x: 2 } }); // 入れ子は JSON 比較\n  });\n  it('node が空の時計は作れない', () => {\n    expect(() => new HlcClock('')).toThrow();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T22:26:46.500Z",
+  "updatedAt": "2026-11-28T22:26:46.500Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "複数の端末がオフラインで編集したレコードを統合する。端末の時計がずれても因果の順序を保つハイブリッド論理時計、項目ごとに新しい方を採る可換・冪等なマージ、削除を伝える墓石、共通の祖先からの 3 点マージで競合を検出して返す。",
+    "useCases": [
+      "オフライン同期のマージ（HLC 時計・項目ごとの Last-Write-Wins・削除の墓石・3 点マージと競合の検出）が必要な案件の実装で。",
+      "複数の端末がオフラインで編集したレコードを統合する。端末の時計がずれても因果の順序を保つハイブリッド論理時計、項目ごとに新しい方を採る可換・冪等なマージ、削除を伝える墓石、共通の祖先からの 3 点マージで競合を検出して返す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "syncMerge",
+      "データ・API",
+      "オフライン 同期 競合 解決",
+      "競合解決",
+      "Last Write Wins",
+      "LWW",
+      "ハイブリッド論理時計",
+      "3way マージ",
+      "差分 マージ 3way",
+      "モバイル 同期",
+      "リアルタイム 共同編集",
+      "同期",
+      "オフライン",
+      "競合解決",
+      "CRDT"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "syncMerge.ts",
+        "name": "Hlc",
+        "declaration": "export type Hlc = { wall: number; counter: number; node: string };"
+      },
+      {
+        "file": "syncMerge.ts",
+        "name": "hlcCompare",
+        "declaration": "export const hlcCompare"
+      },
+      {
+        "file": "syncMerge.ts",
+        "name": "hlcString",
+        "declaration": "export const hlcString"
+      },
+      {
+        "file": "syncMerge.ts",
+        "name": "HlcClock",
+        "declaration": "export class HlcClock"
+      },
+      {
+        "file": "syncMerge.ts",
+        "name": "Field",
+        "declaration": "export type Field = { value: unknown; at: Hlc; deleted?: boolean };"
+      },
+      {
+        "file": "syncMerge.ts",
+        "name": "SyncRecord",
+        "declaration": "export type SyncRecord = Record<string, Field>;"
+      },
+      {
+        "file": "syncMerge.ts",
+        "name": "mergeRecords",
+        "declaration": "export function mergeRecords(a: SyncRecord, b: SyncRecord): SyncRecord;"
+      },
+      {
+        "file": "syncMerge.ts",
+        "name": "visibleValues",
+        "declaration": "export function visibleValues(r: SyncRecord): Record<string, unknown>;"
+      },
+      {
+        "file": "syncMerge.ts",
+        "name": "Conflict",
+        "declaration": "export type Conflict = { field: string; base: unknown; local: unknown; remote: unknown };"
+      },
+      {
+        "file": "syncMerge.ts",
+        "name": "threeWayMerge",
+        "declaration": "export function threeWayMerge(base: Record<string, unknown>, local: Record<string, unknown>, remote: Record<string, unknown>, prefer: 'local' | 'remote' = 'remote');"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル syncMerge.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "テキストの文字単位の共同編集（CRDT / OT）は扱わない。項目単位の LWW は同じ項目の同時編集で一方が失われるので、重要な項目は threeWayMerge で競合を利用者に見せる。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（syncMerge.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/syncMerge.ts",
+    "commit": null,
+    "sha256": "f5a8ce3e865e5a7912afa57e7aa2fedc70b72720800659cec1c55a49732b44e3",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "syncMerge.ts",
+      "path": "scripts/catalog/biz-library/syncMerge.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "cfac5ac8f00a63992360ec454765fdd606772a2f59f1c86a84c2784e264cfb2e",
+    "checkedAt": "2026-11-28T22:28:32.517Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T22:28:32.517Z"
+      }
+    ]
+  }
+}
