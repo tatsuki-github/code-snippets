@@ -1,8 +1,8 @@
 # 勤務割の制約チェック（勤務間インターバル・連続勤務・期間ごとの上限・深夜の回数・休日の確保）
 
 ID: cd9bc2f7-8f6c-45d7-b9eb-10e3b5e4dbbd
-Revision: 1
-Fingerprint: efd5d6edabb11b04b81d368264002b0f45d40a20e37be90013390b3fc29377b7
+Revision: 2
+Fingerprint: 1b3237aa6635f4d9079f0f1beadb178faee4a126138491f396feb0be247a8c61
 
 ## 用途
 割り当てた勤務（シフト・乗務・当直）の一覧に対し、重なり・勤務間インターバル・1 勤務の長さ・連続勤務日数・直近 n 日の勤務時間・深夜勤務の回数・休日の確保を調べて違反を返し、割り当てを足したときに新しく出る違反だけを返す純粋関数。日本時間の暦の日で数え、日をまたぐ勤務は両方の日に数える。
@@ -48,7 +48,7 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典

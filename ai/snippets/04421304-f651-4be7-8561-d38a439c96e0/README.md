@@ -1,8 +1,8 @@
 # 突合（台帳と決済会社・銀行明細の照合）と合算入金の組み合わせ探し
 
 ID: 04421304-f651-4be7-8561-d38a439c96e0
-Revision: 2
-Fingerprint: 10bd7dba97e639a1728437feb8897d4d7d9aaaa10ba16bd32aab158dc5935fe0
+Revision: 3
+Fingerprint: 13a33477d23b9118f738478bd7993934c0c01fd9c205aa91d459fb2b1516b769
 
 ## 用途
 自社の台帳と相手の明細を、キー（決済 ID など）で 1 対 1 に突合し、金額差（許容額つき）・片方だけ・同じキーの重複・同じ注文の件数の食い違い（二重請求の疑い）に分ける。キーが無いものは金額と日付で候補を探し、まとめて入金された金額に合う請求の組み合わせも求める純粋関数。
@@ -48,7 +48,7 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典

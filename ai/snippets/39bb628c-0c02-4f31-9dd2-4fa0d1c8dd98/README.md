@@ -1,8 +1,8 @@
 # 消費税・インボイス計算（税率別に端数処理）
 
 ID: 39bb628c-0c02-4f31-9dd2-4fa0d1c8dd98
-Revision: 5
-Fingerprint: 489b4a47d1e6dee23bfc1f9c4cfec30532ce87f1bc6da87f20aa05c33f1f5683
+Revision: 6
+Fingerprint: 2bc669a7f5bfaa30363529c37268a41a22f14dcfa2437582f229e2b8d1abfaf5
 
 ## 用途
 標準税率 10%・軽減税率 8% の請求書集計（税率は 0〜100 の整数なら受け付け、改正後の税率も扱える）。税率ごとに 1 回だけ端数処理する。
@@ -50,7 +50,7 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 - unit: Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 

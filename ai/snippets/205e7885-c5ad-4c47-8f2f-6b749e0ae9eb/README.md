@@ -1,8 +1,8 @@
 # 営業時間で進む SLA の時計（問い合わせの応答・解決期限）
 
 ID: 205e7885-c5ad-4c47-8f2f-6b749e0ae9eb
-Revision: 3
-Fingerprint: 01c078c469344ca854c773778fcb2268413ec671be3c2caf53d78f802de22872
+Revision: 4
+Fingerprint: 5ff8c1b3c790363fee587067aa995ccaf0223aef2f29430725ca33c102b95f34
 
 ## 用途
 日本時間の営業日・営業時間（昼休み・祝日を除く）だけ進む時計。期限の計算、経過した営業時間の計算、お客様の返信待ちなどで止める区間の除外を行う純粋関数。
@@ -49,7 +49,7 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典

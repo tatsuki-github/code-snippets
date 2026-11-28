@@ -1,8 +1,8 @@
 # 年度・クラス年齢・学年・満年齢（保育園・学校・習い事。4/1 生まれの早生まれに対応）
 
 ID: 7dae2859-6613-4531-bebf-fead1bee2970
-Revision: 1
-Fingerprint: 12b652f9b90e47cefe636c13e6f8439f1ff061b3208e6e6c930fe3366418aa4d
+Revision: 2
+Fingerprint: a12af661fa692eb3a649cb333e8644d3dfd84217c92629b69d9d2b35b563171a
 
 ## 用途
 4 月始まり（任意の開始月）の年度、普段の満年齢と法律上の年齢（誕生日の前日に増える）、保育園の 0〜5 歳児クラス（年度初日時点の年齢）、小学・中学・高校の学年を求める純粋関数。
@@ -48,7 +48,7 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典

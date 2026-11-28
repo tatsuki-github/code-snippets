@@ -1,8 +1,8 @@
 # 状態遷移の定義と検証（承認・受注・請求のフロー）
 
 ID: 55dbe692-7b09-4eaa-9ee9-1c7ca8de02c3
-Revision: 1
-Fingerprint: b9efbeee4fc0c2bc8c24d6c2a4b3f65b21d038dfad97b6357597acdb5e1140e6
+Revision: 2
+Fingerprint: 22743e1fb0f64961b8fe56f178fa2ae6eb722a54b96f8d4f6cc4c750258943ba
 
 ## 用途
 遷移表をデータで持ち、許可されない遷移・終了状態からの操作・ガード条件の不成立を理由つきで拒否する。定義の検査(到達不能・重複・行き止まり)と Mermaid 図の出力つき。
@@ -48,7 +48,7 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
