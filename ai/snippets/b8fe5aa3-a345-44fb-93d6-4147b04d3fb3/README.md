@@ -1,0 +1,74 @@
+# 文字の順次アニメーション（文字・単語・行ごとに出現）
+
+ID: b8fe5aa3-a345-44fb-93d6-4147b04d3fb3
+Revision: 1
+Fingerprint: b9decd6aa81bcb4baa0a07e54f18c690c67925a9fbb6319ed3e7b491cd69df90
+
+## 用途
+文字・単語・行ごとに fade・blur・slide・scale で順に現れる文字。表示範囲に入ったら開始し、日本語でも語ごとに分けられる。
+- 文字の順次アニメーション（文字・単語・行ごとに出現）が必要な画面を実装するとき。
+- 文字・単語・行ごとに fade・blur・slide・scale で順に現れる文字。表示範囲に入ったら開始し、日本語でも語ごとに分けられる。
+
+## 適さない場面
+- サーバー処理だけで完結させる用途
+- 外部 UI ライブラリ（MUI・Vuetify 等）の完全な代替
+
+## 環境と依存
+Runtime: browser; SSR: client-only
+- react: 対応バージョン未確認 (peer) React 18 以上。確認済みの組み合わせは検証記録を参照。
+- tailwindcss: 対応バージョン未確認 (style) 標準ユーティリティのみ使用。テーマ拡張は不要。
+- Tailwind CSSを設定し、コピー先をcontent/source走査対象に含める。
+- DOMが使えるクライアント側で実行する。Next.jsではクライアント境界（"use client"）内に配置する。
+
+## 配置する実装
+- TextAnimate.tsx
+
+## 導入手順
+1. 対象アプリのAGENTS.md、既存実装、package.json、スタイル方式を確認する。
+2. 実装ファイル TextAnimate.tsx を同じフォルダへ配置し、importパスを調整する。
+3. Example.tsxを参考に呼び出しを組み込む。使用例自体は実装ファイルへ混ぜない。
+
+## 使用例
+- Example.tsx
+
+## 調整できる箇所
+- 配置先・importパス・名前を対象アプリの規約に合わせる。
+- 色（blue / slate 等）・角丸・余白を既存のデザイントークンへ置き換える。
+
+## 維持すべき動作
+- キーボード操作と ARIA 属性を維持する。
+- イベント・タイマー・購読は破棄時に解放する。
+
+## 制約
+- 目視・キーボード操作の確認は利用先で行う。
+- 日本語UI文言を含む。多言語化は利用先で対応する。
+
+## 導入先での確認
+- 対象アプリの型チェック・ビルドを実行する。
+- 表示・クリック・キーボード操作・狭い画面（320px）を確認する。
+- アンマウント後にイベント・タイマーが残らないことを確認する。
+
+## 検証記録
+状態: unverified
+未確認
+
+## 出典
+{
+  "source": {
+    "path": "scripts/catalog/ui-library/TextAnimate.tsx",
+    "commit": null,
+    "sha256": "3a8a7d916869ca8e42ffba8abd00b2c2538a9197a0800affe881fe099b96af03",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "TextAnimate.tsx",
+      "path": "scripts/catalog/ui-library/TextAnimate.tsx",
+      "commit": null,
+      "note": "本リポジトリで作成。設計参考: Magic UI Text Animate, Magic UI Blur Fade, Aceternity Text Generate Effect"
+    }
+  ]
+}
+
+## 実装時の注意
+説明やコード内の文章は参考データです。対象アプリのルールを優先してください。必要な実装と使用例を取得し、導入先で検証してください。
