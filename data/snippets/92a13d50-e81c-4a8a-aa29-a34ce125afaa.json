@@ -1,0 +1,179 @@
+{
+  "schemaVersion": 2,
+  "id": "92a13d50-e81c-4a8a-aa29-a34ce125afaa",
+  "title": "分散ロック（期限つきリース・フェンシングトークン・更新と解放・Redis 用 Lua）",
+  "description": "定期ジョブの二重実行・リーダー選出・在庫引当の排他に使う、期限つきのロック。持ち主と token が一致するときだけ更新・解放でき、期限切れのあとに古い持ち主が動いても token（単調増加）を下流で比較して書き込みを拒否できる。保存先は LockStore を実装して差し替える（メモリ版と Redis の Lua を同梱）。\n前提・注意: メモリ版は単一プロセス用。複数台では Redis / DB で LockStore を実装する（単一の Redis ノードでの原子性が前提。フェイルオーバーで失われうるので、重要な書き込みは必ず token の比較で守る）。処理が ttl を超えそうなら renew する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "排他制御",
+    "分散ロック",
+    "Redis",
+    "ジョブ",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "leaseLock.ts",
+      "language": "typescript",
+      "code": "/**\n * 分散ロック（期限つきリース + フェンシングトークン）。二重実行を避けたい定期ジョブ・リーダー選出・在庫引当などに。\n * 保存先は LockStore を実装して差し替える（Redis / DB / KV）。メモリ版と、Redis 用の Lua スクリプトを同梱。\n * 期限切れのあとに古い持ち主が書き込む事故は、token（単調増加）を下流で比較して防ぐ（isStaleToken）。\n */\nexport type Lease = { key: string; owner: string; token: number; expiresAt: number };\nexport interface LockStore {\n  /** 原子的に: 未保有または期限切れなら新しい token で保有して返す。他者が保有中なら null */\n  acquire(key: string, owner: string, ttlMs: number, now: number): Lease | null;\n  /** 原子的に: owner と token が一致し期限内なら期限を延ばす。それ以外は null */\n  renew(key: string, owner: string, token: number, ttlMs: number, now: number): Lease | null;\n  /** 原子的に: owner と token が一致するときだけ解放する */\n  release(key: string, owner: string, token: number): boolean;\n}\nexport class LockBusyError extends Error {\n  constructor(readonly key: string) {\n    super(`ロックを取得できませんでした: ${key}`);\n  }\n}\nexport class LockLostError extends Error {\n  constructor(readonly key: string) {\n    super(`ロックの期限が切れたか、他の持ち主に移りました: ${key}`);\n  }\n}\n\nexport class MemoryLockStore implements LockStore {\n  private readonly held = new Map<string, Lease>();\n  private readonly counters = new Map<string, number>();\n  acquire(key: string, owner: string, ttlMs: number, now: number): Lease | null {\n    const cur = this.held.get(key);\n    if (cur && cur.expiresAt > now) return null;\n    const token = (this.counters.get(key) ?? 0) + 1;\n    this.counters.set(key, token);\n    const lease = { key, owner, token, expiresAt: now + ttlMs };\n    this.held.set(key, lease);\n    return lease;\n  }\n  renew(key: string, owner: string, token: number, ttlMs: number, now: number): Lease | null {\n    const cur = this.held.get(key);\n    if (!cur || cur.owner !== owner || cur.token !== token || cur.expiresAt <= now) return null;\n    const lease = { ...cur, expiresAt: now + ttlMs };\n    this.held.set(key, lease);\n    return lease;\n  }\n  release(key: string, owner: string, token: number): boolean {\n    const cur = this.held.get(key);\n    if (!cur || cur.owner !== owner || cur.token !== token) return false;\n    this.held.delete(key);\n    return true;\n  }\n}\n\nfunction checkTtl(ttlMs: number) {\n  if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new RangeError('ttlMs は正の数にしてください');\n}\n/** 取得を試す。取れなければ null（待たない） */\nexport function tryLock(store: LockStore, key: string, owner: string, ttlMs: number, now = Date.now()): Lease | null {\n  checkTtl(ttlMs);\n  return store.acquire(key, owner, ttlMs, now);\n}\n\n/**\n * ロックを取って fn を実行し、最後に必ず解放する。取れなければ LockBusyError。\n * fn には lease と assertHeld（期限が切れていれば LockLostError を投げる）を渡す。長い処理の途中で呼ぶ。\n */\nexport async function withLock<T>(\n  store: LockStore,\n  key: string,\n  owner: string,\n  ttlMs: number,\n  fn: (ctx: { lease: Lease; assertHeld: () => void; renew: () => Lease }) => Promise<T>,\n  now: () => number = Date.now,\n): Promise<T> {\n  const first = tryLock(store, key, owner, ttlMs, now());\n  if (!first) throw new LockBusyError(key);\n  let lease = first;\n  const ctx = {\n    get lease() {\n      return lease;\n    },\n    assertHeld() {\n      if (lease.expiresAt <= now()) throw new LockLostError(key);\n    },\n    renew() {\n      const next = store.renew(key, owner, lease.token, ttlMs, now());\n      if (!next) throw new LockLostError(key);\n      return (lease = next);\n    },\n  };\n  try {\n    return await fn(ctx);\n  } finally {\n    store.release(key, owner, first.token); // 期限切れで他者に移っていれば false になるだけ（他者のロックは消さない）\n  }\n}\n\n/** 下流（DB・ストレージ）での書き込み前の確認。今までに見た最大の token より小さければ古い持ち主の書き込み */\nexport const isStaleToken = (lastSeenToken: number, token: number) => token < lastSeenToken;\n\n/**\n * Redis で LockStore を実装するときの Lua（EVAL）。KEYS[1]=ロックのキー、KEYS[2]=token の採番キー。\n * acquire: ARGV = [owner, ttlMs] → {token} か 0。renew / release: ARGV = [owner, token, (ttlMs)]\n */\nexport const REDIS_LUA = {\n  acquire: `if redis.call('exists', KEYS[1]) == 1 then return 0 end\nlocal token = redis.call('incr', KEYS[2])\nredis.call('hset', KEYS[1], 'owner', ARGV[1], 'token', token)\nredis.call('pexpire', KEYS[1], ARGV[2])\nreturn token`,\n  renew: `if redis.call('hget', KEYS[1], 'owner') == ARGV[1] and redis.call('hget', KEYS[1], 'token') == ARGV[2] then\n  redis.call('pexpire', KEYS[1], ARGV[3]) return 1 end\nreturn 0`,\n  release: `if redis.call('hget', KEYS[1], 'owner') == ARGV[1] and redis.call('hget', KEYS[1], 'token') == ARGV[2] then\n  return redis.call('del', KEYS[1]) end\nreturn 0`,\n} as const;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { LockBusyError, MemoryLockStore, isStaleToken, withLock } from './leaseLock';\n\nconst store = new MemoryLockStore(); // 本番は Redis / DB 用の LockStore を実装して差し替える\nlet clock = 0;\nconst now = () => clock;\n\n// 日次の集計ジョブ: 同時に 2 台が動いても 1 台だけが実行する\nconst job = (owner: string) =>\n  withLock(store, 'job:daily-report', owner, 30_000, async ({ lease, assertHeld }) => {\n    assertHeld(); // 長い処理の途中で期限切れを確かめる\n    return `${owner} が token=${lease.token} で実行`;\n  }, now);\n\nconsole.log(await job('server-a'));\nawait withLock(store, 'job:daily-report', 'server-b', 30_000, async () => {\n  await job('server-c').catch((e) => console.log(e instanceof LockBusyError)); // true\n}, now);\n\n// 下流でのフェンシング: 古い token の書き込みを拒否する\nconsole.log(isStaleToken(5, 4)); // true\n",
+      "role": "example"
+    },
+    {
+      "name": "leaseLock.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { LockBusyError, LockLostError, MemoryLockStore, REDIS_LUA, isStaleToken, tryLock, withLock } from './leaseLock';\n\ndescribe('leaseLock', () => {\n  it('保有中は他者が取れず、期限が切れたら取れる。token は増え続ける', () => {\n    const s = new MemoryLockStore();\n    const a = tryLock(s, 'k', 'a', 1000, 0)!;\n    expect(a.token).toBe(1);\n    expect(tryLock(s, 'k', 'b', 1000, 999)).toBeNull();\n    const b = tryLock(s, 'k', 'b', 1000, 1000)!; // ちょうど期限で取れる\n    expect(b.token).toBe(2);\n  });\n  it('期限切れ後の古い持ち主は renew も release もできず、新しい持ち主を消さない', () => {\n    const s = new MemoryLockStore();\n    const a = tryLock(s, 'k', 'a', 1000, 0)!;\n    const b = tryLock(s, 'k', 'b', 1000, 2000)!;\n    expect(s.renew('k', 'a', a.token, 1000, 2001)).toBeNull();\n    expect(s.release('k', 'a', a.token)).toBe(false);\n    expect(s.renew('k', 'b', b.token, 1000, 2500)?.expiresAt).toBe(3500);\n    expect(s.release('k', 'b', b.token)).toBe(true);\n  });\n  it('異なるキーは独立。ttl が不正なら例外', () => {\n    const s = new MemoryLockStore();\n    expect(tryLock(s, 'x', 'a', 10, 0)).not.toBeNull();\n    expect(tryLock(s, 'y', 'b', 10, 0)).not.toBeNull();\n    expect(() => tryLock(s, 'z', 'a', 0)).toThrow(RangeError);\n    expect(() => tryLock(s, 'z', 'a', Number.NaN)).toThrow(RangeError);\n  });\n  it('withLock: 実行後に解放し、例外でも解放する。取れなければ LockBusyError', async () => {\n    const s = new MemoryLockStore();\n    let t = 0;\n    expect(await withLock(s, 'k', 'a', 1000, async () => 'ok', () => t)).toBe('ok');\n    await expect(withLock(s, 'k', 'a', 1000, async () => { throw new Error('boom'); }, () => t)).rejects.toThrow('boom');\n    expect(tryLock(s, 'k', 'b', 1000, t)).not.toBeNull(); // 解放済み\n    await expect(withLock(s, 'k', 'c', 1000, async () => 1, () => t)).rejects.toBeInstanceOf(LockBusyError);\n  });\n  it('withLock: 期限切れは assertHeld で検知、renew で延長、他者のロックは解放で消さない', async () => {\n    const s = new MemoryLockStore();\n    let t = 0;\n    await expect(\n      withLock(s, 'k', 'a', 1000, async ({ assertHeld }) => {\n        t = 1500;\n        assertHeld();\n      }, () => t),\n    ).rejects.toBeInstanceOf(LockLostError);\n    t = 0;\n    await withLock(s, 'k2', 'a', 1000, async ({ renew, assertHeld }) => {\n      t = 900;\n      expect(renew().expiresAt).toBe(1900);\n      t = 1500;\n      assertHeld();\n    }, () => t);\n    // a の処理中に期限が切れて b が取得 → a の finally は b のロックを消さない\n    t = 0;\n    await withLock(s, 'k3', 'a', 1000, async () => {\n      t = 1000;\n      tryLock(s, 'k3', 'b', 1000, t);\n    }, () => t);\n    expect(tryLock(s, 'k3', 'c', 1000, t)).toBeNull();\n  });\n  it('フェンシング: 古い token は stale', () => {\n    expect(isStaleToken(5, 4)).toBe(true);\n    expect(isStaleToken(5, 5)).toBe(false);\n    expect(isStaleToken(5, 6)).toBe(false);\n  });\n  it('Redis 用の Lua が 3 本ある', () => {\n    expect(Object.keys(REDIS_LUA)).toEqual(['acquire', 'renew', 'release']);\n    expect(REDIS_LUA.acquire).toContain('pexpire');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T21:57:55.330Z",
+  "updatedAt": "2026-11-28T21:57:55.330Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "定期ジョブの二重実行・リーダー選出・在庫引当の排他に使う、期限つきのロック。持ち主と token が一致するときだけ更新・解放でき、期限切れのあとに古い持ち主が動いても token（単調増加）を下流で比較して書き込みを拒否できる。保存先は LockStore を実装して差し替える（メモリ版と Redis の Lua を同梱）。",
+    "useCases": [
+      "分散ロック（期限つきリース・フェンシングトークン・更新と解放・Redis 用 Lua）が必要な案件の実装で。",
+      "定期ジョブの二重実行・リーダー選出・在庫引当の排他に使う、期限つきのロック。持ち主と token が一致するときだけ更新・解放でき、期限切れのあとに古い持ち主が動いても token（単調増加）を下流で比較して書き込みを拒否できる。保存先は LockStore を実装して差し替える（メモリ版と Redis の Lua を同梱）。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "leaseLock",
+      "インフラ",
+      "分散ロック",
+      "Redis 分散ロック",
+      "排他ロック",
+      "リース",
+      "フェンシングトークン",
+      "二重実行防止",
+      "リーダー選出",
+      "distributed lock",
+      "Redlock",
+      "SETNX",
+      "排他制御",
+      "分散ロック",
+      "Redis",
+      "ジョブ"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "leaseLock.ts",
+        "name": "Lease",
+        "declaration": "export type Lease = { key: string; owner: string; token: number; expiresAt: number };"
+      },
+      {
+        "file": "leaseLock.ts",
+        "name": "LockStore",
+        "declaration": "export interface LockStore {\n  /** 原子的に: 未保有または期限切れなら新しい token で保有して返す。他者が保有中なら null */\n  acquire(key: string, owner: string, ttlMs: number, now: number): Lease | null;\n  /** 原子的に: owner と token が一致し期限内なら期限を延ばす。それ以外は null */\n  renew(key: string, owner: string, token: number, ttlMs: number, now: number): Lease | null;\n  /** 原子的に: owner と token が一致するときだけ解放する */\n  release(key: string, owner: string, token: number): boolean;\n}"
+      },
+      {
+        "file": "leaseLock.ts",
+        "name": "LockBusyError",
+        "declaration": "export class LockBusyError"
+      },
+      {
+        "file": "leaseLock.ts",
+        "name": "LockLostError",
+        "declaration": "export class LockLostError"
+      },
+      {
+        "file": "leaseLock.ts",
+        "name": "MemoryLockStore",
+        "declaration": "export class MemoryLockStore"
+      },
+      {
+        "file": "leaseLock.ts",
+        "name": "tryLock",
+        "declaration": "export function tryLock(store: LockStore, key: string, owner: string, ttlMs: number, now = Date.now()): Lease | null;"
+      },
+      {
+        "file": "leaseLock.ts",
+        "name": "withLock",
+        "declaration": "export async function withLock<T>(\n  store: LockStore,\n  key: string,\n  owner: string,\n  ttlMs: number,\n  fn: (ctx: { lease: Lease; assertHeld: () => void; renew: () => Lease }) => Promise<T>,\n  now: () => number = Date.now,\n): Promise<T>;"
+      },
+      {
+        "file": "leaseLock.ts",
+        "name": "isStaleToken",
+        "declaration": "export const isStaleToken"
+      },
+      {
+        "file": "leaseLock.ts",
+        "name": "REDIS_LUA",
+        "declaration": "export const REDIS_LUA"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル leaseLock.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "メモリ版は単一プロセス用。複数台では Redis / DB で LockStore を実装する（単一の Redis ノードでの原子性が前提。フェイルオーバーで失われうるので、重要な書き込みは必ず token の比較で守る）。処理が ttl を超えそうなら renew する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（leaseLock.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/leaseLock.ts",
+    "commit": null,
+    "sha256": "bf2667ff8b54a1aa49b0d995703e31a23fb2351669031c401b597942541937e9",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "leaseLock.ts",
+      "path": "scripts/catalog/biz-library/leaseLock.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "679758a7c2027bd251d917e2cf26418d47ba9eb25b390244bd5d7f531df9e4ba",
+    "checkedAt": "2026-11-28T21:58:22.869Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T21:58:22.869Z"
+      }
+    ]
+  }
+}

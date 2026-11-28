@@ -1,0 +1,188 @@
+{
+  "schemaVersion": 2,
+  "id": "9500e5e8-2d0b-4bec-b56d-3f080df47bef",
+  "title": "A/B テストの割り付けと判定（ユーザーごとに固定の群分け・2 群の割合の検定と信頼区間・必要人数・割り付けの偏り SRM）",
+  "description": "ユーザー ID と実験キーから常に同じ群へ重みつきで割り付け、終了後に 2 群の成果率の差を検定（両側 z 検定・信頼区間・相対改善率）する。開始前の必要人数の計算と、割り付けの偏り（Sample Ratio Mismatch）の検査も含む。\n前提・注意: 検定は割合（成果の有無）の 2 群比較のみ。多数の指標・群・途中経過の覗き見（早期終了）は有意水準が崩れるので、事前に人数と期間を決める。p 値の近似は誤差 1e-6 程度。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "ABテスト",
+    "実験",
+    "統計",
+    "分析",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "abExperiment.ts",
+      "language": "typescript",
+      "code": "/**\n * A/B テストの割り付けと判定。外部ライブラリ不要。\n * - assignVariant: ユーザー ID と実験キーから常に同じ群へ（保存不要・重みつき）\n * - zTestProportions: 2 群の割合の差の検定（両側・連続性補正なし）と信頼区間\n * - requiredSampleSize: 1 群あたりに必要な人数\n * - srmCheck: 割り付けの偏り（Sample Ratio Mismatch）の検査。偏っていたら結果を信用しない\n */\nexport type Variant = { name: string; weight: number };\nexport class ExperimentError extends Error {}\n\n/** FNV-1a 32bit（暗号用途ではない。分布が均一で、同じ入力は常に同じ値） */\nexport function hash32(text: string): number {\n  let h = 0x811c9dc5;\n  for (let i = 0; i < text.length; i++) {\n    h ^= text.charCodeAt(i);\n    h = Math.imul(h, 0x01000193) >>> 0;\n  }\n  // 末尾の差を全体へ広げる（連番の ID でも偏らないように）\n  h ^= h >>> 16;\n  h = Math.imul(h, 0x85ebca6b) >>> 0;\n  h ^= h >>> 13;\n  h = Math.imul(h, 0xc2b2ae35) >>> 0;\n  h ^= h >>> 16;\n  return h >>> 0;\n}\n\nexport function assignVariant(userId: string, experimentKey: string, variants: Variant[]): string {\n  if (!userId) throw new ExperimentError('userId が空です');\n  if (variants.length < 2) throw new ExperimentError('群は 2 つ以上必要です');\n  if (new Set(variants.map((v) => v.name)).size !== variants.length) throw new ExperimentError('群の名前が重複しています');\n  const total = variants.reduce((s, v) => {\n    if (!(v.weight >= 0) || !Number.isFinite(v.weight)) throw new ExperimentError(`重みが不正です: ${v.name}`);\n    return s + v.weight;\n  }, 0);\n  if (total <= 0) throw new ExperimentError('重みの合計は 0 より大きくしてください');\n  const point = (hash32(`${experimentKey}:${userId}`) / 2 ** 32) * total;\n  let acc = 0;\n  for (const v of variants) {\n    acc += v.weight;\n    if (point < acc && v.weight > 0) return v.name;\n  }\n  return variants.filter((v) => v.weight > 0).at(-1)!.name;\n}\n\n/** 標準正規分布の累積分布（Abramowitz-Stegun 7.1.26。誤差 1.5e-7 程度） */\nexport function normalCdf(z: number): number {\n  const x = Math.abs(z) / Math.SQRT2;\n  const t = 1 / (1 + 0.3275911 * x);\n  const poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;\n  const erf = 1 - poly * Math.exp(-x * x);\n  return z >= 0 ? (1 + erf) / 2 : (1 - erf) / 2;\n}\n/** 標準正規分布の分位点（二分法。p は 0〜1 の開区間） */\nexport function normalQuantile(p: number): number {\n  if (!(p > 0 && p < 1)) throw new ExperimentError('p は 0〜1 の開区間にしてください');\n  let lo = -10, hi = 10;\n  for (let i = 0; i < 80; i++) {\n    const mid = (lo + hi) / 2;\n    if (normalCdf(mid) < p) lo = mid;\n    else hi = mid;\n  }\n  return (lo + hi) / 2;\n}\n\nexport type Arm = { visitors: number; conversions: number };\nfunction checkArm(a: Arm, label: string) {\n  if (!Number.isInteger(a.visitors) || !Number.isInteger(a.conversions) || a.visitors <= 0 || a.conversions < 0 || a.conversions > a.visitors)\n    throw new ExperimentError(`${label}の人数・成果の数が不正です`);\n}\nexport function zTestProportions(control: Arm, treatment: Arm, alpha = 0.05) {\n  checkArm(control, '対照群');\n  checkArm(treatment, '試験群');\n  const p1 = control.conversions / control.visitors;\n  const p2 = treatment.conversions / treatment.visitors;\n  const pooled = (control.conversions + treatment.conversions) / (control.visitors + treatment.visitors);\n  const se0 = Math.sqrt(pooled * (1 - pooled) * (1 / control.visitors + 1 / treatment.visitors));\n  const z = se0 === 0 ? 0 : (p2 - p1) / se0;\n  const pValue = se0 === 0 ? 1 : 2 * (1 - normalCdf(Math.abs(z)));\n  const se = Math.sqrt((p1 * (1 - p1)) / control.visitors + (p2 * (1 - p2)) / treatment.visitors);\n  const zc = normalQuantile(1 - alpha / 2);\n  const diff = p2 - p1;\n  return { controlRate: p1, treatmentRate: p2, diff, relativeLift: p1 === 0 ? null : diff / p1, z, pValue, significant: pValue < alpha, ci: [diff - zc * se, diff + zc * se] as [number, number] };\n}\n\n/** 1 群あたりの必要人数。baseline=現在の割合、mde=検出したい絶対差（0.02 = 2 ポイント） */\nexport function requiredSampleSize(baseline: number, mde: number, alpha = 0.05, power = 0.8): number {\n  const p2 = baseline + mde;\n  if (!(baseline > 0 && baseline < 1) || !(p2 > 0 && p2 < 1) || mde === 0) throw new ExperimentError('baseline と baseline+mde は 0〜1 の開区間、mde は 0 以外にしてください');\n  const za = normalQuantile(1 - alpha / 2);\n  const zb = normalQuantile(power);\n  const n = ((za + zb) ** 2 * (baseline * (1 - baseline) + p2 * (1 - p2))) / mde ** 2;\n  return Math.ceil(n);\n}\n\n/** 割り付け比率の検査（カイ二乗・自由度 = 群数 - 1）。p < 0.001 なら配信やログの欠落を疑う */\nexport function srmCheck(observed: number[], expectedWeights: number[], threshold = 0.001) {\n  if (observed.length !== expectedWeights.length || observed.length < 2) throw new ExperimentError('群の数が合いません');\n  const total = observed.reduce((a, b) => a + b, 0);\n  const wsum = expectedWeights.reduce((a, b) => a + b, 0);\n  if (total <= 0 || wsum <= 0) throw new ExperimentError('人数と重みは正にしてください');\n  let chi2 = 0;\n  observed.forEach((o, i) => {\n    const e = (total * expectedWeights[i]!) / wsum;\n    if (e <= 0) throw new ExperimentError('期待値が 0 の群があります');\n    chi2 += (o - e) ** 2 / e;\n  });\n  const df = observed.length - 1;\n  return { chi2, df, pValue: chiSquareSf(chi2, df), mismatch: chiSquareSf(chi2, df) < threshold };\n}\n/** カイ二乗分布の上側確率（正則化不完全ガンマ関数の級数・連分数） */\nexport function chiSquareSf(x: number, df: number): number {\n  if (x <= 0) return 1;\n  const a = df / 2, xx = x / 2;\n  const lg = lnGamma(a);\n  if (xx < a + 1) {\n    let sum = 1 / a, term = sum;\n    for (let n = 1; n < 500; n++) {\n      term *= xx / (a + n);\n      sum += term;\n      if (Math.abs(term) < Math.abs(sum) * 1e-14) break;\n    }\n    return 1 - sum * Math.exp(-xx + a * Math.log(xx) - lg);\n  }\n  let b = xx + 1 - a, c = 1e300, d = 1 / b, h = d;\n  for (let i = 1; i < 500; i++) {\n    const an = -i * (i - a);\n    b += 2;\n    d = an * d + b; if (Math.abs(d) < 1e-300) d = 1e-300;\n    c = b + an / c; if (Math.abs(c) < 1e-300) c = 1e-300;\n    d = 1 / d;\n    const del = d * c;\n    h *= del;\n    if (Math.abs(del - 1) < 1e-14) break;\n  }\n  return Math.exp(-xx + a * Math.log(xx) - lg) * h;\n}\nfunction lnGamma(x: number): number {\n  const c = [76.18009172947146, -86.50532032941677, 24.01409824083091, -1.231739572450155, 0.1208650973866179e-2, -0.5395239384953e-5];\n  let y = x, tmp = x + 5.5;\n  tmp -= (x + 0.5) * Math.log(tmp);\n  let ser = 1.000000000190015;\n  for (const cj of c) ser += cj / ++y;\n  return -tmp + Math.log((2.5066282746310005 * ser) / x);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { assignVariant, requiredSampleSize, srmCheck, zTestProportions } from './abExperiment';\n\n// 1) 割り付け: 同じユーザーは何度呼んでも同じ群（保存不要）\nconst variants = [{ name: 'control', weight: 50 }, { name: 'new-checkout', weight: 50 }];\nconsole.log(assignVariant('user-123', 'checkout-2026-04', variants));\n\n// 2) 開始前: 現在の購入率 10% を 12% に上げたいなら 1 群あたり何人必要か\nconsole.log(requiredSampleSize(0.1, 0.02)); // 約 3,800 人\n\n// 3) 終了後: まず割り付けの偏りを確認してから、差を検定する\nconsole.log(srmCheck([5030, 4970], [50, 50]).mismatch); // false\nconst r = zTestProportions({ visitors: 5030, conversions: 503 }, { visitors: 4970, conversions: 596 });\nconsole.log(r.significant, r.pValue, r.ci);\n",
+      "role": "example"
+    },
+    {
+      "name": "abExperiment.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { ExperimentError, assignVariant, chiSquareSf, normalCdf, normalQuantile, requiredSampleSize, srmCheck, zTestProportions } from './abExperiment';\n\nconst two = [{ name: 'a', weight: 1 }, { name: 'b', weight: 1 }];\n\ndescribe('abExperiment', () => {\n  it('割り付けは決定的で、実験キーが違えば別の割り付けになる', () => {\n    expect(assignVariant('u1', 'exp', two)).toBe(assignVariant('u1', 'exp', two));\n    const same = Array.from({ length: 200 }, (_, i) => assignVariant(`u${i}`, 'exp1', two) === assignVariant(`u${i}`, 'exp2', two)).filter(Boolean).length;\n    expect(same).toBeGreaterThan(60);\n    expect(same).toBeLessThan(140);\n  });\n  it('連番 ID でも重みどおりに近い比率になる（50/50 と 90/10）', () => {\n    const count = (w: number[]) => {\n      const c = { a: 0, b: 0 };\n      for (let i = 0; i < 20000; i++) c[assignVariant(String(i), 'k', [{ name: 'a', weight: w[0]! }, { name: 'b', weight: w[1]! }]) as 'a' | 'b']++;\n      return c;\n    };\n    expect(count([1, 1]).a / 20000).toBeGreaterThan(0.48);\n    expect(count([1, 1]).a / 20000).toBeLessThan(0.52);\n    expect(count([9, 1]).b / 20000).toBeGreaterThan(0.09);\n    expect(count([9, 1]).b / 20000).toBeLessThan(0.11);\n    expect(srmCheck([count([1, 1]).a, 20000 - count([1, 1]).a], [1, 1]).mismatch).toBe(false);\n  });\n  it('重み 0 の群には割り付けない。不正な設定は例外', () => {\n    for (let i = 0; i < 200; i++) expect(assignVariant(String(i), 'k', [{ name: 'a', weight: 0 }, { name: 'b', weight: 1 }])).toBe('b');\n    expect(() => assignVariant('', 'k', two)).toThrow(ExperimentError);\n    expect(() => assignVariant('u', 'k', [{ name: 'a', weight: 1 }])).toThrow(ExperimentError);\n    expect(() => assignVariant('u', 'k', [{ name: 'a', weight: 0 }, { name: 'b', weight: 0 }])).toThrow(ExperimentError);\n    expect(() => assignVariant('u', 'k', [{ name: 'a', weight: 1 }, { name: 'a', weight: 1 }])).toThrow(ExperimentError);\n    expect(() => assignVariant('u', 'k', [{ name: 'a', weight: -1 }, { name: 'b', weight: 2 }])).toThrow(ExperimentError);\n  });\n  it('正規分布: 既知の値（Φ(1.96)≈0.975、分位点 0.975≈1.95996）', () => {\n    expect(normalCdf(0)).toBeCloseTo(0.5, 6);\n    expect(normalCdf(1.96)).toBeCloseTo(0.975, 4);\n    expect(normalCdf(-1.96)).toBeCloseTo(0.025, 4);\n    expect(normalQuantile(0.975)).toBeCloseTo(1.95996, 3);\n    expect(normalQuantile(0.8)).toBeCloseTo(0.84162, 3);\n    expect(() => normalQuantile(1)).toThrow(ExperimentError);\n  });\n  it('必要人数: 10%→12%、α5%・検出力80% は 1 群 3,838 人前後（手計算 7.849×0.1956/0.0004）', () => {\n    const n = requiredSampleSize(0.1, 0.02);\n    expect(n).toBeGreaterThanOrEqual(3836);\n    expect(n).toBeLessThanOrEqual(3842);\n    expect(requiredSampleSize(0.1, -0.02)).toBeGreaterThan(0);\n    expect(() => requiredSampleSize(0.1, 0)).toThrow(ExperimentError);\n    expect(() => requiredSampleSize(0.99, 0.02)).toThrow(ExperimentError);\n  });\n  it('2 群の検定: 10.0% vs 12.0%（各 5000 人）は有意、同率は有意でない', () => {\n    // 手計算: 合算率 0.11、SE0 = sqrt(0.11×0.89×(2/5000)) = 0.006258、z = 0.02/0.006258 ≈ 3.196\n    const r = zTestProportions({ visitors: 5000, conversions: 500 }, { visitors: 5000, conversions: 600 });\n    expect(r.z).toBeCloseTo(3.196, 2);\n    expect(r.pValue).toBeLessThan(0.002);\n    expect(r.pValue).toBeGreaterThan(0.001);\n    expect(r.significant).toBe(true);\n    expect(r.relativeLift).toBeCloseTo(0.2, 6);\n    expect(r.ci[0]).toBeGreaterThan(0);\n    const same = zTestProportions({ visitors: 1000, conversions: 100 }, { visitors: 1000, conversions: 100 });\n    expect(same.z).toBe(0);\n    expect(same.significant).toBe(false);\n  });\n  it('成果が 0 件・全員成果でも NaN にならない。不正な人数は例外', () => {\n    const r = zTestProportions({ visitors: 100, conversions: 0 }, { visitors: 100, conversions: 0 });\n    expect(r.pValue).toBe(1);\n    expect(r.relativeLift).toBeNull();\n    expect(zTestProportions({ visitors: 10, conversions: 10 }, { visitors: 10, conversions: 10 }).pValue).toBe(1);\n    expect(() => zTestProportions({ visitors: 0, conversions: 0 }, { visitors: 10, conversions: 1 })).toThrow(ExperimentError);\n    expect(() => zTestProportions({ visitors: 10, conversions: 11 }, { visitors: 10, conversions: 1 })).toThrow(ExperimentError);\n    expect(() => zTestProportions({ visitors: 10.5, conversions: 1 }, { visitors: 10, conversions: 1 })).toThrow(ExperimentError);\n  });\n  it('カイ二乗の上側確率: χ²(1)=3.841→0.05、χ²(2)=5.991→0.05、χ²(1)=10.83→0.001', () => {\n    expect(chiSquareSf(3.841, 1)).toBeCloseTo(0.05, 3);\n    expect(chiSquareSf(5.991, 2)).toBeCloseTo(0.05, 3);\n    expect(chiSquareSf(10.828, 1)).toBeCloseTo(0.001, 4);\n    expect(chiSquareSf(0, 3)).toBe(1);\n  });\n  it('SRM: 5030/4970 は正常、5500/4500 は偏り。3 群も扱う', () => {\n    expect(srmCheck([5030, 4970], [1, 1]).mismatch).toBe(false);\n    const bad = srmCheck([5500, 4500], [1, 1]);\n    expect(bad.chi2).toBeCloseTo(100, 6);\n    expect(bad.mismatch).toBe(true);\n    expect(srmCheck([3400, 3300, 3300], [1, 1, 1]).df).toBe(2);\n    expect(() => srmCheck([1], [1])).toThrow(ExperimentError);\n    expect(() => srmCheck([0, 0], [1, 1])).toThrow(ExperimentError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T21:57:55.330Z",
+  "updatedAt": "2026-11-28T21:57:55.330Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "ユーザー ID と実験キーから常に同じ群へ重みつきで割り付け、終了後に 2 群の成果率の差を検定（両側 z 検定・信頼区間・相対改善率）する。開始前の必要人数の計算と、割り付けの偏り（Sample Ratio Mismatch）の検査も含む。",
+    "useCases": [
+      "A/B テストの割り付けと判定（ユーザーごとに固定の群分け・2 群の割合の検定と信頼区間・必要人数・割り付けの偏り SRM）が必要な案件の実装で。",
+      "ユーザー ID と実験キーから常に同じ群へ重みつきで割り付け、終了後に 2 群の成果率の差を検定（両側 z 検定・信頼区間・相対改善率）する。開始前の必要人数の計算と、割り付けの偏り（Sample Ratio Mismatch）の検査も含む。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "abExperiment",
+      "データ・API",
+      "ABテスト",
+      "ABテスト 統計",
+      "A/Bテスト",
+      "スプリットテスト",
+      "有意差",
+      "サンプルサイズ",
+      "SRM",
+      "コンバージョン 検定",
+      "実験 割り付け",
+      "ABテスト",
+      "実験",
+      "統計",
+      "分析"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "abExperiment.ts",
+        "name": "Variant",
+        "declaration": "export type Variant = { name: string; weight: number };"
+      },
+      {
+        "file": "abExperiment.ts",
+        "name": "ExperimentError",
+        "declaration": "export class ExperimentError"
+      },
+      {
+        "file": "abExperiment.ts",
+        "name": "hash32",
+        "declaration": "export function hash32(text: string): number;"
+      },
+      {
+        "file": "abExperiment.ts",
+        "name": "assignVariant",
+        "declaration": "export function assignVariant(userId: string, experimentKey: string, variants: Variant[]): string;"
+      },
+      {
+        "file": "abExperiment.ts",
+        "name": "normalCdf",
+        "declaration": "export function normalCdf(z: number): number;"
+      },
+      {
+        "file": "abExperiment.ts",
+        "name": "normalQuantile",
+        "declaration": "export function normalQuantile(p: number): number;"
+      },
+      {
+        "file": "abExperiment.ts",
+        "name": "Arm",
+        "declaration": "export type Arm = { visitors: number; conversions: number };"
+      },
+      {
+        "file": "abExperiment.ts",
+        "name": "zTestProportions",
+        "declaration": "export function zTestProportions(control: Arm, treatment: Arm, alpha = 0.05);"
+      },
+      {
+        "file": "abExperiment.ts",
+        "name": "requiredSampleSize",
+        "declaration": "export function requiredSampleSize(baseline: number, mde: number, alpha = 0.05, power = 0.8): number;"
+      },
+      {
+        "file": "abExperiment.ts",
+        "name": "srmCheck",
+        "declaration": "export function srmCheck(observed: number[], expectedWeights: number[], threshold = 0.001);"
+      },
+      {
+        "file": "abExperiment.ts",
+        "name": "chiSquareSf",
+        "declaration": "export function chiSquareSf(x: number, df: number): number;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル abExperiment.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "検定は割合（成果の有無）の 2 群比較のみ。多数の指標・群・途中経過の覗き見（早期終了）は有意水準が崩れるので、事前に人数と期間を決める。p 値の近似は誤差 1e-6 程度。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（abExperiment.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/abExperiment.ts",
+    "commit": null,
+    "sha256": "0eb1ce1426911237e7e5bae3617dc4ca338fe27f8ffc2e79d4978defc55460fe",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "abExperiment.ts",
+      "path": "scripts/catalog/biz-library/abExperiment.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "fbae76f3306e3f7f3ff3b60dfad2bbb428cc23059b2d5dfebbb0ff0b02fb3b1d",
+    "checkedAt": "2026-11-28T21:58:22.871Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T21:58:22.871Z"
+      }
+    ]
+  }
+}
