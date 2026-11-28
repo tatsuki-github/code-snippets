@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 2,
+  "id": "88297efb-a1c7-4c40-b44f-fe0fed0c071e",
+  "title": "アラートの重複抑制と集約（指紋でまとめる・再通知の間隔・回数と深刻度でエスカレーション・静かになったら解決）",
+  "description": "同じ原因のアラートを指紋でまとめ、最初の 1 回だけ通知し、続く同じアラートは数だけ数えて抑制する。一定間隔の再通知、一定回数や深刻度の上昇でのエスカレーション、一定時間来なくなったら解決、解決後に再び来たら再開を判定する。指紋の作り方の補助（ID・UUID・ミリ秒を同一視）も含む。\n前提・注意: メモリ版は単一プロセス用。抑制しすぎると重大な再発を見逃すので、renotify と深刻度の上昇での再通知は有効にしておく。通知先（Slack など）への送信は含まない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "アラート",
+    "監視",
+    "運用",
+    "オンコール",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "alertDedup.ts",
+      "language": "typescript",
+      "code": "/**\n * アラートの重複抑制と集約（アラート疲れの防止）。同じ原因のアラートを指紋（fingerprint）でまとめ、\n * 最初の 1 回だけ通知し、続く同じアラートは数だけ数える。一定数・一定時間続いたら再通知（エスカレーション）、\n * 静かになったら解決として閉じる。外部ライブラリ不要。\n */\nexport type AlertAction = 'notify' | 'suppress' | 'escalate' | 'reopen';\nexport type AlertState = { fingerprint: string; firstAt: number; lastAt: number; count: number; notifiedAt: number; escalations: number; severity: string };\nexport type AlertInput = { fingerprint: string; at: number; severity?: string };\n\nconst RANK: Record<string, number> = { info: 0, warning: 1, error: 2, critical: 3 };\n\nexport class AlertDeduper {\n  private readonly open = new Map<string, AlertState>();\n  /**\n   * resolveAfterMs: この時間アラートが来なければ解決とみなす（既定 30 分）\n   * renotifyEveryMs: 続いている間、この間隔で再通知する（既定 1 時間。0 なら再通知しない）\n   * escalateAtCount: 回数がこの数に達したら一度だけ escalate（既定なし）\n   */\n  constructor(private readonly o: { resolveAfterMs?: number; renotifyEveryMs?: number; escalateAtCount?: number } = {}) {}\n  /** アラートを受け取り、通知すべきかを返す。深刻度が上がったときは、抑制中でも通知する */\n  receive(a: AlertInput): { action: AlertAction; state: AlertState } {\n    const resolveAfter = this.o.resolveAfterMs ?? 30 * 60_000;\n    const cur = this.open.get(a.fingerprint);\n    const severity = a.severity ?? 'error';\n    if (!cur || a.at - cur.lastAt >= resolveAfter) {\n      const state = { fingerprint: a.fingerprint, firstAt: a.at, lastAt: a.at, count: 1, notifiedAt: a.at, escalations: 0, severity };\n      this.open.set(a.fingerprint, state);\n      return { action: cur ? 'reopen' : 'notify', state };\n    }\n    cur.lastAt = a.at;\n    cur.count++;\n    if ((RANK[severity] ?? 0) > (RANK[cur.severity] ?? 0)) {\n      cur.severity = severity;\n      cur.notifiedAt = a.at;\n      return { action: 'escalate', state: cur };\n    }\n    if (this.o.escalateAtCount && cur.count >= this.o.escalateAtCount && cur.escalations === 0) {\n      cur.escalations = 1;\n      cur.notifiedAt = a.at;\n      return { action: 'escalate', state: cur };\n    }\n    const every = this.o.renotifyEveryMs ?? 3_600_000;\n    if (every > 0 && a.at - cur.notifiedAt >= every) {\n      cur.notifiedAt = a.at;\n      return { action: 'notify', state: cur };\n    }\n    return { action: 'suppress', state: cur };\n  }\n  /** 一定時間来なくなったアラートを解決として閉じ、その一覧を返す（定期的に呼ぶ） */\n  sweep(now: number): AlertState[] {\n    const resolveAfter = this.o.resolveAfterMs ?? 30 * 60_000;\n    const done: AlertState[] = [];\n    for (const [k, s] of this.open) if (now - s.lastAt >= resolveAfter) { done.push(s); this.open.delete(k); }\n    return done;\n  }\n  openAlerts(): AlertState[] {\n    return [...this.open.values()];\n  }\n}\n\n/** 指紋の作り方の補助: サービス名・種別・場所など「同じ原因」を決める項目から文字列を作る（UUID と 4 桁以上の数字（ID・ミリ秒）は同一視し、500 のようなステータスコードは区別する） */\nexport function fingerprintOf(parts: Record<string, string | undefined>): string {\n  return Object.keys(parts).sort().filter((k) => parts[k]).map((k) => `${k}=${parts[k]!.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<uuid>').replace(/\\d{4,}/g, '#')}`).join('|');\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { AlertDeduper, fingerprintOf } from './alertDedup';\n\nconst d = new AlertDeduper({ resolveAfterMs: 10 * 60_000, renotifyEveryMs: 30 * 60_000, escalateAtCount: 50 });\nconst fp = fingerprintOf({ service: 'payment', error: 'DB timeout after 30000ms', host: 'web-1' });\n\nconsole.log(d.receive({ fingerprint: fp, at: 0 }).action); // notify（最初の 1 回だけ通知）\nconsole.log(d.receive({ fingerprint: fp, at: 5_000 }).action); // suppress（数だけ数える）\nconsole.log(d.sweep(20 * 60_000).length); // 10 分来なければ解決\n",
+      "role": "example"
+    },
+    {
+      "name": "alertDedup.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { AlertDeduper, fingerprintOf } from './alertDedup';\n\ndescribe('alertDedup', () => {\n  it('最初は通知、同じ指紋は抑制して回数を数える。別の指紋は別', () => {\n    const d = new AlertDeduper();\n    expect(d.receive({ fingerprint: 'a', at: 0 }).action).toBe('notify');\n    const r = d.receive({ fingerprint: 'a', at: 1000 });\n    expect(r.action).toBe('suppress');\n    expect(r.state.count).toBe(2);\n    expect(d.receive({ fingerprint: 'b', at: 1000 }).action).toBe('notify');\n    expect(d.openAlerts()).toHaveLength(2);\n  });\n  it('続いている間は renotifyEvery ごとに再通知する（0 なら再通知しない）', () => {\n    const d = new AlertDeduper({ renotifyEveryMs: 60_000, resolveAfterMs: 10 * 60_000 });\n    d.receive({ fingerprint: 'a', at: 0 });\n    expect(d.receive({ fingerprint: 'a', at: 59_999 }).action).toBe('suppress');\n    expect(d.receive({ fingerprint: 'a', at: 60_000 }).action).toBe('notify');\n    expect(d.receive({ fingerprint: 'a', at: 100_000 }).action).toBe('suppress');\n    const never = new AlertDeduper({ renotifyEveryMs: 0 });\n    never.receive({ fingerprint: 'a', at: 0 });\n    expect(never.receive({ fingerprint: 'a', at: 10 * 3_600_000 }).action).toBe('reopen'); // 30 分以上空いたので別件\n  });\n  it('静かになったら解決。そのあと同じ指紋が来たら reopen', () => {\n    const d = new AlertDeduper({ resolveAfterMs: 600_000 });\n    d.receive({ fingerprint: 'a', at: 0 });\n    expect(d.sweep(599_999)).toEqual([]);\n    const done = d.sweep(600_000);\n    expect(done.map((s) => s.fingerprint)).toEqual(['a']);\n    expect(d.openAlerts()).toEqual([]);\n    expect(d.receive({ fingerprint: 'a', at: 700_000 }).action).toBe('notify');\n    expect(d.receive({ fingerprint: 'a', at: 700_000 + 600_000 }).action).toBe('reopen');\n  });\n  it('回数が escalateAtCount に達したら一度だけ escalate', () => {\n    const d = new AlertDeduper({ escalateAtCount: 3, renotifyEveryMs: 0 });\n    const actions = [0, 1, 2, 3, 4].map((i) => d.receive({ fingerprint: 'a', at: i * 1000 }).action);\n    expect(actions).toEqual(['notify', 'suppress', 'escalate', 'suppress', 'suppress']);\n  });\n  it('深刻度が上がったら、抑制中でも escalate。下がっても何もしない', () => {\n    const d = new AlertDeduper({ renotifyEveryMs: 0 });\n    d.receive({ fingerprint: 'a', at: 0, severity: 'warning' });\n    expect(d.receive({ fingerprint: 'a', at: 1, severity: 'warning' }).action).toBe('suppress');\n    const up = d.receive({ fingerprint: 'a', at: 2, severity: 'critical' });\n    expect(up.action).toBe('escalate');\n    expect(up.state.severity).toBe('critical');\n    expect(d.receive({ fingerprint: 'a', at: 3, severity: 'info' }).action).toBe('suppress');\n  });\n  it('指紋の作り方: キー順に依らず同じ。4 桁以上の数字と UUID は同一視し、ステータスコードは区別する', () => {\n    expect(fingerprintOf({ b: 'x', a: 'y' })).toBe(fingerprintOf({ a: 'y', b: 'x' }));\n    expect(fingerprintOf({ error: 'timeout after 30000ms' })).toBe(fingerprintOf({ error: 'timeout after 29871ms' }));\n    expect(fingerprintOf({ error: 'user 12345 not found' })).toBe(fingerprintOf({ error: 'user 99999 not found' }));\n    expect(fingerprintOf({ e: 'order 3f2b8c1e-1111-4222-8333-444455556666 failed' })).toBe(fingerprintOf({ e: 'order aaaaaaaa-1111-4222-8333-444455556666 failed' }));\n    expect(fingerprintOf({ error: 'status 500' })).not.toBe(fingerprintOf({ error: 'status 404' }));\n    expect(fingerprintOf({ a: undefined, b: 'x' })).toBe('b=x');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T23:57:15.723Z",
+  "updatedAt": "2026-11-28T23:57:15.723Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "同じ原因のアラートを指紋でまとめ、最初の 1 回だけ通知し、続く同じアラートは数だけ数えて抑制する。一定間隔の再通知、一定回数や深刻度の上昇でのエスカレーション、一定時間来なくなったら解決、解決後に再び来たら再開を判定する。指紋の作り方の補助（ID・UUID・ミリ秒を同一視）も含む。",
+    "useCases": [
+      "アラートの重複抑制と集約（指紋でまとめる・再通知の間隔・回数と深刻度でエスカレーション・静かになったら解決）が必要な案件の実装で。",
+      "同じ原因のアラートを指紋でまとめ、最初の 1 回だけ通知し、続く同じアラートは数だけ数えて抑制する。一定間隔の再通知、一定回数や深刻度の上昇でのエスカレーション、一定時間来なくなったら解決、解決後に再び来たら再開を判定する。指紋の作り方の補助（ID・UUID・ミリ秒を同一視）も含む。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "alertDedup",
+      "インフラ",
+      "アラート 重複 抑制 集約",
+      "アラート疲れ",
+      "通知 まとめ 抑制",
+      "アラート 集約",
+      "障害 通知 重複",
+      "エスカレーション 判定",
+      "alert deduplication",
+      "通知 レート",
+      "アラート",
+      "監視",
+      "運用",
+      "オンコール"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "alertDedup.ts",
+        "name": "AlertAction",
+        "declaration": "export type AlertAction = 'notify' | 'suppress' | 'escalate' | 'reopen';"
+      },
+      {
+        "file": "alertDedup.ts",
+        "name": "AlertState",
+        "declaration": "export type AlertState = { fingerprint: string; firstAt: number; lastAt: number; count: number; notifiedAt: number; escalations: number; severity: string };"
+      },
+      {
+        "file": "alertDedup.ts",
+        "name": "AlertInput",
+        "declaration": "export type AlertInput = { fingerprint: string; at: number; severity?: string };"
+      },
+      {
+        "file": "alertDedup.ts",
+        "name": "AlertDeduper",
+        "declaration": "export class AlertDeduper"
+      },
+      {
+        "file": "alertDedup.ts",
+        "name": "fingerprintOf",
+        "declaration": "export function fingerprintOf(parts: Record<string, string | undefined>): string;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル alertDedup.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "メモリ版は単一プロセス用。抑制しすぎると重大な再発を見逃すので、renotify と深刻度の上昇での再通知は有効にしておく。通知先（Slack など）への送信は含まない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（alertDedup.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/alertDedup.ts",
+    "commit": null,
+    "sha256": "609104c21deac53100771082f1e4f9692fb53b2279ec62190122ed87a4c439c7",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "alertDedup.ts",
+      "path": "scripts/catalog/biz-library/alertDedup.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "e215c837af2652bfb364afaa9bb5c5008dac834045ad745596c16d8bc289b352",
+    "checkedAt": "2026-11-28T23:57:38.096Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T23:57:38.096Z"
+      }
+    ]
+  }
+}
