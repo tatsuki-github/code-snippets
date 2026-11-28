@@ -24,6 +24,11 @@ describe('Python', () => {
     expect(r.stderr + r.stdout).toContain('OK');
     expect(r.status).toBe(0);
   });
+  it.skipIf(!has('python3'))('追加部品のユニットテスト（safe_zip・detect_encoding・async_limit・json_logging・atomic_file・wareki・mail_message・settings_env）', () => {
+    const r = run('python3', ['-I', join(__dirname, 'lang', 'test_python_extra.py')], root);
+    expect(r.stderr + r.stdout).toContain('OK');
+    expect(r.status).toBe(0);
+  });
   for (const f of ls('python').filter((x) => x.endsWith('.example.py'))) {
     it.skipIf(!has('python3'))(`example: ${f}`, () => {
       const d = tmp();
