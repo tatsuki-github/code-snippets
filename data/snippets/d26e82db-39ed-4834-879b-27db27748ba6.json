@@ -1,0 +1,147 @@
+{
+  "schemaVersion": 2,
+  "id": "d26e82db-39ed-4834-879b-27db27748ba6",
+  "title": "イベントの順序入れ替わりと重複への対策（連番の順に適用・欠番の待機・重複の破棄・新しい版だけ採用）",
+  "description": "Webhook・キュー・オフライン同期で届く順番が入れ替わるイベントを、キーごとに連番の順に適用する。飛んだ番号はバッファで待たせ、揃ったらまとめて適用し、重複と古いものは捨てる。バッファの上限（欠番が埋まらない異常）と、欠番を諦めて進む操作、版が新しいものだけ採る判定も含む。\n前提・注意: メモリ版は単一プロセス用（複数台ではキーごとに同じ担当へ寄せるか、状態を共有ストアへ）。待たせたイベントは再起動で失われるので、overflow や長い欠番は再取得・再同期の手段を用意する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "Webhook",
+    "順序保証",
+    "イベント",
+    "冪等",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "sequenceGate.ts",
+      "language": "typescript",
+      "code": "/**\n * イベントの順序入れ替わり・重複への対策（Webhook・メッセージキュー・オフライン同期）。\n * - OrderedApplier: キーごとに連番の順に適用する。飛んだ番号は待たせ（バッファ）、揃ったらまとめて適用。重複・古いものは捨てる。\n * - acceptIfNewer: 連番ではなく「更新時刻やバージョンが新しいものだけ」採用する（最新の状態だけ要る同期向け）。外部ライブラリ不要。\n */\nexport type ApplyResult<T> = { applied: T[]; status: 'applied' | 'buffered' | 'duplicate' | 'overflow' };\n\nexport class OrderedApplier<T> {\n  private readonly next = new Map<string, number>(); // キー → 次に適用する番号\n  private readonly buffer = new Map<string, Map<number, T>>();\n  /** firstSeq: 各キーの最初の番号（既定 1）、maxBuffered: 1 キーあたりに待たせる最大件数（超えたら overflow） */\n  constructor(private readonly o: { firstSeq?: number; maxBuffered?: number } = {}) {}\n  /** 1 件受け取り、適用できるようになった分（順番どおり）を返す。apply は適用ごとに呼ばれる */\n  handle(key: string, seq: number, payload: T, apply: (p: T, seq: number) => void = () => {}): ApplyResult<T> {\n    if (!Number.isInteger(seq)) throw new RangeError('seq は整数にしてください');\n    const expected = this.next.get(key) ?? this.o.firstSeq ?? 1;\n    if (seq < expected) return { applied: [], status: 'duplicate' };\n    const buf = this.buffer.get(key) ?? new Map<number, T>();\n    if (seq > expected) {\n      if (buf.has(seq)) return { applied: [], status: 'duplicate' };\n      if (buf.size >= (this.o.maxBuffered ?? 1000)) return { applied: [], status: 'overflow' }; // 欠番が埋まらない: 呼び出し側で再取得・再同期\n      buf.set(seq, payload);\n      this.buffer.set(key, buf);\n      return { applied: [], status: 'buffered' };\n    }\n    const applied: T[] = [];\n    let cur = expected, item: T | undefined = payload;\n    while (item !== undefined) {\n      apply(item, cur);\n      applied.push(item);\n      cur++;\n      item = buf.get(cur);\n      buf.delete(cur);\n    }\n    this.next.set(key, cur);\n    if (buf.size) this.buffer.set(key, buf);\n    else this.buffer.delete(key);\n    return { applied, status: 'applied' };\n  }\n  /** 待たせている欠番（再取得の対象）。キーごとの [次に必要な番号, 待っている番号一覧] */\n  gaps(): { key: string; waitingFor: number; buffered: number[] }[] {\n    return [...this.buffer].map(([key, b]) => ({ key, waitingFor: this.next.get(key) ?? this.o.firstSeq ?? 1, buffered: [...b.keys()].sort((a, c) => a - c) }));\n  }\n  /** 欠番を諦めて、バッファの先頭から再開する（取りこぼしを許容する運用向け） */\n  skipTo(key: string, apply: (p: T, seq: number) => void = () => {}): T[] {\n    const buf = this.buffer.get(key);\n    if (!buf?.size) return [];\n    const first = Math.min(...buf.keys());\n    this.next.set(key, first);\n    const payload = buf.get(first)!;\n    buf.delete(first);\n    return this.handle(key, first, payload, apply).applied;\n  }\n}\n\n/** 版・更新時刻が新しいものだけ採用する。同じ版は捨てる（冪等）。current は保存済みの最新版 */\nexport function acceptIfNewer(current: number | null, incoming: number): boolean {\n  return current === null || incoming > current;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { OrderedApplier, acceptIfNewer } from './sequenceGate';\n\n// 注文イベントが 1, 3, 2 の順に届いても、1 → 2 → 3 の順に適用する\nconst gate = new OrderedApplier<string>();\nconst log: string[] = [];\nfor (const [seq, name] of [[1, '作成'], [3, '発送'], [2, '支払い'], [2, '支払い（再送）']] as const) {\n  console.log(seq, gate.handle('order-1', seq, name, (p) => log.push(p)).status);\n}\nconsole.log(log); // ['作成', '支払い', '発送']\n\nconsole.log(acceptIfNewer(5, 5), acceptIfNewer(5, 6)); // false true（状態の同期は新しい版だけ）\n",
+      "role": "example"
+    },
+    {
+      "name": "sequenceGate.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { OrderedApplier, acceptIfNewer } from './sequenceGate';\n\ndescribe('sequenceGate', () => {\n  it('順番どおりに来たらそのまま適用', () => {\n    const g = new OrderedApplier<string>();\n    expect(g.handle('k', 1, 'a')).toEqual({ applied: ['a'], status: 'applied' });\n    expect(g.handle('k', 2, 'b')).toEqual({ applied: ['b'], status: 'applied' });\n  });\n  it('1, 3, 2 の順に届いても 1 → 2 → 3 で適用（3 は待たされる）', () => {\n    const g = new OrderedApplier<string>();\n    const log: [number, string][] = [];\n    const apply = (p: string, s: number) => log.push([s, p]);\n    expect(g.handle('k', 1, 'a', apply).status).toBe('applied');\n    expect(g.handle('k', 3, 'c', apply)).toEqual({ applied: [], status: 'buffered' });\n    expect(g.gaps()).toEqual([{ key: 'k', waitingFor: 2, buffered: [3] }]);\n    expect(g.handle('k', 2, 'b', apply)).toEqual({ applied: ['b', 'c'], status: 'applied' });\n    expect(log).toEqual([[1, 'a'], [2, 'b'], [3, 'c']]);\n    expect(g.gaps()).toEqual([]);\n  });\n  it('重複・古い番号・待たせ中の重複は捨てる', () => {\n    const g = new OrderedApplier<string>();\n    g.handle('k', 1, 'a');\n    expect(g.handle('k', 1, 'a2').status).toBe('duplicate');\n    g.handle('k', 3, 'c');\n    expect(g.handle('k', 3, 'c2').status).toBe('duplicate');\n    expect(g.handle('k', 0, 'old').status).toBe('duplicate');\n  });\n  it('キーごとに独立。最初の番号を変えられる', () => {\n    const g = new OrderedApplier<string>({ firstSeq: 0 });\n    expect(g.handle('a', 0, 'x').status).toBe('applied');\n    expect(g.handle('b', 0, 'y').status).toBe('applied');\n    expect(g.handle('a', 2, 'z').status).toBe('buffered');\n    expect(g.handle('b', 1, 'w').status).toBe('applied');\n  });\n  it('バッファ上限を超えたら overflow（欠番が埋まらない異常の合図）', () => {\n    const g = new OrderedApplier<number>({ maxBuffered: 2 });\n    g.handle('k', 1, 1);\n    expect(g.handle('k', 3, 3).status).toBe('buffered');\n    expect(g.handle('k', 4, 4).status).toBe('buffered');\n    expect(g.handle('k', 5, 5).status).toBe('overflow');\n  });\n  it('欠番を諦めて先へ進む（skipTo）', () => {\n    const g = new OrderedApplier<string>();\n    g.handle('k', 1, 'a');\n    g.handle('k', 4, 'd');\n    g.handle('k', 5, 'e');\n    expect(g.skipTo('k')).toEqual(['d', 'e']);\n    expect(g.handle('k', 6, 'f').status).toBe('applied');\n    expect(g.skipTo('none')).toEqual([]);\n  });\n  it('apply が例外を投げたら番号は進まず、同じ番号を再送すれば再適用できる', () => {\n    const g = new OrderedApplier<string>();\n    expect(() => g.handle('k', 1, 'a', () => { throw new Error('boom'); })).toThrow('boom');\n    expect(g.handle('k', 1, 'a').status).toBe('applied');\n  });\n  it('整数でない番号は例外。版の判定', () => {\n    expect(() => new OrderedApplier().handle('k', 1.5, 1)).toThrow(RangeError);\n    expect(acceptIfNewer(null, 1)).toBe(true);\n    expect(acceptIfNewer(5, 5)).toBe(false);\n    expect(acceptIfNewer(5, 4)).toBe(false);\n    expect(acceptIfNewer(5, 6)).toBe(true);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T23:22:18.734Z",
+  "updatedAt": "2026-11-28T23:22:18.734Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Webhook・キュー・オフライン同期で届く順番が入れ替わるイベントを、キーごとに連番の順に適用する。飛んだ番号はバッファで待たせ、揃ったらまとめて適用し、重複と古いものは捨てる。バッファの上限（欠番が埋まらない異常）と、欠番を諦めて進む操作、版が新しいものだけ採る判定も含む。",
+    "useCases": [
+      "イベントの順序入れ替わりと重複への対策（連番の順に適用・欠番の待機・重複の破棄・新しい版だけ採用）が必要な案件の実装で。",
+      "Webhook・キュー・オフライン同期で届く順番が入れ替わるイベントを、キーごとに連番の順に適用する。飛んだ番号はバッファで待たせ、揃ったらまとめて適用し、重複と古いものは捨てる。バッファの上限（欠番が埋まらない異常）と、欠番を諦めて進む操作、版が新しいものだけ採る判定も含む。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "sequenceGate",
+      "外部連携",
+      "Webhook 受信 順序 入れ替わり 対策",
+      "イベント 順序 保証 シーケンス",
+      "状態 同期 楽観 バージョン",
+      "順序 入れ替わり",
+      "out of order",
+      "メッセージ 順序",
+      "連番 イベント 適用",
+      "欠番 待機",
+      "Webhook",
+      "順序保証",
+      "イベント",
+      "冪等"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "sequenceGate.ts",
+        "name": "ApplyResult",
+        "declaration": "export type ApplyResult<T> = { applied: T[]; status: 'applied' | 'buffered' | 'duplicate' | 'overflow' };"
+      },
+      {
+        "file": "sequenceGate.ts",
+        "name": "OrderedApplier",
+        "declaration": "export class OrderedApplier"
+      },
+      {
+        "file": "sequenceGate.ts",
+        "name": "acceptIfNewer",
+        "declaration": "export function acceptIfNewer(current: number | null, incoming: number): boolean;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル sequenceGate.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "メモリ版は単一プロセス用（複数台ではキーごとに同じ担当へ寄せるか、状態を共有ストアへ）。待たせたイベントは再起動で失われるので、overflow や長い欠番は再取得・再同期の手段を用意する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（sequenceGate.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/sequenceGate.ts",
+    "commit": null,
+    "sha256": "c418469741c89cb8b6f5f4d10e3bd4fc605e76fe2c5b395db2552d6d9f274a17",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "sequenceGate.ts",
+      "path": "scripts/catalog/biz-library/sequenceGate.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "63254a43a0a6fd826fc36425820ca4c3d835539c0b9df68cf8c9295a1adc9c7a",
+    "checkedAt": "2026-11-28T23:22:42.696Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T23:22:42.696Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,141 @@
+{
+  "schemaVersion": 2,
+  "id": "ebfebe88-30a2-4654-9212-5e5839c9b660",
+  "title": "タグ付きキャッシュ（有効期限・タグでまとめて無効化・同時取得の 1 本化・古い値の先行提供・L1/L2）",
+  "description": "有効期限つきのキャッシュで、タグ（商品 ID など）によるまとめた無効化、同じキーの同時リクエストを元の取得 1 回に束ねる処理（スタンピード対策）、取得中に無効化された古い結果を保存しない世代管理、期限切れ直後は古い値を返して裏で更新する処理、外部ストアを L2 にする 2 段構成を備える。\n前提・注意: L1 はプロセス内なので、複数台の間の無効化は L2 や Pub/Sub で伝える必要がある（この部品の invalidate はその台の L1 と L2 のみ）。値は参照のまま保持するので、取り出した値を書き換えない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "キャッシュ",
+    "無効化",
+    "スタンピード",
+    "パフォーマンス",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "taggedCache.ts",
+      "language": "typescript",
+      "code": "/**\n * タグ付きキャッシュ（有効期限・タグでまとめて無効化・同時リクエストの 1 本化・期限切れ直後の古い値の提供・2 段構成）。\n * 「商品が更新されたら、その商品に関するキャッシュだけ消す」「同じキーを 100 人が同時に取りに来ても、元の取得は 1 回」を実現する。外部ライブラリ不要。\n */\nexport interface L2<T> {\n  get(key: string): Promise<{ value: T; expiresAt: number; tags: string[] } | undefined>;\n  set(key: string, e: { value: T; expiresAt: number; tags: string[] }): Promise<void>;\n  delete(key: string): Promise<void>;\n}\ntype Entry<T> = { value: T; expiresAt: number; staleUntil: number; tags: string[] };\n\nexport class TaggedCache<T> {\n  private readonly l1 = new Map<string, Entry<T>>();\n  private readonly byTag = new Map<string, Set<string>>();\n  private readonly inflight = new Map<string, Promise<T>>();\n  private generation = new Map<string, number>(); // 取得中に無効化されたら、結果をキャッシュへ入れないための世代\n  constructor(private readonly o: { maxEntries?: number; now?: () => number; l2?: L2<T> } = {}) {}\n  private now() { return (this.o.now ?? Date.now)(); }\n\n  /**\n   * 取得。キャッシュにあれば返し、無ければ loader を 1 回だけ呼ぶ（同時の呼び出しは同じ結果を待つ）。\n   * staleMs を指定すると、期限切れから staleMs の間は古い値をすぐ返し、裏で更新する。\n   */\n  async get(key: string, loader: () => Promise<T>, o: { ttlMs: number; tags?: string[]; staleMs?: number }): Promise<T> {\n    const t = this.now();\n    const hit = this.l1.get(key);\n    if (hit && hit.expiresAt > t) return hit.value;\n    if (hit && hit.staleUntil > t) {\n      void this.load(key, loader, o).catch(() => {}); // 裏で更新（失敗しても古い値を返し続ける）\n      return hit.value;\n    }\n    if (this.o.l2) {\n      const e = await this.o.l2.get(key);\n      if (e && e.expiresAt > t) { this.put(key, e.value, { ttlMs: e.expiresAt - t, tags: e.tags }); return e.value; }\n    }\n    return this.load(key, loader, o);\n  }\n  private load(key: string, loader: () => Promise<T>, o: { ttlMs: number; tags?: string[]; staleMs?: number }): Promise<T> {\n    const running = this.inflight.get(key);\n    if (running) return running;\n    const gen = this.generation.get(key) ?? 0;\n    const p = (async () => {\n      try {\n        const value = await loader();\n        if ((this.generation.get(key) ?? 0) === gen) {\n          this.put(key, value, o);\n          await this.o.l2?.set(key, { value, expiresAt: this.now() + o.ttlMs, tags: o.tags ?? [] });\n        } // 取得中に無効化されたら、古い結果はキャッシュしない（呼び出し元には返す）\n        return value;\n      } finally {\n        this.inflight.delete(key);\n      }\n    })();\n    this.inflight.set(key, p);\n    return p;\n  }\n  private put(key: string, value: T, o: { ttlMs: number; tags?: string[]; staleMs?: number }) {\n    this.delete(key, false);\n    const t = this.now();\n    const tags = o.tags ?? [];\n    this.l1.set(key, { value, expiresAt: t + o.ttlMs, staleUntil: t + o.ttlMs + (o.staleMs ?? 0), tags });\n    for (const tag of tags) (this.byTag.get(tag) ?? this.byTag.set(tag, new Set()).get(tag)!).add(key);\n    const max = this.o.maxEntries ?? 10_000;\n    while (this.l1.size > max) this.delete(this.l1.keys().next().value!, false); // 古い順に追い出す\n  }\n  private delete(key: string, bump: boolean) {\n    const e = this.l1.get(key);\n    if (e) for (const tag of e.tags) { this.byTag.get(tag)?.delete(key); if (!this.byTag.get(tag)?.size) this.byTag.delete(tag); }\n    this.l1.delete(key);\n    if (bump) this.generation.set(key, (this.generation.get(key) ?? 0) + 1);\n  }\n  /** キーを無効化（取得中のものも、その結果を保存させない） */\n  async invalidate(key: string): Promise<void> {\n    this.delete(key, true);\n    await this.o.l2?.delete(key);\n  }\n  /** タグのキーをまとめて無効化。消したキーの数を返す */\n  async invalidateTag(tag: string): Promise<number> {\n    const keys = [...(this.byTag.get(tag) ?? [])];\n    for (const k of keys) await this.invalidate(k);\n    return keys.length;\n  }\n  get size() { return this.l1.size; }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { TaggedCache } from './taggedCache';\n\nconst cache = new TaggedCache<{ id: string; name: string }>({ maxEntries: 5000 });\nlet dbCalls = 0;\nconst loadProduct = (id: string) => cache.get(`product:${id}`, async () => { dbCalls++; return { id, name: `商品 ${id}` }; }, { ttlMs: 60_000, staleMs: 30_000, tags: ['products', `product:${id}`] });\n\n// 100 人が同時に同じ商品を開いても、DB への問い合わせは 1 回\nawait Promise.all(Array.from({ length: 100 }, () => loadProduct('42')));\nconsole.log(dbCalls); // 1\n\n// 商品を更新したら、その商品のキャッシュだけ消す（一覧など「products」タグ全体も消せる）\nawait cache.invalidateTag('product:42');\n",
+      "role": "example"
+    },
+    {
+      "name": "taggedCache.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { TaggedCache, type L2 } from './taggedCache';\n\nfunction setup(o: { maxEntries?: number; l2?: L2<string> } = {}) {\n  let t = 0;\n  const cache = new TaggedCache<string>({ ...o, now: () => t });\n  let calls = 0;\n  const loader = (v = 'v') => async () => `${v}${++calls}`;\n  return { cache, loader, calls: () => calls, advance: (ms: number) => (t += ms) };\n}\n\ndescribe('taggedCache', () => {\n  it('有効期限内は取得しない。期限ちょうどで再取得', async () => {\n    const { cache, loader, calls, advance } = setup();\n    expect(await cache.get('k', loader(), { ttlMs: 1000 })).toBe('v1');\n    advance(999);\n    expect(await cache.get('k', loader(), { ttlMs: 1000 })).toBe('v1');\n    advance(1);\n    expect(await cache.get('k', loader(), { ttlMs: 1000 })).toBe('v2');\n    expect(calls()).toBe(2);\n  });\n  it('同時の呼び出しは取得 1 回に束ねる（スタンピード対策）。失敗は共有されるが、次は再試行できる', async () => {\n    const { cache, calls } = setup();\n    let n = 0;\n    const slow = async () => { n++; await new Promise((r) => setTimeout(r, 10)); return 'x'; };\n    expect(await Promise.all(Array.from({ length: 50 }, () => cache.get('k', slow, { ttlMs: 1000 })))).toEqual(Array(50).fill('x'));\n    expect(n).toBe(1);\n    const failing = async () => { throw new Error('down'); };\n    await expect(cache.get('f', failing, { ttlMs: 1000 })).rejects.toThrow('down');\n    expect(await cache.get('f', async () => 'ok', { ttlMs: 1000 })).toBe('ok');\n    expect(calls()).toBe(0);\n  });\n  it('タグでまとめて無効化。消した数を返し、他のタグは残る', async () => {\n    const { cache, loader, calls } = setup();\n    await cache.get('a', loader(), { ttlMs: 1000, tags: ['t1', 'all'] });\n    await cache.get('b', loader(), { ttlMs: 1000, tags: ['t1'] });\n    await cache.get('c', loader(), { ttlMs: 1000, tags: ['t2'] });\n    expect(await cache.invalidateTag('t1')).toBe(2);\n    expect(await cache.invalidateTag('t1')).toBe(0);\n    await cache.get('c', loader(), { ttlMs: 1000, tags: ['t2'] });\n    expect(calls()).toBe(3); // c は残っていた\n    await cache.get('a', loader(), { ttlMs: 1000, tags: ['t1'] });\n    expect(calls()).toBe(4);\n  });\n  it('取得中に無効化されたら、その古い結果はキャッシュしない', async () => {\n    const { cache } = setup();\n    let release!: () => void;\n    const gate = new Promise<void>((r) => (release = r));\n    const p = cache.get('k', async () => { await gate; return 'old'; }, { ttlMs: 1000 });\n    await cache.invalidate('k');\n    release();\n    expect(await p).toBe('old'); // 呼び出し元には返す\n    expect(await cache.get('k', async () => 'fresh', { ttlMs: 1000 })).toBe('fresh');\n  });\n  it('期限切れ直後は古い値をすぐ返して裏で更新する（stale-while-revalidate）', async () => {\n    const { cache, loader, calls, advance } = setup();\n    const o = { ttlMs: 1000, staleMs: 500 };\n    await cache.get('k', loader(), o);\n    advance(1200);\n    expect(await cache.get('k', loader(), o)).toBe('v1'); // 古い値\n    await new Promise((r) => setTimeout(r, 0));\n    expect(calls()).toBe(2);\n    expect(await cache.get('k', loader(), o)).toBe('v2'); // 更新済み\n    advance(5000);\n    expect(await cache.get('k', loader(), o)).toBe('v3'); // 猶予も過ぎたら通常の再取得\n  });\n  it('件数の上限を超えたら古いものから追い出す', async () => {\n    const { cache, loader } = setup({ maxEntries: 2 });\n    for (const k of ['a', 'b', 'c']) await cache.get(k, loader(), { ttlMs: 1000, tags: [k] });\n    expect(cache.size).toBe(2);\n    expect(await cache.invalidateTag('a')).toBe(0); // 追い出された a のタグも掃除済み\n  });\n  it('2 段構成: L1 に無ければ L2 から読み、無効化は L2 にも及ぶ', async () => {\n    const store = new Map<string, { value: string; expiresAt: number; tags: string[] }>();\n    const l2: L2<string> = { get: async (k) => store.get(k), set: async (k, e) => { store.set(k, e); }, delete: async (k) => { store.delete(k); } };\n    const a = setup({ l2 });\n    await a.cache.get('k', a.loader('a'), { ttlMs: 1000, tags: ['t'] });\n    expect(store.has('k')).toBe(true);\n    const b = setup({ l2 }); // 別のプロセス（L1 は空）\n    expect(await b.cache.get('k', b.loader('b'), { ttlMs: 1000 })).toBe('a1');\n    expect(b.calls()).toBe(0);\n    expect(await b.cache.invalidateTag('t')).toBe(1); // L2 から読み込んだ値にもタグが引き継がれる\n    expect(store.has('k')).toBe(false); // L2 からも消える\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T23:22:18.734Z",
+  "updatedAt": "2026-11-28T23:22:18.734Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "有効期限つきのキャッシュで、タグ（商品 ID など）によるまとめた無効化、同じキーの同時リクエストを元の取得 1 回に束ねる処理（スタンピード対策）、取得中に無効化された古い結果を保存しない世代管理、期限切れ直後は古い値を返して裏で更新する処理、外部ストアを L2 にする 2 段構成を備える。",
+    "useCases": [
+      "タグ付きキャッシュ（有効期限・タグでまとめて無効化・同時取得の 1 本化・古い値の先行提供・L1/L2）が必要な案件の実装で。",
+      "有効期限つきのキャッシュで、タグ（商品 ID など）によるまとめた無効化、同じキーの同時リクエストを元の取得 1 回に束ねる処理（スタンピード対策）、取得中に無効化された古い結果を保存しない世代管理、期限切れ直後は古い値を返して裏で更新する処理、外部ストアを L2 にする 2 段構成を備える。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "taggedCache",
+      "インフラ",
+      "キャッシュ 無効化 タグ",
+      "キャッシュ 階層 L1 L2",
+      "キャッシュ スタンピード",
+      "stale-while-revalidate",
+      "キャッシュ パージ",
+      "同時 リクエスト まとめる",
+      "single flight",
+      "キャッシュ",
+      "無効化",
+      "スタンピード",
+      "パフォーマンス"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "taggedCache.ts",
+        "name": "L2",
+        "declaration": "export interface L2<T> {\n  get(key: string): Promise<{ value: T; expiresAt: number; tags: string[] } | undefined>;\n  set(key: string, e: { value: T; expiresAt: number; tags: string[] }): Promise<void>;\n  delete(key: string): Promise<void>;\n}"
+      },
+      {
+        "file": "taggedCache.ts",
+        "name": "TaggedCache",
+        "declaration": "export class TaggedCache"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル taggedCache.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "L1 はプロセス内なので、複数台の間の無効化は L2 や Pub/Sub で伝える必要がある（この部品の invalidate はその台の L1 と L2 のみ）。値は参照のまま保持するので、取り出した値を書き換えない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（taggedCache.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/taggedCache.ts",
+    "commit": null,
+    "sha256": "c6df194bb9faf4fe059c55a5961b1ff201fd9f3c6a3874756f770eb6a48292e4",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "taggedCache.ts",
+      "path": "scripts/catalog/biz-library/taggedCache.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "8619cf5caddfc42d70616ac7585ff28945229e5df9ca22e5e0798e3f1997359f",
+    "checkedAt": "2026-11-28T23:22:42.697Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T23:22:42.697Z"
+      }
+    ]
+  }
+}

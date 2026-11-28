@@ -1,0 +1,151 @@
+{
+  "schemaVersion": 2,
+  "id": "cf909852-f8c5-4f06-9df2-dc9485c5da85",
+  "title": "途中から再開できるバッチ処理（並列数の制限・処理済みの記録・失敗の集計・連続失敗での中断・進捗）",
+  "description": "大量の項目を並列数を制限して処理し、終わった項目を記録する。落ちても同じ入力でもう一度実行すれば、終わっていない項目だけ処理する。失敗は集めて返し、他の項目は止めない。連続失敗や AbortSignal での中断、進捗の通知に対応する。\n前提・注意: 処理は冪等にする（記録の直前で落ちると再実行される）。メモリ版の記録は再起動で消えるので、本番は DB やファイルに保存する CheckpointStore を実装する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "バッチ",
+    "再開",
+    "移行",
+    "ジョブ",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "checkpointRunner.ts",
+      "language": "typescript",
+      "code": "/**\n * 途中から再開できるバッチ処理。大量の項目を並列数を制限して処理し、終わった項目を記録（チェックポイント）する。\n * 落ちても、もう一度同じ入力で実行すれば、終わっていない項目だけを処理する。失敗は集めて返し、他の項目は止めない。外部ライブラリ不要。\n */\nexport interface CheckpointStore {\n  has(id: string): boolean | Promise<boolean>;\n  add(id: string): void | Promise<void>;\n}\nexport class MemoryCheckpointStore implements CheckpointStore {\n  readonly done = new Set<string>();\n  has(id: string) { return this.done.has(id); }\n  add(id: string) { this.done.add(id); }\n}\nexport type RunReport<T> = { total: number; skipped: number; succeeded: number; failed: { item: T; error: unknown }[]; aborted: boolean };\n\nexport async function runWithCheckpoint<T>(\n  items: T[],\n  o: {\n    id: (item: T) => string;\n    process: (item: T) => Promise<void>;\n    store: CheckpointStore;\n    concurrency?: number;\n    signal?: AbortSignal;\n    onProgress?: (p: { done: number; total: number }) => void;\n    /** 失敗が連続でこの回数に達したら中断（外部の障害で全件失敗するのを避ける）。既定は無効 */\n    stopAfterConsecutiveFailures?: number;\n  },\n): Promise<RunReport<T>> {\n  const seen = new Set<string>();\n  for (const it of items) {\n    const id = o.id(it);\n    if (seen.has(id)) throw new Error(`id が重複しています: ${id}`);\n    seen.add(id);\n  }\n  const report: RunReport<T> = { total: items.length, skipped: 0, succeeded: 0, failed: [], aborted: false };\n  const limit = Math.max(1, Math.floor(o.concurrency ?? 4));\n  let next = 0, finished = 0, streak = 0, stop = false;\n  const worker = async () => {\n    while (!stop) {\n      if (o.signal?.aborted) { report.aborted = true; return; }\n      const idx = next++;\n      if (idx >= items.length) return;\n      const item = items[idx]!;\n      const id = o.id(item);\n      if (await o.store.has(id)) report.skipped++;\n      else {\n        try {\n          await o.process(item);\n          await o.store.add(id); // 成功してから記録（記録前に落ちたら次回やり直し = 処理は冪等にする）\n          report.succeeded++;\n          streak = 0;\n        } catch (error) {\n          report.failed.push({ item, error });\n          if (o.stopAfterConsecutiveFailures && ++streak >= o.stopAfterConsecutiveFailures) { stop = true; report.aborted = true; }\n        }\n      }\n      o.onProgress?.({ done: ++finished, total: items.length });\n    }\n  };\n  await Promise.all(Array.from({ length: Math.min(limit, items.length) || 1 }, worker));\n  return report;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { MemoryCheckpointStore, runWithCheckpoint } from './checkpointRunner';\n\nconst store = new MemoryCheckpointStore(); // 本番は DB の表やファイルに保存して、再起動をまたぐ\nconst users = Array.from({ length: 1000 }, (_, i) => ({ id: `u${i}` }));\n\nconst report = await runWithCheckpoint(users, {\n  id: (u) => u.id,\n  process: async (u) => { /* 1 件の移行・メール送信など。再実行されても安全に */ void u; },\n  store,\n  concurrency: 8,\n  stopAfterConsecutiveFailures: 20,\n  onProgress: ({ done, total }) => { if (done % 100 === 0) console.log(`${done}/${total}`); },\n});\nconsole.log(report.succeeded, report.skipped, report.failed.length); // 再実行すると succeeded は 0、skipped が 1000\n",
+      "role": "example"
+    },
+    {
+      "name": "checkpointRunner.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { MemoryCheckpointStore, runWithCheckpoint } from './checkpointRunner';\n\nconst items = Array.from({ length: 10 }, (_, i) => ({ id: `i${i}` }));\nconst base = (store = new MemoryCheckpointStore()) => ({ id: (x: { id: string }) => x.id, store });\n\ndescribe('checkpointRunner', () => {\n  it('全件を処理して記録する。再実行は全部スキップ', async () => {\n    const o = base();\n    const seen: string[] = [];\n    const r1 = await runWithCheckpoint(items, { ...o, process: async (x) => { seen.push(x.id); } });\n    expect(r1).toMatchObject({ total: 10, succeeded: 10, skipped: 0, aborted: false });\n    const r2 = await runWithCheckpoint(items, { ...o, process: async (x) => { seen.push(x.id); } });\n    expect(r2).toMatchObject({ succeeded: 0, skipped: 10 });\n    expect(seen).toHaveLength(10);\n  });\n  it('途中で失敗した項目だけ、再実行で処理される（他は止まらない）', async () => {\n    const o = base();\n    let failing = true;\n    const process = async (x: { id: string }) => { if (failing && x.id === 'i3') throw new Error('一時障害'); };\n    const r1 = await runWithCheckpoint(items, { ...o, process });\n    expect(r1.succeeded).toBe(9);\n    expect(r1.failed).toHaveLength(1);\n    expect(r1.failed[0]!.item.id).toBe('i3');\n    failing = false;\n    const r2 = await runWithCheckpoint(items, { ...o, process });\n    expect(r2).toMatchObject({ succeeded: 1, skipped: 9, failed: [] });\n  });\n  it('同時実行数を超えない', async () => {\n    let cur = 0, max = 0;\n    await runWithCheckpoint(items, { ...base(), concurrency: 3, process: async () => { cur++; max = Math.max(max, cur); await new Promise((r) => setTimeout(r, 5)); cur--; } });\n    expect(max).toBe(3);\n  });\n  it('連続失敗が続いたら中断する（成功が挟まればリセット）', async () => {\n    const r = await runWithCheckpoint(items, { ...base(), concurrency: 1, stopAfterConsecutiveFailures: 3, process: async () => { throw new Error('x'); } });\n    expect(r.aborted).toBe(true);\n    expect(r.failed).toHaveLength(3);\n    const alt = await runWithCheckpoint(items, { ...base(), concurrency: 1, stopAfterConsecutiveFailures: 2, process: async (x) => { if (Number(x.id.slice(1)) % 2 === 0) throw new Error('x'); } });\n    expect(alt.aborted).toBe(false);\n    expect(alt.failed).toHaveLength(5);\n  });\n  it('AbortSignal で止められ、再開できる', async () => {\n    const o = base();\n    const ctl = new AbortController();\n    let n = 0;\n    const r1 = await runWithCheckpoint(items, { ...o, concurrency: 1, signal: ctl.signal, process: async () => { if (++n === 4) ctl.abort(); } });\n    expect(r1.aborted).toBe(true);\n    expect(r1.succeeded).toBe(4);\n    const r2 = await runWithCheckpoint(items, { ...o, process: async () => {} });\n    expect(r2).toMatchObject({ succeeded: 6, skipped: 4, aborted: false });\n  });\n  it('進捗の通知。id の重複は例外。空の入力', async () => {\n    const prog: number[] = [];\n    await runWithCheckpoint(items, { ...base(), concurrency: 1, process: async () => {}, onProgress: (p) => prog.push(p.done) });\n    expect(prog).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);\n    await expect(runWithCheckpoint([{ id: 'a' }, { id: 'a' }], { ...base(), process: async () => {} })).rejects.toThrow('重複');\n    expect(await runWithCheckpoint([], { ...base(), process: async () => {} })).toMatchObject({ total: 0, succeeded: 0 });\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T23:22:18.734Z",
+  "updatedAt": "2026-11-28T23:22:18.734Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "大量の項目を並列数を制限して処理し、終わった項目を記録する。落ちても同じ入力でもう一度実行すれば、終わっていない項目だけ処理する。失敗は集めて返し、他の項目は止めない。連続失敗や AbortSignal での中断、進捗の通知に対応する。",
+    "useCases": [
+      "途中から再開できるバッチ処理（並列数の制限・処理済みの記録・失敗の集計・連続失敗での中断・進捗）が必要な案件の実装で。",
+      "大量の項目を並列数を制限して処理し、終わった項目を記録する。落ちても同じ入力でもう一度実行すれば、終わっていない項目だけ処理する。失敗は集めて返し、他の項目は止めない。連続失敗や AbortSignal での中断、進捗の通知に対応する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "checkpointRunner",
+      "インフラ",
+      "バッチ 処理 チェックポイント 再開",
+      "大量 データ 並列 処理 進捗",
+      "データ 移行 再実行",
+      "途中 再開",
+      "処理済み スキップ",
+      "一括 更新 ジョブ 進捗",
+      "チェックポイント",
+      "バッチ",
+      "再開",
+      "移行",
+      "ジョブ"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "checkpointRunner.ts",
+        "name": "CheckpointStore",
+        "declaration": "export interface CheckpointStore {\n  has(id: string): boolean | Promise<boolean>;\n  add(id: string): void | Promise<void>;\n}"
+      },
+      {
+        "file": "checkpointRunner.ts",
+        "name": "MemoryCheckpointStore",
+        "declaration": "export class MemoryCheckpointStore"
+      },
+      {
+        "file": "checkpointRunner.ts",
+        "name": "RunReport",
+        "declaration": "export type RunReport<T> = { total: number; skipped: number; succeeded: number; failed: { item: T; error: unknown }[]; aborted: boolean };"
+      },
+      {
+        "file": "checkpointRunner.ts",
+        "name": "runWithCheckpoint",
+        "declaration": "export async function runWithCheckpoint<T>(\n  items: T[],\n  o: {\n    id: (item: T) => string;\n    process: (item: T) => Promise<void>;\n    store: CheckpointStore;\n    concurrency?: number;\n    signal?: AbortSignal;\n    onProgress?: (p: { done: number; total: number }) => void;\n    /** 失敗が連続でこの回数に達したら中断（外部の障害で全件失敗するのを避ける）。既定は無効 */\n    stopAfterConsecutiveFailures?: number;\n  },\n): Promise<RunReport<T>>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル checkpointRunner.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "処理は冪等にする（記録の直前で落ちると再実行される）。メモリ版の記録は再起動で消えるので、本番は DB やファイルに保存する CheckpointStore を実装する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（checkpointRunner.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/checkpointRunner.ts",
+    "commit": null,
+    "sha256": "90c972867cd6a19f7caf4793d4048f91ea9517c7d03bd1c469e9c248dffd47c8",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "checkpointRunner.ts",
+      "path": "scripts/catalog/biz-library/checkpointRunner.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "f96c62a6637116a77fbd6e241e51455d23dc5a0a2f14dc24d7cfd724b9be6fc8",
+    "checkedAt": "2026-11-28T23:22:42.695Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T23:22:42.695Z"
+      }
+    ]
+  }
+}

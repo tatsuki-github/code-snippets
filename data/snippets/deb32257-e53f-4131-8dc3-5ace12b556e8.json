@@ -1,0 +1,146 @@
+{
+  "schemaVersion": 2,
+  "id": "deb32257-e53f-4131-8dc3-5ace12b556e8",
+  "title": "サガ（補償つきの複数ステップ処理・失敗時に完了済みを逆順に取り消す・再試行・中断）",
+  "description": "在庫の確保 → 決済 → 配送の手配のように複数のサービスにまたがる処理を順に実行し、途中で失敗したら完了済みのステップを逆順に補償（取り消し）する。ステップ間で値（決済 ID など）を受け渡し、一時的な失敗の再試行、補償の失敗の記録、中断シグナルに対応する。\n前提・注意: 実行状態の永続化・再開は含まない（プロセスが落ちると途中で止まる）。補償は冪等に書く。決済の取り消しなど補償できない処理は、最後のステップに置く。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "サガ",
+    "分散トランザクション",
+    "補償",
+    "ワークフロー",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "sagaRunner.ts",
+      "language": "typescript",
+      "code": "/**\n * サガ（補償つきの複数ステップ処理）。「在庫を押さえる → 決済する → 配送を手配する」のように、\n * 複数のサービスにまたがる処理が途中で失敗したら、完了済みのステップを逆順に取り消す（補償）。外部ライブラリ不要。\n * 補償は冪等に書くこと（再実行されうる）。実行の状態を保存して再開する仕組みは含まない（利用先で永続化する）。\n */\nexport type SagaStep<C> = {\n  name: string;\n  run: (ctx: C) => Promise<Partial<C> | void>;\n  /** 取り消し。run が完了したステップだけが対象。省略すると取り消し不要 */\n  compensate?: (ctx: C) => Promise<void>;\n  /** この回数まで run を再試行する（既定 1 = 再試行なし）。一時的な障害向け */\n  attempts?: number;\n};\nexport type SagaResult<C> =\n  | { ok: true; ctx: C; completed: string[] }\n  | { ok: false; failedStep: string; error: unknown; ctx: C; completed: string[]; compensated: string[]; compensationErrors: { step: string; error: unknown }[] };\n\nexport async function runSaga<C extends object>(steps: SagaStep<C>[], initial: C, o: { signal?: AbortSignal } = {}): Promise<SagaResult<C>> {\n  let ctx = { ...initial };\n  const completed: SagaStep<C>[] = [];\n  for (const step of steps) {\n    try {\n      if (o.signal?.aborted) throw new Error('中断されました');\n      let lastError: unknown;\n      let out: Partial<C> | void = undefined;\n      let ok = false;\n      for (let i = 0; i < (step.attempts ?? 1); i++) {\n        try { out = await step.run(ctx); ok = true; break; } catch (e) { lastError = e; }\n      }\n      if (!ok) throw lastError;\n      if (out) ctx = { ...ctx, ...out }; // 次のステップへ受け渡す値（決済 ID など）\n      completed.push(step);\n    } catch (error) {\n      const compensated: string[] = [];\n      const compensationErrors: { step: string; error: unknown }[] = [];\n      for (const done of [...completed].reverse()) {\n        if (!done.compensate) continue;\n        try { await done.compensate(ctx); compensated.push(done.name); } catch (e) { compensationErrors.push({ step: done.name, error: e }); } // 1 つ失敗しても残りは続ける\n      }\n      return { ok: false, failedStep: step.name, error, ctx, completed: completed.map((s) => s.name), compensated, compensationErrors };\n    }\n  }\n  return { ok: true, ctx, completed: completed.map((s) => s.name) };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { runSaga } from './sagaRunner';\n\ntype Ctx = { orderId: string; reservationId?: string; paymentId?: string };\n\nconst result = await runSaga<Ctx>(\n  [\n    { name: '在庫の確保', run: async () => ({ reservationId: 'r-1' }), compensate: async (c) => { console.log('在庫を戻す', c.reservationId); } },\n    { name: '決済', run: async () => ({ paymentId: 'p-1' }), compensate: async (c) => { console.log('返金する', c.paymentId); }, attempts: 3 },\n    { name: '配送の手配', run: async () => { throw new Error('配送業者の API が停止中'); } },\n  ],\n  { orderId: 'o-1' },\n);\nconsole.log(result.ok, !result.ok && result.compensated); // false [ '決済', '在庫の確保' ]（逆順に取り消し）\n",
+      "role": "example"
+    },
+    {
+      "name": "sagaRunner.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { runSaga, type SagaStep } from './sagaRunner';\n\ntype Ctx = { log: string[]; id?: string };\nconst step = (name: string, o: { fail?: boolean; compFail?: boolean; out?: Partial<Ctx>; log?: string[] } = {}): SagaStep<Ctx> => ({\n  name,\n  run: async (c) => { c.log.push(`run:${name}`); if (o.fail) throw new Error(`${name} failed`); return o.out; },\n  compensate: async (c) => { c.log.push(`undo:${name}`); if (o.compFail) throw new Error(`${name} undo failed`); },\n});\n\ndescribe('sagaRunner', () => {\n  it('全ステップ成功: 補償は呼ばれず、値が次へ渡る', async () => {\n    const log: string[] = [];\n    const r = await runSaga<Ctx>([step('a', { out: { id: 'x' } }), { name: 'b', run: async (c) => { c.log.push(`saw:${c.id}`); } }], { log });\n    expect(r).toMatchObject({ ok: true, completed: ['a', 'b'] });\n    expect(log).toEqual(['run:a', 'saw:x']);\n  });\n  it('途中で失敗: 完了済みを逆順に補償し、失敗したステップ自体は補償しない', async () => {\n    const log: string[] = [];\n    const r = await runSaga<Ctx>([step('a'), step('b'), step('c', { fail: true }), step('d')], { log });\n    expect(r).toMatchObject({ ok: false, failedStep: 'c', completed: ['a', 'b'], compensated: ['b', 'a'] });\n    expect(log).toEqual(['run:a', 'run:b', 'run:c', 'undo:b', 'undo:a']); // d は実行されない\n  });\n  it('補償が失敗しても残りの補償を続け、失敗を記録する', async () => {\n    const log: string[] = [];\n    const r = await runSaga<Ctx>([step('a'), step('b', { compFail: true }), step('c', { fail: true })], { log });\n    if (r.ok) throw new Error('unreachable');\n    expect(r.compensated).toEqual(['a']);\n    expect(r.compensationErrors.map((e) => e.step)).toEqual(['b']);\n    expect(log).toEqual(['run:a', 'run:b', 'run:c', 'undo:b', 'undo:a']);\n  });\n  it('再試行: 一時的な失敗は attempts 回まで。成功すれば先へ、尽きれば補償へ', async () => {\n    let n = 0;\n    const flaky: SagaStep<Ctx> = { name: 'flaky', attempts: 3, run: async () => { if (++n < 3) throw new Error('temp'); } };\n    expect((await runSaga<Ctx>([flaky], { log: [] })).ok).toBe(true);\n    expect(n).toBe(3);\n    n = -10;\n    const r = await runSaga<Ctx>([step('a'), flaky], { log: [] });\n    expect(r).toMatchObject({ ok: false, failedStep: 'flaky', compensated: ['a'] });\n  });\n  it('補償を持たないステップは飛ばす。中断シグナルで補償へ', async () => {\n    const log: string[] = [];\n    const plain: SagaStep<Ctx> = { name: 'plain', run: async () => {} };\n    const ctl = new AbortController();\n    const abort: SagaStep<Ctx> = { name: 'stop', run: async () => { ctl.abort(); } };\n    const r = await runSaga<Ctx>([step('a'), plain, abort, step('z')], { log }, { signal: ctl.signal });\n    expect(r).toMatchObject({ ok: false, failedStep: 'z', compensated: ['a'] });\n    expect(log).not.toContain('run:z');\n  });\n  it('元の入力オブジェクトは書き換えない', async () => {\n    const init = { log: [] as string[], id: 'orig' };\n    await runSaga<Ctx>([step('a', { out: { id: 'changed' } })], init);\n    expect(init.id).toBe('orig');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T23:22:18.734Z",
+  "updatedAt": "2026-11-28T23:22:18.734Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "在庫の確保 → 決済 → 配送の手配のように複数のサービスにまたがる処理を順に実行し、途中で失敗したら完了済みのステップを逆順に補償（取り消し）する。ステップ間で値（決済 ID など）を受け渡し、一時的な失敗の再試行、補償の失敗の記録、中断シグナルに対応する。",
+    "useCases": [
+      "サガ（補償つきの複数ステップ処理・失敗時に完了済みを逆順に取り消す・再試行・中断）が必要な案件の実装で。",
+      "在庫の確保 → 決済 → 配送の手配のように複数のサービスにまたがる処理を順に実行し、途中で失敗したら完了済みのステップを逆順に補償（取り消し）する。ステップ間で値（決済 ID など）を受け渡し、一時的な失敗の再試行、補償の失敗の記録、中断シグナルに対応する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "sagaRunner",
+      "インフラ",
+      "sagas",
+      "サガ パターン",
+      "補償トランザクション",
+      "サガ 補償トランザクション",
+      "分散 トランザクション",
+      "ロールバック 補償",
+      "オーケストレーション 補償",
+      "サガ",
+      "分散トランザクション",
+      "補償",
+      "ワークフロー"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "sagaRunner.ts",
+        "name": "SagaStep",
+        "declaration": "export type SagaStep<C> = {\n  name: string;\n  run: (ctx: C) => Promise<Partial<C> | void>;\n  /** 取り消し。run が完了したステップだけが対象。省略すると取り消し不要 */\n  compensate?: (ctx: C) => Promise<void>;\n  /** この回数まで run を再試行する（既定 1 = 再試行なし）。一時的な障害向け */\n  attempts?: number;\n};"
+      },
+      {
+        "file": "sagaRunner.ts",
+        "name": "SagaResult",
+        "declaration": "export type SagaResult<C> =\n  | { ok: true; ctx: C; completed: string[] }\n  | { ok: false; failedStep: string; error: unknown; ctx: C; completed: string[]; compensated: string[]; compensationErrors: { step: string; error: unknown }[] };"
+      },
+      {
+        "file": "sagaRunner.ts",
+        "name": "runSaga",
+        "declaration": "export async function runSaga<C extends object>(steps: SagaStep<C>[], initial: C, o: { signal?: AbortSignal } = {}): Promise<SagaResult<C>>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル sagaRunner.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "実行状態の永続化・再開は含まない（プロセスが落ちると途中で止まる）。補償は冪等に書く。決済の取り消しなど補償できない処理は、最後のステップに置く。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（sagaRunner.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/sagaRunner.ts",
+    "commit": null,
+    "sha256": "6953fc5504927b315827d7bc2daec1fc29f84ebf6a65a34393a46d0921198329",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "sagaRunner.ts",
+      "path": "scripts/catalog/biz-library/sagaRunner.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "1ddbf503b565dffc8461e6bca2683e18c967c86d3493c1cdda034de20f8f030b",
+    "checkedAt": "2026-11-28T23:22:42.697Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T23:22:42.697Z"
+      }
+    ]
+  }
+}

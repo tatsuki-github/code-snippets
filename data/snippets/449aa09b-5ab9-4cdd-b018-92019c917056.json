@@ -1,0 +1,136 @@
+{
+  "schemaVersion": 2,
+  "id": "449aa09b-5ab9-4cdd-b018-92019c917056",
+  "title": "DataLoader（同じ瞬間の複数の取得を 1 回にまとめる・N+1 問題の解消・キャッシュ・部分的な失敗）",
+  "description": "GraphQL のリゾルバやループ内の ID 参照で起きる N+1 を、同じ瞬間（マイクロタスク）の load をまとめた 1 回の一括取得にして防ぐ。同じキーは 1 回だけ取りキャッシュし、一部のキーの失敗はそのキーだけ reject する。最大まとめ件数、キャッシュの無効化、オブジェクトのキーの比較に対応する。\n前提・注意: リクエストごとに新しいインスタンスを作る（キャッシュを共有すると権限の違うユーザー間でデータが漏れる）。batchFn は入力のキーと同じ順序・同じ件数で返す（無いものは Error）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "N+1",
+    "GraphQL",
+    "パフォーマンス",
+    "バッチ",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "dataLoader.ts",
+      "language": "typescript",
+      "code": "/**\n * DataLoader（同じ瞬間に出た複数の取得を 1 回のまとめ取得にする）。GraphQL のリゾルバや、ループの中の ID 参照で起きる\n * N+1 問題を防ぐ。同じキーは 1 回だけ取り、結果はこのインスタンスの間キャッシュする。外部ライブラリ不要。\n */\nexport class DataLoader<K, V> {\n  private queue: { key: K; resolve: (v: V) => void; reject: (e: unknown) => void }[] = [];\n  private scheduled = false;\n  private readonly cache = new Map<string, Promise<V>>();\n  /**\n   * batchFn: キーの配列を受け取り、同じ順序・同じ長さの結果（失敗は Error のインスタンス）を返す。\n   * maxBatch: 1 回にまとめる最大件数。keyOf: キーの比較に使う文字列化（既定 JSON）\n   */\n  constructor(\n    private readonly batchFn: (keys: K[]) => Promise<(V | Error)[]>,\n    private readonly o: { maxBatch?: number; cache?: boolean; keyOf?: (k: K) => string } = {},\n  ) {}\n  load(key: K): Promise<V> {\n    const id = (this.o.keyOf ?? ((k: K) => JSON.stringify(k)))(key);\n    if (this.o.cache !== false) {\n      const hit = this.cache.get(id);\n      if (hit) return hit;\n    }\n    const p = new Promise<V>((resolve, reject) => {\n      this.queue.push({ key, resolve, reject });\n      if (!this.scheduled) {\n        this.scheduled = true;\n        queueMicrotask(() => void this.flush()); // 同じ呼び出しの連なりが終わってからまとめて実行\n      }\n    });\n    if (this.o.cache !== false) this.cache.set(id, p);\n    return p;\n  }\n  loadMany(keys: K[]): Promise<(V | Error)[]> {\n    return Promise.all(keys.map((k) => this.load(k).catch((e: unknown) => (e instanceof Error ? e : new Error(String(e))))));\n  }\n  clear(key?: K): void {\n    if (key === undefined) this.cache.clear();\n    else this.cache.delete((this.o.keyOf ?? ((k: K) => JSON.stringify(k)))(key));\n  }\n  private async flush(): Promise<void> {\n    const batch = this.queue;\n    this.queue = [];\n    this.scheduled = false;\n    const size = this.o.maxBatch ?? Infinity;\n    for (let i = 0; i < batch.length; i += size) {\n      const part = batch.slice(i, i + size);\n      try {\n        const results = await this.batchFn(part.map((p) => p.key));\n        if (results.length !== part.length) throw new Error(`batchFn の結果の件数が合いません（キー ${part.length} 件に対して ${results.length} 件）`);\n        part.forEach((p, j) => {\n          const r = results[j]!;\n          if (r instanceof Error) {\n            p.reject(r);\n            this.dropFailed(p.key);\n          } else p.resolve(r);\n        });\n      } catch (e) {\n        for (const p of part) { p.reject(e); this.dropFailed(p.key); }\n      }\n    }\n  }\n  private dropFailed(key: K) {\n    this.cache.delete((this.o.keyOf ?? ((k: K) => JSON.stringify(k)))(key)); // 失敗はキャッシュしない（次は再取得）\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { DataLoader } from './dataLoader';\n\n// 注文 100 件それぞれの顧客を取る → 顧客テーブルへの問い合わせは 1 回（WHERE id IN (...)）\nconst customers = new DataLoader<string, { id: string; name: string }>(async (ids) => {\n  console.log('SELECT ... WHERE id IN', ids);\n  const rows = ids.map((id) => ({ id, name: `顧客 ${id}` })); // 実際は DB から一括取得し、ids の順に並べ直す\n  return rows;\n});\n\nconst orders = Array.from({ length: 100 }, (_, i) => ({ id: i, customerId: `c${i % 10}` }));\nconst withCustomer = await Promise.all(orders.map(async (o) => ({ ...o, customer: await customers.load(o.customerId) })));\nconsole.log(withCustomer.length); // 問い合わせは 10 件のユニークな ID に対して 1 回だけ\n",
+      "role": "example"
+    },
+    {
+      "name": "dataLoader.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { DataLoader } from './dataLoader';\n\nconst make = (o: ConstructorParameters<typeof DataLoader<number, string>>[1] = {}) => {\n  const batches: number[][] = [];\n  const loader = new DataLoader<number, string>(async (keys) => { batches.push([...keys]); return keys.map((k) => (k < 0 ? new Error(`bad ${k}`) : `v${k}`)); }, o);\n  return { loader, batches };\n};\n\ndescribe('dataLoader', () => {\n  it('同じ瞬間の取得を 1 回にまとめ、結果を各呼び出しへ返す', async () => {\n    const { loader, batches } = make();\n    expect(await Promise.all([loader.load(1), loader.load(2), loader.load(3)])).toEqual(['v1', 'v2', 'v3']);\n    expect(batches).toEqual([[1, 2, 3]]);\n  });\n  it('同じキーは 1 回だけ取り、結果はキャッシュされる', async () => {\n    const { loader, batches } = make();\n    await Promise.all([loader.load(1), loader.load(1), loader.load(2)]);\n    await loader.load(1);\n    expect(batches).toEqual([[1, 2]]);\n    loader.clear(1);\n    await loader.load(1);\n    expect(batches).toEqual([[1, 2], [1]]);\n    loader.clear();\n    await loader.load(2);\n    expect(batches.length).toBe(3);\n  });\n  it('await を挟んだ別の瞬間は別のまとめ取りになる', async () => {\n    const { loader, batches } = make();\n    await loader.load(1);\n    await loader.load(2);\n    expect(batches).toEqual([[1], [2]]);\n  });\n  it('maxBatch で分割する', async () => {\n    const { loader, batches } = make({ maxBatch: 2 });\n    await Promise.all([1, 2, 3, 4, 5].map((k) => loader.load(k)));\n    expect(batches).toEqual([[1, 2], [3, 4], [5]]);\n  });\n  it('一部のキーの失敗はそのキーだけ reject。失敗はキャッシュされず次は再取得', async () => {\n    const { loader, batches } = make();\n    const [a, b] = await Promise.allSettled([loader.load(1), loader.load(-1)]);\n    expect(a).toEqual({ status: 'fulfilled', value: 'v1' });\n    expect(b.status).toBe('rejected');\n    await loader.load(-1).catch(() => {});\n    expect(batches).toEqual([[1, -1], [-1]]);\n  });\n  it('loadMany は失敗を Error として返す', async () => {\n    const { loader } = make();\n    const r = await loader.loadMany([1, -2]);\n    expect(r[0]).toBe('v1');\n    expect(r[1]).toBeInstanceOf(Error);\n  });\n  it('batchFn の例外・件数の不一致は、そのまとめの全キーが reject', async () => {\n    const boom = new DataLoader<number, string>(async () => { throw new Error('db down'); });\n    await expect(Promise.all([boom.load(1), boom.load(2)])).rejects.toThrow('db down');\n    const short = new DataLoader<number, string>(async () => ['only one']);\n    await expect(Promise.all([short.load(1), short.load(2)])).rejects.toThrow('件数が合いません');\n  });\n  it('キャッシュを切れる。オブジェクトのキーは keyOf で比較', async () => {\n    const { loader, batches } = make({ cache: false });\n    await loader.load(1); await loader.load(1);\n    expect(batches).toEqual([[1], [1]]);\n    const calls: { id: number }[][] = [];\n    const objs = new DataLoader<{ id: number }, number>(async (ks) => { calls.push(ks); return ks.map((k) => k.id); }, { keyOf: (k) => String(k.id) });\n    await Promise.all([objs.load({ id: 1 }), objs.load({ id: 1 })]);\n    expect(calls[0]).toHaveLength(1);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T23:22:18.734Z",
+  "updatedAt": "2026-11-28T23:22:18.734Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "GraphQL のリゾルバやループ内の ID 参照で起きる N+1 を、同じ瞬間（マイクロタスク）の load をまとめた 1 回の一括取得にして防ぐ。同じキーは 1 回だけ取りキャッシュし、一部のキーの失敗はそのキーだけ reject する。最大まとめ件数、キャッシュの無効化、オブジェクトのキーの比較に対応する。",
+    "useCases": [
+      "DataLoader（同じ瞬間の複数の取得を 1 回にまとめる・N+1 問題の解消・キャッシュ・部分的な失敗）が必要な案件の実装で。",
+      "GraphQL のリゾルバやループ内の ID 参照で起きる N+1 を、同じ瞬間（マイクロタスク）の load をまとめた 1 回の一括取得にして防ぐ。同じキーは 1 回だけ取りキャッシュし、一部のキーの失敗はそのキーだけ reject する。最大まとめ件数、キャッシュの無効化、オブジェクトのキーの比較に対応する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "dataLoader",
+      "データ・API",
+      "GraphQL N+1 dataloader",
+      "バッチ ローダー",
+      "N+1 問題",
+      "N+1 解消",
+      "dataloader",
+      "まとめ取り",
+      "IN 句 一括取得",
+      "N+1",
+      "GraphQL",
+      "パフォーマンス",
+      "バッチ"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "dataLoader.ts",
+        "name": "DataLoader",
+        "declaration": "export class DataLoader"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル dataLoader.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "リクエストごとに新しいインスタンスを作る（キャッシュを共有すると権限の違うユーザー間でデータが漏れる）。batchFn は入力のキーと同じ順序・同じ件数で返す（無いものは Error）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（dataLoader.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/dataLoader.ts",
+    "commit": null,
+    "sha256": "c23045bf9f653b743d5c49bc572afeb7f36bbb431aa3b747bc78c1cbf59aaf8a",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "dataLoader.ts",
+      "path": "scripts/catalog/biz-library/dataLoader.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "83d51de9a5ceb857b0abf711f8fd8aed35db44fb8a73067c3990161adf94d3b9",
+    "checkedAt": "2026-11-28T23:22:42.692Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T23:22:42.692Z"
+      }
+    ]
+  }
+}
