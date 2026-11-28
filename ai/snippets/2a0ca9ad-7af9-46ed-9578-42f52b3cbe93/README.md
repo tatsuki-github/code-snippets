@@ -1,8 +1,8 @@
 # GS1 Digital Link の商品 URI（GTIN・ロット・シリアル）
 
 ID: 2a0ca9ad-7af9-46ed-9578-42f52b3cbe93
-Revision: 1
-Fingerprint: 2bd93b5f7bba774b05356ff6f9a49184d5a0ed8643aa4029b08f5e94174f1482
+Revision: 2
+Fingerprint: 2dc6142c2ea3d1d6ba2e8b1ce9755297f452bf4e38ae20195b8b0c7afd6b1355
 
 ## 用途
 GTIN のチェックディジットを検査し、14 桁に揃えて、ロット・シリアルの URI パスを構成する。
@@ -48,7 +48,7 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典

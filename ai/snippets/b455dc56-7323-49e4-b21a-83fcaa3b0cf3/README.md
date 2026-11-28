@@ -1,8 +1,8 @@
 # イベントの iCalendar 書き出し（ICS・終日と UTC）
 
 ID: b455dc56-7323-49e4-b21a-83fcaa3b0cf3
-Revision: 1
-Fingerprint: 28c97fafee5a22a64a3fb4e84fd64e8fb3e35d672d0b4f4e78de726a879db03a
+Revision: 2
+Fingerprint: 5a9a7ac3017ff76b7967bdcfcfc47929af20e2eec95e3bbd295a71b323c1e42d
 
 ## 用途
 終日・時刻指定のイベントを .ics に書き出す。UID を保持し、テキストをエスケープして UTF-8 の 75 バイト境界で折り返す。
@@ -48,7 +48,7 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
