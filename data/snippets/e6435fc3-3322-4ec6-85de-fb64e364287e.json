@@ -1,0 +1,173 @@
+{
+  "schemaVersion": 2,
+  "id": "e6435fc3-3322-4ec6-85de-fb64e364287e",
+  "title": "ショッピングカートの合計計算（クーポンの按分・送料無料のしきい値・税率別の消費税・内税/外税・端数処理）",
+  "description": "商品・数量・税率からカートの合計を出す。クーポン（割合・定額・上限額）は最大剰余法で行へ按分し、送料は割引後の金額で無料判定、消費税は税率ごとに 1 回だけ端数処理する（適格請求書の方式）。あといくらで送料無料かも返す。\n前提・注意: 金額は円の整数。クーポンの併用・対象商品の限定・ポイント利用は含まない（呼び出し側で割引額を決めて渡す）。送料は税込で指定する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "金額・決済",
+    "EC",
+    "カート",
+    "消費税",
+    "クーポン",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "cartTotals.ts",
+      "language": "typescript",
+      "code": "/**\n * ショッピングカートの合計計算（割引の按分・送料無料のしきい値・税率別の消費税・端数処理）。外部ライブラリ不要。\n * 金額は円の整数。税率は 10 / 8。内税（税込価格）でも外税でも、税率ごとに 1 回だけ端数処理する（適格請求書の方式）。\n */\nexport type CartItem = { id: string; unitPrice: number; qty: number; taxRate: 10 | 8 };\nexport type Coupon = { type: 'percent'; value: number; maxDiscount?: number } | { type: 'fixed'; value: number };\nexport type Shipping = { fee: number; freeAtOrOver?: number; taxRate?: 10 | 8 };\nexport type CartOptions = {\n  /** unitPrice が税込か（既定 true） */\n  pricesIncludeTax?: boolean;\n  coupon?: Coupon;\n  shipping?: Shipping;\n  /** 税の端数処理（既定 floor） */\n  rounding?: 'floor' | 'round' | 'ceil';\n};\nexport class CartError extends Error {}\n\nexport type CartResult = {\n  lines: { id: string; amount: number; discount: number; net: number }[]; // net: 割引後（税込または税抜は入力どおり）\n  subtotal: number;\n  discount: number;\n  shipping: number;\n  total: number; // 支払総額（税込）\n  taxByRate: { rate: 10 | 8; taxable: number; tax: number }[]; // taxable は税抜\n  freeShippingRemaining: number | null; // あといくらで送料無料か\n};\n\nconst roundFn = { floor: Math.floor, round: Math.round, ceil: Math.ceil };\n\n/** 総額 total を weights に比例して整数で配る（最大剰余法。合計は必ず total に一致） */\nexport function allocate(total: number, weights: number[]): number[] {\n  const sum = weights.reduce((a, b) => a + b, 0);\n  if (sum <= 0) return weights.map(() => 0);\n  const raw = weights.map((w) => (total * w) / sum);\n  const base = raw.map(Math.floor);\n  let left = total - base.reduce((a, b) => a + b, 0);\n  const order = raw.map((r, i) => ({ i, frac: r - Math.floor(r) })).sort((a, b) => b.frac - a.frac || a.i - b.i);\n  for (const { i } of order) {\n    if (left <= 0) break;\n    base[i]!++;\n    left--;\n  }\n  return base;\n}\n\nexport function calcCart(items: CartItem[], o: CartOptions = {}): CartResult {\n  if (!items.length) throw new CartError('カートが空です');\n  const inclusive = o.pricesIncludeTax ?? true;\n  const rnd = roundFn[o.rounding ?? 'floor'];\n  for (const it of items) {\n    if (!Number.isInteger(it.unitPrice) || it.unitPrice < 0 || !Number.isInteger(it.qty) || it.qty < 1) throw new CartError(`単価・数量が不正です: ${it.id}`);\n    if (it.taxRate !== 10 && it.taxRate !== 8) throw new CartError(`税率は 10 か 8 です: ${it.id}`);\n  }\n  const amounts = items.map((it) => it.unitPrice * it.qty);\n  const subtotal = amounts.reduce((a, b) => a + b, 0);\n\n  let discount = 0;\n  const c = o.coupon;\n  if (c) {\n    if (!(c.value >= 0)) throw new CartError('クーポンの値が不正です');\n    discount = c.type === 'fixed' ? c.value : Math.floor((subtotal * c.value) / 100);\n    if (c.type === 'percent' && c.value > 100) throw new CartError('割合は 100 以下にしてください');\n    if (c.type === 'percent' && c.maxDiscount !== undefined) discount = Math.min(discount, c.maxDiscount);\n    discount = Math.min(discount, subtotal); // 商品代金を超えて値引きしない\n  }\n  const discounts = allocate(discount, amounts);\n  const lines = items.map((it, i) => ({ id: it.id, amount: amounts[i]!, discount: discounts[i]!, net: amounts[i]! - discounts[i]! }));\n\n  // 送料は割引後の商品代金（税込換算）で無料判定する\n  const grossAfter = (() => {\n    const bucket = new Map<number, number>();\n    items.forEach((it, i) => bucket.set(it.taxRate, (bucket.get(it.taxRate) ?? 0) + lines[i]!.net));\n    let sum = 0;\n    for (const [rate, net] of bucket) sum += inclusive ? net : net + rnd((net * rate) / 100);\n    return sum;\n  })();\n  const sh = o.shipping;\n  const free = !!sh && sh.freeAtOrOver !== undefined && grossAfter >= sh.freeAtOrOver;\n  const shippingGross = sh && !free ? sh.fee : 0; // 送料は税込で指定する\n  const shippingRate = sh?.taxRate ?? 10;\n\n  // 税率ごとに 1 回だけ端数処理（送料も同じ税率のグループへ）\n  const groups = new Map<10 | 8, number>();\n  items.forEach((it, i) => groups.set(it.taxRate, (groups.get(it.taxRate) ?? 0) + lines[i]!.net));\n  const taxByRate: CartResult['taxByRate'] = [];\n  let total = 0;\n  for (const rate of [10, 8] as const) {\n    const goods = groups.get(rate) ?? 0;\n    const ship = shippingRate === rate ? shippingGross : 0;\n    if (goods === 0 && ship === 0) continue;\n    if (inclusive) {\n      const gross = goods + ship;\n      const tax = rnd((gross * rate) / (100 + rate));\n      taxByRate.push({ rate, taxable: gross - tax, tax });\n      total += gross;\n    } else {\n      // 外税: 商品は税抜、送料は税込指定なので税抜へ戻してから合算\n      const shipNet = ship - rnd((ship * rate) / (100 + rate));\n      const taxable = goods + shipNet;\n      const tax = rnd((taxable * rate) / 100);\n      taxByRate.push({ rate, taxable, tax });\n      total += taxable + tax;\n    }\n  }\n  const freeShippingRemaining = sh && sh.freeAtOrOver !== undefined ? Math.max(0, sh.freeAtOrOver - grossAfter) : null;\n  return { lines, subtotal, discount, shipping: shippingGross, total, taxByRate, freeShippingRemaining };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { calcCart } from './cartTotals';\n\nconst r = calcCart(\n  [\n    { id: 'pen', unitPrice: 1100, qty: 2, taxRate: 10 },\n    { id: 'tea', unitPrice: 540, qty: 1, taxRate: 8 },\n  ],\n  { coupon: { type: 'percent', value: 10 }, shipping: { fee: 500, freeAtOrOver: 3000 } },\n);\nconsole.log(r.total, r.taxByRate, r.freeShippingRemaining); // 2966、あと 534 円で送料無料\n",
+      "role": "example"
+    },
+    {
+      "name": "cartTotals.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { CartError, allocate, calcCart } from './cartTotals';\n\nconst items = [{ id: 'pen', unitPrice: 1100, qty: 2, taxRate: 10 as const }, { id: 'tea', unitPrice: 540, qty: 1, taxRate: 8 as const }];\n\ndescribe('cartTotals', () => {\n  it('按分: 合計は必ず一致し、端数は大きい剰余から', () => {\n    expect(allocate(100, [1, 1, 1])).toEqual([34, 33, 33]);\n    expect(allocate(10, [3, 3, 4])).toEqual([3, 3, 4]);\n    expect(allocate(0, [5, 5])).toEqual([0, 0]);\n    expect(allocate(5, [0, 0])).toEqual([0, 0]);\n    for (const [t, w] of [[7, [1, 2, 4]], [999, [333, 333, 334]], [1, [1, 1, 1, 1]]] as [number, number[]][]) expect(allocate(t, w).reduce((a, b) => a + b, 0)).toBe(t);\n  });\n  it('内税 + 10% クーポン + 送料: 手計算 2,740 → 値引き 274 → 2,466 + 送料 500 = 2,966', () => {\n    const r = calcCart(items, { coupon: { type: 'percent', value: 10 }, shipping: { fee: 500, freeAtOrOver: 3000 } });\n    expect(r).toMatchObject({ subtotal: 2740, discount: 274, shipping: 500, total: 2966, freeShippingRemaining: 534 });\n    expect(r.lines.map((l) => l.net)).toEqual([1980, 486]);\n    // 10%: (1980 + 500) × 10/110 = 225.45 → 225。8%: 486 × 8/108 = 36\n    expect(r.taxByRate).toEqual([{ rate: 10, taxable: 2255, tax: 225 }, { rate: 8, taxable: 450, tax: 36 }]);\n  });\n  it('送料無料: 割引後の金額がしきい値以上のときだけ（ちょうどで無料）', () => {\n    const one = [{ id: 'a', unitPrice: 3000, qty: 1, taxRate: 10 as const }];\n    expect(calcCart(one, { shipping: { fee: 500, freeAtOrOver: 3000 } })).toMatchObject({ shipping: 0, total: 3000, freeShippingRemaining: 0 });\n    expect(calcCart(one, { coupon: { type: 'fixed', value: 1 }, shipping: { fee: 500, freeAtOrOver: 3000 } })).toMatchObject({ shipping: 500, total: 3499, freeShippingRemaining: 1 });\n  });\n  it('割引は商品代金を超えない。割合クーポンの上限額', () => {\n    expect(calcCart(items, { coupon: { type: 'fixed', value: 99999 } })).toMatchObject({ discount: 2740, total: 0 });\n    expect(calcCart(items, { coupon: { type: 'percent', value: 50, maxDiscount: 300 } }).discount).toBe(300);\n  });\n  it('外税の価格: 税率ごとに 1 回だけ端数処理（行ごとに処理して足すより合計が正確）', () => {\n    const r = calcCart([{ id: 'x', unitPrice: 1000, qty: 1, taxRate: 10 }], { pricesIncludeTax: false });\n    expect(r).toMatchObject({ total: 1100, taxByRate: [{ rate: 10, taxable: 1000, tax: 100 }] });\n    const many = calcCart([{ id: 'a', unitPrice: 99, qty: 1, taxRate: 10 }, { id: 'b', unitPrice: 99, qty: 1, taxRate: 10 }], { pricesIncludeTax: false });\n    expect(many.taxByRate[0]).toEqual({ rate: 10, taxable: 198, tax: 19 }); // 行ごとなら 9 + 9 = 18。まとめて 19.8 → 19\n    expect(many.total).toBe(217);\n  });\n  it('端数処理の方式を選べる', () => {\n    const c = [{ id: 'a', unitPrice: 105, qty: 1, taxRate: 8 as const }]; // 税込 105 の 8%: 105 × 8/108 = 7.78\n    expect(calcCart(c, { rounding: 'floor' }).taxByRate[0]!.tax).toBe(7);\n    expect(calcCart(c, { rounding: 'round' }).taxByRate[0]!.tax).toBe(8);\n    expect(calcCart(c, { rounding: 'ceil' }).taxByRate[0]!.tax).toBe(8);\n  });\n  it('総額は割引後の商品代金 + 送料（内税）。税の内訳の合計 = 課税対象 + 税 = 総額', () => {\n    const r = calcCart(items, { coupon: { type: 'fixed', value: 333 }, shipping: { fee: 700 } });\n    expect(r.total).toBe(2740 - 333 + 700);\n    expect(r.taxByRate.reduce((s, t) => s + t.taxable + t.tax, 0)).toBe(r.total);\n  });\n  it('空のカート・不正な値は例外', () => {\n    expect(() => calcCart([])).toThrow(CartError);\n    expect(() => calcCart([{ id: 'a', unitPrice: -1, qty: 1, taxRate: 10 }])).toThrow(CartError);\n    expect(() => calcCart([{ id: 'a', unitPrice: 1, qty: 0, taxRate: 10 }])).toThrow(CartError);\n    expect(() => calcCart([{ id: 'a', unitPrice: 1, qty: 1, taxRate: 5 as 10 }])).toThrow(CartError);\n    expect(() => calcCart(items, { coupon: { type: 'percent', value: 101 } })).toThrow(CartError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T22:36:15.608Z",
+  "updatedAt": "2026-11-28T22:36:15.608Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "商品・数量・税率からカートの合計を出す。クーポン（割合・定額・上限額）は最大剰余法で行へ按分し、送料は割引後の金額で無料判定、消費税は税率ごとに 1 回だけ端数処理する（適格請求書の方式）。あといくらで送料無料かも返す。",
+    "useCases": [
+      "ショッピングカートの合計計算（クーポンの按分・送料無料のしきい値・税率別の消費税・内税/外税・端数処理）が必要な案件の実装で。",
+      "商品・数量・税率からカートの合計を出す。クーポン（割合・定額・上限額）は最大剰余法で行へ按分し、送料は割引後の金額で無料判定、消費税は税率ごとに 1 回だけ端数処理する（適格請求書の方式）。あといくらで送料無料かも返す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "cartTotals",
+      "金額・決済",
+      "カート 合計 計算 送料無料 閾値",
+      "カート 合計",
+      "送料無料",
+      "クーポン 按分",
+      "税率別 内訳",
+      "内税 外税",
+      "割引 按分",
+      "ECサイト 計算",
+      "税込 税抜 表示 切り替え",
+      "EC",
+      "カート",
+      "消費税",
+      "クーポン"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "cartTotals.ts",
+        "name": "CartItem",
+        "declaration": "export type CartItem = { id: string; unitPrice: number; qty: number; taxRate: 10 | 8 };"
+      },
+      {
+        "file": "cartTotals.ts",
+        "name": "Coupon",
+        "declaration": "export type Coupon = { type: 'percent'; value: number; maxDiscount?: number } | { type: 'fixed'; value: number };"
+      },
+      {
+        "file": "cartTotals.ts",
+        "name": "Shipping",
+        "declaration": "export type Shipping = { fee: number; freeAtOrOver?: number; taxRate?: 10 | 8 };"
+      },
+      {
+        "file": "cartTotals.ts",
+        "name": "CartOptions",
+        "declaration": "export type CartOptions = {\n  /** unitPrice が税込か（既定 true） */\n  pricesIncludeTax?: boolean;\n  coupon?: Coupon;\n  shipping?: Shipping;\n  /** 税の端数処理（既定 floor） */\n  rounding?: 'floor' | 'round' | 'ceil';\n};"
+      },
+      {
+        "file": "cartTotals.ts",
+        "name": "CartError",
+        "declaration": "export class CartError"
+      },
+      {
+        "file": "cartTotals.ts",
+        "name": "CartResult",
+        "declaration": "export type CartResult = {\n  lines: { id: string; amount: number; discount: number; net: number }[]; // net: 割引後（税込または税抜は入力どおり）\n  subtotal: number;\n  discount: number;\n  shipping: number;\n  total: number; // 支払総額（税込）\n  taxByRate: { rate: 10 | 8; taxable: number; tax: number }[]; // taxable は税抜\n  freeShippingRemaining: number | null; // あといくらで送料無料か\n};"
+      },
+      {
+        "file": "cartTotals.ts",
+        "name": "allocate",
+        "declaration": "export function allocate(total: number, weights: number[]): number[];"
+      },
+      {
+        "file": "cartTotals.ts",
+        "name": "calcCart",
+        "declaration": "export function calcCart(items: CartItem[], o: CartOptions = {}): CartResult;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル cartTotals.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "金額は円の整数。クーポンの併用・対象商品の限定・ポイント利用は含まない（呼び出し側で割引額を決めて渡す）。送料は税込で指定する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（cartTotals.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/cartTotals.ts",
+    "commit": null,
+    "sha256": "9039fcea52a443557673c86e10693f8d2330b0e2e06db6ce4eb53af9eee94a53",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "cartTotals.ts",
+      "path": "scripts/catalog/biz-library/cartTotals.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "6847ab8e42d04cd6c2957dd2a4ecf0951ed97fee47d9e7d07e6033125a95089b",
+    "checkedAt": "2026-11-28T22:36:48.459Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T22:36:48.459Z"
+      }
+    ]
+  }
+}

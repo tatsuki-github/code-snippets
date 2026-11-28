@@ -1,0 +1,173 @@
+{
+  "schemaVersion": 2,
+  "id": "4f668dc3-681a-4c0b-a3bb-bb263c889323",
+  "title": "棚卸資産の原価計算（先入先出法・移動平均法・総平均法・払出原価と期末棚卸高）",
+  "description": "受け払いの記録から、先入先出法・移動平均法・総平均法のそれぞれで払出原価と期末棚卸高を出す。端数は払出原価で丸め、期末は総額から引くので、払出原価 + 期末 = 受入総額が必ず成り立つ。期首残高・在庫不足の検出に対応する。\n前提・注意: 税務上の評価方法の届出（最終仕入原価法など）や、低価法・評価損は含まない。受入・払出は時系列に並べて渡す（総平均法は順序を問わない）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "日本向け",
+    "在庫",
+    "原価計算",
+    "棚卸資産",
+    "経理",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "inventoryCosting.ts",
+      "language": "typescript",
+      "code": "/**\n * 棚卸資産の原価計算（先入先出法・移動平均法・総平均法）。受け払いの記録から、払出原価と期末棚卸高を出す。\n * 金額は円の整数。端数は払出原価で丸め（四捨五入）、期末棚卸高は「総額 - 払出原価の合計」で残すので合計が必ず合う。外部ライブラリ不要。\n */\nexport type Receipt = { type: 'receipt'; qty: number; unitCost: number };\nexport type Issue = { type: 'issue'; qty: number };\nexport type Tx = Receipt | Issue;\nexport type CostingResult = { issues: { qty: number; cost: number }[]; cogs: number; endingQty: number; endingValue: number };\nexport class CostingError extends Error {}\n\nconst checkQty = (q: number, what: string) => {\n  if (!Number.isInteger(q) || q <= 0) throw new CostingError(`${what}の数量は 1 以上の整数にしてください`);\n};\nfunction normalize(opening: { qty: number; unitCost: number } | undefined, txs: Tx[]): Tx[] {\n  const all: Tx[] = opening && opening.qty > 0 ? [{ type: 'receipt', qty: opening.qty, unitCost: opening.unitCost }, ...txs] : txs;\n  for (const t of all) {\n    checkQty(t.qty, t.type === 'receipt' ? '受入' : '払出');\n    if (t.type === 'receipt' && (!Number.isFinite(t.unitCost) || t.unitCost < 0)) throw new CostingError('単価は 0 以上にしてください');\n  }\n  return all;\n}\n\n/** 先入先出法: 古い受入から順に払い出す */\nexport function fifo(txs: Tx[], opening?: { qty: number; unitCost: number }): CostingResult {\n  const layers: { qty: number; unitCost: number }[] = [];\n  const issues: { qty: number; cost: number }[] = [];\n  for (const t of normalize(opening, txs)) {\n    if (t.type === 'receipt') {\n      layers.push({ qty: t.qty, unitCost: t.unitCost });\n      continue;\n    }\n    let need = t.qty, cost = 0;\n    while (need > 0) {\n      const l = layers[0];\n      if (!l) throw new CostingError('在庫が足りません（払出が受入を超えています）');\n      const use = Math.min(need, l.qty);\n      cost += Math.round(use * l.unitCost);\n      l.qty -= use;\n      need -= use;\n      if (l.qty === 0) layers.shift();\n    }\n    issues.push({ qty: t.qty, cost });\n  }\n  return finish(issues, layers.reduce((s, l) => s + l.qty, 0), layers.reduce((s, l) => s + Math.round(l.qty * l.unitCost), 0));\n}\n\n/** 移動平均法: 受入のたびに平均単価を出し直し、払出は「在庫総額 × 払出数 / 在庫数」 */\nexport function movingAverage(txs: Tx[], opening?: { qty: number; unitCost: number }): CostingResult {\n  let qty = 0, value = 0;\n  const issues: { qty: number; cost: number }[] = [];\n  for (const t of normalize(opening, txs)) {\n    if (t.type === 'receipt') {\n      qty += t.qty;\n      value += Math.round(t.qty * t.unitCost);\n      continue;\n    }\n    if (t.qty > qty) throw new CostingError('在庫が足りません（払出が受入を超えています）');\n    const cost = t.qty === qty ? value : Math.round((value * t.qty) / qty);\n    qty -= t.qty;\n    value -= cost;\n    issues.push({ qty: t.qty, cost });\n  }\n  return finish(issues, qty, value);\n}\n\n/** 総平均法: 期間の総受入額 ÷ 総受入数 を単価として、期間の払出をまとめて評価（払出の順序・時点は問わない） */\nexport function periodAverage(txs: Tx[], opening?: { qty: number; unitCost: number }): CostingResult {\n  const all = normalize(opening, txs);\n  const inQty = all.reduce((s, t) => s + (t.type === 'receipt' ? t.qty : 0), 0);\n  const inValue = all.reduce((s, t) => s + (t.type === 'receipt' ? Math.round(t.qty * t.unitCost) : 0), 0);\n  const outQty = all.reduce((s, t) => s + (t.type === 'issue' ? t.qty : 0), 0);\n  if (outQty > inQty) throw new CostingError('在庫が足りません（払出が受入を超えています）');\n  let spent = 0;\n  const issues = all.filter((t): t is Issue => t.type === 'issue').map((t, i, arr) => {\n    // 最後の払出に端数を寄せ、合計が「総額 × 払出数 / 総数」に一致するようにする\n    const total = outQty === inQty ? inValue : Math.round((inValue * outQty) / inQty);\n    const cost = i === arr.length - 1 ? total - spent : Math.round((total * t.qty) / outQty);\n    spent += cost;\n    return { qty: t.qty, cost };\n  });\n  return finish(issues, inQty - outQty, inValue - spent);\n}\n\nfunction finish(issues: { qty: number; cost: number }[], endingQty: number, endingValue: number): CostingResult {\n  return { issues, cogs: issues.reduce((s, i) => s + i.cost, 0), endingQty, endingValue };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { fifo, movingAverage, periodAverage, type Tx } from './inventoryCosting';\n\nconst txs: Tx[] = [\n  { type: 'receipt', qty: 10, unitCost: 100 },\n  { type: 'receipt', qty: 10, unitCost: 120 },\n  { type: 'issue', qty: 15 },\n];\nconsole.log(fifo(txs)); // 払出原価 1,600（10×100 + 5×120）、期末 5 個・600\nconsole.log(movingAverage(txs)); // 平均単価 110 → 払出原価 1,650、期末 550\nconsole.log(periodAverage(txs)); // 総平均 110 → 同じ 1,650\n",
+      "role": "example"
+    },
+    {
+      "name": "inventoryCosting.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { CostingError, fifo, movingAverage, periodAverage, type Tx } from './inventoryCosting';\n\nconst base: Tx[] = [{ type: 'receipt', qty: 10, unitCost: 100 }, { type: 'receipt', qty: 10, unitCost: 120 }, { type: 'issue', qty: 15 }];\n\ndescribe('inventoryCosting', () => {\n  it('先入先出: 10×100 + 5×120 = 1,600、期末 5 個 600', () => {\n    expect(fifo(base)).toEqual({ issues: [{ qty: 15, cost: 1600 }], cogs: 1600, endingQty: 5, endingValue: 600 });\n  });\n  it('移動平均: 平均 110 → 15×110 = 1,650、期末 550', () => {\n    expect(movingAverage(base)).toEqual({ issues: [{ qty: 15, cost: 1650 }], cogs: 1650, endingQty: 5, endingValue: 550 });\n  });\n  it('移動平均: 受入のたびに平均を出し直す（端数は払出で丸め、合計は合う）', () => {\n    const r = movingAverage([...base, { type: 'receipt', qty: 10, unitCost: 130 }, { type: 'issue', qty: 5 }]);\n    // 在庫 5 個・550 + 10 個・1,300 = 15 個・1,850。払出 5 個 = 1,850×5/15 = 616.67 → 617。期末 10 個・1,233\n    expect(r.issues[1]).toEqual({ qty: 5, cost: 617 });\n    expect(r).toMatchObject({ endingQty: 10, endingValue: 1233 });\n    expect(r.cogs + r.endingValue).toBe(1000 + 1200 + 1300); // 受入総額 = 払出原価 + 期末\n  });\n  it('総平均: 期間の平均単価 110 で評価。受入の前の払出も同じ単価（順序を問わない）', () => {\n    expect(periodAverage(base)).toMatchObject({ cogs: 1650, endingQty: 5, endingValue: 550 });\n    const r = periodAverage([{ type: 'receipt', qty: 10, unitCost: 100 }, { type: 'issue', qty: 5 }, { type: 'receipt', qty: 10, unitCost: 120 }, { type: 'issue', qty: 10 }]);\n    expect(r.cogs).toBe(1650);\n    expect(r.cogs + r.endingValue).toBe(2200);\n  });\n  it('期首残高を渡せる。どの方式でも「払出原価 + 期末 = 受入総額」', () => {\n    const opening = { qty: 5, unitCost: 90 };\n    for (const f of [fifo, movingAverage, periodAverage]) {\n      const r = f(base, opening);\n      expect(r.cogs + r.endingValue).toBe(450 + 1000 + 1200);\n      expect(r.endingQty).toBe(10);\n    }\n    expect(fifo(base, opening).cogs).toBe(450 + 1000); // 15 個払出 = 期首 5×90 + 次の 10×100\n  });\n  it('全量払出で期末が 0 になり、端数が残らない', () => {\n    const t: Tx[] = [{ type: 'receipt', qty: 3, unitCost: 100 }, { type: 'receipt', qty: 4, unitCost: 101 }, { type: 'issue', qty: 7 }];\n    for (const f of [fifo, movingAverage, periodAverage]) expect(f(t)).toMatchObject({ endingQty: 0, endingValue: 0, cogs: 704 });\n  });\n  it('在庫不足・不正な数量・単価は例外', () => {\n    for (const f of [fifo, movingAverage, periodAverage]) {\n      expect(() => f([{ type: 'receipt', qty: 1, unitCost: 1 }, { type: 'issue', qty: 2 }])).toThrow(CostingError);\n      expect(() => f([{ type: 'receipt', qty: 0, unitCost: 1 }])).toThrow(CostingError);\n      expect(() => f([{ type: 'receipt', qty: 1.5, unitCost: 1 }])).toThrow(CostingError);\n      expect(() => f([{ type: 'receipt', qty: 1, unitCost: -1 }])).toThrow(CostingError);\n    }\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T22:36:15.608Z",
+  "updatedAt": "2026-11-28T22:36:15.608Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "受け払いの記録から、先入先出法・移動平均法・総平均法のそれぞれで払出原価と期末棚卸高を出す。端数は払出原価で丸め、期末は総額から引くので、払出原価 + 期末 = 受入総額が必ず成り立つ。期首残高・在庫不足の検出に対応する。",
+    "useCases": [
+      "棚卸資産の原価計算（先入先出法・移動平均法・総平均法・払出原価と期末棚卸高）が必要な案件の実装で。",
+      "受け払いの記録から、先入先出法・移動平均法・総平均法のそれぞれで払出原価と期末棚卸高を出す。端数は払出原価で丸め、期末は総額から引くので、払出原価 + 期末 = 受入総額が必ず成り立つ。期首残高・在庫不足の検出に対応する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "inventoryCosting",
+      "日本向け",
+      "棚卸資産 評価 移動平均 先入先出",
+      "先入先出法",
+      "移動平均法",
+      "総平均法",
+      "払出原価",
+      "期末棚卸高",
+      "在庫評価",
+      "FIFO 原価",
+      "原価計算 在庫",
+      "在庫",
+      "原価計算",
+      "棚卸資産",
+      "経理"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "inventoryCosting.ts",
+        "name": "Receipt",
+        "declaration": "export type Receipt = { type: 'receipt'; qty: number; unitCost: number };"
+      },
+      {
+        "file": "inventoryCosting.ts",
+        "name": "Issue",
+        "declaration": "export type Issue = { type: 'issue'; qty: number };"
+      },
+      {
+        "file": "inventoryCosting.ts",
+        "name": "Tx",
+        "declaration": "export type Tx = Receipt | Issue;"
+      },
+      {
+        "file": "inventoryCosting.ts",
+        "name": "CostingResult",
+        "declaration": "export type CostingResult = { issues: { qty: number; cost: number }[]; cogs: number; endingQty: number; endingValue: number };"
+      },
+      {
+        "file": "inventoryCosting.ts",
+        "name": "CostingError",
+        "declaration": "export class CostingError"
+      },
+      {
+        "file": "inventoryCosting.ts",
+        "name": "fifo",
+        "declaration": "export function fifo(txs: Tx[], opening?: { qty: number; unitCost: number }): CostingResult;"
+      },
+      {
+        "file": "inventoryCosting.ts",
+        "name": "movingAverage",
+        "declaration": "export function movingAverage(txs: Tx[], opening?: { qty: number; unitCost: number }): CostingResult;"
+      },
+      {
+        "file": "inventoryCosting.ts",
+        "name": "periodAverage",
+        "declaration": "export function periodAverage(txs: Tx[], opening?: { qty: number; unitCost: number }): CostingResult;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル inventoryCosting.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "税務上の評価方法の届出（最終仕入原価法など）や、低価法・評価損は含まない。受入・払出は時系列に並べて渡す（総平均法は順序を問わない）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（inventoryCosting.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/inventoryCosting.ts",
+    "commit": null,
+    "sha256": "d841d40dc5bc5751522b7429ab5acfcbea1dec9790c2a95384f4c389185af7d4",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "inventoryCosting.ts",
+      "path": "scripts/catalog/biz-library/inventoryCosting.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "ef9776ae49c258be8e6c7dde6d9bc5a8582eccf461384da647694bf9e1940c85",
+    "checkedAt": "2026-11-28T22:36:48.458Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T22:36:48.458Z"
+      }
+    ]
+  }
+}

@@ -1,8 +1,8 @@
 # 債権管理（年齢別の滞留集計と、消滅時効の完成日・更新・猶予）
 
 ID: fc506059-2f3b-4a00-bde5-ad665ccfb761
-Revision: 2
-Fingerprint: 8cb33673f11fd3c3140cd9f27963fa64abe0ebea2c542c5b1d3f51a5010f5969
+Revision: 3
+Fingerprint: 1d98806af0d6dd4a33469851bc6b17fbe9c4e1a85a784eb2a3a0599a482d9051
 
 ## 用途
 期限からの経過日数で債権の残高を区分して集計し（エイジング）、民法の消滅時効（5 年・起算日の翌日・応当日の前日に満了）の完成日を、承認による更新・催告の 6 か月猶予・裁判上の請求と確定判決（10 年）を踏まえて求める純粋関数。
@@ -48,7 +48,7 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
