@@ -1,0 +1,148 @@
+{
+  "schemaVersion": 2,
+  "id": "6c62c338-3a9e-47f7-b439-21b72f1bd40b",
+  "title": "NG ワードの判定とマスク（ひらがな/カタカナ/全角半角の揺れ・記号や空白を挟んだ回避・英単語の境界・連投の制限）",
+  "description": "投稿・コメント・ニックネームの自動チェック。表記ゆれと記号・ゼロ幅文字を挟んだ回避を吸収して NG ワードを見つけ、元の文字列での位置でマスクする。英単語は単語境界で判定して無害な語（spamming など）に反応しない。同じ内容の連投・短い間隔の投稿の判定も含む。\n前提・注意: 語の一覧は利用先で管理する。文脈を読む判定（皮肉・画像・新しい隠語）はできないので、通報導線と目視の確認を併用する。誤検知（地名・人名）への救済を用意する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "モデレーション",
+    "NGワード",
+    "コミュニティ",
+    "投稿",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "ngWordFilter.ts",
+      "language": "typescript",
+      "code": "/**\n * NG ワードの判定（投稿・コメント・ニックネームの自動チェック）。日本語の表記ゆれ（全角半角・ひらがなカタカナ・大文字小文字）と、\n * 記号・空白・ゼロ幅文字を挟んだ回避（「ば.か」「ば　か」）を吸収する。英単語は単語境界で判定し、無害な語の一部に反応しない\n * （いわゆる Scunthorpe 問題）。判定位置を元の文字列へ戻してマスクもできる。外部ライブラリ不要。\n */\nconst SEPARATORS = /[\\s​-‍⁠﻿._\\-*+~・･、。,/\\\\|'\"`´^!?！？ー　]/;\nconst isSep = (ch: string) => SEPARATORS.test(ch);\n\n/** 照合用の文字列と、s の各 UTF-16 単位が元の文字列のどこから来たかの対応を作る */\nfunction fold(text: string): { s: string; map: number[]; ends: number[] } {\n  let s = '';\n  const map: number[] = [];\n  const ends: number[] = []; // 各単位が属するまとまりの終わり（元の文字列の位置）\n  // 1 文字 + 直後の濁点・半濁点（半角の ﾞ ﾟ や結合文字）を 1 まとまりにして正規化する（ﾊﾞ → ば を壊さない）\n  const clusters = text.match(/[\\s\\S][\\uFF9E\\uFF9F\\u3099\\u309A\\u0300-\\u036F]*/gu) ?? [];\n  let i = 0;\n  for (const cl of clusters) {\n    const n = cl.normalize('NFKC').toLowerCase().replace(/[\\u30A1-\\u30F6]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60));\n    for (const c of n) {\n      if (isSep(c)) continue;\n      s += c;\n      for (let k = 0; k < c.length; k++) { map.push(i); ends.push(i + cl.length); } // 絵文字など 2 単位の文字は単位ごとに同じ元位置\n    }\n    i += cl.length;\n  }\n  return { s, map, ends };\n}\nexport type Match = { word: string; start: number; end: number }; // 元の文字列での範囲 [start, end)\n\nexport class NgWordFilter {\n  private readonly words: { raw: string; key: string; latin: boolean }[];\n  constructor(words: string[]) {\n    this.words = words.filter(Boolean).map((raw) => {\n      const key = fold(raw).s;\n      return { raw, key, latin: /^[a-z0-9]+$/.test(key) };\n    });\n    if (this.words.some((w) => !w.key)) throw new Error('記号だけの NG ワードは登録できません');\n  }\n  find(text: string): Match[] {\n    const { s, map, ends } = fold(text);\n    const out: Match[] = [];\n    for (const w of this.words) {\n      let from = 0;\n      for (;;) {\n        const i = s.indexOf(w.key, from);\n        if (i < 0) break;\n        from = i + 1;\n        const start = map[i]!;\n        const end = ends[i + w.key.length - 1]!;\n        if (w.latin) {\n          const before = text.slice(0, start).normalize('NFKC').slice(-1);\n          const after = text.slice(end).normalize('NFKC').slice(0, 1);\n          if (/[a-z0-9]/i.test(before) || /[a-z0-9]/i.test(after)) continue;\n          // 区切りを挟んだ回避（b.a.d）の途中に英数字が混ざっている場合は、そのまま一致として扱う\n        }\n        out.push({ word: w.raw, start, end });\n      }\n    }\n    return out.sort((a, b) => a.start - b.start || b.end - a.end);\n  }\n  has(text: string): boolean {\n    return this.find(text).length > 0;\n  }\n  /** 一致した範囲を fill で置き換える（重なる範囲はまとめる） */\n  mask(text: string, fill = '＊'): string {\n    const spans = this.find(text).sort((a, b) => a.start - b.start);\n    const merged: [number, number][] = [];\n    for (const m of spans) {\n      const last = merged.at(-1);\n      if (last && m.start <= last[1]) last[1] = Math.max(last[1], m.end);\n      else merged.push([m.start, m.end]);\n    }\n    let out = '', pos = 0;\n    for (const [a, b] of merged) { out += text.slice(pos, a) + fill.repeat([...text.slice(a, b)].length); pos = b; }\n    return out + text.slice(pos);\n  }\n}\n\n/** 連投の制限: 同じ利用者の投稿間隔の下限と、同じ内容の連続投稿の検出 */\nexport function postingRate(history: { at: number; text: string }[], now: number, o: { minIntervalMs: number; maxSame?: number }): { ok: boolean; reason?: 'too_fast' | 'duplicate'; retryAfterMs?: number } {\n  const last = history.at(-1);\n  if (last && now - last.at < o.minIntervalMs) return { ok: false, reason: 'too_fast', retryAfterMs: o.minIntervalMs - (now - last.at) };\n  const next = history.at(-1)?.text;\n  const key = (t: string) => fold(t).s;\n  if (next !== undefined && o.maxSame !== undefined) {\n    let run = 0;\n    for (const h of [...history].reverse()) if (key(h.text) === key(next)) run++; else break;\n    if (run >= o.maxSame) return { ok: false, reason: 'duplicate' };\n  }\n  return { ok: true };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { NgWordFilter } from './ngWordFilter';\n\nconst f = new NgWordFilter(['ばか', 'spam']);\nconsole.log(f.has('バ・カ！')); // true（カタカナ・区切りの回避も検出）\nconsole.log(f.mask('この ば.か な人')); // 'この ＊＊＊ な人'（元の文字位置でマスク）\nconsole.log(f.has('spamming'), f.has('this is spam!')); // false（語の一部）, true\n",
+      "role": "example"
+    },
+    {
+      "name": "ngWordFilter.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { NgWordFilter, postingRate } from './ngWordFilter';\n\nconst f = new NgWordFilter(['ばか', 'spam', 'クソ']);\n\ndescribe('ngWordFilter', () => {\n  it('ひらがな・カタカナ・全角半角・大文字小文字の揺れを吸収', () => {\n    for (const t of ['ばか', 'バカ', 'ﾊﾞｶ', 'ばか！', 'くそ', 'ｸｿ', 'ＳＰＡＭ', 'Spam']) expect(f.has(t), t).toBe(true);\n  });\n  it('記号・空白・ゼロ幅文字を挟んだ回避を検出', () => {\n    for (const t of ['ば.か', 'ば か', 'ば　か', 'ば​か', 'ば・か', 'b.a.d spam'.replace('b.a.d ', ''), 's p a m', 's.p.a.m']) expect(f.has(t), t).toBe(true);\n  });\n  it('英単語は単語境界で判定（spamming・myspam は対象外、記号で区切られた spam は対象）', () => {\n    expect(f.has('spamming')).toBe(false);\n    expect(f.has('myspam')).toBe(false);\n    expect(f.has('this is spam!')).toBe(true);\n    expect(f.has('spam, eggs')).toBe(true);\n  });\n  it('無関係な文は対象外', () => {\n    for (const t of ['こんにちは', 'ありがとうございます', 'バナナ', '']) expect(f.has(t), t).toBe(false);\n  });\n  it('一致位置は元の文字列の範囲。回避の記号を含む範囲になる', () => {\n    expect(f.find('この ば.か な人')).toEqual([{ word: 'ばか', start: 3, end: 6 }]);\n    expect(f.find('バカ')).toEqual([{ word: 'ばか', start: 0, end: 2 }]);\n    expect(f.find('ﾊﾞｶ')).toEqual([{ word: 'ばか', start: 0, end: 3 }]); // 半角の濁点まで含む\n    expect(f.mask('ﾊﾞｶだ')).toBe('＊＊＊だ');\n  });\n  it('マスク: 元の文字数ぶん置き換え、重なる一致はまとめる', () => {\n    expect(f.mask('この ば.か な人')).toBe('この ＊＊＊ な人');\n    expect(f.mask('クソ、バカ')).toBe('＊＊、＊＊');\n    expect(f.mask('問題なし')).toBe('問題なし');\n    expect(f.mask('spam', '*')).toBe('****');\n  });\n  it('サロゲートペア（絵文字）が混ざっても位置がずれない', () => {\n    expect(f.mask('😀ばか😀')).toBe('😀＊＊😀');\n  });\n  it('記号だけの語は登録できない', () => {\n    expect(() => new NgWordFilter(['...'])).toThrow();\n  });\n  it('連投: 投稿間隔の下限と、同じ内容の連続', () => {\n    expect(postingRate([], 1000, { minIntervalMs: 5000 })).toEqual({ ok: true });\n    expect(postingRate([{ at: 0, text: 'a' }], 3000, { minIntervalMs: 5000 })).toEqual({ ok: false, reason: 'too_fast', retryAfterMs: 2000 });\n    expect(postingRate([{ at: 0, text: 'a' }], 5000, { minIntervalMs: 5000 })).toEqual({ ok: true });\n    const same = [{ at: 0, text: 'こんにちは！' }, { at: 10000, text: 'ｺﾝﾆﾁﾊ' }, { at: 20000, text: 'こんにちは' }];\n    expect(postingRate(same, 40000, { minIntervalMs: 5000, maxSame: 3 })).toEqual({ ok: false, reason: 'duplicate' });\n    expect(postingRate(same.slice(1), 40000, { minIntervalMs: 5000, maxSame: 3 })).toEqual({ ok: true });\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T23:14:04.854Z",
+  "updatedAt": "2026-11-28T23:14:04.854Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "投稿・コメント・ニックネームの自動チェック。表記ゆれと記号・ゼロ幅文字を挟んだ回避を吸収して NG ワードを見つけ、元の文字列での位置でマスクする。英単語は単語境界で判定して無害な語（spamming など）に反応しない。同じ内容の連投・短い間隔の投稿の判定も含む。",
+    "useCases": [
+      "NG ワードの判定とマスク（ひらがな/カタカナ/全角半角の揺れ・記号や空白を挟んだ回避・英単語の境界・連投の制限）が必要な案件の実装で。",
+      "投稿・コメント・ニックネームの自動チェック。表記ゆれと記号・ゼロ幅文字を挟んだ回避を吸収して NG ワードを見つけ、元の文字列での位置でマスクする。英単語は単語境界で判定して無害な語（spamming など）に反応しない。同じ内容の連投・短い間隔の投稿の判定も含む。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "ngWordFilter",
+      "外部連携",
+      "NG ワード 日本語 正規化",
+      "荒らし 対策 投稿 間隔",
+      "禁止語 フィルタ",
+      "不適切 投稿 検知",
+      "コメント フィルタ",
+      "ワードフィルタ",
+      "ニックネーム 禁止 語",
+      "ユーザー 名 禁止 語",
+      "通報 モデレーション",
+      "モデレーション",
+      "NGワード",
+      "コミュニティ",
+      "投稿"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "ngWordFilter.ts",
+        "name": "Match",
+        "declaration": "export type Match = { word: string; start: number; end: number };"
+      },
+      {
+        "file": "ngWordFilter.ts",
+        "name": "NgWordFilter",
+        "declaration": "export class NgWordFilter"
+      },
+      {
+        "file": "ngWordFilter.ts",
+        "name": "postingRate",
+        "declaration": "export function postingRate(history: { at: number; text: string }[], now: number, o: { minIntervalMs: number; maxSame?: number }): { ok: boolean; reason?: 'too_fast' | 'duplicate'; retryAfterMs?: number };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル ngWordFilter.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "語の一覧は利用先で管理する。文脈を読む判定（皮肉・画像・新しい隠語）はできないので、通報導線と目視の確認を併用する。誤検知（地名・人名）への救済を用意する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（ngWordFilter.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/ngWordFilter.ts",
+    "commit": null,
+    "sha256": "973aa0c8220b0811b74cba8369374f5ccecb0bb97dfb5bc6c24cfcd4ffe12f57",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "ngWordFilter.ts",
+      "path": "scripts/catalog/biz-library/ngWordFilter.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "4614578637f1c8194bdd98bdcb7b8e7739e66f008c1d09abeb58e7651545a701",
+    "checkedAt": "2026-11-28T23:14:28.905Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T23:14:28.905Z"
+      }
+    ]
+  }
+}

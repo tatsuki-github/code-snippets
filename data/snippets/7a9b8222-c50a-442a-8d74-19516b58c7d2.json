@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 2,
+  "id": "7a9b8222-c50a-442a-8d74-19516b58c7d2",
+  "title": "期限つきの一時権限（理由つき申請・別の人の承認・最長時間・緊急付与の事後確認・失効・監査の記録）",
+  "description": "本番データの閲覧や管理者操作を、理由つきで申請し、別の人が承認したときだけ決めた時間だけ付与する（Just-In-Time アクセス）。自己承認の禁止、最長時間、承認者の限定、緊急時（ブレークグラス）の 1 時間付与と事後確認、失効、期限切れの掃除、すべての操作の監査記録を含む。\n前提・注意: メモリ版は単一プロセス用。本番は永続化し、isActive を認可の判定に組み込む。付与を実際の IAM に反映・取り消す処理（クラウドの一時ロールなど）は含まない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "権限",
+    "特権アクセス",
+    "承認",
+    "監査",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "temporaryGrant.ts",
+      "language": "typescript",
+      "code": "/**\n * 期限つきの一時権限（Just-In-Time アクセス）。本番データの閲覧・管理者操作などを、理由つきで申請し、\n * 別の人が承認したときだけ、決めた時間だけ付与する。自己承認の禁止・最長時間・緊急時の事後承認（ブレークグラス）・失効・監査の記録を含む。\n * 保存先はメモリ（単一プロセス）。外部ライブラリ不要。\n */\nexport type GrantStatus = 'pending' | 'approved' | 'denied' | 'revoked' | 'expired';\nexport type GrantRequest = {\n  id: string; userId: string; permission: string; reason: string; requestedAt: number; durationMs: number;\n  status: GrantStatus; approver?: string; startsAt?: number; endsAt?: number; emergency?: boolean;\n};\nexport type AuditEntry = { at: number; actor: string; action: string; requestId: string; detail?: string };\nexport class GrantError extends Error {}\n\nexport class TemporaryGrants {\n  private readonly requests = new Map<string, GrantRequest>();\n  readonly audit: AuditEntry[] = [];\n  private seq = 0;\n  /** maxDurationMs: 1 回の付与の最長（既定 8 時間）。approvers: 承認できる人（permission ごとの上書きも可） */\n  constructor(private readonly o: { maxDurationMs?: number; approvers: (permission: string) => string[]; now?: () => number }) {}\n  private now() { return (this.o.now ?? Date.now)(); }\n  private log(actor: string, action: string, requestId: string, detail?: string) { this.audit.push({ at: this.now(), actor, action, requestId, detail }); }\n  private get(id: string) {\n    const r = this.requests.get(id);\n    if (!r) throw new GrantError(`申請がありません: ${id}`);\n    return r;\n  }\n\n  request(userId: string, permission: string, reason: string, durationMs: number): GrantRequest {\n    if (reason.trim().length < 10) throw new GrantError('理由は 10 文字以上で具体的に書いてください');\n    if (!(durationMs > 0) || durationMs > (this.o.maxDurationMs ?? 8 * 3600_000)) throw new GrantError('期間が最長を超えています');\n    const r: GrantRequest = { id: `g${++this.seq}`, userId, permission, reason: reason.trim(), requestedAt: this.now(), durationMs, status: 'pending' };\n    this.requests.set(r.id, r);\n    this.log(userId, 'request', r.id, `${permission} ${durationMs}ms`);\n    return { ...r };\n  }\n  /** 承認。申請者本人は承認できない。承認した時刻から durationMs の間だけ有効 */\n  approve(id: string, approver: string): GrantRequest {\n    const r = this.get(id);\n    if (r.status !== 'pending') throw new GrantError(`承認待ちではありません（${r.status}）`);\n    if (approver === r.userId) throw new GrantError('自分の申請は承認できません');\n    if (!this.o.approvers(r.permission).includes(approver)) throw new GrantError('承認の権限がありません');\n    r.status = 'approved'; r.approver = approver; r.startsAt = this.now(); r.endsAt = r.startsAt + r.durationMs;\n    this.log(approver, 'approve', id);\n    return { ...r };\n  }\n  deny(id: string, approver: string, why = ''): void {\n    const r = this.get(id);\n    if (r.status !== 'pending') throw new GrantError(`承認待ちではありません（${r.status}）`);\n    if (!this.o.approvers(r.permission).includes(approver)) throw new GrantError('承認の権限がありません');\n    r.status = 'denied';\n    this.log(approver, 'deny', id, why);\n  }\n  /** 緊急時（ブレークグラス）: 承認を待たずに最大 1 時間だけ付与し、事後に承認者が確認するまで「要確認」として残す */\n  breakGlass(userId: string, permission: string, reason: string): GrantRequest {\n    if (reason.trim().length < 10) throw new GrantError('理由は 10 文字以上で具体的に書いてください');\n    const t = this.now();\n    const r: GrantRequest = { id: `g${++this.seq}`, userId, permission, reason: reason.trim(), requestedAt: t, durationMs: 3600_000, status: 'approved', startsAt: t, endsAt: t + 3600_000, emergency: true };\n    this.requests.set(r.id, r);\n    this.log(userId, 'break-glass', r.id, permission);\n    return { ...r };\n  }\n  /** 事後確認が済んでいない緊急付与（承認者が確認する） */\n  pendingReviews(): GrantRequest[] {\n    return [...this.requests.values()].filter((r) => r.emergency && !this.audit.some((a) => a.requestId === r.id && a.action === 'review')).map((r) => ({ ...r }));\n  }\n  review(id: string, reviewer: string, ok: boolean): void {\n    const r = this.get(id);\n    if (!r.emergency) throw new GrantError('緊急付与ではありません');\n    if (reviewer === r.userId || !this.o.approvers(r.permission).includes(reviewer)) throw new GrantError('確認の権限がありません');\n    this.log(reviewer, 'review', id, ok ? 'ok' : 'ng');\n  }\n  revoke(id: string, actor: string): void {\n    const r = this.get(id);\n    if (r.status !== 'approved') throw new GrantError('付与中ではありません');\n    r.status = 'revoked'; r.endsAt = Math.min(r.endsAt ?? this.now(), this.now());\n    this.log(actor, 'revoke', id);\n  }\n  /** いまその権限が有効か（承認済みで、期間内で、失効していない） */\n  isActive(userId: string, permission: string): boolean {\n    const t = this.now();\n    return [...this.requests.values()].some((r) => r.userId === userId && r.permission === permission && r.status === 'approved' && (r.startsAt ?? Infinity) <= t && t < (r.endsAt ?? 0));\n  }\n  /** 期限が過ぎた付与を expired にして監査へ記録する（定期的に呼ぶ） */\n  sweep(): number {\n    const t = this.now();\n    let n = 0;\n    for (const r of this.requests.values()) if (r.status === 'approved' && (r.endsAt ?? 0) <= t) { r.status = 'expired'; this.log('system', 'expire', r.id); n++; }\n    return n;\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { TemporaryGrants } from './temporaryGrant';\n\nconst grants = new TemporaryGrants({ approvers: (perm) => (perm.startsWith('prod-db') ? ['sre-lead', 'cto'] : ['admin']), maxDurationMs: 4 * 3600_000 });\n\nconst req = grants.request('alice', 'prod-db:read', '障害 INC-1234 の調査のため、注文テーブルを確認する', 2 * 3600_000);\ngrants.approve(req.id, 'sre-lead'); // 本人以外が承認\nconsole.log(grants.isActive('alice', 'prod-db:read')); // true（2 時間だけ）\n\n// 深夜の障害で承認者がつかまらない: 1 時間だけの緊急付与。あとで確認される\nconst g = grants.breakGlass('bob', 'prod-db:read', '本番停止中のため緊急で調査（INC-1235）');\nconsole.log(grants.pendingReviews().map((r) => r.id), g.endsAt);\n",
+      "role": "example"
+    },
+    {
+      "name": "temporaryGrant.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { GrantError, TemporaryGrants } from './temporaryGrant';\n\nconst reason = 'INC-1234 の調査のため注文テーブルを確認する';\nfunction setup() {\n  let t = 0;\n  const g = new TemporaryGrants({ approvers: (p) => (p.startsWith('prod') ? ['lead', 'cto'] : ['admin']), maxDurationMs: 4 * 3600_000, now: () => t });\n  return { g, advance: (ms: number) => (t += ms), at: () => t };\n}\n\ndescribe('temporaryGrant', () => {\n  it('承認前は無効、承認から指定時間だけ有効（ちょうどの時刻で終了）', () => {\n    const { g, advance } = setup();\n    const r = g.request('alice', 'prod:read', reason, 3600_000);\n    expect(g.isActive('alice', 'prod:read')).toBe(false);\n    g.approve(r.id, 'lead');\n    expect(g.isActive('alice', 'prod:read')).toBe(true);\n    advance(3600_000 - 1);\n    expect(g.isActive('alice', 'prod:read')).toBe(true);\n    advance(1);\n    expect(g.isActive('alice', 'prod:read')).toBe(false);\n  });\n  it('自己承認・権限のない人の承認は拒否。権限・利用者は別々', () => {\n    const { g } = setup();\n    const r = g.request('lead', 'prod:read', reason, 1000);\n    expect(() => g.approve(r.id, 'lead')).toThrow(GrantError); // 承認者本人の申請でも自己承認不可\n    expect(() => g.approve(r.id, 'mallory')).toThrow(GrantError);\n    g.approve(r.id, 'cto');\n    expect(g.isActive('lead', 'prod:read')).toBe(true);\n    expect(g.isActive('lead', 'prod:write')).toBe(false);\n    expect(g.isActive('someone', 'prod:read')).toBe(false);\n  });\n  it('理由が短い・期間が最長超過・二重承認・却下後の承認は拒否', () => {\n    const { g } = setup();\n    expect(() => g.request('a', 'prod:read', '調査', 1000)).toThrow(GrantError);\n    expect(() => g.request('a', 'prod:read', reason, 5 * 3600_000)).toThrow(GrantError);\n    expect(() => g.request('a', 'prod:read', reason, 0)).toThrow(GrantError);\n    const r = g.request('a', 'prod:read', reason, 1000);\n    g.approve(r.id, 'lead');\n    expect(() => g.approve(r.id, 'cto')).toThrow(GrantError);\n    const d = g.request('a', 'prod:read', reason, 1000);\n    g.deny(d.id, 'lead', '範囲が広い');\n    expect(() => g.approve(d.id, 'lead')).toThrow(GrantError);\n    expect(() => g.approve('nope', 'lead')).toThrow(GrantError);\n  });\n  it('失効: 即座に無効になり、監査に残る', () => {\n    const { g } = setup();\n    const r = g.request('a', 'prod:read', reason, 3600_000);\n    g.approve(r.id, 'lead');\n    g.revoke(r.id, 'lead');\n    expect(g.isActive('a', 'prod:read')).toBe(false);\n    expect(g.audit.map((x) => x.action)).toEqual(['request', 'approve', 'revoke']);\n    expect(() => g.revoke(r.id, 'lead')).toThrow(GrantError);\n  });\n  it('緊急付与（ブレークグラス）: すぐ有効で 1 時間だけ。事後確認が済むまで要確認として残る', () => {\n    const { g, advance } = setup();\n    const r = g.breakGlass('bob', 'prod:read', '本番停止中のため緊急で調査（INC-1）');\n    expect(g.isActive('bob', 'prod:read')).toBe(true);\n    expect(g.pendingReviews().map((x) => x.id)).toEqual([r.id]);\n    expect(() => g.review(r.id, 'bob', true)).toThrow(GrantError); // 本人は確認できない\n    g.review(r.id, 'lead', true);\n    expect(g.pendingReviews()).toEqual([]);\n    advance(3600_000);\n    expect(g.isActive('bob', 'prod:read')).toBe(false);\n    expect(() => g.breakGlass('bob', 'prod:read', '短い')).toThrow(GrantError);\n  });\n  it('sweep で期限切れを expired にして記録する', () => {\n    const { g, advance } = setup();\n    const r = g.request('a', 'prod:read', reason, 1000);\n    g.approve(r.id, 'lead');\n    expect(g.sweep()).toBe(0);\n    advance(1000);\n    expect(g.sweep()).toBe(1);\n    expect(g.sweep()).toBe(0);\n    expect(g.audit.at(-1)).toMatchObject({ actor: 'system', action: 'expire', requestId: r.id });\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T23:14:04.854Z",
+  "updatedAt": "2026-11-28T23:14:04.854Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "本番データの閲覧や管理者操作を、理由つきで申請し、別の人が承認したときだけ決めた時間だけ付与する（Just-In-Time アクセス）。自己承認の禁止、最長時間、承認者の限定、緊急時（ブレークグラス）の 1 時間付与と事後確認、失効、期限切れの掃除、すべての操作の監査記録を含む。",
+    "useCases": [
+      "期限つきの一時権限（理由つき申請・別の人の承認・最長時間・緊急付与の事後確認・失効・監査の記録）が必要な案件の実装で。",
+      "本番データの閲覧や管理者操作を、理由つきで申請し、別の人が承認したときだけ決めた時間だけ付与する（Just-In-Time アクセス）。自己承認の禁止、最長時間、承認者の限定、緊急時（ブレークグラス）の 1 時間付与と事後確認、失効、期限切れの掃除、すべての操作の監査記録を含む。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "temporaryGrant",
+      "認証・セキュリティ",
+      "一時 権限 昇格",
+      "権限 申請 承認 期限付き",
+      "JIT アクセス",
+      "特権 昇格",
+      "ブレークグラス",
+      "緊急 権限",
+      "期限付き 権限",
+      "just in time access",
+      "権限",
+      "特権アクセス",
+      "承認",
+      "監査"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "temporaryGrant.ts",
+        "name": "GrantStatus",
+        "declaration": "export type GrantStatus = 'pending' | 'approved' | 'denied' | 'revoked' | 'expired';"
+      },
+      {
+        "file": "temporaryGrant.ts",
+        "name": "GrantRequest",
+        "declaration": "export type GrantRequest = {\n  id: string; userId: string; permission: string; reason: string; requestedAt: number; durationMs: number;\n  status: GrantStatus; approver?: string; startsAt?: number; endsAt?: number; emergency?: boolean;\n};"
+      },
+      {
+        "file": "temporaryGrant.ts",
+        "name": "AuditEntry",
+        "declaration": "export type AuditEntry = { at: number; actor: string; action: string; requestId: string; detail?: string };"
+      },
+      {
+        "file": "temporaryGrant.ts",
+        "name": "GrantError",
+        "declaration": "export class GrantError"
+      },
+      {
+        "file": "temporaryGrant.ts",
+        "name": "TemporaryGrants",
+        "declaration": "export class TemporaryGrants"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル temporaryGrant.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "メモリ版は単一プロセス用。本番は永続化し、isActive を認可の判定に組み込む。付与を実際の IAM に反映・取り消す処理（クラウドの一時ロールなど）は含まない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（temporaryGrant.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/temporaryGrant.ts",
+    "commit": null,
+    "sha256": "f5c1a5d3ba802ba882e6ee3351cfb0db6b677f2d5124320d56347ab9c7e9f78d",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "temporaryGrant.ts",
+      "path": "scripts/catalog/biz-library/temporaryGrant.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "55b683ab5376bde832517d2c2359a98e25ca889246f4aa2b3a3ec609c82ef94a",
+    "checkedAt": "2026-11-28T23:14:28.906Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T23:14:28.906Z"
+      }
+    ]
+  }
+}

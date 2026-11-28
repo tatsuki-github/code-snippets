@@ -1,8 +1,8 @@
 # 個人データの保存期間と削除（種別ごとの保存期限・法定の保存義務・法的な保全・削除請求・請求の対応期限）
 
 ID: 3028353a-80a1-48d1-ad5d-fce3a0f641b0
-Revision: 1
-Fingerprint: 97e844b79ff69f59f68355dd0852fdf1722e2e3cad8d775b37c6b3fc1250d0e0
+Revision: 2
+Fingerprint: 75938751202f5b76d377c0a7de2849e81f516072a1aa5bca550fccef155b12a2
 
 ## 用途
 決済・会員・問い合わせの個人データについて、種別ごとの規則（起点 = 作成日・解約日・最終利用日 + 年/月/日、期限後は削除か匿名化）から保存期限を求め、今日の時点で保存・削除・匿名化・法定保存のため残す、のどれにするかを返す。本人からの削除請求（法定の保存義務のある種別は期限まで残す）、法的な保全（訴訟・調査）中の保全、期限を過ぎた対象の一括処理（古い順・上限件数）、開示・削除の請求の対応期限（暦日または営業日）と状態を扱う純粋関数。
@@ -48,7 +48,7 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
