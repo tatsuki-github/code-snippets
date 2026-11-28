@@ -1,8 +1,8 @@
 # IPv4・IPv6 CIDR のアドレス区間と重複検査
 
 ID: bfb4fbd2-90ec-48e2-85d0-f491792b6e0e
-Revision: 1
-Fingerprint: b409af2c0a79c8c948129ff580834bde495ff88184c511e4bf331572d1809d8b
+Revision: 2
+Fingerprint: ceaff2f293e62f9a24d99f39d83b085255cab2c9712dd62533029b8343e36043
 
 ## 用途
 アクセス許可リストのIPv4とIPv6のCIDRを正規化して、重なる範囲を確認します。
@@ -48,7 +48,7 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典

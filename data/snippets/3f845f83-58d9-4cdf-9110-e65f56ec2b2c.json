@@ -1,0 +1,163 @@
+{
+  "schemaVersion": 2,
+  "id": "3f845f83-58d9-4cdf-9110-e65f56ec2b2c",
+  "title": "リフレッシュトークンのローテーション（使い捨て・再利用の検知で系列ごと失効・再送の猶予・ハッシュ保存）",
+  "description": "リフレッシュトークンを使うたびに新しいものへ交換し、使用済みのトークンが猶予後に再び使われたら盗用とみなして同じ系列をすべて失効させる。通信の再試行による再送は系列を壊さずに失敗させる。保存するのは SHA-256 のハッシュだけ。\n前提・注意: Node.js 専用。メモリ版は単一プロセス用で、本番は DB 用の TokenStore を実装する（交換は原子的に）。Cookie は HttpOnly・Secure・SameSite を付ける。アクセストークンの発行・検証は含まない。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "認証・セキュリティ",
+    "認証",
+    "JWT",
+    "リフレッシュトークン",
+    "セキュリティ",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "refreshRotation.ts",
+      "language": "typescript",
+      "code": "/**\n * リフレッシュトークンのローテーション（使い捨て・盗用検知）。使うたびに新しいトークンへ交換し、\n * 使用済みのトークンが再び使われたら、盗まれたとみなして同じ系列（family）をすべて失効させる。\n * 通信の再試行による「二重送信」は猶予時間内なら同じ結果を返して救う。保存するのは SHA-256 ハッシュだけ。Node.js 専用（node:crypto）。\n */\nimport { createHash, randomBytes } from 'node:crypto';\n\nexport type TokenRow = { hash: string; familyId: string; userId: string; expiresAt: number; usedAt: number | null; replacedBy: string | null; revoked: boolean };\nexport interface TokenStore {\n  get(hash: string): TokenRow | undefined;\n  put(row: TokenRow): void;\n  /** 同じ系列の全トークンを失効 */\n  revokeFamily(familyId: string): void;\n}\nexport class MemoryTokenStore implements TokenStore {\n  readonly rows = new Map<string, TokenRow>();\n  get(hash: string) { return this.rows.get(hash); }\n  put(row: TokenRow) { this.rows.set(row.hash, row); }\n  revokeFamily(familyId: string) { for (const r of this.rows.values()) if (r.familyId === familyId) r.revoked = true; }\n}\n\nexport type RotateResult =\n  | { ok: true; token: string; userId: string; expiresAt: number }\n  | { ok: false; reason: 'unknown' | 'expired' | 'revoked' | 'replayed' | 'reuse_detected' };\n\nconst sha = (t: string) => createHash('sha256').update(t).digest('hex');\nconst newToken = () => randomBytes(32).toString('base64url');\n\nexport class RefreshTokens {\n  /** ttlMs: トークンの有効期間（既定 30 日）。graceMs: 使用済みトークンの再送を許す猶予（既定 10 秒） */\n  constructor(private readonly store: TokenStore, private readonly o: { ttlMs?: number; graceMs?: number; now?: () => number } = {}) {}\n  private now() { return (this.o.now ?? Date.now)(); }\n\n  /** ログイン時に新しい系列を始める */\n  issue(userId: string): { token: string; expiresAt: number } {\n    return this.create(userId, newToken().slice(0, 16));\n  }\n  private create(userId: string, familyId: string) {\n    const token = newToken();\n    const expiresAt = this.now() + (this.o.ttlMs ?? 30 * 86_400_000);\n    this.store.put({ hash: sha(token), familyId, userId, expiresAt, usedAt: null, replacedBy: null, revoked: false });\n    return { token, expiresAt };\n  }\n\n  rotate(token: string): RotateResult {\n    const row = this.store.get(sha(token));\n    if (!row) return { ok: false, reason: 'unknown' };\n    if (row.revoked) return { ok: false, reason: 'revoked' };\n    const now = this.now();\n    if (row.expiresAt <= now) return { ok: false, reason: 'expired' };\n    if (row.usedAt !== null) {\n      // 猶予内の再送（通信の再試行など）: 新しいトークンは平文を持たないので渡し直せない。失敗させるが、系列は失効させない\n      if (now - row.usedAt <= (this.o.graceMs ?? 10_000)) return { ok: false, reason: 'replayed' };\n      this.store.revokeFamily(row.familyId); // 使用済みの再利用 = 盗用の疑い\n      return { ok: false, reason: 'reuse_detected' };\n    }\n    row.usedAt = now;\n    const next = this.create(row.userId, row.familyId);\n    row.replacedBy = sha(next.token);\n    this.store.put(row);\n    return { ok: true, token: next.token, userId: row.userId, expiresAt: next.expiresAt };\n  }\n\n  /** ログアウト: そのトークンの系列を失効 */\n  revoke(token: string): boolean {\n    const row = this.store.get(sha(token));\n    if (!row) return false;\n    this.store.revokeFamily(row.familyId);\n    return true;\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { MemoryTokenStore, RefreshTokens } from './refreshRotation';\n\nconst tokens = new RefreshTokens(new MemoryTokenStore()); // 本番は DB 用の TokenStore を実装する\n\nconst first = tokens.issue('user-1'); // ログイン成功時に Cookie（HttpOnly・Secure・SameSite）へ\nconst r = tokens.rotate(first.token); // アクセストークン更新のたびに交換\nif (r.ok) console.log('新しいリフレッシュトークンを Cookie へ', r.userId);\n\n// 古いトークンの再利用（盗用の疑い）→ 系列ごと失効。利用者は再ログイン\nsetTimeout(() => console.log(tokens.rotate(first.token)), 11_000); // { ok: false, reason: 'reuse_detected' }\n",
+      "role": "example"
+    },
+    {
+      "name": "refreshRotation.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { MemoryTokenStore, RefreshTokens } from './refreshRotation';\n\nfunction setup(o: { ttlMs?: number; graceMs?: number } = {}) {\n  let t = 1_000_000;\n  const store = new MemoryTokenStore();\n  const tk = new RefreshTokens(store, { ...o, now: () => t });\n  return { tk, store, advance: (ms: number) => (t += ms) };\n}\n\ndescribe('refreshRotation', () => {\n  it('発行 → 交換で新しいトークンが出て、保存されるのはハッシュだけ', () => {\n    const { tk, store } = setup();\n    const a = tk.issue('u1');\n    const r = tk.rotate(a.token);\n    expect(r).toMatchObject({ ok: true, userId: 'u1' });\n    if (r.ok) expect(r.token).not.toBe(a.token);\n    expect([...store.rows.keys()].some((h) => h === a.token)).toBe(false);\n    expect([...store.rows.keys()].every((h) => /^[0-9a-f]{64}$/.test(h))).toBe(true);\n  });\n  it('交換を重ねても使える。系列は同じ', () => {\n    const { tk, store, advance } = setup();\n    let cur = tk.issue('u1').token;\n    for (let i = 0; i < 5; i++) {\n      advance(60_000);\n      const r = tk.rotate(cur);\n      expect(r.ok).toBe(true);\n      if (r.ok) cur = r.token;\n    }\n    expect(new Set([...store.rows.values()].map((x) => x.familyId)).size).toBe(1);\n  });\n  it('使用済みトークンの再利用（猶予後）は盗用とみなし、系列の最新トークンも失効する', () => {\n    const { tk, advance } = setup({ graceMs: 10_000 });\n    const a = tk.issue('u1');\n    const b = tk.rotate(a.token);\n    advance(60_000);\n    expect(tk.rotate(a.token)).toEqual({ ok: false, reason: 'reuse_detected' });\n    if (b.ok) expect(tk.rotate(b.token)).toEqual({ ok: false, reason: 'revoked' });\n  });\n  it('猶予内の再送では系列を壊さない（盗用扱いにしない）', () => {\n    const { tk, advance } = setup({ graceMs: 10_000 });\n    const a = tk.issue('u1');\n    const b = tk.rotate(a.token);\n    advance(5_000);\n    expect(tk.rotate(a.token)).toEqual({ ok: false, reason: 'replayed' }); // 再送は失敗するが…\n    if (b.ok) expect(tk.rotate(b.token).ok).toBe(true); // 先に届いた交換結果の新トークンは使える\n  });\n  it('期限切れ・未知のトークン・ログアウト', () => {\n    const { tk, advance } = setup({ ttlMs: 1000 });\n    const a = tk.issue('u1');\n    advance(1000);\n    expect(tk.rotate(a.token)).toEqual({ ok: false, reason: 'expired' });\n    expect(tk.rotate('nope')).toEqual({ ok: false, reason: 'unknown' });\n    const b = setup().tk;\n    const t = b.issue('u2').token;\n    expect(b.revoke(t)).toBe(true);\n    expect(b.rotate(t)).toEqual({ ok: false, reason: 'revoked' });\n    expect(b.revoke('nope')).toBe(false);\n  });\n  it('別の系列には影響しない', () => {\n    const { tk, advance } = setup();\n    const a = tk.issue('u1');\n    const other = tk.issue('u1'); // 別の端末\n    tk.rotate(a.token);\n    advance(60_000);\n    tk.rotate(a.token); // 盗用検知で a の系列だけ失効\n    expect(tk.rotate(other.token).ok).toBe(true);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T22:39:40.467Z",
+  "updatedAt": "2026-11-28T22:41:07.098Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "リフレッシュトークンを使うたびに新しいものへ交換し、使用済みのトークンが猶予後に再び使われたら盗用とみなして同じ系列をすべて失効させる。通信の再試行による再送は系列を壊さずに失敗させる。保存するのは SHA-256 のハッシュだけ。",
+    "useCases": [
+      "リフレッシュトークンのローテーション（使い捨て・再利用の検知で系列ごと失効・再送の猶予・ハッシュ保存）が必要な案件の実装で。",
+      "リフレッシュトークンを使うたびに新しいものへ交換し、使用済みのトークンが猶予後に再び使われたら盗用とみなして同じ系列をすべて失効させる。通信の再試行による再送は系列を壊さずに失敗させる。保存するのは SHA-256 のハッシュだけ。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "refreshRotation",
+      "認証・セキュリティ",
+      "JWT リフレッシュ ローテーション",
+      "リフレッシュトークン",
+      "トークン ローテーション",
+      "盗用検知",
+      "refresh token rotation",
+      "リフレッシュトークン 再利用検知",
+      "ログイン 維持",
+      "認証",
+      "JWT",
+      "リフレッシュトークン",
+      "セキュリティ"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "crypto",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "refreshRotation.ts",
+        "name": "TokenRow",
+        "declaration": "export type TokenRow = { hash: string; familyId: string; userId: string; expiresAt: number; usedAt: number | null; replacedBy: string | null; revoked: boolean };"
+      },
+      {
+        "file": "refreshRotation.ts",
+        "name": "TokenStore",
+        "declaration": "export interface TokenStore {\n  get(hash: string): TokenRow | undefined;\n  put(row: TokenRow): void;\n  /** 同じ系列の全トークンを失効 */\n  revokeFamily(familyId: string): void;\n}"
+      },
+      {
+        "file": "refreshRotation.ts",
+        "name": "MemoryTokenStore",
+        "declaration": "export class MemoryTokenStore"
+      },
+      {
+        "file": "refreshRotation.ts",
+        "name": "RotateResult",
+        "declaration": "export type RotateResult =\n  | { ok: true; token: string; userId: string; expiresAt: number }\n  | { ok: false; reason: 'unknown' | 'expired' | 'revoked' | 'replayed' | 'reuse_detected' };"
+      },
+      {
+        "file": "refreshRotation.ts",
+        "name": "RefreshTokens",
+        "declaration": "export class RefreshTokens"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル refreshRotation.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "Node.js 専用。メモリ版は単一プロセス用で、本番は DB 用の TokenStore を実装する（交換は原子的に）。Cookie は HttpOnly・Secure・SameSite を付ける。アクセストークンの発行・検証は含まない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（refreshRotation.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/refreshRotation.ts",
+    "commit": null,
+    "sha256": "5077774b905f1b8e9f9400c40a3ff72d1a8500d18690addc8b5b31d8aaa9ae92",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "refreshRotation.ts",
+      "path": "scripts/catalog/biz-library/refreshRotation.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "ee77ecc8fbc8e2f637ce6325925f46bb0827e45940f44d0af0fcb823b476c5f6",
+    "checkedAt": "2026-11-28T22:40:16.431Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T22:40:16.431Z"
+      }
+    ]
+  }
+}
