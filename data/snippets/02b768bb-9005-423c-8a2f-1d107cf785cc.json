@@ -1,0 +1,260 @@
+{
+  "schemaVersion": 2,
+  "id": "02b768bb-9005-423c-8a2f-1d107cf785cc",
+  "title": "Azure Cosmos DB for NoSQL を RAG のベクトルストアにする（@azure/cosmos 4：vectorEmbeddingPolicy とベクトル索引・パラメーター化した VectorDistance・パーティション キーでのテナント分離）",
+  "description": "パーティション キー /tenantId のチャンク用コンテナーを、vectorEmbeddingPolicy（次元数・float32・cosine）と diskANN / quantizedFlat / flat のベクトル索引付きで定義する（ベクトルは通常の索引から外す）。並列数を抑えて upsert し、RU を集計する。検索は値をすべてパラメーターにした VectorDistance のクエリを、テナントの partitionKey を付けて実行する。\n前提・注意: アカウントで Vector Search for NoSQL API の機能を有効にしておく。ベクトルの方針（パス・次元数・距離関数）はコンテナー作成時に決まり、後から変えられない。flat 索引は 505 次元まで。diskANN / quantizedFlat は少件数だと精度が落ちることがある。Entra ID（データ プレーン RBAC）ではコンテナーを作れないので、作成はデプロイ時に管理者の権限か Bicep で行う。cosine の VectorDistance は類似度を返し、ORDER BY は類似度の高い順になる。検索は RU を消費するので topK と呼び出し回数を抑える。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/cosmos ai。\n検証: 同梱テスト（cosmosVectorStore.snippet-test.ts）で偽の Container / Database を使い、コンテナー定義（パーティション キー・ベクトルの方針・索引・除外パス・次元の上限）、クエリ文とパラメーター（注入にならないこと・docId と minScore）、partitionKey の付与と RU の集計、並列 upsert と投入前の検証、削除の条件を確認。実際の Cosmos DB への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "TypeScript",
+    "Azure Cosmos DB",
+    "RAG"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "rag",
+    "RAG のベクトルストア",
+    "案件の土台",
+    "rag",
+    "cosmos-db",
+    "vector-search",
+    "diskann",
+    "multi-tenant",
+    "azure",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "cosmosVectorStore.ts",
+      "language": "typescript",
+      "code": "/**\n * Azure Cosmos DB for NoSQL を RAG のベクトルストアにする（@azure/cosmos 4.10）。\n * - コンテナー定義: vectorEmbeddingPolicy（パス・次元数・float32・cosine）と indexingPolicy.vectorIndexes（diskANN / quantizedFlat / flat）。\n *   ベクトルのパスは通常の索引から外す（excludedPaths）。外さないと書き込みの RU と遅延が大きく増える。\n *   ベクトルの方針（次元数・距離関数）はコンテナー作成時に決まり、後から変えられない（変えるなら新しいコンテナーに移す）。\n * - パーティション キーは /tenantId。検索は WHERE c.tenantId = @tenantId と partitionKey の両方で絞り、他テナントの文書を読まない。\n * - 検索: SELECT TOP n ... VectorDistance(c.embedding, @embedding) AS score ... ORDER BY VectorDistance(...)。\n *   cosine の VectorDistance は類似度（1 に近いほど似ている）を返し、ORDER BY は類似度の高い順になる（ASC / DESC は書けない）。\n *   値はすべてパラメーターで渡す。TOP だけはパラメーターにできないので検証済みの整数を埋め込む。\n * 前提: アカウントで「Vector Search for NoSQL API」の機能を有効にしておく（NoSQL のみ。MongoDB vCore とは別物）。\n */\nimport {\n  VectorEmbeddingDataType, VectorEmbeddingDistanceFunction, VectorIndexType,\n  type Container, type ContainerDefinition, type Database, type SqlQuerySpec,\n} from '@azure/cosmos';\n\nexport interface CosmosChunk {\n  /** パーティション（テナント）内で一意。/ \\ ? # は使えない。 */\n  id: string;\n  tenantId: string;\n  docId: string;\n  chunkIndex: number;\n  title: string;\n  content: string;\n  url?: string;\n  headings?: string[];\n  embedding: number[];\n  updatedAt?: string;\n}\n\nexport type CosmosVectorIndexType = 'diskANN' | 'quantizedFlat' | 'flat';\n\nexport interface ChunkContainerOptions {\n  id: string;\n  dimensions: number;\n  /** 既定 diskANN（件数が多くても速い）。quantizedFlat は数万件まで、flat は 505 次元までで正確。 */\n  indexType?: CosmosVectorIndexType;\n  /** 既定 /embedding。 */\n  embeddingPath?: string;\n}\n\nconst INDEX_TYPES: Record<CosmosVectorIndexType, VectorIndexType> = {\n  diskANN: VectorIndexType.DiskANN,\n  quantizedFlat: VectorIndexType.QuantizedFlat,\n  flat: VectorIndexType.Flat,\n};\n\n/** チャンク用コンテナーの定義を作る。 */\nexport function buildChunkContainerDefinition(o: ChunkContainerOptions): ContainerDefinition {\n  const indexType = o.indexType ?? 'diskANN';\n  const path = o.embeddingPath ?? '/embedding';\n  const max = indexType === 'flat' ? 505 : 4096;\n  if (!Number.isInteger(o.dimensions) || o.dimensions < 1 || o.dimensions > max) throw new RangeError(`dimensions は 1〜${max} の整数（${indexType}）`);\n  if (!/^\\/[A-Za-z_][A-Za-z0-9_]*$/.test(path)) throw new RangeError(`embeddingPath の形式が不正です: ${path}`);\n  if (!o.id) throw new RangeError('コンテナー id が空です');\n  return {\n    id: o.id,\n    partitionKey: { paths: ['/tenantId'] },\n    vectorEmbeddingPolicy: {\n      vectorEmbeddings: [{ path, dataType: VectorEmbeddingDataType.Float32, dimensions: o.dimensions, distanceFunction: VectorEmbeddingDistanceFunction.Cosine }],\n    },\n    indexingPolicy: {\n      indexingMode: 'consistent',\n      automatic: true,\n      includedPaths: [{ path: '/*' }],\n      excludedPaths: [{ path: `${path}/*` }, { path: '/content/?' }, { path: '/\"_etag\"/?' }],\n      vectorIndexes: [{ path, type: INDEX_TYPES[indexType] }],\n    },\n  };\n}\n\n/** コンテナーがなければ作る（あれば既存のものを返す。既存の方針は変わらない）。 */\nexport async function ensureChunkContainer(database: Pick<Database, 'containers'>, o: ChunkContainerOptions): Promise<Container> {\n  const { container } = await database.containers.createIfNotExists(buildChunkContainerDefinition(o));\n  return container;\n}\n\nfunction validateChunk(c: CosmosChunk, dimensions: number) {\n  if (!c.tenantId || !c.docId) throw new RangeError(`tenantId / docId が空です: ${c.id}`);\n  if (!c.id || /[/\\\\?#]/.test(c.id) || c.id.length > 255) throw new RangeError(`id に使えない文字があります: ${c.id}`);\n  if (c.embedding.length !== dimensions) throw new RangeError(`次元数が違います: ${c.id}（${c.embedding.length} ≠ ${dimensions}）`);\n  if (!c.embedding.every(Number.isFinite)) throw new RangeError(`埋め込みに数値でない値があります: ${c.id}`);\n}\n\n/** チャンクの id（文書と番号から決まる。パーティションがテナントなので tenantId は含めない）。 */\nexport function cosmosChunkId(docId: string, chunkIndex: number): string {\n  return `${encodeURIComponent(docId)}:${chunkIndex}`;\n}\n\n/** まとめて upsert する（concurrency 件ずつ並列。429 は SDK が待って再試行する）。合計 RU を返す。 */\nexport async function upsertChunks(\n  container: Pick<Container, 'items'>,\n  chunks: CosmosChunk[],\n  o: { dimensions: number; concurrency?: number; abortSignal?: AbortSignal },\n): Promise<{ upserted: number; requestCharge: number }> {\n  const concurrency = o.concurrency ?? 8;\n  if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 64) throw new RangeError('concurrency は 1〜64 の整数');\n  for (const c of chunks) validateChunk(c, o.dimensions);\n  let next = 0;\n  let requestCharge = 0;\n  const now = new Date().toISOString();\n  const worker = async () => {\n    while (next < chunks.length) {\n      o.abortSignal?.throwIfAborted();\n      const c = chunks[next++]!;\n      const r = await container.items.upsert({ ...c, updatedAt: c.updatedAt ?? now }, { abortSignal: o.abortSignal });\n      requestCharge += r.requestCharge ?? 0;\n    }\n  };\n  await Promise.all(Array.from({ length: Math.min(concurrency, chunks.length) }, worker));\n  return { upserted: chunks.length, requestCharge };\n}\n\nexport interface CosmosVectorQuery {\n  tenantId: string;\n  embedding: number[];\n  /** 既定 5・最大 100。 */\n  topK?: number;\n  /** これ以下の類似度は返さない（cosine、例 0.3）。 */\n  minScore?: number;\n  docId?: string;\n  /** 既定 /embedding（コンテナー定義と同じにする）。 */\n  embeddingPath?: string;\n}\n\nconst PROJECTION = 'c.id, c.docId, c.chunkIndex, c.title, c.content, c.url, c.headings';\n\n/** パラメーター化した VectorDistance のクエリを作る。 */\nexport function buildVectorQuery(q: CosmosVectorQuery): SqlQuerySpec {\n  const topK = q.topK ?? 5;\n  if (!Number.isInteger(topK) || topK < 1 || topK > 100) throw new RangeError('topK は 1〜100 の整数');\n  if (!q.tenantId) throw new RangeError('tenantId が空です');\n  if (!q.embedding.length || !q.embedding.every(Number.isFinite)) throw new RangeError('embedding が不正です');\n  const path = q.embeddingPath ?? '/embedding';\n  if (!/^\\/[A-Za-z_][A-Za-z0-9_]*$/.test(path)) throw new RangeError(`embeddingPath の形式が不正です: ${path}`);\n  const field = `c.${path.slice(1)}`;\n  const distance = `VectorDistance(${field}, @embedding)`;\n  const where = ['c.tenantId = @tenantId'];\n  const parameters: SqlQuerySpec['parameters'] = [\n    { name: '@embedding', value: q.embedding },\n    { name: '@tenantId', value: q.tenantId },\n  ];\n  if (q.docId) {\n    where.push('c.docId = @docId');\n    parameters.push({ name: '@docId', value: q.docId });\n  }\n  if (q.minScore !== undefined) {\n    if (!(q.minScore >= -1 && q.minScore <= 1)) throw new RangeError('minScore は -1〜1');\n    where.push(`${distance} > @minScore`);\n    parameters.push({ name: '@minScore', value: q.minScore });\n  }\n  return {\n    query: `SELECT TOP ${topK} ${PROJECTION}, ${distance} AS score FROM c WHERE ${where.join(' AND ')} ORDER BY ${distance}`,\n    parameters,\n  };\n}\n\nexport type CosmosHit = Omit<CosmosChunk, 'tenantId' | 'embedding' | 'updatedAt'> & { score: number };\n\n/** テナントのパーティション内だけで近傍検索する。消費した RU も返す。 */\nexport async function searchChunks(\n  container: Pick<Container, 'items'>,\n  q: CosmosVectorQuery,\n  o: { abortSignal?: AbortSignal } = {},\n): Promise<{ hits: CosmosHit[]; requestCharge: number }> {\n  const spec = buildVectorQuery(q);\n  const r = await container.items.query<CosmosHit>(spec, { partitionKey: q.tenantId, abortSignal: o.abortSignal }).fetchAll();\n  return { hits: r.resources, requestCharge: r.requestCharge ?? 0 };\n}\n\n/** 文書のチャンクをすべて消す（再取り込みの前や文書の削除時）。消した件数を返す。 */\nexport async function deleteDocumentChunks(container: Pick<Container, 'items' | 'item'>, tenantId: string, docId: string): Promise<number> {\n  if (!tenantId || !docId) throw new RangeError('tenantId / docId が空です');\n  const { resources } = await container.items\n    .query<{ id: string }>({ query: 'SELECT c.id FROM c WHERE c.tenantId = @tenantId AND c.docId = @docId', parameters: [{ name: '@tenantId', value: tenantId }, { name: '@docId', value: docId }] }, { partitionKey: tenantId })\n    .fetchAll();\n  for (const { id } of resources) await container.item(id, tenantId).delete();\n  return resources.length;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "embeddings.ts",
+      "language": "typescript",
+      "code": "/**\n * RAG の取り込み: 文書を見出し付きのチャンクに分け、Vercel AI SDK 7 の embedMany でまとめて埋め込む。\n * - chunkDocument: Markdown の見出し（#〜######、コードフェンス内は除く）ごとに区切り、段落 → 文末 → 空白の順に切れ目を探して\n *   maxChars 以内・overlap 文字の重なりで分ける。各チャンクに見出しの階層（headings）と元テキスト上の位置（start / end）を持たせ、\n *   埋め込み用の文（embeddingText）には見出しを前置きする（「手順 > VPN」のような文脈が検索に効く）。\n * - embedTexts / embedChunks: batchSize 件ずつ embedMany を呼び（進捗・中断・並列数を制御）、次元数・数値の妥当性を確かめる。\n *   embedMany 自体もモデルの上限（maxEmbeddingsPerCall）で分割するが、ここでは 1 回の要求量と失敗時のやり直し単位を自分で決める。\n * 文字数基準（トークン数ではない）。日本語は 1 文字 ≒ 1〜2 トークンなので、埋め込みモデルの入力上限（例: 8,191 トークン）に余裕を持たせる。\n * ※ 見出しを扱わない単純な分割は既存の chunkText（biz-library）。こちらは見出しの保持と埋め込みまでを一続きで行う。\n */\nimport { embedMany, type EmbeddingModel } from 'ai';\n\nexport interface ChunkOptions {\n  /** 1 チャンクの最大文字数（見出しの前置きは含まない、既定 1,000）。 */\n  maxChars?: number;\n  /** 前のチャンクと重ねる文字数（既定 150。maxChars の半分未満）。 */\n  overlap?: number;\n  /** これより短い末尾の断片は直前のチャンクに足す（既定 50）。 */\n  minChars?: number;\n}\n\nexport interface DocumentChunk {\n  /** `${docId}#${index}`（ストアのキーにするときは各ストアの規則に合わせて変換する）。 */\n  id: string;\n  docId: string;\n  index: number;\n  /** 本文（見出し行を除く）。 */\n  text: string;\n  /** 見出しの階層（上位から）。 */\n  headings: string[];\n  /** 埋め込みに使う文（見出しを前置き）。 */\n  embeddingText: string;\n  /** 元テキスト上の位置（UTF-16）。出典の該当箇所の強調に使う。 */\n  start: number;\n  end: number;\n}\n\ninterface Section { headings: string[]; start: number; end: number }\n\n/** Markdown を見出しで区切る（コードフェンス内の # は見出しとみなさない）。 */\nfunction splitSections(text: string): Section[] {\n  const sections: Section[] = [];\n  const stack: { level: number; title: string }[] = [];\n  let cur: Section = { headings: [], start: 0, end: text.length };\n  let fence: string | null = null;\n  let pos = 0;\n  for (const line of text.split('\\n')) {\n    const lineStart = pos;\n    pos += line.length + 1;\n    const f = line.match(/^\\s{0,3}(`{3,}|~{3,})/);\n    if (f) {\n      if (!fence) fence = f[1]![0]!.repeat(f[1]!.length);\n      else if (line.trim().startsWith(fence)) fence = null;\n      continue;\n    }\n    if (fence) continue;\n    const h = line.match(/^\\s{0,3}(#{1,6})\\s+(.+?)\\s*#*\\s*$/);\n    if (!h) continue;\n    cur.end = lineStart;\n    sections.push(cur);\n    const level = h[1]!.length;\n    while (stack.length && stack.at(-1)!.level >= level) stack.pop();\n    stack.push({ level, title: h[2]! });\n    cur = { headings: stack.map((s) => s.title), start: Math.min(pos, text.length), end: text.length };\n  }\n  sections.push(cur);\n  return sections.filter((s) => text.slice(s.start, s.end).trim().length > 0);\n}\n\n/** [start, hardEnd] の後半で最も後ろの良い切れ目（段落 > 文末 > 空白）。なければ hardEnd。 */\nfunction boundary(text: string, start: number, hardEnd: number): number {\n  const min = start + Math.floor((hardEnd - start) / 2);\n  const w = text.slice(min, hardEnd);\n  const para = w.lastIndexOf('\\n\\n');\n  if (para >= 0) return min + para + 2;\n  let sentence = -1;\n  for (const m of w.matchAll(/[。！？!?]+[」』）)]?|\\.\\s|\\n/g)) sentence = m.index! + m[0].length;\n  if (sentence > 0) return min + sentence;\n  const space = w.lastIndexOf(' ');\n  return space >= 0 ? min + space + 1 : hardEnd;\n}\n\n/** 文書をチャンクに分ける。 */\nexport function chunkDocument(doc: { id: string; text: string; title?: string }, o: ChunkOptions = {}): DocumentChunk[] {\n  const max = o.maxChars ?? 1_000;\n  const overlap = o.overlap ?? 150;\n  const minChars = o.minChars ?? 50;\n  if (!Number.isInteger(max) || max < 50) throw new RangeError('maxChars は 50 以上の整数');\n  if (!Number.isInteger(overlap) || overlap < 0 || overlap >= max / 2) throw new RangeError('overlap は 0 以上 maxChars/2 未満の整数');\n  if (!doc.id) throw new RangeError('doc.id が空です');\n  const text = doc.text.replace(/\\r\\n?/g, '\\n');\n  const out: DocumentChunk[] = [];\n  for (const sec of splitSections(text)) {\n    const pieces: { start: number; end: number }[] = [];\n    let s = sec.start;\n    while (s < sec.end) {\n      while (s < sec.end && /\\s/.test(text[s]!)) s++;\n      if (s >= sec.end) break;\n      let e = Math.min(sec.end, s + max);\n      if (e < sec.end) e = boundary(text, s, e);\n      if (e < sec.end && /[\\ud800-\\udbff]/.test(text[e - 1]!)) e--; // サロゲートペアを割らない\n      pieces.push({ start: s, end: e });\n      if (e >= sec.end) break;\n      let next = e - overlap;\n      if (next <= s) next = e;\n      if (/[\\udc00-\\udfff]/.test(text[next] ?? '')) next++;\n      s = next;\n    }\n    // 短すぎる末尾は前に寄せる（最大長を少し超えてもよい）\n    if (pieces.length >= 2 && text.slice(pieces.at(-1)!.start, pieces.at(-1)!.end).trim().length < minChars) {\n      const last = pieces.pop()!;\n      pieces.at(-1)!.end = last.end;\n    }\n    const headings = doc.title && sec.headings[0] !== doc.title ? [doc.title, ...sec.headings] : sec.headings;\n    for (const p of pieces) {\n      const body = text.slice(p.start, p.end).trim();\n      if (!body) continue;\n      const index = out.length;\n      out.push({\n        id: `${doc.id}#${index}`, docId: doc.id, index, text: body, headings,\n        embeddingText: headings.length ? `${headings.join(' > ')}\\n${body}` : body,\n        start: p.start, end: p.start + text.slice(p.start, p.end).trimEnd().length,\n      });\n    }\n  }\n  return out;\n}\n\nexport class EmbeddingDimensionError extends Error {\n  constructor(readonly index: number, readonly expected: number, readonly actual: number) {\n    super(`埋め込みの次元数が想定と違います（${index} 件目: 期待 ${expected}・実際 ${actual}）。モデルとインデックスの次元をそろえてください`);\n    this.name = 'EmbeddingDimensionError';\n  }\n}\n\nexport interface EmbedOptions {\n  /** 期待する次元数（インデックスの列と同じ値）。省略時は最初の結果にそろっているかだけを確かめる。 */\n  dimensions?: number;\n  /** true なら dimensions をモデルに要求する（text-embedding-3 系など、次元を縮められるモデルだけ）。 */\n  requestDimensions?: boolean;\n  /** 1 回の embedMany に渡す件数（既定 96）。 */\n  batchSize?: number;\n  /** embedMany 内の並列数（既定 2。429 を避けたいなら 1）。 */\n  maxParallelCalls?: number;\n  /** 1 件の最大文字数（既定 8,000。超えたらエラー。分割の設定を見直す）。 */\n  maxCharsPerValue?: number;\n  maxRetries?: number;\n  abortSignal?: AbortSignal;\n  onProgress?: (done: number, total: number) => void;\n}\n\n/** 文字列の配列をバッチで埋め込む。順序は入力と同じ。 */\nexport async function embedTexts(model: EmbeddingModel, values: string[], o: EmbedOptions = {}): Promise<{ embeddings: number[][]; tokens: number }> {\n  const batchSize = o.batchSize ?? 96;\n  const maxChars = o.maxCharsPerValue ?? 8_000;\n  if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 2048) throw new RangeError('batchSize は 1〜2048 の整数');\n  values.forEach((v, i) => {\n    if (!v.trim()) throw new RangeError(`${i} 件目が空です（空文字はモデルが拒否する）`);\n    if (v.length > maxChars) throw new RangeError(`${i} 件目が長すぎます（${v.length} 文字 > ${maxChars}）`);\n  });\n  const embeddings: number[][] = [];\n  let tokens = 0;\n  let expected = o.dimensions;\n  for (let i = 0; i < values.length; i += batchSize) {\n    o.abortSignal?.throwIfAborted();\n    const batch = values.slice(i, i + batchSize);\n    const r = await embedMany({\n      model,\n      values: batch,\n      maxParallelCalls: o.maxParallelCalls ?? 2,\n      maxRetries: o.maxRetries,\n      abortSignal: o.abortSignal,\n      ...(o.requestDimensions && o.dimensions ? { dimensions: o.dimensions } : {}),\n    });\n    if (r.embeddings.length !== batch.length) throw new Error(`埋め込みの件数が合いません（${batch.length} 件中 ${r.embeddings.length} 件）`);\n    r.embeddings.forEach((e, j) => {\n      expected ??= e.length;\n      if (e.length !== expected) throw new EmbeddingDimensionError(i + j, expected, e.length);\n      if (!e.every(Number.isFinite)) throw new Error(`${i + j} 件目の埋め込みに数値でない値があります`);\n    });\n    embeddings.push(...r.embeddings);\n    tokens += r.usage?.tokens ?? 0;\n    o.onProgress?.(embeddings.length, values.length);\n  }\n  return { embeddings, tokens };\n}\n\n/** チャンクに埋め込みを付ける（embeddingText を使う）。 */\nexport async function embedChunks<C extends Pick<DocumentChunk, 'embeddingText'>>(model: EmbeddingModel, chunks: C[], o: EmbedOptions = {}): Promise<(C & { embedding: number[] })[]> {\n  const { embeddings } = await embedTexts(model, chunks.map((c) => c.embeddingText), o);\n  return chunks.map((c, i) => ({ ...c, embedding: embeddings[i]! }));\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * 使用例: Cosmos DB for NoSQL にチャンクを入れ、テナント内で近傍検索する。\n * 接続はエンドポイント（環境変数 COSMOS_ENDPOINT）と Entra ID（DefaultAzureCredential）で行う。キーは使わない。\n * 実行するアプリの ID に「Cosmos DB Built-in Data Contributor」のデータ プレーン ロールを付けておく。\n * Entra ID ではコンテナーの作成（管理プレーン）ができないので、ensureChunkContainer はデプロイ時に管理者の権限で 1 回だけ流すか、Bicep などで同じ定義を作る。\n */\nimport { CosmosClient } from '@azure/cosmos';\nimport { DefaultAzureCredential } from '@azure/identity';\nimport { embed, type EmbeddingModel } from 'ai';\nimport { chunkDocument, embedChunks } from './embeddings';\nimport { cosmosChunkId, deleteDocumentChunks, ensureChunkContainer, searchChunks, upsertChunks } from './cosmosVectorStore';\n\nconst client = new CosmosClient({ endpoint: process.env.COSMOS_ENDPOINT!, aadCredentials: new DefaultAzureCredential() });\nconst database = client.database(process.env.COSMOS_DATABASE ?? 'rag');\nconst container = database.container('rag-chunks');\n\n/** デプロイ時に 1 回だけ（定義は buildChunkContainerDefinition と同じ）。 */\nexport async function setup() {\n  await ensureChunkContainer(database, { id: 'rag-chunks', dimensions: 1536, indexType: 'diskANN' });\n}\n\n/** 1 文書を取り込み直す（古いチャンクを消してから入れる）。 */\nexport async function ingestDocument(embeddingModel: EmbeddingModel, tenantId: string, doc: { id: string; title: string; text: string; url?: string }) {\n  const chunks = await embedChunks(embeddingModel, chunkDocument(doc), { dimensions: 1536 });\n  await deleteDocumentChunks(container, tenantId, doc.id);\n  const r = await upsertChunks(\n    container,\n    chunks.map((c) => ({ id: cosmosChunkId(doc.id, c.index), tenantId, docId: doc.id, chunkIndex: c.index, title: doc.title, content: c.text, url: doc.url, headings: c.headings, embedding: c.embedding })),\n    { dimensions: 1536, concurrency: 8 },\n  );\n  console.info(`取り込み: ${r.upserted} 件 / ${r.requestCharge.toFixed(1)} RU`);\n}\n\n/** 質問に近いチャンク（tenantId はセッションから受け取る）。 */\nexport async function searchForQuestion(embeddingModel: EmbeddingModel, tenantId: string, question: string) {\n  const { embedding } = await embed({ model: embeddingModel, value: question });\n  const { hits } = await searchChunks(container, { tenantId, embedding, topK: 8, minScore: 0.3 });\n  return hits;\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "cosmosVectorStore.test.ts",
+      "language": "typescript",
+      "code": "import type { Container, Database, SqlQuerySpec } from '@azure/cosmos';\nimport { describe, expect, it, vi } from 'vitest';\nimport {\n  buildChunkContainerDefinition, buildVectorQuery, cosmosChunkId, deleteDocumentChunks, ensureChunkContainer, searchChunks, upsertChunks,\n  type CosmosChunk,\n} from './cosmosVectorStore';\n\n/** 偽の Container（呼び出しを記録し、用意した結果を返す）。 */\nfunction fakeContainer(rows: Record<string, unknown>[] = []) {\n  const queries: { spec: SqlQuerySpec; options: { partitionKey?: unknown } }[] = [];\n  const upserted: Record<string, unknown>[] = [];\n  const deleted: [string, string][] = [];\n  const container = {\n    items: {\n      query: (spec: SqlQuerySpec, options: { partitionKey?: unknown }) => {\n        queries.push({ spec, options });\n        return { fetchAll: async () => ({ resources: rows, requestCharge: 4.5 }) };\n      },\n      upsert: vi.fn(async (doc: Record<string, unknown>) => {\n        upserted.push(doc);\n        await new Promise((r) => setTimeout(r, 1));\n        return { requestCharge: 10 };\n      }),\n    },\n    item: (id: string, pk: string) => ({ delete: async () => void deleted.push([id, pk]) }),\n  } as unknown as Container;\n  return { container, queries, upserted, deleted };\n}\nconst chunk = (i: number, dims = 3): CosmosChunk => ({ id: cosmosChunkId('docs/手順.md', i), tenantId: 't1', docId: 'docs/手順.md', chunkIndex: i, title: '手順', content: `本文${i}`, embedding: Array(dims).fill(0.1) });\n\ndescribe('buildChunkContainerDefinition', () => {\n  it('パーティション キー・ベクトルの方針・索引を定義し、ベクトルは通常の索引から外す', () => {\n    const def = buildChunkContainerDefinition({ id: 'rag-chunks', dimensions: 1536 });\n    expect(def.partitionKey).toEqual({ paths: ['/tenantId'] });\n    expect(def.vectorEmbeddingPolicy?.vectorEmbeddings).toEqual([{ path: '/embedding', dataType: 'float32', dimensions: 1536, distanceFunction: 'cosine' }]);\n    expect(def.indexingPolicy?.vectorIndexes).toEqual([{ path: '/embedding', type: 'diskANN' }]);\n    expect(def.indexingPolicy?.excludedPaths).toContainEqual({ path: '/embedding/*' });\n    expect(buildChunkContainerDefinition({ id: 'x', dimensions: 3, indexType: 'quantizedFlat' }).indexingPolicy?.vectorIndexes?.[0]?.type).toBe('quantizedFlat');\n  });\n  it('flat は 505 次元まで、不正なパスや次元は拒否する', () => {\n    expect(() => buildChunkContainerDefinition({ id: 'x', dimensions: 1536, indexType: 'flat' })).toThrow('505');\n    expect(() => buildChunkContainerDefinition({ id: 'x', dimensions: 0 })).toThrow(RangeError);\n    expect(() => buildChunkContainerDefinition({ id: 'x', dimensions: 3, embeddingPath: '/a b' })).toThrow(RangeError);\n  });\n  it('ensureChunkContainer は createIfNotExists に定義を渡す', async () => {\n    const createIfNotExists = vi.fn(async (def: unknown) => ({ container: { id: (def as { id: string }).id } }));\n    const c = await ensureChunkContainer({ containers: { createIfNotExists } } as unknown as Database, { id: 'rag-chunks', dimensions: 3 });\n    expect(c.id).toBe('rag-chunks');\n    expect(createIfNotExists.mock.calls[0]![0]).toMatchObject({ vectorEmbeddingPolicy: { vectorEmbeddings: [{ dimensions: 3 }] } });\n  });\n});\n\ndescribe('buildVectorQuery', () => {\n  it('値はすべてパラメーターにし、TOP だけ検証済みの整数を埋め込む', () => {\n    const spec = buildVectorQuery({ tenantId: \"t1' OR 1=1 --\", embedding: [0.1, 0.2], topK: 3 });\n    expect(spec.query).toBe(\n      'SELECT TOP 3 c.id, c.docId, c.chunkIndex, c.title, c.content, c.url, c.headings, VectorDistance(c.embedding, @embedding) AS score FROM c WHERE c.tenantId = @tenantId ORDER BY VectorDistance(c.embedding, @embedding)',\n    );\n    expect(spec.parameters).toEqual([{ name: '@embedding', value: [0.1, 0.2] }, { name: '@tenantId', value: \"t1' OR 1=1 --\" }]);\n    expect(spec.query).not.toContain('OR 1=1');\n  });\n  it('docId と minScore（類似度 > しきい値）で絞れる', () => {\n    const spec = buildVectorQuery({ tenantId: 't1', embedding: [1], docId: 'd1', minScore: 0.3 });\n    expect(spec.query).toContain('WHERE c.tenantId = @tenantId AND c.docId = @docId AND VectorDistance(c.embedding, @embedding) > @minScore ORDER BY');\n    expect(spec.parameters).toContainEqual({ name: '@minScore', value: 0.3 });\n  });\n  it('topK・tenantId・embedding・minScore の誤りは拒否する', () => {\n    expect(() => buildVectorQuery({ tenantId: 't', embedding: [1], topK: 1.5 })).toThrow(RangeError);\n    expect(() => buildVectorQuery({ tenantId: '', embedding: [1] })).toThrow(RangeError);\n    expect(() => buildVectorQuery({ tenantId: 't', embedding: [Number.NaN] })).toThrow(RangeError);\n    expect(() => buildVectorQuery({ tenantId: 't', embedding: [1], minScore: 5 })).toThrow(RangeError);\n  });\n});\n\ndescribe('searchChunks / upsertChunks / deleteDocumentChunks', () => {\n  it('検索はテナントのパーティション キーを付けて実行し、RU を返す', async () => {\n    const f = fakeContainer([{ id: 'a', docId: 'd1', chunkIndex: 0, title: 'VPN', content: '手順', score: 0.82 }]);\n    const r = await searchChunks(f.container, { tenantId: 't1', embedding: [1, 0] });\n    expect(r).toEqual({ hits: [{ id: 'a', docId: 'd1', chunkIndex: 0, title: 'VPN', content: '手順', score: 0.82 }], requestCharge: 4.5 });\n    expect(f.queries[0]!.options.partitionKey).toBe('t1');\n  });\n  it('upsert は件数分を並列数の上限内で送り、updatedAt を補い、RU を合計する', async () => {\n    const f = fakeContainer();\n    const r = await upsertChunks(f.container, Array.from({ length: 5 }, (_, i) => chunk(i)), { dimensions: 3, concurrency: 2 });\n    expect(r).toEqual({ upserted: 5, requestCharge: 50 });\n    expect(f.upserted.map((d) => d.chunkIndex).sort()).toEqual([0, 1, 2, 3, 4]);\n    expect(typeof f.upserted[0]!.updatedAt).toBe('string');\n    expect(cosmosChunkId('docs/手順.md', 1)).not.toMatch(/[/\\\\?#]/);\n  });\n  it('次元数・id の文字・空のテナントは送る前に拒否する', async () => {\n    const f = fakeContainer();\n    await expect(upsertChunks(f.container, [chunk(0, 4)], { dimensions: 3 })).rejects.toThrow('次元数');\n    await expect(upsertChunks(f.container, [{ ...chunk(0), id: 'a/b' }], { dimensions: 3 })).rejects.toThrow('id');\n    await expect(upsertChunks(f.container, [{ ...chunk(0), tenantId: '' }], { dimensions: 3 })).rejects.toThrow('tenantId');\n    expect(f.upserted).toHaveLength(0);\n  });\n  it('文書のチャンクをテナントのパーティション内で探して消す', async () => {\n    const f = fakeContainer([{ id: 'a' }, { id: 'b' }]);\n    expect(await deleteDocumentChunks(f.container, 't1', 'd1')).toBe(2);\n    expect(f.queries[0]!.spec.parameters).toEqual([{ name: '@tenantId', value: 't1' }, { name: '@docId', value: 'd1' }]);\n    expect(f.deleted).toEqual([['a', 't1'], ['b', 't1']]);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:45:08.518Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "パーティション キー /tenantId のチャンク用コンテナーを、vectorEmbeddingPolicy（次元数・float32・cosine）と diskANN / quantizedFlat / flat のベクトル索引付きで定義する（ベクトルは通常の索引から外す）。並列数を抑えて upsert し、RU を集計する。検索は値をすべてパラメーターにした VectorDistance のクエリを、テナントの partitionKey を付けて実行する。",
+    "useCases": [
+      "RAG のベクトルストアを新しい案件に組み込むときの土台として。",
+      "パーティション キー /tenantId のチャンク用コンテナーを、vectorEmbeddingPolicy（次元数・float32・cosine）と diskANN / quantizedFlat / flat のベクトル索引付きで定義する（ベクトルは通常の索引から外す）。並列数を抑えて upsert し、RU を集計する。検索は値をすべてパラメーターにした VectorDistance のクエリを、テナントの partitionKey を付けて実行する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "cosmosVectorStore.ts",
+      "RAG のベクトルストア",
+      "Cosmos DB でベクトル検索したい",
+      "Cosmos DB で RAG を作りたい",
+      "VectorDistance のクエリを書きたい",
+      "Cosmos DB のベクトル索引を設定したい",
+      "テナントごとにベクトル検索を分けたい",
+      "rag",
+      "cosmos-db",
+      "vector-search",
+      "diskann",
+      "multi-tenant",
+      "azure"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@azure/cosmos",
+        "range": "^4.10.2",
+        "kind": "runtime",
+        "notes": "Azure Cosmos DB のクライアント（ベクトルの方針・索引の型と列挙）。"
+      },
+      {
+        "name": "ai",
+        "range": "^7.0.184",
+        "kind": "runtime",
+        "notes": "Vercel AI SDK（同梱の embeddings.ts が embedMany に使う）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/cosmos ai。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "cosmosVectorStore.ts",
+        "name": "CosmosChunk",
+        "declaration": "export interface CosmosChunk {\n  /** パーティション（テナント）内で一意。/ \\ ? # は使えない。 */\n  id: string;\n  tenantId: string;\n  docId: string;\n  chunkIndex: number;\n  title: string;\n  content: string;\n  url?: string;\n  headings?: string[];\n  embedding: number[];\n  updatedAt?: string;\n}"
+      },
+      {
+        "file": "cosmosVectorStore.ts",
+        "name": "CosmosVectorIndexType",
+        "declaration": "export type CosmosVectorIndexType = 'diskANN' | 'quantizedFlat' | 'flat';"
+      },
+      {
+        "file": "cosmosVectorStore.ts",
+        "name": "ChunkContainerOptions",
+        "declaration": "export interface ChunkContainerOptions {\n  id: string;\n  dimensions: number;\n  /** 既定 diskANN（件数が多くても速い）。quantizedFlat は数万件まで、flat は 505 次元までで正確。 */\n  indexType?: CosmosVectorIndexType;\n  /** 既定 /embedding。 */\n  embeddingPath?: string;\n}"
+      },
+      {
+        "file": "cosmosVectorStore.ts",
+        "name": "buildChunkContainerDefinition",
+        "declaration": "export function buildChunkContainerDefinition(o: ChunkContainerOptions): ContainerDefinition;"
+      },
+      {
+        "file": "cosmosVectorStore.ts",
+        "name": "ensureChunkContainer",
+        "declaration": "export async function ensureChunkContainer(database: Pick<Database, 'containers'>, o: ChunkContainerOptions): Promise<Container>;"
+      },
+      {
+        "file": "cosmosVectorStore.ts",
+        "name": "cosmosChunkId",
+        "declaration": "export function cosmosChunkId(docId: string, chunkIndex: number): string;"
+      },
+      {
+        "file": "cosmosVectorStore.ts",
+        "name": "upsertChunks",
+        "declaration": "export async function upsertChunks(\n  container: Pick<Container, 'items'>,\n  chunks: CosmosChunk[],\n  o: { dimensions: number; concurrency?: number; abortSignal?: AbortSignal },\n): Promise<{ upserted: number; requestCharge: number }>;"
+      },
+      {
+        "file": "cosmosVectorStore.ts",
+        "name": "CosmosVectorQuery",
+        "declaration": "export interface CosmosVectorQuery {\n  tenantId: string;\n  embedding: number[];\n  /** 既定 5・最大 100。 */\n  topK?: number;\n  /** これ以下の類似度は返さない（cosine、例 0.3）。 */\n  minScore?: number;\n  docId?: string;\n  /** 既定 /embedding（コンテナー定義と同じにする）。 */\n  embeddingPath?: string;\n}"
+      },
+      {
+        "file": "cosmosVectorStore.ts",
+        "name": "buildVectorQuery",
+        "declaration": "export function buildVectorQuery(q: CosmosVectorQuery): SqlQuerySpec;"
+      },
+      {
+        "file": "cosmosVectorStore.ts",
+        "name": "CosmosHit",
+        "declaration": "export type CosmosHit = Omit<CosmosChunk, 'tenantId' | 'embedding' | 'updatedAt'> & { score: number };"
+      },
+      {
+        "file": "cosmosVectorStore.ts",
+        "name": "searchChunks",
+        "declaration": "export async function searchChunks(\n  container: Pick<Container, 'items'>,\n  q: CosmosVectorQuery,\n  o: { abortSignal?: AbortSignal } = {},\n): Promise<{ hits: CosmosHit[]; requestCharge: number }>;"
+      },
+      {
+        "file": "cosmosVectorStore.ts",
+        "name": "deleteDocumentChunks",
+        "declaration": "export async function deleteDocumentChunks(container: Pick<Container, 'items' | 'item'>, tenantId: string, docId: string): Promise<number>;"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "ChunkOptions",
+        "declaration": "export interface ChunkOptions {\n  /** 1 チャンクの最大文字数（見出しの前置きは含まない、既定 1,000）。 */\n  maxChars?: number;\n  /** 前のチャンクと重ねる文字数（既定 150。maxChars の半分未満）。 */\n  overlap?: number;\n  /** これより短い末尾の断片は直前のチャンクに足す（既定 50）。 */\n  minChars?: number;\n}"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "DocumentChunk",
+        "declaration": "export interface DocumentChunk {\n  /** `${docId}#${index}`（ストアのキーにするときは各ストアの規則に合わせて変換する）。 */\n  id: string;\n  docId: string;\n  index: number;\n  /** 本文（見出し行を除く）。 */\n  text: string;\n  /** 見出しの階層（上位から）。 */\n  headings: string[];\n  /** 埋め込みに使う文（見出しを前置き）。 */\n  embeddingText: string;\n  /** 元テキスト上の位置（UTF-16）。出典の該当箇所の強調に使う。 */\n  start: number;\n  end: number;\n}"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "chunkDocument",
+        "declaration": "export function chunkDocument(doc: { id: string; text: string; title?: string }, o: ChunkOptions = {}): DocumentChunk[];"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "EmbeddingDimensionError",
+        "declaration": "export class EmbeddingDimensionError"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "EmbedOptions",
+        "declaration": "export interface EmbedOptions {\n  /** 期待する次元数（インデックスの列と同じ値）。省略時は最初の結果にそろっているかだけを確かめる。 */\n  dimensions?: number;\n  /** true なら dimensions をモデルに要求する（text-embedding-3 系など、次元を縮められるモデルだけ）。 */\n  requestDimensions?: boolean;\n  /** 1 回の embedMany に渡す件数（既定 96）。 */\n  batchSize?: number;\n  /** embedMany 内の並列数（既定 2。429 を避けたいなら 1）。 */\n  maxParallelCalls?: number;\n  /** 1 件の最大文字数（既定 8,000。超えたらエラー。分割の設定を見直す）。 */\n  maxCharsPerValue?: number;\n  maxRetries?: number;\n  abortSignal?: AbortSignal;\n  onProgress?: (done: number, total: number) => void;\n}"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "embedTexts",
+        "declaration": "export async function embedTexts(model: EmbeddingModel, values: string[], o: EmbedOptions = {}): Promise<{ embeddings: number[][]; tokens: number }>;"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "embedChunks",
+        "declaration": "export async function embedChunks<C extends Pick<DocumentChunk, 'embeddingText'>>(model: EmbeddingModel, chunks: C[], o: EmbedOptions = {}): Promise<(C & { embedding: number[] })[]>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "cosmosVectorStore.ts、embeddings.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（cosmosVectorStore.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "アカウントで Vector Search for NoSQL API の機能を有効にしておく。ベクトルの方針（パス・次元数・距離関数）はコンテナー作成時に決まり、後から変えられない。flat 索引は 505 次元まで。diskANN / quantizedFlat は少件数だと精度が落ちることがある。Entra ID（データ プレーン RBAC）ではコンテナーを作れないので、作成はデプロイ時に管理者の権限か Bicep で行う。cosine の VectorDistance は類似度を返し、ORDER BY は類似度の高い順になる。検索は RU を消費するので topK と呼び出し回数を抑える。",
+      "同梱テスト（cosmosVectorStore.snippet-test.ts）で偽の Container / Database を使い、コンテナー定義（パーティション キー・ベクトルの方針・索引・除外パス・次元の上限）、クエリ文とパラメーター（注入にならないこと・docId と minScore）、partitionKey の付与と RU の集計、並列 upsert と投入前の検証、削除の条件を確認。実際の Cosmos DB への接続は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（cosmosVectorStore.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/rag/cosmosVectorStore.ts",
+    "commit": null,
+    "sha256": "fd1b02e91ffc46657c40a0267a4608d11d968200bc86bbed4dafac7fbc0af1fa",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "cosmosVectorStore.ts",
+      "path": "scripts/catalog/stack-library/rag/cosmosVectorStore.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "embeddings.ts",
+      "path": "scripts/catalog/stack-library/rag/embeddings.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "d2cf1223ebd3845357d35db3df426f0893fee6783316ecb2b6130b23183bd872",
+    "checkedAt": "2026-11-28T10:54:04.027Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.027Z"
+      }
+    ]
+  }
+}

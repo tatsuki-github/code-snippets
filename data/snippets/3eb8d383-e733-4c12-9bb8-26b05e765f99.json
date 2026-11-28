@@ -1,0 +1,189 @@
+{
+  "schemaVersion": 2,
+  "id": "3eb8d383-e733-4c12-9bb8-26b05e765f99",
+  "title": "Supabase Edge Function の handler（Deno：許可したオリジンだけの CORS とプリフライト・Authorization の利用者トークンで createClient と auth.getUser・RLS を効かせたままの一覧と作成・エラーの JSON・deno.json の imports）",
+  "description": "Supabase Edge Functions（Deno）で使う handler を createHandler(config) で作る。許可したオリジンだけに CORS を返し、Authorization の利用者の JWT で Supabase のクライアントを作って auth.getUser で確かめ、RLS を効かせたまま projects の一覧と作成を行う。Content-Type・本文の大きさ・JSON・入力（zod）を検証し、Postgres / PostgREST のエラーを 401 / 403 / 409 / 400 / 500 の JSON に変換する。Deno のグローバルを使わないので Node.js の vitest でも試せ、deno.json の imports で npm: に対応付ける。\n前提・注意: 利用者向けの処理に secret / service_role キーを使わない（RLS を素通りする）。RLS のポリシー（select と insert の with check）を別途用意する（例は使用例、管理者用は既存スニペット supabaseRlsAdminPolicies）。Origin ヘッダーのない要求（サーバー間・curl）は CORS の対象外なので通すが、認証は必須。新しい JWT 署名鍵で verify_jwt を無効にする場合も handler の getUser で確かめる。Deno では相対 import に拡張子が要る（index.ts から './handler.ts'）。allowedOrigins に本番とプレビューのオリジンを入れ忘れると画面から呼べない。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @supabase/supabase-js zod。\n検証: 同梱テスト（supabaseEdgeFunction.test.ts）で、偽の fetch で Auth と PostgREST の応答を返し、プリフライトと許可外のオリジン、Authorization の欠落・無効なトークン、secret キーの拒否、一覧のクエリ（利用者の JWT・organization_id・limit）と入力の誤り・405、作成で created_by をトークンの利用者に固定すること、42501 / 23505 / 想定外のエラーの変換と詳細を返さないこと、415・不正な JSON・入力の誤り・413 を確認。Deno の実行環境（supabase functions serve / deploy）での動作は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Supabase",
+    "Deno",
+    "TypeScript",
+    "Zod"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "supabase",
+    "Supabase",
+    "案件の土台",
+    "supabase-edge-functions",
+    "deno",
+    "cors",
+    "jwt",
+    "rls",
+    "serverless",
+    "api",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "supabaseEdgeFunction.ts",
+      "language": "typescript",
+      "code": "/**\n * Supabase Edge Functions（Deno）の handler。利用者のアクセストークンで Supabase に問い合わせ、RLS を効かせたまま操作する。\n * - Deno のグローバル（Deno.env / Deno.serve）を使わず、設定は createHandler の引数で受け取る（index.ts で渡す。使用例を参照）。\n *   Node.js の vitest でもそのまま試せる。import 指定子は '@supabase/supabase-js' / 'zod' のままにし、deno.json の imports で\n *   npm: に対応付ける。\n * - CORS: 許可したオリジンだけに Access-Control-Allow-Origin を返す（* にしない）。プリフライト（OPTIONS）に 204。\n * - 認証: Authorization: Bearer <利用者の JWT> を auth.getUser(token) で Auth サーバーに確かめる。secret / service_role キーは\n *   使わない（使うと RLS を素通りする）。\n * - 例として projects の一覧（GET ?organization_id=）と作成（POST）を実装。所属していないテナントの行は RLS で見えず、\n *   書き込みは RLS の with check で 403 になる（RLS のポリシーは別途用意する）。\n * - エラーは { error: { code, message } } の JSON。DB のエラー詳細は返さず、ログ（console.error）に残す。\n */\nimport { createClient, type PostgrestError } from '@supabase/supabase-js';\nimport { z } from 'zod';\n\n/** supabase gen types typescript の出力のうち、この関数が使う部分（実際は生成した型を import する）。 */\nexport type EdgeDatabase = {\n  public: {\n    Tables: {\n      projects: {\n        Row: { id: string; organization_id: string; name: string; created_by: string | null; created_at: string };\n        Insert: { id?: string; organization_id: string; name: string; created_by?: string | null; created_at?: string };\n        Update: { id?: string; organization_id?: string; name?: string; created_by?: string | null; created_at?: string };\n        Relationships: [];\n      };\n    };\n    Views: { [_ in never]: never };\n    Functions: { [_ in never]: never };\n    Enums: { [_ in never]: never };\n    CompositeTypes: { [_ in never]: never };\n  };\n};\n\nexport interface EdgeHandlerConfig {\n  /** Edge Functions では SUPABASE_URL が自動で入る。 */\n  supabaseUrl: string;\n  /** publishable キー（旧 anon キー。SUPABASE_ANON_KEY が自動で入る）。secret キーは渡さない。 */\n  supabaseKey: string;\n  /** 許可するオリジン（例: ['https://app.example.com', 'http://localhost:3000']）。 */\n  allowedOrigins: string[];\n  /** 要求本文の上限（バイト、既定 16KB）。 */\n  maxBodyBytes?: number;\n  /** テスト・計測用。 */\n  fetch?: typeof fetch;\n}\n\n/** Supabase のクライアントが送るヘッダー（@supabase/supabase-js/cors の corsHeaders と同じもの）。 */\nconst ALLOW_HEADERS = 'authorization, x-client-info, apikey, content-type, x-retry-count, traceparent, tracestate, baggage';\n\nconst CreateProject = z.object({\n  organization_id: z.uuid('organization_id の形式が不正です'),\n  name: z.string().trim().min(1, '名前を入力してください').max(120),\n});\nconst ListQuery = z.object({\n  organization_id: z.uuid('organization_id の形式が不正です'),\n  limit: z.coerce.number().int().min(1).max(100).default(20),\n});\n\nclass HttpError extends Error {\n  constructor(\n    readonly status: number,\n    readonly code: string,\n    message: string,\n    readonly details?: unknown,\n  ) {\n    super(message);\n  }\n}\n\n/** PostgREST / Postgres のエラーを HTTP に対応付ける（詳細は返さない）。 */\nfunction fromPostgrest(e: PostgrestError): HttpError {\n  if (e.code === '42501') return new HttpError(403, 'forbidden', 'この操作は許可されていません');\n  if (e.code === '23505') return new HttpError(409, 'conflict', 'すでに登録されています');\n  if (e.code === '23503' || e.code === '23514' || e.code === '22P02') return new HttpError(400, 'invalid_input', '入力の値が不正です');\n  if (e.code === 'PGRST301' || e.code === 'PGRST303') return new HttpError(401, 'unauthorized', 'ログインし直してください');\n  console.error('[edge] データベースのエラー', { code: e.code, message: e.message });\n  return new HttpError(500, 'internal', 'サーバーでエラーが発生しました');\n}\n\nexport function createHandler(config: EdgeHandlerConfig): (req: Request) => Promise<Response> {\n  if (!/^https?:\\/\\//.test(config.supabaseUrl)) throw new Error('supabaseUrl を指定してください');\n  if (!config.supabaseKey) throw new Error('supabaseKey（publishable / anon キー）を指定してください');\n  if (config.supabaseKey.startsWith('sb_secret_')) throw new Error('Edge Function の利用者向けの処理に secret キーを使わない');\n  const allowed = new Set(config.allowedOrigins.map((o) => new URL(o).origin));\n  const maxBodyBytes = config.maxBodyBytes ?? 16 * 1024;\n\n  const corsHeaders = (origin: string | null): Record<string, string> => ({\n    ...(origin && allowed.has(origin) ? { 'Access-Control-Allow-Origin': origin } : {}),\n    'Access-Control-Allow-Headers': ALLOW_HEADERS,\n    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',\n    'Access-Control-Max-Age': '600',\n    Vary: 'Origin',\n  });\n  const json = (origin: string | null, status: number, body: unknown, extra: Record<string, string> = {}) =>\n    new Response(JSON.stringify(body), {\n      status,\n      headers: { ...corsHeaders(origin), 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...extra },\n    });\n\n  return async function handler(req: Request): Promise<Response> {\n    const origin = req.headers.get('Origin');\n    if (req.method === 'OPTIONS') {\n      if (origin && !allowed.has(origin)) return new Response(null, { status: 403, headers: { Vary: 'Origin' } });\n      return new Response(null, { status: 204, headers: corsHeaders(origin) });\n    }\n    try {\n      if (origin && !allowed.has(origin)) throw new HttpError(403, 'origin_not_allowed', '許可されていないオリジンです');\n      if (req.method !== 'GET' && req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'GET または POST で呼んでください');\n\n      const authorization = req.headers.get('Authorization') ?? '';\n      const token = /^Bearer\\s+(\\S+)$/i.exec(authorization)?.[1];\n      if (!token) throw new HttpError(401, 'unauthorized', 'Authorization ヘッダーがありません');\n\n      // 利用者の JWT を付けたクライアント。以降の DB 操作は「その利用者」として RLS が評価される\n      const supabase = createClient<EdgeDatabase>(config.supabaseUrl, config.supabaseKey, {\n        global: { headers: { Authorization: `Bearer ${token}` }, ...(config.fetch ? { fetch: config.fetch } : {}) },\n        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },\n      });\n      const { data: auth, error: authError } = await supabase.auth.getUser(token);\n      if (authError || !auth.user) throw new HttpError(401, 'unauthorized', 'ログインし直してください');\n      const user = auth.user;\n\n      if (req.method === 'GET') {\n        const q = ListQuery.safeParse(Object.fromEntries(new URL(req.url).searchParams));\n        if (!q.success) throw new HttpError(400, 'invalid_input', '入力を確認してください', z.flattenError(q.error).fieldErrors);\n        const { data, error } = await supabase\n          .from('projects')\n          .select('id, organization_id, name, created_at')\n          .eq('organization_id', q.data.organization_id)\n          .order('created_at', { ascending: false })\n          .limit(q.data.limit);\n        if (error) throw fromPostgrest(error);\n        return json(origin, 200, { items: data });\n      }\n\n      if (!(req.headers.get('Content-Type') ?? '').toLowerCase().startsWith('application/json')) {\n        throw new HttpError(415, 'unsupported_media_type', 'Content-Type: application/json で送ってください');\n      }\n      const declared = Number(req.headers.get('Content-Length') ?? '0');\n      if (declared > maxBodyBytes) throw new HttpError(413, 'payload_too_large', '本文が大きすぎます');\n      const text = await req.text();\n      if (new TextEncoder().encode(text).byteLength > maxBodyBytes) throw new HttpError(413, 'payload_too_large', '本文が大きすぎます');\n      let body: unknown;\n      try {\n        body = JSON.parse(text);\n      } catch {\n        throw new HttpError(400, 'invalid_json', 'JSON として読めません');\n      }\n      const input = CreateProject.safeParse(body);\n      if (!input.success) throw new HttpError(400, 'invalid_input', '入力を確認してください', z.flattenError(input.error).fieldErrors);\n\n      const { data, error } = await supabase\n        .from('projects')\n        // created_by はトークンから決める（本文の値を信用しない）。RLS の with check でも auth.uid() と照合する\n        .insert({ organization_id: input.data.organization_id, name: input.data.name, created_by: user.id })\n        .select('id, organization_id, name, created_at')\n        .single();\n      if (error) throw fromPostgrest(error);\n      return json(origin, 201, data);\n    } catch (e) {\n      if (e instanceof HttpError) {\n        return json(origin, e.status, { error: { code: e.code, message: e.message, ...(e.details ? { details: e.details } : {}) } }, e.status === 401 ? { 'WWW-Authenticate': 'Bearer' } : {});\n      }\n      console.error('[edge] 想定外のエラー', e instanceof Error ? e.message : e);\n      return json(origin, 500, { error: { code: 'internal', message: 'サーバーでエラーが発生しました' } });\n    }\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "deno.json",
+      "language": "json",
+      "code": "{\n  \"imports\": {\n    \"@supabase/supabase-js\": \"npm:@supabase/supabase-js@2\",\n    \"zod\": \"npm:zod@4\"\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.md",
+      "language": "markdown",
+      "code": "# Supabase Edge Function（projects の一覧と作成）\n\n## 置き場所\n\n```\nsupabase/functions/projects/\n  index.ts      … 下の内容\n  handler.ts    … supabaseEdgeFunction.ts をそのまま\n  deno.json     … 同梱の deno.json（'@supabase/supabase-js' と 'zod' を npm: に対応付ける）\n```\n\n`supabase functions new projects` で雛形を作り、`index.ts` を置き換えてもよい。\n\n## index.ts\n\n```ts\nimport { createHandler } from './handler.ts';\n\nconst handler = createHandler({\n  // SUPABASE_URL / SUPABASE_ANON_KEY は Edge Functions の実行環境に自動で入る\n  supabaseUrl: Deno.env.get('SUPABASE_URL')!,\n  supabaseKey: Deno.env.get('SUPABASE_ANON_KEY')!,\n  // 呼び出し元の画面のオリジン（supabase secrets set ALLOWED_ORIGINS=https://app.example.com,http://localhost:3000）\n  allowedOrigins: (Deno.env.get('ALLOWED_ORIGINS') ?? '').split(',').filter(Boolean),\n});\n\nDeno.serve(handler);\n```\n\nDeno では相対 import に拡張子（`./handler.ts`）が要る。`handler.ts` 自体は相対 import をしないので、そのまま置ける。\n\n## ローカルで動かす・デプロイする\n\n```bash\nsupabase start\nsupabase functions serve projects --env-file supabase/functions/.env   # ALLOWED_ORIGINS を書く\nsupabase secrets set ALLOWED_ORIGINS=https://app.example.com\nsupabase functions deploy projects\n```\n\n- 関数の手前のゲートウェイでも JWT を検査する（既定の verify_jwt = true）。新しい JWT 署名鍵（非対称鍵）の\n  プロジェクトで `--no-verify-jwt` にする場合も、handler の `auth.getUser(token)` で必ず確かめる。\n- 関数の中で secret キーを使うと RLS を素通りする。管理用の処理（全テナントの集計など）は別の関数に分け、\n  呼び出し元を限定する。\n\n## 画面からの呼び出し\n\n```ts\n// ブラウザーの Supabase クライアントはログイン中の JWT を Authorization に付けて送る\nconst { data, error } = await supabase.functions.invoke('projects', {\n  method: 'POST',\n  body: { organization_id: orgId, name: '新しい案件' },\n});\nif (error) {\n  // FunctionsHttpError なら error.context（Response）から { error: { code, message } } を読める\n}\n```\n\n## 前提の RLS（例）\n\n```sql\nalter table public.projects enable row level security;\ncreate policy \"members can read\" on public.projects for select to authenticated\n  using (exists (select 1 from public.memberships m where m.organization_id = projects.organization_id and m.user_id = (select auth.uid())));\ncreate policy \"members can insert\" on public.projects for insert to authenticated\n  with check (created_by = (select auth.uid()) and exists (\n    select 1 from public.memberships m where m.organization_id = projects.organization_id and m.user_id = (select auth.uid())));\n```\n\n管理者ロールのポリシーは既存スニペット supabaseRlsAdminPolicies を参照する。\n",
+      "role": "example"
+    },
+    {
+      "name": "supabaseEdgeFunction.test.ts",
+      "language": "typescript",
+      "code": "import { describe, it, expect, vi } from 'vitest';\nimport { createHandler } from './supabaseEdgeFunction';\n\nconst SUPA = 'https://abcdefghijkl.supabase.co';\nconst APP = 'https://app.example.com';\nconst ORG = '11111111-1111-4111-8111-111111111111';\nconst USER = { id: '22222222-2222-4222-8222-222222222222', aud: 'authenticated', app_metadata: {}, user_metadata: {}, created_at: '' };\n\ntype Seen = { url: URL; method: string; headers: Headers; body: unknown };\nfunction setup(db: (s: Seen) => Response = () => Response.json([])) {\n  const seen: Seen[] = [];\n  const fetchMock = vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {\n    const url = new URL(String(input instanceof Request ? input.url : input));\n    const s: Seen = { url, method: init.method ?? 'GET', headers: new Headers(init.headers), body: init.body ? JSON.parse(String(init.body)) : undefined };\n    seen.push(s);\n    if (url.pathname === '/auth/v1/user') {\n      return s.headers.get('authorization') === 'Bearer good-token' ? Response.json(USER) : Response.json({ code: 401, msg: 'invalid JWT' }, { status: 401 });\n    }\n    return db(s);\n  });\n  const handler = createHandler({ supabaseUrl: SUPA, supabaseKey: 'sb_publishable_test', allowedOrigins: [APP, 'http://localhost:3000'], fetch: fetchMock });\n  return { handler, seen };\n}\nconst req = (path: string, init: RequestInit & { token?: string | null } = {}) => {\n  const headers = new Headers(init.headers);\n  if (!headers.has('Origin')) headers.set('Origin', APP);\n  if (init.token !== null) headers.set('Authorization', `Bearer ${init.token ?? 'good-token'}`);\n  return new Request(`https://fn.example/functions/v1/projects${path}`, { ...init, headers });\n};\n\ndescribe('CORS', () => {\n  it('許可したオリジンのプリフライトに 204 と許可ヘッダー', async () => {\n    const { handler, seen } = setup();\n    const res = await handler(new Request('https://fn.example/', { method: 'OPTIONS', headers: { Origin: APP } }));\n    expect(res.status).toBe(204);\n    expect(res.headers.get('access-control-allow-origin')).toBe(APP);\n    expect(res.headers.get('access-control-allow-headers')).toContain('authorization');\n    expect(res.headers.get('access-control-allow-headers')).toContain('apikey');\n    expect(res.headers.get('vary')).toBe('Origin');\n    expect(seen).toHaveLength(0);\n  });\n  it('許可していないオリジンは 403 で、Allow-Origin を返さない', async () => {\n    const { handler } = setup();\n    const pre = await handler(new Request('https://fn.example/', { method: 'OPTIONS', headers: { Origin: 'https://evil.example' } }));\n    expect(pre.status).toBe(403);\n    const res = await handler(req('?organization_id=' + ORG, { headers: { Origin: 'https://evil.example' } }));\n    expect(res.status).toBe(403);\n    expect(res.headers.get('access-control-allow-origin')).toBeNull();\n  });\n});\n\ndescribe('認証', () => {\n  it('Authorization がなければ 401（Auth に問い合わせない）', async () => {\n    const { handler, seen } = setup();\n    const res = await handler(req('?organization_id=' + ORG, { token: null }));\n    expect(res.status).toBe(401);\n    expect(res.headers.get('www-authenticate')).toBe('Bearer');\n    expect(await res.json()).toMatchObject({ error: { code: 'unauthorized' } });\n    expect(seen).toHaveLength(0);\n  });\n  it('無効なトークンは 401', async () => {\n    const { handler } = setup();\n    expect((await handler(req('?organization_id=' + ORG, { token: 'bad' }))).status).toBe(401);\n  });\n  it('secret キーでは作れない', () => {\n    expect(() => createHandler({ supabaseUrl: SUPA, supabaseKey: 'sb_secret_x', allowedOrigins: [] })).toThrow(/secret/);\n  });\n});\n\ndescribe('GET（一覧）', () => {\n  it('利用者の JWT を付けて PostgREST に問い合わせる（RLS が効く）', async () => {\n    const { handler, seen } = setup(() => Response.json([{ id: 'p1', organization_id: ORG, name: 'A', created_at: 't' }]));\n    const res = await handler(req(`?organization_id=${ORG}&limit=5`));\n    expect(res.status).toBe(200);\n    expect(await res.json()).toEqual({ items: [{ id: 'p1', organization_id: ORG, name: 'A', created_at: 't' }] });\n    const rest = seen.find((s) => s.url.pathname === '/rest/v1/projects')!;\n    expect(rest.headers.get('authorization')).toBe('Bearer good-token');\n    expect(rest.url.searchParams.get('organization_id')).toBe(`eq.${ORG}`);\n    expect(rest.url.searchParams.get('limit')).toBe('5');\n  });\n  it('クエリの誤りは 400、メソッド違いは 405', async () => {\n    const { handler } = setup();\n    expect((await handler(req('?organization_id=x'))).status).toBe(400);\n    expect((await handler(req(`?organization_id=${ORG}&limit=1000`))).status).toBe(400);\n    expect((await handler(req('', { method: 'DELETE' }))).status).toBe(405);\n  });\n});\n\ndescribe('POST（作成）', () => {\n  const post = (body: string, headers: Record<string, string> = { 'Content-Type': 'application/json' }) => req('', { method: 'POST', body, headers });\n\n  it('created_by はトークンの利用者で固定し、201 を返す', async () => {\n    const { handler, seen } = setup(() => Response.json({ id: 'p9', organization_id: ORG, name: '新規', created_at: 't' }, { status: 201 }));\n    const res = await handler(post(JSON.stringify({ organization_id: ORG, name: ' 新規 ', created_by: 'someone-else' })));\n    expect(res.status).toBe(201);\n    expect(res.headers.get('access-control-allow-origin')).toBe(APP);\n    const insert = seen.find((s) => s.method === 'POST' && s.url.pathname === '/rest/v1/projects')!;\n    expect(insert.body).toEqual({ organization_id: ORG, name: '新規', created_by: USER.id });\n  });\n  it('RLS の拒否（42501）は 403、一意制約は 409、想定外は 500（詳細を返さない）', async () => {\n    const err = (code: string, status: number) => () => Response.json({ code, message: `secret detail ${code}`, details: null, hint: null }, { status });\n    const body = JSON.stringify({ organization_id: ORG, name: 'x' });\n    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});\n    expect((await setup(err('42501', 403)).handler(post(body))).status).toBe(403);\n    expect((await setup(err('23505', 409)).handler(post(body))).status).toBe(409);\n    const res = await setup(err('XX000', 500)).handler(post(body));\n    expect(res.status).toBe(500);\n    expect(JSON.stringify(await res.json())).not.toContain('secret detail');\n    spy.mockRestore();\n  });\n  it('Content-Type・JSON・入力・大きさの誤り', async () => {\n    const { handler } = setup();\n    expect((await handler(post('{}', { 'Content-Type': 'text/plain' }))).status).toBe(415);\n    expect((await handler(post('{bad'))).status).toBe(400);\n    const invalid = await handler(post(JSON.stringify({ organization_id: ORG, name: '' })));\n    expect(invalid.status).toBe(400);\n    expect(await invalid.json()).toMatchObject({ error: { code: 'invalid_input', details: { name: expect.any(Array) } } });\n    expect((await handler(post(JSON.stringify({ organization_id: ORG, name: 'x'.repeat(20_000) })))).status).toBe(413);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:42:06.606Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Supabase Edge Functions（Deno）で使う handler を createHandler(config) で作る。許可したオリジンだけに CORS を返し、Authorization の利用者の JWT で Supabase のクライアントを作って auth.getUser で確かめ、RLS を効かせたまま projects の一覧と作成を行う。Content-Type・本文の大きさ・JSON・入力（zod）を検証し、Postgres / PostgREST のエラーを 401 / 403 / 409 / 400 / 500 の JSON に変換する。Deno のグローバルを使わないので Node.js の vitest でも試せ、deno.json の imports で npm: に対応付ける。",
+    "useCases": [
+      "Supabaseを新しい案件に組み込むときの土台として。",
+      "Supabase Edge Functions（Deno）で使う handler を createHandler(config) で作る。許可したオリジンだけに CORS を返し、Authorization の利用者の JWT で Supabase のクライアントを作って auth.getUser で確かめ、RLS を効かせたまま projects の一覧と作成を行う。Content-Type・本文の大きさ・JSON・入力（zod）を検証し、Postgres / PostgREST のエラーを 401 / 403 / 409 / 400 / 500 の JSON に変換する。Deno のグローバルを使わないので Node.js の vitest でも試せ、deno.json の imports で npm: に対応付ける。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "supabaseEdgeFunction.ts",
+      "Supabase",
+      "Supabase の Edge Function を書きたい",
+      "Edge Function で CORS を設定したい",
+      "Edge Function で利用者を確認したい",
+      "RLS を効かせたまま Edge Function から DB を操作",
+      "deno.json の imports の書き方",
+      "supabase functions deploy の手順",
+      "supabase-edge-functions",
+      "deno",
+      "cors",
+      "jwt",
+      "rls",
+      "serverless",
+      "api"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@supabase/supabase-js",
+        "range": "^2.119.2",
+        "kind": "runtime",
+        "notes": "Deno では deno.json で npm:@supabase/supabase-js@2 に対応付ける。"
+      },
+      {
+        "name": "zod",
+        "range": "^4.6.7",
+        "kind": "runtime",
+        "notes": "Deno では deno.json で npm:zod@4 に対応付ける。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @supabase/supabase-js zod。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "supabaseEdgeFunction.ts",
+        "name": "EdgeDatabase",
+        "declaration": "export type EdgeDatabase = {\n  public: {\n    Tables: {\n      projects: {\n        Row: { id: string; organization_id: string; name: string; created_by: string | null; created_at: string };\n        Insert: { id?: string; organization_id: string; name: string; created_by?: string | null; created_at?: string };\n        Update: { id?: string; organization_id?: string; name?: string; created_by?: string | null; created_at?: string };\n        Relationships: [];\n      };\n    };\n    Views: { [_ in never]: never };\n    Functions: { [_ in never]: never };\n    Enums: { [_ in never]: never };\n    CompositeTypes: { [_ in never]: never };\n  };\n};"
+      },
+      {
+        "file": "supabaseEdgeFunction.ts",
+        "name": "EdgeHandlerConfig",
+        "declaration": "export interface EdgeHandlerConfig {\n  /** Edge Functions では SUPABASE_URL が自動で入る。 */\n  supabaseUrl: string;\n  /** publishable キー（旧 anon キー。SUPABASE_ANON_KEY が自動で入る）。secret キーは渡さない。 */\n  supabaseKey: string;\n  /** 許可するオリジン（例: ['https://app.example.com', 'http://localhost:3000']）。 */\n  allowedOrigins: string[];\n  /** 要求本文の上限（バイト、既定 16KB）。 */\n  maxBodyBytes?: number;\n  /** テスト・計測用。 */\n  fetch?: typeof fetch;\n}"
+      },
+      {
+        "file": "supabaseEdgeFunction.ts",
+        "name": "createHandler",
+        "declaration": "export function createHandler(config: EdgeHandlerConfig): (req: Request) => Promise<Response>;"
+      },
+      {
+        "file": "deno.json",
+        "name": "deno",
+        "declaration": "# deno.json"
+      }
+    ],
+    "exampleFiles": [
+      "example.md"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "supabaseEdgeFunction.ts、deno.json を配置する（import のパスを調整する）。",
+      "example.md を参考に組み込む。",
+      "同梱のテスト（supabaseEdgeFunction.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "利用者向けの処理に secret / service_role キーを使わない（RLS を素通りする）。RLS のポリシー（select と insert の with check）を別途用意する（例は使用例、管理者用は既存スニペット supabaseRlsAdminPolicies）。Origin ヘッダーのない要求（サーバー間・curl）は CORS の対象外なので通すが、認証は必須。新しい JWT 署名鍵で verify_jwt を無効にする場合も handler の getUser で確かめる。Deno では相対 import に拡張子が要る（index.ts から './handler.ts'）。allowedOrigins に本番とプレビューのオリジンを入れ忘れると画面から呼べない。",
+      "同梱テスト（supabaseEdgeFunction.test.ts）で、偽の fetch で Auth と PostgREST の応答を返し、プリフライトと許可外のオリジン、Authorization の欠落・無効なトークン、secret キーの拒否、一覧のクエリ（利用者の JWT・organization_id・limit）と入力の誤り・405、作成で created_by をトークンの利用者に固定すること、42501 / 23505 / 想定外のエラーの変換と詳細を返さないこと、415・不正な JSON・入力の誤り・413 を確認。Deno の実行環境（supabase functions serve / deploy）での動作は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（supabaseEdgeFunction.test.ts）を実行する。",
+      "example.md の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/supabase/supabaseEdgeFunction.ts",
+    "commit": null,
+    "sha256": "3051e333aac2223309e4be1e6bac423753e45540444307182673bc280fc48085",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "supabaseEdgeFunction.ts",
+      "path": "scripts/catalog/stack-library/supabase/supabaseEdgeFunction.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "deno.json",
+      "path": "scripts/catalog/stack-library/supabase/deno.json",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "8e2900c621fabb79e60f9b5402fbf3ff58749f64134e2e63e7ba665411f4c7f0",
+    "checkedAt": "2026-11-28T10:54:04.075Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.075Z"
+      }
+    ]
+  }
+}

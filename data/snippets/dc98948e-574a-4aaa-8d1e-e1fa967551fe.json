@@ -1,0 +1,186 @@
+{
+  "schemaVersion": 2,
+  "id": "dc98948e-574a-4aaa-8d1e-e1fa967551fe",
+  "title": "多言語メッセージ JSON の突き合わせ（next-intl / ICU 形式：キーの不足・余分・取り違え、{name}・plural / select のプレースホルダーとタグの食い違い、構文の誤りを CI で検出）",
+  "description": "言語ごとのメッセージ JSON を基準の言語と比べ、キーの不足・余分・文字列と名前空間の取り違え、ICU の引数（{name}・{count, plural, …}・{d, date} など分岐の中も含む）の名前と種類の違い、リッチテキストのタグの違い、構文の誤り（括弧・タグの対応・other のない plural）、'.' を含むキー、空文字を一覧にする。plural の分岐は言語ごとに違ってよいので比べない。CI 用に整形と終了判定の関数を含む。\n前提・注意: ICU メッセージ形式（next-intl / FormatJS の {name}）が対象で、i18next の {{name}} 形式は対象外（そちらは既存の「翻訳 JSON のキーと i18next 補間の差分検査」を使う）。アポストロフィは ICU と同じ扱い（'' は '、'{…}' は文字）。書式つきの引数（{d, date, ::yyyyMMdd}）の書式の中身と、訳文の自然さ・長さは検査しない。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。\n検証: 同梱テスト（messageKeysCheck.test.ts）で、単純・書式つき・plural / select / selectordinal（offset・=N・分岐の中の引数）の引数の取り出し、アポストロフィの扱い、タグ（入れ子・自己終了・タグでない <）、構文の誤り 8 種、平らにする処理と不正なキー、不足・余分・取り違え・プレースホルダー・タグの違いの検出と並び順、構文の誤りの除外、baseLocale・ignore・allowEmpty、3 言語以上、整形と終了判定を確認。intl-messageformat の実際の構文解析との突き合わせは未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "TypeScript",
+    "next-intl"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "i18n",
+    "多言語化（next-intl）",
+    "案件の土台",
+    "i18n-lint",
+    "icu-message-format",
+    "translation-keys",
+    "placeholders",
+    "ci",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "messageKeysCheck.ts",
+      "language": "typescript",
+      "code": "/**\n * next-intl（ICU メッセージ形式）の言語ごとのメッセージ JSON を突き合わせ、CI で食い違いを見つける。\n * - 基準の言語（既定 ja）と比べて、キーの不足（missing）・余分（extra）・文字列と名前空間の取り違え（type-mismatch）を出す。\n * - プレースホルダー（{name}・{count, plural, …}・{d, date, short} など、plural / select の分岐の中も含む）の名前と種類の違いを出す。\n *   plural の分岐（one / few / other など）は言語ごとに違ってよいので比べない。分岐に other がないものは構文の誤りにする。\n * - リッチテキストのタグ（<link>…</link>）の違い、構文の誤り（括弧の対応・タグの閉じ忘れ）、'.' を含むキー（next-intl では使えない）、空文字も出す。\n * - アポストロフィの扱いは ICU と同じ（'' は ' そのもの、'{ … }' は文字として扱う）。\n *\n * i18next の {{name}} 形式ではなく、next-intl / FormatJS（intl-messageformat）の {name} 形式が対象。\n * 置き場所: scripts/check-messages.ts（使用例を参照）。package.json に \"i18n:check\": \"tsx scripts/check-messages.ts\" を足して CI で走らせる。\n */\n\nexport type IssueCode = 'missing' | 'extra' | 'type-mismatch' | 'placeholder-mismatch' | 'tag-mismatch' | 'syntax' | 'invalid-key' | 'empty';\nexport type MessageIssue = {\n  locale: string;\n  key: string;\n  code: IssueCode;\n  /** error は CI を落とす。warning（余分なキー・空文字）は strict のときだけ落とす。 */\n  severity: 'error' | 'warning';\n  message: string;\n};\n\nexport type IcuInfo = {\n  /** 引数名 → 種類（'string' | 'number' | 'date' | 'time' | 'plural' | 'selectordinal' | 'select' など）。同じ名前の種類が複数なら '|' で連結。 */\n  args: Map<string, string>;\n  /** リッチテキストのタグ名（重複なし・並べ替え済み）。 */\n  tags: string[];\n};\n\nexport class IcuSyntaxError extends Error {\n  constructor(message: string, readonly offset: number) {\n    super(`${message}（${offset} 文字目）`);\n    this.name = 'IcuSyntaxError';\n  }\n}\n\nconst SIMPLE_TYPES = new Set(['number', 'date', 'time', 'spellout', 'ordinal', 'duration']);\nconst BRANCH_TYPES = new Set(['plural', 'selectordinal', 'select']);\n\n/** ICU メッセージを読み、引数とタグを取り出す。構文の誤りは IcuSyntaxError。 */\nexport function parseIcu(message: string): IcuInfo {\n  const args = new Map<string, Set<string>>();\n  const tags = new Set<string>();\n  let i = 0;\n  const s = message;\n  const ws = () => {\n    while (i < s.length && /\\s/.test(s[i]!)) i++;\n  };\n  const addArg = (name: string, type: string) => {\n    let set = args.get(name);\n    if (!set) args.set(name, (set = new Set()));\n    set.add(type);\n  };\n\n  /** 文字列部分を読む。nested なら対応する '}' の位置で止まる。 */\n  const text = (nested: boolean, inPlural: boolean, depth: number): void => {\n    if (depth > 20) throw new IcuSyntaxError('入れ子が深すぎます', i);\n    const open: { name: string; at: number }[] = [];\n    while (i < s.length) {\n      const ch = s[i]!;\n      if (ch === \"'\") {\n        const next = s[i + 1];\n        if (next === \"'\") {\n          i += 2;\n        } else if (next === '{' || next === '}' || next === '<' || next === '>' || (inPlural && next === '#')) {\n          // 次の単独の ' まで（'' は ' として続ける）を文字として読み飛ばす\n          i += 1;\n          for (;;) {\n            if (i >= s.length) break;\n            if (s[i] === \"'\" && s[i + 1] === \"'\") i += 2;\n            else if (s[i] === \"'\") {\n              i += 1;\n              break;\n            } else i += 1;\n          }\n        } else i += 1;\n      } else if (ch === '{') {\n        i += 1;\n        argument(depth);\n      } else if (ch === '}') {\n        if (!nested) throw new IcuSyntaxError(\"対応する '{' のない '}' があります\", i);\n        if (open.length) throw new IcuSyntaxError(`タグ <${open.at(-1)!.name}> が閉じていません`, open.at(-1)!.at);\n        return;\n      } else if (ch === '<') {\n        const m = /^<(\\/?)([a-zA-Z][\\w-]*)\\s*(\\/?)>/.exec(s.slice(i));\n        if (!m) {\n          i += 1;\n          continue;\n        }\n        const [all, closing, name, selfClosing] = m;\n        if (closing) {\n          const top = open.pop();\n          if (!top || top.name !== name) throw new IcuSyntaxError(`閉じタグ </${name}> に対応する開始タグがありません`, i);\n        } else {\n          tags.add(name!);\n          if (!selfClosing) open.push({ name: name!, at: i });\n        }\n        i += all.length;\n      } else i += 1;\n    }\n    if (nested) throw new IcuSyntaxError(\"'}' が足りません\", s.length);\n    if (open.length) throw new IcuSyntaxError(`タグ <${open.at(-1)!.name}> が閉じていません`, open.at(-1)!.at);\n  };\n\n  /** '{' の直後から、対応する '}' の直後までを読む。 */\n  const argument = (depth: number): void => {\n    const start = i - 1;\n    ws();\n    const name = /^[^\\s,{}#'<>]+/.exec(s.slice(i))?.[0];\n    if (!name) throw new IcuSyntaxError('引数名がありません', start);\n    i += name.length;\n    ws();\n    if (s[i] === '}') {\n      i += 1;\n      addArg(name, 'string');\n      return;\n    }\n    if (s[i] !== ',') throw new IcuSyntaxError(`引数 {${name}} の書き方が正しくありません`, i);\n    i += 1;\n    ws();\n    const type = /^[a-zA-Z]+/.exec(s.slice(i))?.[0];\n    if (!type) throw new IcuSyntaxError(`引数 {${name}} の種類がありません`, i);\n    i += type.length;\n    ws();\n    if (SIMPLE_TYPES.has(type)) {\n      addArg(name, type);\n      if (s[i] === '}') {\n        i += 1;\n        return;\n      }\n      if (s[i] !== ',') throw new IcuSyntaxError(`引数 {${name}, ${type}} の書き方が正しくありません`, i);\n      // 書式（short・::currency/JPY など）は '}' まで読み飛ばす\n      const end = s.indexOf('}', i);\n      if (end < 0) throw new IcuSyntaxError(\"'}' が足りません\", s.length);\n      if (s.slice(i, end).includes('{')) throw new IcuSyntaxError(`引数 {${name}, ${type}} の書式に '{' があります`, i);\n      i = end + 1;\n      return;\n    }\n    if (!BRANCH_TYPES.has(type)) throw new IcuSyntaxError(`未知の引数の種類です: ${type}`, i);\n    addArg(name, type);\n    if (s[i] !== ',') throw new IcuSyntaxError(`{${name}, ${type}} に分岐がありません`, i);\n    i += 1;\n    const selectors = new Set<string>();\n    for (;;) {\n      ws();\n      if (s[i] === '}') {\n        i += 1;\n        break;\n      }\n      if (i >= s.length) throw new IcuSyntaxError(\"'}' が足りません\", s.length);\n      const sel = /^(offset:\\s*\\d+|=?[^\\s{}]+)/.exec(s.slice(i))?.[0];\n      if (!sel) throw new IcuSyntaxError(`{${name}, ${type}} の分岐の名前がありません`, i);\n      i += sel.length;\n      if (sel.startsWith('offset:')) continue;\n      if (selectors.has(sel)) throw new IcuSyntaxError(`{${name}, ${type}} の分岐 ${sel} が重複しています`, i);\n      selectors.add(sel);\n      ws();\n      if (s[i] !== '{') throw new IcuSyntaxError(`分岐 ${sel} の後に '{' がありません`, i);\n      i += 1;\n      text(true, type !== 'select', depth + 1);\n      i += 1; // 分岐の '}'\n    }\n    if (!selectors.has('other')) throw new IcuSyntaxError(`{${name}, ${type}} に other の分岐がありません`, start);\n  };\n\n  text(false, false, 0);\n  return { args: new Map([...args].map(([k, v]) => [k, [...v].sort().join('|')])), tags: [...tags].sort() };\n}\n\ntype Flat = { leaves: Map<string, string>; namespaces: Set<string>; issues: MessageIssue[] };\n\n/** メッセージの木を「a.b.c → 文字列」に平らにする。値が文字列でも名前空間でもないものは type-mismatch。 */\nexport function flattenMessages(tree: unknown, locale: string): Flat {\n  const flat: Flat = { leaves: new Map(), namespaces: new Set(), issues: [] };\n  const visit = (node: unknown, path: string[]) => {\n    const key = path.join('.');\n    if (typeof node === 'string') {\n      flat.leaves.set(key, node);\n      return;\n    }\n    if (typeof node !== 'object' || node === null || Array.isArray(node)) {\n      flat.issues.push({ locale, key: key || '(全体)', code: 'type-mismatch', severity: 'error', message: `値は文字列か、キーを持つオブジェクトにしてください（${Array.isArray(node) ? '配列' : node === null ? 'null' : typeof node}）` });\n      return;\n    }\n    if (path.length) flat.namespaces.add(key);\n    for (const [k, v] of Object.entries(node)) {\n      if (k.includes('.') || k === '') {\n        flat.issues.push({ locale, key: [...path, k].join('.'), code: 'invalid-key', severity: 'error', message: \"キーに '.' や空文字は使えません（next-intl は '.' を名前空間の区切りに使う）\" });\n        continue;\n      }\n      visit(v, [...path, k]);\n    }\n  };\n  visit(tree, []);\n  return flat;\n}\n\nexport type CheckOptions = {\n  /** 基準の言語（既定は catalogs の最初のキー）。 */\n  baseLocale?: string;\n  /** 比べないキー（前方一致。例: ['Legal.'] は訳さない約款の名前空間）。 */\n  ignore?: readonly string[];\n  /** 空文字を許す（既定 false）。 */\n  allowEmpty?: boolean;\n};\n\nconst describeArgs = (m: Map<string, string>) => [...m].map(([k, t]) => (t === 'string' ? `{${k}}` : `{${k}, ${t}}`)).sort();\n\n/** 言語ごとのメッセージを突き合わせる。catalogs は { ja: {...}, en: {...} }。 */\nexport function checkMessages(catalogs: Record<string, unknown>, opts: CheckOptions = {}): MessageIssue[] {\n  const locales = Object.keys(catalogs);\n  const base = opts.baseLocale ?? locales[0];\n  if (!base || !(base in catalogs)) throw new Error(`基準の言語 ${String(base)} のメッセージがありません`);\n  const ignored = (key: string) => (opts.ignore ?? []).some((p) => key === p || key.startsWith(p.endsWith('.') ? p : `${p}.`));\n  const issues: MessageIssue[] = [];\n  const flats = new Map(locales.map((l) => [l, flattenMessages(catalogs[l], l)]));\n  const parsed = new Map<string, Map<string, IcuInfo | null>>();\n\n  for (const [locale, flat] of flats) {\n    issues.push(...flat.issues);\n    const infos = new Map<string, IcuInfo | null>();\n    for (const [key, text] of flat.leaves) {\n      if (ignored(key)) continue;\n      if (text.trim() === '' && !opts.allowEmpty) issues.push({ locale, key, code: 'empty', severity: 'warning', message: '空の文字列です' });\n      try {\n        infos.set(key, parseIcu(text));\n      } catch (e) {\n        infos.set(key, null);\n        issues.push({ locale, key, code: 'syntax', severity: 'error', message: e instanceof Error ? e.message : String(e) });\n      }\n    }\n    parsed.set(locale, infos);\n  }\n\n  const b = flats.get(base)!;\n  const bInfo = parsed.get(base)!;\n  for (const locale of locales) {\n    if (locale === base) continue;\n    const t = flats.get(locale)!;\n    const tInfo = parsed.get(locale)!;\n    const mismatched: string[] = [];\n    const under = (key: string) => mismatched.some((m) => key === m || key.startsWith(`${m}.`));\n    for (const key of b.leaves.keys()) {\n      if (t.namespaces.has(key) && !ignored(key)) {\n        mismatched.push(key);\n        issues.push({ locale, key, code: 'type-mismatch', severity: 'error', message: `${base} では文字列ですが、${locale} では名前空間（オブジェクト）です` });\n      }\n    }\n    for (const key of t.leaves.keys()) {\n      if (b.namespaces.has(key) && !ignored(key)) {\n        mismatched.push(key);\n        issues.push({ locale, key, code: 'type-mismatch', severity: 'error', message: `${base} では名前空間（オブジェクト）ですが、${locale} では文字列です` });\n      }\n    }\n    for (const key of b.leaves.keys()) {\n      if (ignored(key) || under(key) || t.leaves.has(key)) continue;\n      issues.push({ locale, key, code: 'missing', severity: 'error', message: `${base} にあるキーが ${locale} にありません` });\n    }\n    for (const key of t.leaves.keys()) {\n      if (ignored(key) || under(key) || b.leaves.has(key)) continue;\n      issues.push({ locale, key, code: 'extra', severity: 'warning', message: `${base} にないキーです（使われていない訳の可能性）` });\n    }\n    for (const [key, info] of tInfo) {\n      const ref = bInfo.get(key);\n      if (!info || !ref) continue; // 構文の誤り・キーの不足は別に出している\n      const missing = [...ref.args.keys()].filter((k) => !info.args.has(k));\n      const extra = [...info.args.keys()].filter((k) => !ref.args.has(k));\n      const changed = [...ref.args.keys()].filter((k) => info.args.has(k) && info.args.get(k) !== ref.args.get(k));\n      if (missing.length || extra.length || changed.length) {\n        const parts = [\n          missing.length ? `不足: ${missing.map((k) => `{${k}}`).join(' ')}` : '',\n          extra.length ? `余分: ${extra.map((k) => `{${k}}`).join(' ')}` : '',\n          changed.length ? `種類の違い: ${changed.map((k) => `${k}（${ref.args.get(k)} → ${info.args.get(k)}）`).join(' ')}` : '',\n        ].filter(Boolean);\n        issues.push({ locale, key, code: 'placeholder-mismatch', severity: 'error', message: `プレースホルダーが ${base} と違います。${parts.join(' / ')}（${base}: ${describeArgs(ref.args).join(' ') || 'なし'}）` });\n      }\n      const tagMissing = ref.tags.filter((x) => !info.tags.includes(x));\n      const tagExtra = info.tags.filter((x) => !ref.tags.includes(x));\n      if (tagMissing.length || tagExtra.length) {\n        issues.push({ locale, key, code: 'tag-mismatch', severity: 'error', message: `タグが ${base} と違います。${[tagMissing.length ? `不足: ${tagMissing.map((x) => `<${x}>`).join(' ')}` : '', tagExtra.length ? `余分: ${tagExtra.map((x) => `<${x}>`).join(' ')}` : ''].filter(Boolean).join(' / ')}` });\n      }\n    }\n  }\n  const order: Record<IssueCode, number> = { syntax: 0, 'invalid-key': 1, 'type-mismatch': 2, missing: 3, 'placeholder-mismatch': 4, 'tag-mismatch': 5, extra: 6, empty: 7 };\n  return issues.sort((x, y) => x.locale.localeCompare(y.locale) || order[x.code] - order[y.code] || x.key.localeCompare(y.key));\n}\n\n/** 人が読む一覧にする（CI のログ向け）。 */\nexport function formatIssues(issues: readonly MessageIssue[]): string {\n  if (!issues.length) return 'メッセージの食い違いはありません。';\n  const errors = issues.filter((i) => i.severity === 'error').length;\n  return [\n    ...issues.map((i) => `${i.severity === 'error' ? '✖' : '⚠'} [${i.locale}] ${i.key} (${i.code}): ${i.message}`),\n    '',\n    `エラー ${errors} 件・警告 ${issues.length - errors} 件`,\n  ].join('\\n');\n}\n\n/** CI を落とすか。strict なら警告でも落とす。 */\nexport function shouldFail(issues: readonly MessageIssue[], strict = false): boolean {\n  return issues.some((i) => i.severity === 'error' || strict);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * 使用例: scripts/check-messages.ts（messages/ の *.json を突き合わせ、食い違いがあれば終了コード 1）。\n *   package.json: \"i18n:check\": \"tsx scripts/check-messages.ts\"、厳しくするなら \"tsx scripts/check-messages.ts --strict\"\n *   GitHub Actions: - run: npm run i18n:check\n */\nimport { readFile, readdir } from 'node:fs/promises';\nimport { basename, join } from 'node:path';\nimport { checkMessages, formatIssues, shouldFail } from './messageKeysCheck';\n\nconst dir = process.env.MESSAGES_DIR ?? 'messages';\nconst strict = process.argv.includes('--strict');\n\nconst files = (await readdir(dir)).filter((f) => f.endsWith('.json')).sort();\nconst catalogs: Record<string, unknown> = {};\nfor (const f of files) {\n  try {\n    catalogs[basename(f, '.json')] = JSON.parse(await readFile(join(dir, f), 'utf8'));\n  } catch (e) {\n    console.error(`✖ ${f} を JSON として読めません: ${e instanceof Error ? e.message : String(e)}`);\n    process.exit(1);\n  }\n}\n\nconst issues = checkMessages(catalogs, {\n  baseLocale: 'ja', // 原文の言語\n  ignore: ['Legal.'], // 例: 訳さない約款の名前空間\n});\nconsole.log(formatIssues(issues));\nif (shouldFail(issues, strict)) process.exit(1);\n",
+      "role": "example"
+    },
+    {
+      "name": "messageKeysCheck.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { IcuSyntaxError, checkMessages, flattenMessages, formatIssues, parseIcu, shouldFail } from './messageKeysCheck';\n\nconst args = (m: string) => Object.fromEntries(parseIcu(m).args);\nconst codes = (issues: { code: string; key: string; locale: string }[]) => issues.map((i) => `${i.locale}:${i.key}:${i.code}`);\n\ndescribe('parseIcu', () => {\n  it('単純な引数・書式つきの引数・分岐の中の引数を拾う', () => {\n    expect(args('こんにちは {name}')).toEqual({ name: 'string' });\n    expect(args('{price, number, ::currency/JPY} / {d, date, short} {t, time}')).toEqual({ price: 'number', d: 'date', t: 'time' });\n    expect(args('{count, plural, =0 {なし} other {# 件（{user} さん）}}')).toEqual({ count: 'plural', user: 'string' });\n    expect(args('{g, select, female {彼女} male {彼} other {{who}}}')).toEqual({ g: 'select', who: 'string' });\n    expect(args('{n, selectordinal, one {#st} two {#nd} few {#rd} other {#th}}')).toEqual({ n: 'selectordinal' });\n  });\n  it('offset と =N の分岐を読める', () => {\n    expect(args('{c, plural, offset:1 =0 {誰も} =1 {{name}} other {{name} ほか # 人}}')).toEqual({ c: 'plural', name: 'string' });\n  });\n  it(\"アポストロフィで囲んだ '{…}' は引数にしない。'' は ' そのもの\", () => {\n    expect(args(\"'{name}' は文字、{real} は引数\")).toEqual({ real: 'string' });\n    expect(args(\"It''s {name}\")).toEqual({ name: 'string' });\n    expect(args(\"I'm {name}\")).toEqual({ name: 'string' });\n  });\n  it('タグを拾い、入れ子・自己終了も扱う', () => {\n    expect(parseIcu('<b>太字<i>斜体</i></b> と <br/>').tags).toEqual(['b', 'br', 'i']);\n    expect(parseIcu('1 < 2 で a<b ではない').tags).toEqual([]);\n  });\n  it('構文の誤りは IcuSyntaxError', () => {\n    for (const bad of ['{name', 'name}', '{count, plural, one {1}}', '{x, money}', '<b>閉じない', '<b>x</i>', '{c, plural, one {a} one {b} other {c}}', '{}']) {\n      expect(() => parseIcu(bad), bad).toThrow(IcuSyntaxError);\n    }\n  });\n});\n\ndescribe('flattenMessages', () => {\n  it('名前空間を . で連結し、配列や数値・. を含むキーを指摘する', () => {\n    const f = flattenMessages({ A: { b: 'x', c: { d: 'y' } }, list: ['a'], n: 1, 'a.b': 'z' }, 'ja');\n    expect([...f.leaves.keys()]).toEqual(['A.b', 'A.c.d']);\n    expect([...f.namespaces]).toEqual(['A', 'A.c']);\n    expect(codes(f.issues)).toEqual(['ja:list:type-mismatch', 'ja:n:type-mismatch', 'ja:a.b:invalid-key']);\n  });\n});\n\ndescribe('checkMessages', () => {\n  it('揃っていれば何も出さない（en の plural に one が増えるのは問題にしない）', () => {\n    const ja = { Home: { title: 'ようこそ、{name}さん', unread: '{count, plural, =0 {未読はありません} other {未読が #件あります}}', terms: '<link>利用規約</link>に同意する' } };\n    const en = { Home: { title: 'Welcome, {name}', unread: '{count, plural, =0 {No unread} one {# unread} other {# unread}}', terms: 'Accept the <link>terms</link>' } };\n    expect(checkMessages({ ja, en })).toEqual([]);\n  });\n\n  it('不足・余分・取り違え・プレースホルダー・タグの違いを出す', () => {\n    const issues = checkMessages({\n      ja: { A: { hello: 'こんにちは {name}', count: '{n, plural, other {# 件}}', link: '<a>規約</a>', only: 'ja だけ', ns: 'x' }, B: { x: 'x' } },\n      en: { A: { hello: 'Hello {nmae}', count: '{n} items', link: 'terms', extra: 'unused', ns: { y: 'y' } }, B: { x: 'x' } },\n    });\n    expect(codes(issues)).toEqual([\n      'en:A.ns:type-mismatch',\n      'en:A.only:missing',\n      'en:A.count:placeholder-mismatch',\n      'en:A.hello:placeholder-mismatch',\n      'en:A.link:tag-mismatch',\n      'en:A.extra:extra',\n    ]);\n    const hello = issues.find((i) => i.key === 'A.hello')!;\n    expect(hello.message).toContain('不足: {name}');\n    expect(hello.message).toContain('余分: {nmae}');\n    expect(issues.find((i) => i.key === 'A.count')!.message).toContain('n（plural → string）');\n    expect(issues.find((i) => i.code === 'extra')!.severity).toBe('warning');\n  });\n\n  it('構文の誤りは、どの言語でも出し、プレースホルダーの比較からは外す', () => {\n    const issues = checkMessages({ ja: { a: '{name' }, en: { a: '{name}' } });\n    expect(codes(issues)).toEqual(['ja:a:syntax']);\n  });\n\n  it('baseLocale・ignore・allowEmpty', () => {\n    const catalogs = { en: { a: 'A', Legal: { tos: 'long text' } }, ja: { a: '' } };\n    expect(codes(checkMessages(catalogs, { baseLocale: 'en' }))).toEqual(['ja:Legal.tos:missing', 'ja:a:empty']);\n    expect(checkMessages(catalogs, { baseLocale: 'en', ignore: ['Legal'], allowEmpty: true })).toEqual([]);\n    expect(() => checkMessages(catalogs, { baseLocale: 'fr' })).toThrow(/fr/);\n  });\n\n  it('3 言語以上でも基準と 1 つずつ比べる', () => {\n    const issues = checkMessages({ ja: { a: '{x}', b: 'b' }, en: { a: '{x}', b: 'b' }, ko: { a: '{y}' } });\n    expect(codes(issues)).toEqual(['ko:b:missing', 'ko:a:placeholder-mismatch']);\n  });\n});\n\ndescribe('formatIssues / shouldFail', () => {\n  it('一覧と件数を出し、警告だけなら strict のときだけ落とす', () => {\n    const warnOnly = checkMessages({ ja: { a: 'a' }, en: { a: 'a', b: 'b' } });\n    expect(formatIssues(warnOnly)).toContain('エラー 0 件・警告 1 件');\n    expect(shouldFail(warnOnly)).toBe(false);\n    expect(shouldFail(warnOnly, true)).toBe(true);\n    expect(formatIssues([])).toBe('メッセージの食い違いはありません。');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "言語ごとのメッセージ JSON を基準の言語と比べ、キーの不足・余分・文字列と名前空間の取り違え、ICU の引数（{name}・{count, plural, …}・{d, date} など分岐の中も含む）の名前と種類の違い、リッチテキストのタグの違い、構文の誤り（括弧・タグの対応・other のない plural）、'.' を含むキー、空文字を一覧にする。plural の分岐は言語ごとに違ってよいので比べない。CI 用に整形と終了判定の関数を含む。",
+    "useCases": [
+      "多言語化（next-intl）を新しい案件に組み込むときの土台として。",
+      "言語ごとのメッセージ JSON を基準の言語と比べ、キーの不足・余分・文字列と名前空間の取り違え、ICU の引数（{name}・{count, plural, …}・{d, date} など分岐の中も含む）の名前と種類の違い、リッチテキストのタグの違い、構文の誤り（括弧・タグの対応・other のない plural）、'.' を含むキー、空文字を一覧にする。plural の分岐は言語ごとに違ってよいので比べない。CI 用に整形と終了判定の関数を含む。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "messageKeysCheck.ts",
+      "多言語化（next-intl）",
+      "翻訳ファイルのキーの抜けを CI で見つけたい",
+      "多言語の JSON でプレースホルダーが合っているか確かめたい",
+      "next-intl のメッセージを検査したい",
+      "ICU の plural の書き間違いを見つけたい",
+      "i18n-lint",
+      "icu-message-format",
+      "translation-keys",
+      "placeholders",
+      "ci"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "messageKeysCheck.ts",
+        "name": "IssueCode",
+        "declaration": "export type IssueCode = 'missing' | 'extra' | 'type-mismatch' | 'placeholder-mismatch' | 'tag-mismatch' | 'syntax' | 'invalid-key' | 'empty';"
+      },
+      {
+        "file": "messageKeysCheck.ts",
+        "name": "MessageIssue",
+        "declaration": "export type MessageIssue = {\n  locale: string;\n  key: string;\n  code: IssueCode;\n  /** error は CI を落とす。warning（余分なキー・空文字）は strict のときだけ落とす。 */\n  severity: 'error' | 'warning';\n  message: string;\n};"
+      },
+      {
+        "file": "messageKeysCheck.ts",
+        "name": "IcuInfo",
+        "declaration": "export type IcuInfo = {\n  /** 引数名 → 種類（'string' | 'number' | 'date' | 'time' | 'plural' | 'selectordinal' | 'select' など）。同じ名前の種類が複数なら '|' で連結。 */\n  args: Map<string, string>;\n  /** リッチテキストのタグ名（重複なし・並べ替え済み）。 */\n  tags: string[];\n};"
+      },
+      {
+        "file": "messageKeysCheck.ts",
+        "name": "IcuSyntaxError",
+        "declaration": "export class IcuSyntaxError"
+      },
+      {
+        "file": "messageKeysCheck.ts",
+        "name": "parseIcu",
+        "declaration": "export function parseIcu(message: string): IcuInfo;"
+      },
+      {
+        "file": "messageKeysCheck.ts",
+        "name": "flattenMessages",
+        "declaration": "export function flattenMessages(tree: unknown, locale: string): Flat;"
+      },
+      {
+        "file": "messageKeysCheck.ts",
+        "name": "CheckOptions",
+        "declaration": "export type CheckOptions = {\n  /** 基準の言語（既定は catalogs の最初のキー）。 */\n  baseLocale?: string;\n  /** 比べないキー（前方一致。例: ['Legal.'] は訳さない約款の名前空間）。 */\n  ignore?: readonly string[];\n  /** 空文字を許す（既定 false）。 */\n  allowEmpty?: boolean;\n};"
+      },
+      {
+        "file": "messageKeysCheck.ts",
+        "name": "checkMessages",
+        "declaration": "export function checkMessages(catalogs: Record<string, unknown>, opts: CheckOptions = {}): MessageIssue[];"
+      },
+      {
+        "file": "messageKeysCheck.ts",
+        "name": "formatIssues",
+        "declaration": "export function formatIssues(issues: readonly MessageIssue[]): string;"
+      },
+      {
+        "file": "messageKeysCheck.ts",
+        "name": "shouldFail",
+        "declaration": "export function shouldFail(issues: readonly MessageIssue[], strict = false): boolean;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "messageKeysCheck.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（messageKeysCheck.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "ICU メッセージ形式（next-intl / FormatJS の {name}）が対象で、i18next の {{name}} 形式は対象外（そちらは既存の「翻訳 JSON のキーと i18next 補間の差分検査」を使う）。アポストロフィは ICU と同じ扱い（'' は '、'{…}' は文字）。書式つきの引数（{d, date, ::yyyyMMdd}）の書式の中身と、訳文の自然さ・長さは検査しない。",
+      "同梱テスト（messageKeysCheck.test.ts）で、単純・書式つき・plural / select / selectordinal（offset・=N・分岐の中の引数）の引数の取り出し、アポストロフィの扱い、タグ（入れ子・自己終了・タグでない <）、構文の誤り 8 種、平らにする処理と不正なキー、不足・余分・取り違え・プレースホルダー・タグの違いの検出と並び順、構文の誤りの除外、baseLocale・ignore・allowEmpty、3 言語以上、整形と終了判定を確認。intl-messageformat の実際の構文解析との突き合わせは未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（messageKeysCheck.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/i18n/messageKeysCheck.ts",
+    "commit": null,
+    "sha256": "aac73873cf980cbae7314d3942924d9e79d640630d6518128e3323e6a6cc3b00",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "messageKeysCheck.ts",
+      "path": "scripts/catalog/stack-library/i18n/messageKeysCheck.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "de8dd8d50d9d3520299c1708abea963679eca1c7e5a9e41c10ad13b111a536ef",
+    "checkedAt": "2026-11-28T10:54:04.137Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.137Z"
+      }
+    ]
+  }
+}

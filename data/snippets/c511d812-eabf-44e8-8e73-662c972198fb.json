@@ -1,0 +1,182 @@
+{
+  "schemaVersion": 2,
+  "id": "c511d812-eabf-44e8-8e73-662c972198fb",
+  "title": "RAG 用に文書を見出し付きで分割して埋め込む（Vercel AI SDK 7 の embedMany：重なり付きチャンク・バッチ・件数と次元数の検証）",
+  "description": "Markdown などの文書を文字数で分割し（文末を優先・重なり付き・コードフェンス内の # は見出しにしない）、各チャンクに見出しの階層を残す。埋め込みには見出しを前置きした文を使い、embedMany をバッチに分けて並列数を抑えて呼ぶ。空の値・長すぎる値は呼ぶ前に拒否し、返った次元数がインデックスと違えば例外にする。\n前提・注意: 文字数での分割なのでトークン数とは一致しない（日本語は 1 文字 ≒ 1〜2 トークン）。モデルの入力上限（text-embedding-3 系は 8,191 トークン）に余裕を持たせて maxChars と maxCharsPerValue を決める。埋め込みモデルや次元数を変えたら、すべての文書を埋め込み直す（混在させると検索が壊れる）。requestDimensions は次元の縮小に対応したモデル（text-embedding-3 系など）でだけ使う。従量課金のため、変わっていない文書は埋め込み直さない。単純な文字数分割だけなら既存の chunkText で足りる。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install ai。\n検証: 同梱テスト（embeddings.snippet-test.ts）で MockEmbeddingModelV4 を使い、見出しの階層・コードフェンス・元テキストの位置・重なり・短い末尾の吸収・サロゲートペアを割らないこと、バッチの分け方と順序・進捗・トークン数、次元数の不一致と空や長すぎる値の拒否、dimensions の受け渡し、中断で次のバッチを呼ばないことを確認。実際の埋め込みモデルへの接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "TypeScript",
+    "Vercel AI SDK",
+    "RAG"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "rag",
+    "RAG のベクトルストア",
+    "案件の土台",
+    "rag",
+    "embeddings",
+    "chunking",
+    "vercel-ai-sdk",
+    "embed-many",
+    "markdown",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "embeddings.ts",
+      "language": "typescript",
+      "code": "/**\n * RAG の取り込み: 文書を見出し付きのチャンクに分け、Vercel AI SDK 7 の embedMany でまとめて埋め込む。\n * - chunkDocument: Markdown の見出し（#〜######、コードフェンス内は除く）ごとに区切り、段落 → 文末 → 空白の順に切れ目を探して\n *   maxChars 以内・overlap 文字の重なりで分ける。各チャンクに見出しの階層（headings）と元テキスト上の位置（start / end）を持たせ、\n *   埋め込み用の文（embeddingText）には見出しを前置きする（「手順 > VPN」のような文脈が検索に効く）。\n * - embedTexts / embedChunks: batchSize 件ずつ embedMany を呼び（進捗・中断・並列数を制御）、次元数・数値の妥当性を確かめる。\n *   embedMany 自体もモデルの上限（maxEmbeddingsPerCall）で分割するが、ここでは 1 回の要求量と失敗時のやり直し単位を自分で決める。\n * 文字数基準（トークン数ではない）。日本語は 1 文字 ≒ 1〜2 トークンなので、埋め込みモデルの入力上限（例: 8,191 トークン）に余裕を持たせる。\n * ※ 見出しを扱わない単純な分割は既存の chunkText（biz-library）。こちらは見出しの保持と埋め込みまでを一続きで行う。\n */\nimport { embedMany, type EmbeddingModel } from 'ai';\n\nexport interface ChunkOptions {\n  /** 1 チャンクの最大文字数（見出しの前置きは含まない、既定 1,000）。 */\n  maxChars?: number;\n  /** 前のチャンクと重ねる文字数（既定 150。maxChars の半分未満）。 */\n  overlap?: number;\n  /** これより短い末尾の断片は直前のチャンクに足す（既定 50）。 */\n  minChars?: number;\n}\n\nexport interface DocumentChunk {\n  /** `${docId}#${index}`（ストアのキーにするときは各ストアの規則に合わせて変換する）。 */\n  id: string;\n  docId: string;\n  index: number;\n  /** 本文（見出し行を除く）。 */\n  text: string;\n  /** 見出しの階層（上位から）。 */\n  headings: string[];\n  /** 埋め込みに使う文（見出しを前置き）。 */\n  embeddingText: string;\n  /** 元テキスト上の位置（UTF-16）。出典の該当箇所の強調に使う。 */\n  start: number;\n  end: number;\n}\n\ninterface Section { headings: string[]; start: number; end: number }\n\n/** Markdown を見出しで区切る（コードフェンス内の # は見出しとみなさない）。 */\nfunction splitSections(text: string): Section[] {\n  const sections: Section[] = [];\n  const stack: { level: number; title: string }[] = [];\n  let cur: Section = { headings: [], start: 0, end: text.length };\n  let fence: string | null = null;\n  let pos = 0;\n  for (const line of text.split('\\n')) {\n    const lineStart = pos;\n    pos += line.length + 1;\n    const f = line.match(/^\\s{0,3}(`{3,}|~{3,})/);\n    if (f) {\n      if (!fence) fence = f[1]![0]!.repeat(f[1]!.length);\n      else if (line.trim().startsWith(fence)) fence = null;\n      continue;\n    }\n    if (fence) continue;\n    const h = line.match(/^\\s{0,3}(#{1,6})\\s+(.+?)\\s*#*\\s*$/);\n    if (!h) continue;\n    cur.end = lineStart;\n    sections.push(cur);\n    const level = h[1]!.length;\n    while (stack.length && stack.at(-1)!.level >= level) stack.pop();\n    stack.push({ level, title: h[2]! });\n    cur = { headings: stack.map((s) => s.title), start: Math.min(pos, text.length), end: text.length };\n  }\n  sections.push(cur);\n  return sections.filter((s) => text.slice(s.start, s.end).trim().length > 0);\n}\n\n/** [start, hardEnd] の後半で最も後ろの良い切れ目（段落 > 文末 > 空白）。なければ hardEnd。 */\nfunction boundary(text: string, start: number, hardEnd: number): number {\n  const min = start + Math.floor((hardEnd - start) / 2);\n  const w = text.slice(min, hardEnd);\n  const para = w.lastIndexOf('\\n\\n');\n  if (para >= 0) return min + para + 2;\n  let sentence = -1;\n  for (const m of w.matchAll(/[。！？!?]+[」』）)]?|\\.\\s|\\n/g)) sentence = m.index! + m[0].length;\n  if (sentence > 0) return min + sentence;\n  const space = w.lastIndexOf(' ');\n  return space >= 0 ? min + space + 1 : hardEnd;\n}\n\n/** 文書をチャンクに分ける。 */\nexport function chunkDocument(doc: { id: string; text: string; title?: string }, o: ChunkOptions = {}): DocumentChunk[] {\n  const max = o.maxChars ?? 1_000;\n  const overlap = o.overlap ?? 150;\n  const minChars = o.minChars ?? 50;\n  if (!Number.isInteger(max) || max < 50) throw new RangeError('maxChars は 50 以上の整数');\n  if (!Number.isInteger(overlap) || overlap < 0 || overlap >= max / 2) throw new RangeError('overlap は 0 以上 maxChars/2 未満の整数');\n  if (!doc.id) throw new RangeError('doc.id が空です');\n  const text = doc.text.replace(/\\r\\n?/g, '\\n');\n  const out: DocumentChunk[] = [];\n  for (const sec of splitSections(text)) {\n    const pieces: { start: number; end: number }[] = [];\n    let s = sec.start;\n    while (s < sec.end) {\n      while (s < sec.end && /\\s/.test(text[s]!)) s++;\n      if (s >= sec.end) break;\n      let e = Math.min(sec.end, s + max);\n      if (e < sec.end) e = boundary(text, s, e);\n      if (e < sec.end && /[\\ud800-\\udbff]/.test(text[e - 1]!)) e--; // サロゲートペアを割らない\n      pieces.push({ start: s, end: e });\n      if (e >= sec.end) break;\n      let next = e - overlap;\n      if (next <= s) next = e;\n      if (/[\\udc00-\\udfff]/.test(text[next] ?? '')) next++;\n      s = next;\n    }\n    // 短すぎる末尾は前に寄せる（最大長を少し超えてもよい）\n    if (pieces.length >= 2 && text.slice(pieces.at(-1)!.start, pieces.at(-1)!.end).trim().length < minChars) {\n      const last = pieces.pop()!;\n      pieces.at(-1)!.end = last.end;\n    }\n    const headings = doc.title && sec.headings[0] !== doc.title ? [doc.title, ...sec.headings] : sec.headings;\n    for (const p of pieces) {\n      const body = text.slice(p.start, p.end).trim();\n      if (!body) continue;\n      const index = out.length;\n      out.push({\n        id: `${doc.id}#${index}`, docId: doc.id, index, text: body, headings,\n        embeddingText: headings.length ? `${headings.join(' > ')}\\n${body}` : body,\n        start: p.start, end: p.start + text.slice(p.start, p.end).trimEnd().length,\n      });\n    }\n  }\n  return out;\n}\n\nexport class EmbeddingDimensionError extends Error {\n  constructor(readonly index: number, readonly expected: number, readonly actual: number) {\n    super(`埋め込みの次元数が想定と違います（${index} 件目: 期待 ${expected}・実際 ${actual}）。モデルとインデックスの次元をそろえてください`);\n    this.name = 'EmbeddingDimensionError';\n  }\n}\n\nexport interface EmbedOptions {\n  /** 期待する次元数（インデックスの列と同じ値）。省略時は最初の結果にそろっているかだけを確かめる。 */\n  dimensions?: number;\n  /** true なら dimensions をモデルに要求する（text-embedding-3 系など、次元を縮められるモデルだけ）。 */\n  requestDimensions?: boolean;\n  /** 1 回の embedMany に渡す件数（既定 96）。 */\n  batchSize?: number;\n  /** embedMany 内の並列数（既定 2。429 を避けたいなら 1）。 */\n  maxParallelCalls?: number;\n  /** 1 件の最大文字数（既定 8,000。超えたらエラー。分割の設定を見直す）。 */\n  maxCharsPerValue?: number;\n  maxRetries?: number;\n  abortSignal?: AbortSignal;\n  onProgress?: (done: number, total: number) => void;\n}\n\n/** 文字列の配列をバッチで埋め込む。順序は入力と同じ。 */\nexport async function embedTexts(model: EmbeddingModel, values: string[], o: EmbedOptions = {}): Promise<{ embeddings: number[][]; tokens: number }> {\n  const batchSize = o.batchSize ?? 96;\n  const maxChars = o.maxCharsPerValue ?? 8_000;\n  if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 2048) throw new RangeError('batchSize は 1〜2048 の整数');\n  values.forEach((v, i) => {\n    if (!v.trim()) throw new RangeError(`${i} 件目が空です（空文字はモデルが拒否する）`);\n    if (v.length > maxChars) throw new RangeError(`${i} 件目が長すぎます（${v.length} 文字 > ${maxChars}）`);\n  });\n  const embeddings: number[][] = [];\n  let tokens = 0;\n  let expected = o.dimensions;\n  for (let i = 0; i < values.length; i += batchSize) {\n    o.abortSignal?.throwIfAborted();\n    const batch = values.slice(i, i + batchSize);\n    const r = await embedMany({\n      model,\n      values: batch,\n      maxParallelCalls: o.maxParallelCalls ?? 2,\n      maxRetries: o.maxRetries,\n      abortSignal: o.abortSignal,\n      ...(o.requestDimensions && o.dimensions ? { dimensions: o.dimensions } : {}),\n    });\n    if (r.embeddings.length !== batch.length) throw new Error(`埋め込みの件数が合いません（${batch.length} 件中 ${r.embeddings.length} 件）`);\n    r.embeddings.forEach((e, j) => {\n      expected ??= e.length;\n      if (e.length !== expected) throw new EmbeddingDimensionError(i + j, expected, e.length);\n      if (!e.every(Number.isFinite)) throw new Error(`${i + j} 件目の埋め込みに数値でない値があります`);\n    });\n    embeddings.push(...r.embeddings);\n    tokens += r.usage?.tokens ?? 0;\n    o.onProgress?.(embeddings.length, values.length);\n  }\n  return { embeddings, tokens };\n}\n\n/** チャンクに埋め込みを付ける（embeddingText を使う）。 */\nexport async function embedChunks<C extends Pick<DocumentChunk, 'embeddingText'>>(model: EmbeddingModel, chunks: C[], o: EmbedOptions = {}): Promise<(C & { embedding: number[] })[]> {\n  const { embeddings } = await embedTexts(model, chunks.map((c) => c.embeddingText), o);\n  return chunks.map((c, i) => ({ ...c, embedding: embeddings[i]! }));\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * 使用例: Markdown の文書を見出し付きで分割し、Azure OpenAI の埋め込みモデルでまとめてベクトルにする。\n * 環境変数: AZURE_OPENAI_RESOURCE_NAME・AZURE_OPENAI_EMBEDDING_DEPLOYMENT（text-embedding-3-small のデプロイ名など）。\n * キーは使わず Entra ID（DefaultAzureCredential）のトークンで呼ぶ。\n */\nimport { createAzure } from '@ai-sdk/azure';\nimport { DefaultAzureCredential, getBearerTokenProvider } from '@azure/identity';\nimport { chunkDocument, embedChunks } from './embeddings';\n\nconst azure = createAzure({\n  resourceName: process.env.AZURE_OPENAI_RESOURCE_NAME,\n  tokenProvider: getBearerTokenProvider(new DefaultAzureCredential(), 'https://cognitiveservices.azure.com/.default'),\n});\nconst embeddingModel = azure.embedding(process.env.AZURE_OPENAI_EMBEDDING_DEPLOYMENT ?? 'text-embedding-3-small');\n\nexport async function embedMarkdown(doc: { id: string; title: string; text: string }, signal?: AbortSignal) {\n  const chunks = chunkDocument(doc, { maxChars: 800, overlap: 120 });\n  const embedded = await embedChunks(embeddingModel, chunks, {\n    dimensions: 1536,\n    batchSize: 64,\n    abortSignal: signal,\n    onProgress: (done, total) => console.info(`埋め込み ${done}/${total}`),\n  });\n  // embedded[i] = { id: 'doc#0', text, headings: ['就業規則', '休暇'], embedding: number[1536], ... }\n  return embedded;\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "embeddings.test.ts",
+      "language": "typescript",
+      "code": "import { MockEmbeddingModelV4 } from 'ai/test';\nimport { describe, expect, it } from 'vitest';\nimport { EmbeddingDimensionError, chunkDocument, embedChunks, embedTexts } from './embeddings';\n\nconst md = [\n  '前書きの段落。',\n  '',\n  '# 社内手順',\n  '',\n  '## VPN',\n  '',\n  'VPN の設定は次のとおり。' + 'あ'.repeat(120) + '。',\n  '',\n  '```bash',\n  '# これは見出しではない',\n  'vpn connect',\n  '```',\n  '',\n  '## 経費',\n  '',\n  '経費は月末までに申請する。',\n].join('\\n');\n\n/** 値の長さから決まる 3 次元のベクトルを返すモデル。 */\nconst model = (dims = 3, maxPerCall = 1000) =>\n  new MockEmbeddingModelV4({\n    maxEmbeddingsPerCall: maxPerCall,\n    doEmbed: async ({ values }) => ({ embeddings: values.map((v) => Array.from({ length: dims }, (_, i) => v.length + i)), usage: { tokens: values.length * 2 }, warnings: [] }),\n  });\n\ndescribe('chunkDocument', () => {\n  it('見出しの階層を保ち、コードフェンス内の # は見出しにしない', () => {\n    const chunks = chunkDocument({ id: 'doc1', text: md });\n    expect(chunks.map((c) => c.headings)).toEqual([[], ['社内手順', 'VPN'], ['社内手順', '経費']]);\n    expect(chunks[1]!.text).toContain('# これは見出しではない');\n    expect(chunks[1]!.embeddingText.startsWith('社内手順 > VPN\\n')).toBe(true);\n    expect(chunks.map((c) => c.id)).toEqual(['doc1#0', 'doc1#1', 'doc1#2']);\n    // start / end は元テキストの該当箇所を指す\n    for (const c of chunks) expect(md.slice(c.start, c.end).trim()).toBe(c.text);\n  });\n\n  it('maxChars 以内で文末を優先して切り、overlap だけ重ね、短すぎる末尾は前に寄せる', () => {\n    const text = Array.from({ length: 30 }, (_, i) => `文${String(i).padStart(2, '0')}の内容です。`).join('');\n    const chunks = chunkDocument({ id: 'd', text }, { maxChars: 100, overlap: 20, minChars: 10 });\n    expect(chunks.length).toBeGreaterThan(3);\n    for (const c of chunks.slice(0, -1)) {\n      expect(c.text.length).toBeLessThanOrEqual(100);\n      expect(c.text.endsWith('。')).toBe(true);\n    }\n    expect(text.slice(chunks[1]!.start, chunks[0]!.end).length).toBeGreaterThan(0); // 重なりがある\n    const joined = chunkDocument({ id: 'd', text: 'あ'.repeat(95) + '。' + 'い'.repeat(5) }, { maxChars: 96, overlap: 0, minChars: 10 });\n    expect(joined).toHaveLength(1);\n  });\n\n  it('title を見出しの先頭に足し、不正な設定は拒否する', () => {\n    expect(chunkDocument({ id: 'x', text: '本文', title: '就業規則' })[0]!.headings).toEqual(['就業規則']);\n    expect(chunkDocument({ id: 'x', text: '  \\n\\n ' })).toEqual([]);\n    expect(() => chunkDocument({ id: 'x', text: 'a' }, { maxChars: 100, overlap: 50 })).toThrow(RangeError);\n    expect(() => chunkDocument({ id: '', text: 'a' })).toThrow(RangeError);\n  });\n\n  it('サロゲートペア（絵文字）を割らない', () => {\n    const text = '😀'.repeat(80);\n    for (const c of chunkDocument({ id: 'e', text }, { maxChars: 51, overlap: 0 })) expect(c.text).not.toMatch(/[\\ud800-\\udbff]$|^[\\udc00-\\udfff]/);\n  });\n});\n\ndescribe('embedTexts / embedChunks', () => {\n  it('batchSize ごとに embedMany を呼び、順序を保ち、進捗とトークン数を返す', async () => {\n    const m = model();\n    const progress: number[] = [];\n    const values = Array.from({ length: 7 }, (_, i) => 'x'.repeat(i + 1));\n    const r = await embedTexts(m, values, { batchSize: 3, dimensions: 3, onProgress: (d) => progress.push(d) });\n    expect(m.doEmbedCalls.map((c) => c.values.length)).toEqual([3, 3, 1]);\n    expect(r.embeddings.map((e) => e[0])).toEqual([1, 2, 3, 4, 5, 6, 7]);\n    expect(r.tokens).toBe(14);\n    expect(progress).toEqual([3, 6, 7]);\n  });\n\n  it('次元数が違えば EmbeddingDimensionError、空文字・長すぎる値は呼ぶ前に拒否する', async () => {\n    await expect(embedTexts(model(4), ['a'], { dimensions: 3 })).rejects.toBeInstanceOf(EmbeddingDimensionError);\n    const m = model();\n    await expect(embedTexts(m, ['a', ' '])).rejects.toThrow('1 件目が空');\n    await expect(embedTexts(m, ['a'.repeat(11)], { maxCharsPerValue: 10 })).rejects.toThrow('長すぎます');\n    expect(m.doEmbedCalls).toHaveLength(0);\n  });\n\n  it('requestDimensions のときだけ dimensions をモデルに渡し、中断されたら次のバッチを呼ばない', async () => {\n    const m = model();\n    await embedTexts(m, ['a'], { dimensions: 3, requestDimensions: true });\n    await embedTexts(m, ['a'], { dimensions: 3 });\n    expect(m.doEmbedCalls.map((c) => c.dimensions)).toEqual([3, undefined]);\n    const ac = new AbortController();\n    const m2 = model();\n    const p = embedTexts(m2, ['a', 'b', 'c'], { batchSize: 1, onProgress: (d) => d === 1 && ac.abort(), abortSignal: ac.signal });\n    await expect(p).rejects.toThrow();\n    expect(m2.doEmbedCalls).toHaveLength(1);\n  });\n\n  it('embedChunks は embeddingText（見出し付き）を埋め込む', async () => {\n    const m = model();\n    const chunks = chunkDocument({ id: 'doc1', text: md });\n    const out = await embedChunks(m, chunks, { dimensions: 3 });\n    expect(out[1]!.embedding).toHaveLength(3);\n    expect(m.doEmbedCalls[0]!.values[1]).toContain('社内手順 > VPN');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Markdown などの文書を文字数で分割し（文末を優先・重なり付き・コードフェンス内の # は見出しにしない）、各チャンクに見出しの階層を残す。埋め込みには見出しを前置きした文を使い、embedMany をバッチに分けて並列数を抑えて呼ぶ。空の値・長すぎる値は呼ぶ前に拒否し、返った次元数がインデックスと違えば例外にする。",
+    "useCases": [
+      "RAG のベクトルストアを新しい案件に組み込むときの土台として。",
+      "Markdown などの文書を文字数で分割し（文末を優先・重なり付き・コードフェンス内の # は見出しにしない）、各チャンクに見出しの階層を残す。埋め込みには見出しを前置きした文を使い、embedMany をバッチに分けて並列数を抑えて呼ぶ。空の値・長すぎる値は呼ぶ前に拒否し、返った次元数がインデックスと違えば例外にする。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "embeddings.ts",
+      "RAG のベクトルストア",
+      "RAG 用に文書を分割して埋め込みたい",
+      "embedMany をバッチで呼びたい",
+      "チャンクに見出しを残したい",
+      "埋め込みの次元数を確かめたい",
+      "社内文書をベクトルにしたい",
+      "rag",
+      "embeddings",
+      "chunking",
+      "vercel-ai-sdk",
+      "embed-many",
+      "markdown"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "ai",
+        "range": "^7.0.184",
+        "kind": "runtime",
+        "notes": "Vercel AI SDK 本体（embedMany と EmbeddingModel の型）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install ai。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "embeddings.ts",
+        "name": "ChunkOptions",
+        "declaration": "export interface ChunkOptions {\n  /** 1 チャンクの最大文字数（見出しの前置きは含まない、既定 1,000）。 */\n  maxChars?: number;\n  /** 前のチャンクと重ねる文字数（既定 150。maxChars の半分未満）。 */\n  overlap?: number;\n  /** これより短い末尾の断片は直前のチャンクに足す（既定 50）。 */\n  minChars?: number;\n}"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "DocumentChunk",
+        "declaration": "export interface DocumentChunk {\n  /** `${docId}#${index}`（ストアのキーにするときは各ストアの規則に合わせて変換する）。 */\n  id: string;\n  docId: string;\n  index: number;\n  /** 本文（見出し行を除く）。 */\n  text: string;\n  /** 見出しの階層（上位から）。 */\n  headings: string[];\n  /** 埋め込みに使う文（見出しを前置き）。 */\n  embeddingText: string;\n  /** 元テキスト上の位置（UTF-16）。出典の該当箇所の強調に使う。 */\n  start: number;\n  end: number;\n}"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "chunkDocument",
+        "declaration": "export function chunkDocument(doc: { id: string; text: string; title?: string }, o: ChunkOptions = {}): DocumentChunk[];"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "EmbeddingDimensionError",
+        "declaration": "export class EmbeddingDimensionError"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "EmbedOptions",
+        "declaration": "export interface EmbedOptions {\n  /** 期待する次元数（インデックスの列と同じ値）。省略時は最初の結果にそろっているかだけを確かめる。 */\n  dimensions?: number;\n  /** true なら dimensions をモデルに要求する（text-embedding-3 系など、次元を縮められるモデルだけ）。 */\n  requestDimensions?: boolean;\n  /** 1 回の embedMany に渡す件数（既定 96）。 */\n  batchSize?: number;\n  /** embedMany 内の並列数（既定 2。429 を避けたいなら 1）。 */\n  maxParallelCalls?: number;\n  /** 1 件の最大文字数（既定 8,000。超えたらエラー。分割の設定を見直す）。 */\n  maxCharsPerValue?: number;\n  maxRetries?: number;\n  abortSignal?: AbortSignal;\n  onProgress?: (done: number, total: number) => void;\n}"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "embedTexts",
+        "declaration": "export async function embedTexts(model: EmbeddingModel, values: string[], o: EmbedOptions = {}): Promise<{ embeddings: number[][]; tokens: number }>;"
+      },
+      {
+        "file": "embeddings.ts",
+        "name": "embedChunks",
+        "declaration": "export async function embedChunks<C extends Pick<DocumentChunk, 'embeddingText'>>(model: EmbeddingModel, chunks: C[], o: EmbedOptions = {}): Promise<(C & { embedding: number[] })[]>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "embeddings.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（embeddings.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "文字数での分割なのでトークン数とは一致しない（日本語は 1 文字 ≒ 1〜2 トークン）。モデルの入力上限（text-embedding-3 系は 8,191 トークン）に余裕を持たせて maxChars と maxCharsPerValue を決める。埋め込みモデルや次元数を変えたら、すべての文書を埋め込み直す（混在させると検索が壊れる）。requestDimensions は次元の縮小に対応したモデル（text-embedding-3 系など）でだけ使う。従量課金のため、変わっていない文書は埋め込み直さない。単純な文字数分割だけなら既存の chunkText で足りる。",
+      "同梱テスト（embeddings.snippet-test.ts）で MockEmbeddingModelV4 を使い、見出しの階層・コードフェンス・元テキストの位置・重なり・短い末尾の吸収・サロゲートペアを割らないこと、バッチの分け方と順序・進捗・トークン数、次元数の不一致と空や長すぎる値の拒否、dimensions の受け渡し、中断で次のバッチを呼ばないことを確認。実際の埋め込みモデルへの接続は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（embeddings.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/rag/embeddings.ts",
+    "commit": null,
+    "sha256": "0776efefb0cd148aa6967406617f67eeda81c59ec56ebd54f25bb7cd02292cc3",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "embeddings.ts",
+      "path": "scripts/catalog/stack-library/rag/embeddings.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "e4e52f7d080cb4f283212a0e215d61bab323cb68ac3540f729a47248d5c32405",
+    "checkedAt": "2026-11-28T10:54:04.127Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.127Z"
+      }
+    ]
+  }
+}

@@ -8,6 +8,7 @@
  *   --jobs=N: 同時に実行するスニペットの数（既定 2。Spark を 1 つずつ起動するので、CPU の数の半分が目安）
  *   --library=NAME: 対象にするライブラリ（scripts/catalog/NAME で作ったスニペット。既定は databricks-library）。
  *     クラウド SDK の Python 部品は --library=cloud-library（pip install -r scripts/catalog/cloud-library/requirements-test.txt）
+ *     案件の土台（FastAPI など）の Python 部品は --library=stack-library（pip install -r scripts/catalog/stack-library/requirements-test.txt）
  */
 import { spawn, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -131,7 +132,7 @@ try {
       const spark = needsSpark(snippet);
       await store.recordVerification(snippet.id, fingerprint(snippet), {
         kind: "unit",
-        environment: `Python ${pythonVersion}; pytest${spark ? `; PySpark ${pyspark}; delta-spark ${delta}（ローカル。Databricks 上では未実行）` : ""}; 同梱テストを実装と同じフォルダーへ展開して実行（${summary}）${library === "cloud-library" ? "。クライアントは偽物で、実クラウドへは未接続" : ""}`,
+        environment: `Python ${pythonVersion}; pytest${spark ? `; PySpark ${pyspark}; delta-spark ${delta}（ローカル。Databricks 上では未実行）` : ""}; 同梱テストを実装と同じフォルダーへ展開して実行（${summary}）${library === "cloud-library" ? "。クライアントは偽物で、実クラウドへは未接続" : library === "stack-library" ? "。外部サービス（JWKS など）は差し替えて未接続" : ""}`,
         command,
       });
     }

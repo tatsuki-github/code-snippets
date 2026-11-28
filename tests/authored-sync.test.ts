@@ -7,7 +7,7 @@ import { CatalogStore, projectRoot } from '../backend/src/catalog/store';
 // ソースを直したのに register-*.ts を再実行していない（= 古いコードを配布してしまう）状態を防ぐ。
 describe('authored snippets are in sync with their source files', async () => {
   const all = await new CatalogStore().list();
-  const authored = all.filter((s) => String(s.source?.path ?? '').startsWith('scripts/catalog/ui-library/') || String(s.source?.path ?? '').startsWith('scripts/catalog/lang-library/') || String(s.source?.path ?? '').startsWith('scripts/catalog/biz-library/') || String(s.source?.path ?? '').startsWith('scripts/catalog/scaffold-library/') || String(s.source?.path ?? '').startsWith('scripts/catalog/pc-library/') || String(s.source?.path ?? '').startsWith('scripts/catalog/cloud-library/'));
+  const authored = all.filter((s) => String(s.source?.path ?? '').startsWith('scripts/catalog/ui-library/') || String(s.source?.path ?? '').startsWith('scripts/catalog/lang-library/') || String(s.source?.path ?? '').startsWith('scripts/catalog/biz-library/') || String(s.source?.path ?? '').startsWith('scripts/catalog/scaffold-library/') || String(s.source?.path ?? '').startsWith('scripts/catalog/pc-library/') || String(s.source?.path ?? '').startsWith('scripts/catalog/cloud-library/') || String(s.source?.path ?? '').startsWith('scripts/catalog/stack-library/'));
   it('件数', () => expect(authored.length).toBeGreaterThanOrEqual(181));
   for (const s of authored) {
     it(s.title, () => {

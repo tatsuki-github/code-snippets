@@ -1,0 +1,309 @@
+{
+  "schemaVersion": 2,
+  "id": "d1fe1165-c515-4615-a0a8-2d348e7fa342",
+  "title": "Supabase の型付きクエリの部品（supabase gen types の Database 型・select の列から推論される行の型・{ data, error } を throw に変換・エラーコードの分類と HTTP 状態・range のページングと count・ilike のエスケープ・RPC）",
+  "description": "supabase gen types で作る Database 型を SupabaseClient に渡し、列の指定から行の型が推論されるクエリを書くための部品。{ data, error } を成功なら値・失敗なら SupabaseQueryError（not_found / conflict / forbidden / unauthorized / invalid_input / unavailable と HTTP の状態）にする must / mustMaybe、range と count によるページング（1 件多く取って次の有無を判定・範囲外は空）、ilike のエスケープ、テナントで絞る projects の一覧・取得・作成・更新・RPC の例を含む。生成物と同じ形の小さな Database 型を同梱する。\n前提・注意: database.types.ts は例であり、案件では supabase gen types typescript の出力で置き換え、マイグレーションのたびに生成し直す。count: 'exact' は表全体を数えるので大きな表では遅い（目安で足りるなら 'estimated'）。PostgREST の max-rows（既定 1000）を超える range は切り詰められる。並びを一意にしないとページの境目で行が重なる・抜ける。RLS で見えない行は「存在しない」と区別できない（更新・取得は not_found になる）。SupabaseQueryError の message には DB の詳細が入るので、応答には toJSON() の形だけを返す。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @supabase/supabase-js zod。\n検証: 同梱テスト（supabaseTypedQueries.test.ts）で、偽の fetch を渡した本物の supabase-js クライアントにより、一覧の要求（select の列・organization_id・status・ilike のエスケープ・order・offset と limit・Prefer の count）と Content-Range の件数・最後のページ・範囲外（PGRST103）・ページの値の拒否・RLS の拒否、maybeSingle の 0 行、作成の本文と一意制約違反、更新の not_found、RPC の要求と結果を確認し、expectTypeOf で select の列と RPC から推論される型を型検査で確認。実際の Supabase への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Supabase",
+    "TypeScript",
+    "Zod",
+    "PostgreSQL"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "supabase",
+    "Supabase",
+    "案件の土台",
+    "supabase",
+    "postgrest",
+    "typed-queries",
+    "gen-types",
+    "pagination",
+    "range",
+    "count",
+    "error-handling",
+    "rpc",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "supabaseTypedQueries.ts",
+      "language": "typescript",
+      "code": "/**\n * supabase gen types の Database 型を前提にした、型付きクエリの部品（@supabase/supabase-js 2）。\n * - SupabaseClient<Database> を使うと from('projects').select('id, name') の結果の型が列の指定から推論される。\n * - { data, error } を「成功なら値・失敗なら SupabaseQueryError を throw」に変換する（must / mustMaybe）。\n *   Postgres / PostgREST のエラーコードを not_found・conflict・forbidden などの種類と HTTP の状態コードに対応付ける。\n * - range によるページング（fetchPage）と件数（count: 'exact' | 'planned' | 'estimated'）。範囲外のページは空で返す。\n * - 例として projects の一覧・取得・作成・更新・RPC。テナント（organization_id）で必ず絞る（RLS と二重に守る）。\n * 注意: count: 'exact' は表全体を数えるので大きな表では遅い。件数の目安で足りる画面は 'estimated' にする。\n *   PostgREST の既定の最大行数（max-rows、既定 1000）を超える range は切り詰められる。\n */\nimport type { PostgrestError, SupabaseClient } from '@supabase/supabase-js';\nimport { z } from 'zod';\nimport type { Database, Enums, Tables, TablesInsert, TablesUpdate } from './database.types';\n\nexport type TypedSupabaseClient = SupabaseClient<Database>;\n\nexport type QueryErrorKind = 'not_found' | 'conflict' | 'forbidden' | 'unauthorized' | 'invalid_input' | 'unavailable' | 'unknown';\n\nconst KIND_STATUS: Record<QueryErrorKind, number> = {\n  not_found: 404,\n  conflict: 409,\n  forbidden: 403,\n  unauthorized: 401,\n  invalid_input: 400,\n  unavailable: 503,\n  unknown: 500,\n};\n\nexport function classifyPostgrestError(e: Pick<PostgrestError, 'code'>): QueryErrorKind {\n  switch (e.code) {\n    case 'PGRST116': // single() で 0 行（または複数行）\n      return 'not_found';\n    case '23505': // 一意制約\n    case '40001': // 直列化失敗\n      return 'conflict';\n    case '42501': // RLS・権限\n      return 'forbidden';\n    case 'PGRST301':\n    case 'PGRST302':\n    case 'PGRST303': // JWT がない・期限切れ・不正\n      return 'unauthorized';\n    case '23502':\n    case '23503':\n    case '23514':\n    case '22P02': // not null・外部キー・check・型の不一致\n    case 'PGRST100':\n    case 'PGRST204': // クエリの書式・存在しない列\n      return 'invalid_input';\n    case 'PGRST000':\n    case 'PGRST001':\n    case 'PGRST002':\n    case '57014': // 接続できない・スキーマのキャッシュ未読込・statement_timeout\n      return 'unavailable';\n    default:\n      return 'unknown';\n  }\n}\n\nexport class SupabaseQueryError extends Error {\n  readonly kind: QueryErrorKind;\n  readonly status: number;\n  readonly code: string;\n  readonly details: string | null;\n  readonly hint: string | null;\n  constructor(error: Pick<PostgrestError, 'code' | 'message'> & { details?: string | null; hint?: string | null }, context?: string) {\n    super(context ? `${context}: ${error.message}` : error.message);\n    this.name = 'SupabaseQueryError';\n    this.code = error.code ?? '';\n    this.kind = classifyPostgrestError(error);\n    this.status = KIND_STATUS[this.kind];\n    this.details = error.details ?? null;\n    this.hint = error.hint ?? null;\n  }\n  /** API の応答に使う形（内部の message・details は含めない）。 */\n  toJSON() {\n    return { error: { code: this.kind, status: this.status } };\n  }\n}\n\ntype Res<T> = { data: T | null; error: PostgrestError | null };\n\n/** 結果を値にする。エラーなら throw、data が null（single で 0 行など）なら not_found。 */\nexport async function must<T>(query: PromiseLike<Res<T>>, context?: string): Promise<T> {\n  const { data, error } = await query;\n  if (error) throw new SupabaseQueryError(error, context);\n  if (data === null) throw new SupabaseQueryError({ code: 'PGRST116', message: '対象が見つかりません' }, context);\n  return data;\n}\n\n/** maybeSingle() 用。0 行は null、エラーは throw。 */\nexport async function mustMaybe<T>(query: PromiseLike<Res<T>>, context?: string): Promise<T | null> {\n  const { data, error } = await query;\n  if (error) throw new SupabaseQueryError(error, context);\n  return data;\n}\n\nexport const PageParams = z.object({\n  page: z.coerce.number().int().min(1).max(10_000).default(1),\n  pageSize: z.coerce.number().int().min(1).max(100).default(20),\n});\nexport type PageParamsInput = z.input<typeof PageParams>;\n\n/** 1 始まりのページ番号を range の [from, to]（両端を含む）にする。 */\nexport function pageRange(page: number, pageSize: number): [from: number, to: number] {\n  const from = (page - 1) * pageSize;\n  return [from, from + pageSize - 1];\n}\n\nexport interface Page<T> {\n  items: T[];\n  /** count を指定しなかった・範囲外のときは null。 */\n  total: number | null;\n  page: number;\n  pageSize: number;\n  pageCount: number | null;\n  hasNext: boolean;\n}\n\n/**\n * range で 1 ページ分を取る。build には from / to を受け取って range(from, to) まで付けたクエリを返す関数を渡す。\n * select に { count } を付ければ total が入る。count なしでも「pageSize + 1 件目があるか」で hasNext を決める。\n */\nexport async function fetchPage<T>(\n  build: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: PostgrestError | null; count?: number | null }>,\n  params: PageParamsInput = {},\n): Promise<Page<T>> {\n  const { page, pageSize } = PageParams.parse(params);\n  const [from, to] = pageRange(page, pageSize);\n  // 1 件多く取り、次のページの有無を件数なしでも判定する\n  const { data, error, count } = await build(from, to + 1);\n  if (error) {\n    // 範囲外（総件数より後ろのページ）。PostgREST は 416 / PGRST103 を返す\n    if (error.code === 'PGRST103') return { items: [], total: null, page, pageSize, pageCount: null, hasNext: false };\n    throw new SupabaseQueryError(error, 'ページの取得');\n  }\n  const rows = data ?? [];\n  const total = typeof count === 'number' ? count : null;\n  return {\n    items: rows.slice(0, pageSize),\n    total,\n    page,\n    pageSize,\n    pageCount: total === null ? null : Math.max(1, Math.ceil(total / pageSize)),\n    hasNext: rows.length > pageSize,\n  };\n}\n\n/** ilike の % _ \\ をエスケープする（利用者の入力を部分一致に使うとき）。 */\nexport function escapeLike(s: string): string {\n  return s.replace(/[\\\\%_]/g, (c) => `\\\\${c}`);\n}\n\n// ---- 例: projects ----\n\nexport type Project = Tables<'projects'>;\nexport type ProjectStatus = Enums<'project_status'>;\nconst PROJECT_LIST_COLUMNS = 'id, name, status, created_at, updated_at' as const;\n\nexport const ListProjectsParams = PageParams.extend({\n  status: z.enum(['active', 'archived']).optional(),\n  search: z.string().trim().max(100).optional(),\n  count: z.enum(['exact', 'planned', 'estimated']).default('exact'),\n});\n\nexport async function listProjects(supabase: TypedSupabaseClient, organizationId: string, input: z.input<typeof ListProjectsParams> = {}) {\n  const { status, search, count, ...paging } = ListProjectsParams.parse(input);\n  return fetchPage((from, to) => {\n    let q = supabase.from('projects').select(PROJECT_LIST_COLUMNS, { count }).eq('organization_id', organizationId);\n    if (status) q = q.eq('status', status);\n    if (search) q = q.ilike('name', `%${escapeLike(search)}%`);\n    // 並びを一意にしないとページの境目で行が重複・欠落する\n    return q.order('created_at', { ascending: false }).order('id', { ascending: true }).range(from, to);\n  }, paging);\n}\n\nexport function getProject(supabase: TypedSupabaseClient, organizationId: string, id: string): Promise<Project | null> {\n  return mustMaybe(supabase.from('projects').select('*').eq('organization_id', organizationId).eq('id', id).maybeSingle(), '案件の取得');\n}\n\nexport function createProject(supabase: TypedSupabaseClient, input: TablesInsert<'projects'>): Promise<Project> {\n  return must(supabase.from('projects').insert(input).select('*').single(), '案件の作成');\n}\n\n/** 該当なし（他テナントの id・RLS で見えない行を含む）は not_found。 */\nexport async function updateProject(\n  supabase: TypedSupabaseClient,\n  organizationId: string,\n  id: string,\n  patch: Omit<TablesUpdate<'projects'>, 'id' | 'organization_id' | 'created_by' | 'created_at'>,\n): Promise<Project> {\n  const row = await mustMaybe(supabase.from('projects').update(patch).eq('organization_id', organizationId).eq('id', id).select('*').maybeSingle(), '案件の更新');\n  if (!row) throw new SupabaseQueryError({ code: 'PGRST116', message: '対象が見つかりません' }, '案件の更新');\n  return row;\n}\n\nexport function countProjectsByStatus(supabase: TypedSupabaseClient, organizationId: string) {\n  return must(supabase.rpc('project_counts_by_status', { org_id: organizationId }), '状態ごとの件数');\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "database.types.ts",
+      "language": "typescript",
+      "code": "/**\n * `supabase gen types typescript --project-id <ref> --schema public > src/lib/database.types.ts`\n * （ローカルは `supabase gen types typescript --local`）が出力する Database 型の、小さな例。\n * 実際の案件ではこのファイルを生成物で置き換える（手で編集しない。マイグレーションのたびに生成し直す）。\n * Tables / TablesInsert / TablesUpdate / Enums の補助型も生成物と同じ名前・使い方にしてある。\n */\nexport type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[];\n\nexport type Database = {\n  __InternalSupabase: {\n    PostgrestVersion: '13.0.5';\n  };\n  public: {\n    Tables: {\n      organizations: {\n        Row: { id: string; name: string; slug: string; created_at: string };\n        Insert: { id?: string; name: string; slug: string; created_at?: string };\n        Update: { id?: string; name?: string; slug?: string; created_at?: string };\n        Relationships: [];\n      };\n      projects: {\n        Row: {\n          id: string;\n          organization_id: string;\n          name: string;\n          description: string | null;\n          status: Database['public']['Enums']['project_status'];\n          metadata: Json;\n          created_by: string | null;\n          created_at: string;\n          updated_at: string;\n        };\n        Insert: {\n          id?: string;\n          organization_id: string;\n          name: string;\n          description?: string | null;\n          status?: Database['public']['Enums']['project_status'];\n          metadata?: Json;\n          created_by?: string | null;\n          created_at?: string;\n          updated_at?: string;\n        };\n        Update: {\n          id?: string;\n          organization_id?: string;\n          name?: string;\n          description?: string | null;\n          status?: Database['public']['Enums']['project_status'];\n          metadata?: Json;\n          created_by?: string | null;\n          created_at?: string;\n          updated_at?: string;\n        };\n        Relationships: [\n          {\n            foreignKeyName: 'projects_organization_id_fkey';\n            columns: ['organization_id'];\n            isOneToOne: false;\n            referencedRelation: 'organizations';\n            referencedColumns: ['id'];\n          },\n        ];\n      };\n    };\n    Views: { [_ in never]: never };\n    Functions: {\n      project_counts_by_status: {\n        Args: { org_id: string };\n        Returns: { status: Database['public']['Enums']['project_status']; count: number }[];\n      };\n    };\n    Enums: {\n      project_status: 'active' | 'archived';\n    };\n    CompositeTypes: { [_ in never]: never };\n  };\n};\n\ntype PublicSchema = Database['public'];\nexport type Tables<T extends keyof PublicSchema['Tables']> = PublicSchema['Tables'][T]['Row'];\nexport type TablesInsert<T extends keyof PublicSchema['Tables']> = PublicSchema['Tables'][T]['Insert'];\nexport type TablesUpdate<T extends keyof PublicSchema['Tables']> = PublicSchema['Tables'][T]['Update'];\nexport type Enums<T extends keyof PublicSchema['Enums']> = PublicSchema['Enums'][T];\n\nexport const Constants = {\n  public: { Enums: { project_status: ['active', 'archived'] } },\n} as const;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * 使用例: Route Handler（app/api/orgs/[orgId]/projects/route.ts）で型付きクエリを使う。\n * 1. 型を生成する: npx supabase gen types typescript --project-id <ref> --schema public > src/lib/database.types.ts\n *    （package.json に \"db:types\" として登録し、マイグレーションのたびに実行する）\n * 2. クライアントに Database を渡す: createServerClient<Database>(…) / createBrowserClient<Database>(…)\n * 3. 下のように must / fetchPage でエラーを throw に変え、SupabaseQueryError を HTTP の応答にする。\n * ここでは単独で動くよう supabase-js の createClient に利用者のトークンを付けて作る\n * （Next.js では supabaseClients スニペットの createSupabaseServerClient<Database>() を使う）。\n */\nimport { createClient } from '@supabase/supabase-js';\nimport type { Database } from './database.types';\nimport { SupabaseQueryError, countProjectsByStatus, createProject, listProjects, type TypedSupabaseClient } from './supabaseTypedQueries';\n\nfunction clientFor(accessToken: string): TypedSupabaseClient {\n  return createClient<Database>(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!, {\n    global: { headers: { Authorization: `Bearer ${accessToken}` } },\n    auth: { persistSession: false, autoRefreshToken: false },\n  });\n}\n\nfunction toResponse(err: unknown): Response {\n  if (err instanceof SupabaseQueryError) {\n    if (err.kind === 'unknown') console.error(err); // 想定外だけログに詳細を残す\n    return Response.json(err.toJSON(), { status: err.status });\n  }\n  console.error(err);\n  return Response.json({ error: { code: 'internal', status: 500 } }, { status: 500 });\n}\n\nexport async function GET(req: Request, { params }: { params: Promise<{ orgId: string }> }) {\n  const token = req.headers.get('authorization')?.replace(/^Bearer\\s+/i, '');\n  if (!token) return Response.json({ error: { code: 'unauthorized', status: 401 } }, { status: 401 });\n  try {\n    const { orgId } = await params;\n    const sp = new URL(req.url).searchParams;\n    const supabase = clientFor(token);\n    const [page, counts] = await Promise.all([\n      listProjects(supabase, orgId, {\n        page: sp.get('page') ?? undefined,\n        pageSize: sp.get('pageSize') ?? undefined,\n        status: (sp.get('status') as 'active' | 'archived' | null) ?? undefined,\n        search: sp.get('q') ?? undefined,\n      }),\n      countProjectsByStatus(supabase, orgId),\n    ]);\n    // page.items の型は select の列から推論される: { id: string; name: string; status: 'active' | 'archived'; created_at: string; updated_at: string }[]\n    return Response.json({ ...page, counts });\n  } catch (err) {\n    return toResponse(err);\n  }\n}\n\nexport async function POST(req: Request, { params }: { params: Promise<{ orgId: string }> }) {\n  const token = req.headers.get('authorization')?.replace(/^Bearer\\s+/i, '');\n  if (!token) return Response.json({ error: { code: 'unauthorized', status: 401 } }, { status: 401 });\n  try {\n    const { orgId } = await params;\n    const body = (await req.json()) as { name?: unknown };\n    if (typeof body.name !== 'string' || !body.name.trim()) return Response.json({ error: { code: 'invalid_input', status: 400 } }, { status: 400 });\n    const project = await createProject(clientFor(token), { organization_id: orgId, name: body.name.trim() });\n    return Response.json(project, { status: 201 });\n  } catch (err) {\n    return toResponse(err);\n  }\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "supabaseTypedQueries.test.ts",
+      "language": "typescript",
+      "code": "import { describe, it, expect, expectTypeOf, vi } from 'vitest';\nimport { createClient } from '@supabase/supabase-js';\nimport type { Database } from './database.types';\nimport {\n  SupabaseQueryError,\n  classifyPostgrestError,\n  countProjectsByStatus,\n  createProject,\n  escapeLike,\n  fetchPage,\n  getProject,\n  listProjects,\n  must,\n  pageRange,\n  updateProject,\n} from './supabaseTypedQueries';\n\nconst ORG = '11111111-1111-4111-8111-111111111111';\ntype Seen = { url: URL; method: string; headers: Headers; body: unknown };\n\n/** PostgREST の応答を返す偽の fetch で、本物の supabase-js クライアントを作る（通信しない）。 */\nfunction client(respond: (s: Seen) => Response) {\n  const seen: Seen[] = [];\n  const fetchMock = vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {\n    const s: Seen = {\n      url: new URL(String(input instanceof Request ? input.url : input)),\n      method: init.method ?? 'GET',\n      headers: new Headers(init.headers),\n      body: init.body ? JSON.parse(String(init.body)) : undefined,\n    };\n    seen.push(s);\n    return respond(s);\n  });\n  const supabase = createClient<Database>('https://abcdefghijkl.supabase.co', 'sb_publishable_test', {\n    global: { fetch: fetchMock },\n    auth: { persistSession: false, autoRefreshToken: false },\n  });\n  return { supabase, seen };\n}\nconst rows = (n: number, offset = 0) =>\n  Array.from({ length: n }, (_, i) => ({ id: `p${offset + i}`, name: `案件${offset + i}`, status: 'active', created_at: 't', updated_at: 't' }));\nconst pgError = (code: string, status: number) => Response.json({ code, message: `detail ${code}`, details: null, hint: null }, { status });\n\ndescribe('pageRange / escapeLike / classifyPostgrestError', () => {\n  it('ページ番号を range にする', () => {\n    expect(pageRange(1, 20)).toEqual([0, 19]);\n    expect(pageRange(3, 10)).toEqual([20, 29]);\n  });\n  it('ilike の特殊文字をエスケープする', () => {\n    expect(escapeLike('100%_off\\\\')).toBe('100\\\\%\\\\_off\\\\\\\\');\n  });\n  it('エラーコードの分類', () => {\n    expect(classifyPostgrestError({ code: '23505' })).toBe('conflict');\n    expect(classifyPostgrestError({ code: '42501' })).toBe('forbidden');\n    expect(classifyPostgrestError({ code: 'PGRST116' })).toBe('not_found');\n    expect(classifyPostgrestError({ code: 'PGRST303' })).toBe('unauthorized');\n    expect(classifyPostgrestError({ code: 'XX000' })).toBe('unknown');\n    const e = new SupabaseQueryError({ code: '42501', message: 'new row violates row-level security policy' }, '作成');\n    expect(e.status).toBe(403);\n    expect(JSON.stringify(e)).not.toContain('row-level');\n  });\n});\n\ndescribe('listProjects（range・count・絞り込み）', () => {\n  it('テナントで絞り、range に 1 件多く要求し、Content-Range の件数を total にする', async () => {\n    const { supabase, seen } = client(() => Response.json(rows(21, 20), { headers: { 'Content-Range': '20-40/57' } }));\n    const page = await listProjects(supabase, ORG, { page: 2, pageSize: 20, status: 'active', search: '50%' });\n    expect(page).toMatchObject({ total: 57, page: 2, pageSize: 20, pageCount: 3, hasNext: true });\n    expect(page.items).toHaveLength(20);\n    const q = seen[0]!.url.searchParams;\n    expect(q.get('select')).toBe('id,name,status,created_at,updated_at');\n    expect(q.get('organization_id')).toBe(`eq.${ORG}`);\n    expect(q.get('status')).toBe('eq.active');\n    expect(q.get('name')).toBe('ilike.%50\\\\%%');\n    expect(q.get('order')).toBe('created_at.desc,id.asc');\n    expect(q.get('offset')).toBe('20');\n    expect(q.get('limit')).toBe('21');\n    expect(seen[0]!.headers.get('prefer')).toContain('count=exact');\n    // 型は select の列から推論される\n    expectTypeOf(page.items[0]!).toEqualTypeOf<{ id: string; name: string; status: 'active' | 'archived'; created_at: string; updated_at: string }>();\n  });\n  it('最後のページは hasNext: false、範囲外（416 / PGRST103）は空', async () => {\n    const last = client(() => Response.json(rows(17, 40), { headers: { 'Content-Range': '40-56/57' } }));\n    expect(await listProjects(last.supabase, ORG, { page: 3, pageSize: 20 })).toMatchObject({ total: 57, hasNext: false });\n    const out = client(() => pgError('PGRST103', 416));\n    expect(await listProjects(out.supabase, ORG, { page: 99 })).toEqual({ items: [], total: null, page: 99, pageSize: 20, pageCount: null, hasNext: false });\n  });\n  it('ページの値の誤りは通信前に拒否、DB のエラーは SupabaseQueryError', async () => {\n    const { supabase, seen } = client(() => pgError('42501', 403));\n    await expect(listProjects(supabase, ORG, { pageSize: 1000 })).rejects.toThrow();\n    expect(seen).toHaveLength(0);\n    await expect(listProjects(supabase, ORG)).rejects.toMatchObject({ kind: 'forbidden', status: 403 });\n  });\n  it('count なしでも hasNext を判定する', async () => {\n    const page = await fetchPage(async () => ({ data: [1, 2, 3], error: null }), { pageSize: 2 });\n    expect(page).toEqual({ items: [1, 2], total: null, page: 1, pageSize: 2, pageCount: null, hasNext: true });\n  });\n});\n\ndescribe('取得・作成・更新・RPC', () => {\n  it('getProject は 0 行なら null（maybeSingle）', async () => {\n    const { supabase, seen } = client(() => Response.json([]));\n    await expect(getProject(supabase, ORG, 'p1')).resolves.toBeNull();\n    expect(seen[0]!.url.searchParams.get('id')).toBe('eq.p1');\n    expect(seen[0]!.url.searchParams.get('organization_id')).toBe(`eq.${ORG}`);\n  });\n  it('createProject は 1 行を返し、一意制約違反は conflict', async () => {\n    const row = { id: 'p1', organization_id: ORG, name: 'A', description: null, status: 'active', metadata: {}, created_by: null, created_at: 't', updated_at: 't' };\n    const ok = client(() => Response.json(row, { status: 201 }));\n    await expect(createProject(ok.supabase, { organization_id: ORG, name: 'A' })).resolves.toEqual(row);\n    expect(ok.seen[0]!.method).toBe('POST');\n    expect(ok.seen[0]!.body).toEqual({ organization_id: ORG, name: 'A' });\n    const dup = client(() => pgError('23505', 409));\n    await expect(createProject(dup.supabase, { organization_id: ORG, name: 'A' })).rejects.toMatchObject({ kind: 'conflict', status: 409 });\n  });\n  it('updateProject は該当なし（RLS で見えない行を含む）を not_found にする', async () => {\n    const { supabase, seen } = client(() => Response.json([]));\n    await expect(updateProject(supabase, ORG, 'p1', { name: 'B' })).rejects.toMatchObject({ kind: 'not_found', status: 404 });\n    expect(seen[0]!.method).toBe('PATCH');\n  });\n  it('RPC の結果を型付きで返す', async () => {\n    const { supabase, seen } = client(() => Response.json([{ status: 'active', count: 3 }]));\n    const counts = await countProjectsByStatus(supabase, ORG);\n    expect(counts).toEqual([{ status: 'active', count: 3 }]);\n    expect(seen[0]!.url.pathname).toBe('/rest/v1/rpc/project_counts_by_status');\n    expect(seen[0]!.body).toEqual({ org_id: ORG });\n    expectTypeOf(counts).toEqualTypeOf<{ status: 'active' | 'archived'; count: number }[]>();\n  });\n  it('must は null を not_found にする', async () => {\n    await expect(must(Promise.resolve({ data: null, error: null }))).rejects.toBeInstanceOf(SupabaseQueryError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "supabase gen types で作る Database 型を SupabaseClient に渡し、列の指定から行の型が推論されるクエリを書くための部品。{ data, error } を成功なら値・失敗なら SupabaseQueryError（not_found / conflict / forbidden / unauthorized / invalid_input / unavailable と HTTP の状態）にする must / mustMaybe、range と count によるページング（1 件多く取って次の有無を判定・範囲外は空）、ilike のエスケープ、テナントで絞る projects の一覧・取得・作成・更新・RPC の例を含む。生成物と同じ形の小さな Database 型を同梱する。",
+    "useCases": [
+      "Supabaseを新しい案件に組み込むときの土台として。",
+      "supabase gen types で作る Database 型を SupabaseClient に渡し、列の指定から行の型が推論されるクエリを書くための部品。{ data, error } を成功なら値・失敗なら SupabaseQueryError（not_found / conflict / forbidden / unauthorized / invalid_input / unavailable と HTTP の状態）にする must / mustMaybe、range と count によるページング（1 件多く取って次の有無を判定・範囲外は空）、ilike のエスケープ、テナントで絞る projects の一覧・取得・作成・更新・RPC の例を含む。生成物と同じ形の小さな Database 型を同梱する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "supabaseTypedQueries.ts",
+      "Supabase",
+      "Supabase のクエリに型を付けたい",
+      "supabase gen types の型を使う",
+      "Supabase でページングしたい",
+      "Supabase の range と count の使い方",
+      "Supabase のエラーを例外にしたい",
+      "PostgREST のエラーコードを HTTP に変換",
+      "Supabase の RPC を型付きで呼ぶ",
+      "supabase",
+      "postgrest",
+      "typed-queries",
+      "gen-types",
+      "pagination",
+      "range",
+      "count",
+      "error-handling",
+      "rpc"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@supabase/supabase-js",
+        "range": "^2.119.2",
+        "kind": "runtime",
+        "notes": "型（SupabaseClient・PostgrestError）だけを import する。"
+      },
+      {
+        "name": "zod",
+        "range": "^4.6.7",
+        "kind": "runtime",
+        "notes": "ページの値の検証。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @supabase/supabase-js zod。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "TypedSupabaseClient",
+        "declaration": "export type TypedSupabaseClient = SupabaseClient<Database>;"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "QueryErrorKind",
+        "declaration": "export type QueryErrorKind = 'not_found' | 'conflict' | 'forbidden' | 'unauthorized' | 'invalid_input' | 'unavailable' | 'unknown';"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "classifyPostgrestError",
+        "declaration": "export function classifyPostgrestError(e: Pick<PostgrestError, 'code'>): QueryErrorKind;"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "SupabaseQueryError",
+        "declaration": "export class SupabaseQueryError"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "must",
+        "declaration": "export async function must<T>(query: PromiseLike<Res<T>>, context?: string): Promise<T>;"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "mustMaybe",
+        "declaration": "export async function mustMaybe<T>(query: PromiseLike<Res<T>>, context?: string): Promise<T | null>;"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "PageParams",
+        "declaration": "export const PageParams"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "PageParamsInput",
+        "declaration": "export type PageParamsInput = z.input<typeof PageParams>;"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "pageRange",
+        "declaration": "export function pageRange(page: number, pageSize: number): [from: number, to: number];"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "Page",
+        "declaration": "export interface Page<T> {\n  items: T[];\n  /** count を指定しなかった・範囲外のときは null。 */\n  total: number | null;\n  page: number;\n  pageSize: number;\n  pageCount: number | null;\n  hasNext: boolean;\n}"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "fetchPage",
+        "declaration": "export async function fetchPage<T>(\n  build: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: PostgrestError | null; count?: number | null }>,\n  params: PageParamsInput = {},\n): Promise<Page<T>>;"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "escapeLike",
+        "declaration": "export function escapeLike(s: string): string;"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "Project",
+        "declaration": "export type Project = Tables<'projects'>;"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "ProjectStatus",
+        "declaration": "export type ProjectStatus = Enums<'project_status'>;"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "ListProjectsParams",
+        "declaration": "export const ListProjectsParams"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "listProjects",
+        "declaration": "export async function listProjects(supabase: TypedSupabaseClient, organizationId: string, input: z.input<typeof ListProjectsParams> = {});"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "getProject",
+        "declaration": "export function getProject(supabase: TypedSupabaseClient, organizationId: string, id: string): Promise<Project | null>;"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "createProject",
+        "declaration": "export function createProject(supabase: TypedSupabaseClient, input: TablesInsert<'projects'>): Promise<Project>;"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "updateProject",
+        "declaration": "export async function updateProject(\n  supabase: TypedSupabaseClient,\n  organizationId: string,\n  id: string,\n  patch: Omit<TablesUpdate<'projects'>, 'id' | 'organization_id' | 'created_by' | 'created_at'>,\n): Promise<Project>;"
+      },
+      {
+        "file": "supabaseTypedQueries.ts",
+        "name": "countProjectsByStatus",
+        "declaration": "export function countProjectsByStatus(supabase: TypedSupabaseClient, organizationId: string);"
+      },
+      {
+        "file": "database.types.ts",
+        "name": "Json",
+        "declaration": "export type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[];"
+      },
+      {
+        "file": "database.types.ts",
+        "name": "Database",
+        "declaration": "export type Database = {\n  __InternalSupabase: {\n    PostgrestVersion: '13.0.5';\n  };\n  public: {\n    Tables: {\n      organizations: {\n        Row: { id: string; name: string; slug: string; created_at: string };\n        Insert: { id?: string; name: string; slug: string; created_at?: string };\n        Update: { id?: string; name?: string; slug?: string; created_at?: string };\n        Relationships: [];\n      };\n      projects: {\n        Row: {\n          id: string;\n          organization_id: string;\n          name: string;\n          description: string | null;\n          status: Database['public']['Enums']['project_status'];\n          metadata: Json;\n          created_by: string | null;\n          created_at: string;\n          updated_at: string;\n        };\n        Insert: {\n          id?: string;\n          organization_id: string;\n          name: string;\n          description?: string | null;\n          status?: Database['public']['Enums']['project_status'];\n          metadata?: Json;\n          created_by?: string | null;\n          created_at?: string;\n          updated_at?: string;\n        };\n        Update: {\n          id?: string;\n          organization_id?: string;\n          name?: string;\n          description?: string | null;\n          status?: Database['public']['Enums']['project_status'];\n          metadata?: Json;\n          created_by?: string | null;\n          created_at?: string;\n          updated_at?: string;\n        };\n        Relationships: [\n          {\n            foreignKeyName: 'projects_organization_id_fkey';\n            columns: ['organization_id'];\n            isOneToOne: false;\n            referencedRelation: 'organizations';\n            referencedColumns: ['id'];\n          },\n        ];\n      };\n    };\n    Views: { [_ in never]: never };\n    Functions: {\n      project_counts_by_status: {\n        Args: { org_id: string };\n        Returns: { status: Database['public']['Enums']['project_status']; count: number }[];\n      };\n    };\n    Enums: {\n      project_status: 'active' | 'archived';\n    };\n    CompositeTypes: { [_ in never]: never };\n  };\n};"
+      },
+      {
+        "file": "database.types.ts",
+        "name": "Tables",
+        "declaration": "export type Tables<T extends keyof PublicSchema['Tables']> = PublicSchema['Tables'][T]['Row'];"
+      },
+      {
+        "file": "database.types.ts",
+        "name": "TablesInsert",
+        "declaration": "export type TablesInsert<T extends keyof PublicSchema['Tables']> = PublicSchema['Tables'][T]['Insert'];"
+      },
+      {
+        "file": "database.types.ts",
+        "name": "TablesUpdate",
+        "declaration": "export type TablesUpdate<T extends keyof PublicSchema['Tables']> = PublicSchema['Tables'][T]['Update'];"
+      },
+      {
+        "file": "database.types.ts",
+        "name": "Enums",
+        "declaration": "export type Enums<T extends keyof PublicSchema['Enums']> = PublicSchema['Enums'][T];"
+      },
+      {
+        "file": "database.types.ts",
+        "name": "Constants",
+        "declaration": "export const Constants"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "supabaseTypedQueries.ts、database.types.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（supabaseTypedQueries.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "database.types.ts は例であり、案件では supabase gen types typescript の出力で置き換え、マイグレーションのたびに生成し直す。count: 'exact' は表全体を数えるので大きな表では遅い（目安で足りるなら 'estimated'）。PostgREST の max-rows（既定 1000）を超える range は切り詰められる。並びを一意にしないとページの境目で行が重なる・抜ける。RLS で見えない行は「存在しない」と区別できない（更新・取得は not_found になる）。SupabaseQueryError の message には DB の詳細が入るので、応答には toJSON() の形だけを返す。",
+      "同梱テスト（supabaseTypedQueries.test.ts）で、偽の fetch を渡した本物の supabase-js クライアントにより、一覧の要求（select の列・organization_id・status・ilike のエスケープ・order・offset と limit・Prefer の count）と Content-Range の件数・最後のページ・範囲外（PGRST103）・ページの値の拒否・RLS の拒否、maybeSingle の 0 行、作成の本文と一意制約違反、更新の not_found、RPC の要求と結果を確認し、expectTypeOf で select の列と RPC から推論される型を型検査で確認。実際の Supabase への接続は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（supabaseTypedQueries.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/supabase/supabaseTypedQueries.ts",
+    "commit": null,
+    "sha256": "a5289c461e95c903efe1cd16f2be11c28ea1d095448eeffbf6ef04b1b4ce765b",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "supabaseTypedQueries.ts",
+      "path": "scripts/catalog/stack-library/supabase/supabaseTypedQueries.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "database.types.ts",
+      "path": "scripts/catalog/stack-library/supabase/database.types.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "31ef2bab4629e3749c80b7517c61bfa189797960153e43cdec5fe37e272a959f",
+    "checkedAt": "2026-11-28T10:54:04.130Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.130Z"
+      }
+    ]
+  }
+}

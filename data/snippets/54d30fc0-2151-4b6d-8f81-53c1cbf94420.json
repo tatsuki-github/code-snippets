@@ -1,0 +1,312 @@
+{
+  "schemaVersion": 2,
+  "id": "54d30fc0-2151-4b6d-8f81-53c1cbf94420",
+  "title": "Auth.js v5（next-auth beta）の auth.ts（GitHub・Google・Entra ID、JWT セッション、role を session に載せる、ドメイン制限、proxy.ts での到達判定）",
+  "description": "NextAuth({...}) から handlers / auth / signIn / signOut を export する auth.ts の土台。GitHub・Google・Microsoft Entra ID を環境変数があるものだけ有効にし、JWT セッションの callbacks で role を token と session.user に載せる。サインインを許すメールのドメイン（と Entra のテナント）を制限し、proxy.ts の authorized コールバックでパスごとに未ログイン・権限不足を振り分ける。\n前提・注意: next-auth v5 はベータ版で、マイナー更新でも API が変わることがある（版を固定する）。型拡張（declare module 'next-auth'）は使わず、getSessionUser() で session.user を検証して取り出す。JWT セッションなので、ロールの変更は再サインインまで反映されない（即時に反映するなら jwt コールバックで DB を引く）。GitHub のメールは確認済みとは限らないため、ドメイン制限をかけると既定では通さない（AUTH_TRUST_GITHUB_EMAIL で明示的に許す）。Entra ID の issuer は common ではなくテナント ID 入りにする。proxy.ts の config.matcher はファイル内に直接書く。既存の JWT 署名・パスワード ハッシュの自作スニペットとは別物で、OAuth / OIDC のサインインを Auth.js に任せる。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install next-auth zod。\n検証: 同梱テスト（authjsConfig.test.ts）で、ドメイン制限（サブドメイン・末尾一致の偽装）・Google の email_verified・Entra の tid・GitHub の扱い・ロールの決定・jwt / session コールバック・getSessionUser・オープン リダイレクト対策・パスごとの到達判定、createAuthConfig の環境変数の検証と authorized の 401 / 403 を確認（NextAuth() の呼び出しだけ偽物にし、プロバイダーは本物）。実際の OAuth プロバイダーとのサインインは未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Next.js",
+    "TypeScript",
+    "Auth.js",
+    "zod"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "auth",
+    "認証サービスの組み込み",
+    "案件の土台",
+    "authjs",
+    "next-auth",
+    "oauth",
+    "oidc",
+    "entra-id",
+    "google",
+    "github",
+    "rbac",
+    "proxy",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "authjsConfig.ts",
+      "language": "typescript",
+      "code": "/**\n * Auth.js v5（next-auth 5 beta）の auth.ts 相当。NextAuth({...}) から handlers / auth / signIn / signOut を export する。\n * - プロバイダー: GitHub・Google・Microsoft Entra ID（環境変数があるものだけ有効にする）。\n * - セッション: JWT（DB なし）。callbacks で role を token と session.user に載せる（判定は ./authjsPolicy の純粋な関数）。\n * - サインインを許すドメインの制限（AUTH_ALLOWED_DOMAINS）。Entra はテナント（AUTH_ALLOWED_TENANT_IDS）も絞れる。\n * - 秘密情報は環境変数: AUTH_SECRET（npx auth secret で作る）、AUTH_GITHUB_ID / AUTH_GITHUB_SECRET、AUTH_GOOGLE_ID / AUTH_GOOGLE_SECRET、\n *   AUTH_MICROSOFT_ENTRA_ID_ID / AUTH_MICROSOFT_ENTRA_ID_SECRET / AUTH_MICROSOFT_ENTRA_ID_ISSUER（https://login.microsoftonline.com/<テナントID>/v2.0）。\n * 置き方: プロジェクト直下の auth.ts にこのファイルを置く（または `export { handlers, auth, signIn, signOut } from './authjsConfig'`）。\n * 注意: 既存の「JWT の署名・検証」「パスワードのハッシュ」の自作スニペットとは別物で、OAuth / OIDC のサインインを製品（Auth.js）に任せる。\n * Next.js 16 の proxy.ts は Node.js ランタイムなので、Edge 用に設定を分ける（auth.config.ts）必要はない。\n */\nimport NextAuth, { type NextAuthConfig } from 'next-auth';\nimport GitHub from 'next-auth/providers/github';\nimport Google from 'next-auth/providers/google';\nimport MicrosoftEntraID from 'next-auth/providers/microsoft-entra-id';\nimport type { Provider } from 'next-auth/providers';\nimport { z } from 'zod';\nimport {\n  type AccessRules,\n  type AppRole,\n  type AppSessionUser,\n  type SignInPolicy,\n  decideAccess,\n  decideSignIn,\n  getSessionUser,\n  hasRole,\n  jwtWithRole,\n  policyFromEnv,\n  safeRedirect,\n  sessionWithRole,\n} from './authjsPolicy';\n\nconst envSchema = z.object({\n  AUTH_SECRET: z.string().min(32, 'AUTH_SECRET は 32 文字以上（npx auth secret で生成）'),\n  AUTH_GITHUB_ID: z.string().optional(),\n  AUTH_GITHUB_SECRET: z.string().optional(),\n  AUTH_GOOGLE_ID: z.string().optional(),\n  AUTH_GOOGLE_SECRET: z.string().optional(),\n  AUTH_MICROSOFT_ENTRA_ID_ID: z.string().optional(),\n  AUTH_MICROSOFT_ENTRA_ID_SECRET: z.string().optional(),\n  AUTH_MICROSOFT_ENTRA_ID_ISSUER: z.string().url().optional(),\n  /** セッションの有効期間（秒）。既定 8 時間（業務システム向け。Auth.js の既定は 30 日）。 */\n  AUTH_SESSION_MAX_AGE: z.coerce.number().int().positive().optional(),\n});\n\n/** 到達ルール（案件に合わせて変える）。 */\nexport const ACCESS_RULES: AccessRules = {\n  publicPaths: ['/', '/login', '/api/auth', '/api/health'],\n  roleRequired: [{ prefix: '/admin', role: 'admin' }, { prefix: '/api/admin', role: 'admin' }],\n};\n\nfunction providersFromEnv(env: z.infer<typeof envSchema>): Provider[] {\n  const list: Provider[] = [];\n  if (env.AUTH_GITHUB_ID && env.AUTH_GITHUB_SECRET) list.push(GitHub({ clientId: env.AUTH_GITHUB_ID, clientSecret: env.AUTH_GITHUB_SECRET }));\n  if (env.AUTH_GOOGLE_ID && env.AUTH_GOOGLE_SECRET) {\n    // prompt=select_account: 複数の Google アカウントを持つ人が、意図しないアカウントで入るのを防ぐ\n    list.push(Google({ clientId: env.AUTH_GOOGLE_ID, clientSecret: env.AUTH_GOOGLE_SECRET, authorization: { params: { prompt: 'select_account' } } }));\n  }\n  if (env.AUTH_MICROSOFT_ENTRA_ID_ID && env.AUTH_MICROSOFT_ENTRA_ID_SECRET) {\n    if (!env.AUTH_MICROSOFT_ENTRA_ID_ISSUER) throw new Error('AUTH_MICROSOFT_ENTRA_ID_ISSUER（https://login.microsoftonline.com/<テナントID>/v2.0）を設定してください（common のままにしない）');\n    list.push(MicrosoftEntraID({ clientId: env.AUTH_MICROSOFT_ENTRA_ID_ID, clientSecret: env.AUTH_MICROSOFT_ENTRA_ID_SECRET, issuer: env.AUTH_MICROSOFT_ENTRA_ID_ISSUER }));\n  }\n  if (!list.length) throw new Error('サインインのプロバイダーが 1 つも設定されていません（AUTH_GITHUB_ID などを設定）');\n  return list;\n}\n\n/** 設定を作る（テストや別の構成から使えるように関数にしておく）。 */\nexport function createAuthConfig(rawEnv: Record<string, string | undefined> = process.env, policy: SignInPolicy = policyFromEnv(rawEnv)): NextAuthConfig {\n  const env = envSchema.parse(rawEnv);\n  if (!policy.allowAnyDomain && policy.allowedDomains.length === 0) {\n    throw new Error('AUTH_ALLOWED_DOMAINS が空です。公開サービスなら AUTH_ALLOW_ANY_DOMAIN=true を明示してください');\n  }\n  return {\n    secret: env.AUTH_SECRET,\n    providers: providersFromEnv(env),\n    session: { strategy: 'jwt', maxAge: env.AUTH_SESSION_MAX_AGE ?? 8 * 60 * 60 },\n    pages: { signIn: '/login', error: '/login' },\n    callbacks: {\n      signIn({ user, account, profile }) {\n        const d = decideSignIn({ user, account, profile }, policy);\n        if (!d.ok) console.warn('[auth] サインインを拒否', { provider: account?.provider, reason: d.reason });\n        // false を返すと /login?error=AccessDenied に戻る（理由は画面に出さない）\n        return d.ok;\n      },\n      jwt({ token, account, profile, user }) {\n        return jwtWithRole({ token, account, profile, user }, policy);\n      },\n      session({ session, token }) {\n        return sessionWithRole(session, token);\n      },\n      redirect({ url, baseUrl }) {\n        return safeRedirect(url, baseUrl);\n      },\n      /** proxy.ts で auth を使うときの到達判定。false でサインイン画面へ、Response を返せばそれを使う。 */\n      authorized({ auth, request }) {\n        const decision = decideAccess(request.nextUrl.pathname, getSessionUser(auth), ACCESS_RULES);\n        if (decision === 'allow') return true;\n        const isApi = request.nextUrl.pathname.startsWith('/api/');\n        if (decision === 'login') return isApi ? Response.json({ error: 'unauthorized' }, { status: 401 }) : false;\n        return isApi ? Response.json({ error: 'forbidden' }, { status: 403 }) : Response.redirect(new URL('/403', request.nextUrl));\n      },\n    },\n  };\n}\n\n// 設定は最初の要求で作る（ビルド時に環境変数がなくても落ちない）\nexport const { handlers, auth, signIn, signOut } = NextAuth(() => createAuthConfig());\n\n/** 権限エラー（Route Handler / Server Action で投げ、境界で 401 / 403 にする）。 */\nexport class AuthzError extends Error {\n  constructor(readonly status: 401 | 403, message = status === 401 ? 'ログインが必要です' : '権限がありません') {\n    super(message);\n    this.name = 'AuthzError';\n  }\n}\n\n/** ログイン中のユーザーを返す。未ログインなら AuthzError(401)。Server Component / Server Action / Route Handler で使う。 */\nexport async function requireUser(): Promise<AppSessionUser> {\n  const user = getSessionUser(await auth());\n  if (!user) throw new AuthzError(401);\n  return user;\n}\n\n/** role 以上のユーザーを返す。足りなければ AuthzError(403)。 */\nexport async function requireRole(role: AppRole): Promise<AppSessionUser> {\n  const user = await requireUser();\n  if (!hasRole(user.role, role)) throw new AuthzError(403);\n  return user;\n}\n\n/** Route Handler の本体を包み、AuthzError を JSON の 401 / 403 にする。 */\nexport function withRole<C>(role: AppRole, handler: (req: Request, user: AppSessionUser, ctx: C) => Promise<Response>) {\n  return async (req: Request, ctx: C): Promise<Response> => {\n    try {\n      return await handler(req, await requireRole(role), ctx);\n    } catch (e) {\n      if (e instanceof AuthzError) return Response.json({ error: e.status === 401 ? 'unauthorized' : 'forbidden' }, { status: e.status });\n      throw e;\n    }\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "authjsPolicy.ts",
+      "language": "typescript",
+      "code": "/**\n * Auth.js（next-auth v5）の callbacks と許可判定を、next-auth を読み込まない純粋な関数として切り出したもの。\n * - サインインを許すメールのドメイン（と Entra のテナント）の制限。メールが確認済みかはプロバイダーごとに判定する。\n * - ロール（admin / member / viewer）を JWT に載せ、session.user に写す。型拡張（declare module）は使わず、\n *   getSessionUser() で session から取り出して検証する。\n * - proxy.ts（Next.js 16 の旧 middleware）で使う、パスごとの到達判定。\n * 注意: GitHub のメールは確認済みとは限らない（primary のメールを採る）。ドメイン制限をかけるなら既定では GitHub を通さない。\n */\nimport { z } from 'zod';\n\nexport const APP_ROLES = ['viewer', 'member', 'admin'] as const;\nexport type AppRole = (typeof APP_ROLES)[number];\nconst roleSchema = z.enum(APP_ROLES);\n\nexport interface SignInPolicy {\n  /** サインインを許すメールのドメイン（小文字。例: example.co.jp）。空なら allowAnyDomain が true のときだけ全員を通す。 */\n  allowedDomains: string[];\n  /** true なら allowedDomains のサブドメイン（sub.example.co.jp）も許す。既定 false。 */\n  allowSubdomains?: boolean;\n  /** ドメインを制限しない（一般公開のサービス）。明示したときだけ有効にする。 */\n  allowAnyDomain?: boolean;\n  /** Entra ID でサインインを許すテナント ID（tid）。空なら tid は見ない（ドメインだけで判定）。 */\n  allowedTenantIds?: string[];\n  /** GitHub の primary メールを確認済みとして扱う（GitHub 側で未確認のこともある）。既定 false。 */\n  trustGitHubEmail?: boolean;\n  /** admin にするメール（小文字）。 */\n  adminEmails?: string[];\n  /** Entra のアプリ ロール（roles クレーム）から AppRole への対応。例: { 'App.Admin': 'admin' }。 */\n  entraRoleMap?: Record<string, AppRole>;\n  /** 何にも当たらないときのロール。既定 'member'。 */\n  defaultRole?: AppRole;\n}\n\n/** 'a.com, @B.com ,' → ['a.com', 'b.com']。環境変数（カンマ区切り）から読む用。 */\nexport function parseList(csv: string | undefined): string[] {\n  return (csv ?? '')\n    .split(',')\n    .map((s) => s.trim().toLowerCase().replace(/^@/, ''))\n    .filter(Boolean);\n}\n\n/** メールのドメイン（小文字）。形が不正なら null。 */\nexport function emailDomain(email: string | null | undefined): string | null {\n  if (!email) return null;\n  const m = /^[^\\s@]+@([^\\s@]+\\.[^\\s@]+)$/.exec(email.trim().toLowerCase());\n  return m ? m[1]! : null;\n}\n\nexport function isDomainAllowed(domain: string, policy: Pick<SignInPolicy, 'allowedDomains' | 'allowSubdomains'>): boolean {\n  return policy.allowedDomains.some((d) => domain === d || (policy.allowSubdomains === true && domain.endsWith(`.${d}`)));\n}\n\n/** signIn コールバックに渡る値のうち、判定に使う部分。 */\nexport interface SignInInput {\n  user: { email?: string | null };\n  account?: { provider: string } | null;\n  profile?: Record<string, unknown>;\n}\n\nexport type SignInDecision = { ok: true; email: string } | { ok: false; reason: 'no-email' | 'unverified-email' | 'domain' | 'tenant' };\n\n/** メールが確認済みと言えるか（プロバイダーごと）。 */\nfunction isEmailVerified(provider: string, profile: Record<string, unknown> | undefined, policy: SignInPolicy): boolean {\n  switch (provider) {\n    case 'google':\n      return profile?.email_verified === true;\n    case 'github':\n      return policy.trustGitHubEmail === true;\n    default:\n      // Entra（Workforce / External ID）: email クレームはテナントが発行したもの。tid の制限と合わせて使う。\n      if (provider.startsWith('microsoft-entra-id') || provider.startsWith('entra')) return true;\n      return profile?.email_verified === true;\n  }\n}\n\n/** サインインを許すか。理由付きで返す（ログに残す用。画面には出しすぎない）。 */\nexport function decideSignIn(input: SignInInput, policy: SignInPolicy): SignInDecision {\n  const provider = input.account?.provider ?? '';\n  const email = (input.user.email ?? (typeof input.profile?.email === 'string' ? input.profile.email : null))?.trim().toLowerCase() ?? null;\n  const domain = emailDomain(email);\n  if (!email || !domain) return { ok: false, reason: 'no-email' };\n  if (policy.allowedTenantIds?.length && provider.startsWith('microsoft-entra-id')) {\n    const tid = typeof input.profile?.tid === 'string' ? input.profile.tid.toLowerCase() : '';\n    if (!policy.allowedTenantIds.map((t) => t.toLowerCase()).includes(tid)) return { ok: false, reason: 'tenant' };\n  }\n  if (policy.allowAnyDomain === true) return isEmailVerified(provider, input.profile, policy) ? { ok: true, email } : { ok: false, reason: 'unverified-email' };\n  if (!isEmailVerified(provider, input.profile, policy)) return { ok: false, reason: 'unverified-email' };\n  if (!isDomainAllowed(domain, policy)) return { ok: false, reason: 'domain' };\n  return { ok: true, email };\n}\n\n/** サインイン時のロールを決める（admin のメール一覧 → Entra のアプリ ロール → 既定）。 */\nexport function resolveRole(email: string, profile: Record<string, unknown> | undefined, policy: SignInPolicy): AppRole {\n  if (policy.adminEmails?.includes(email.toLowerCase())) return 'admin';\n  const roles = Array.isArray(profile?.roles) ? profile.roles.filter((r): r is string => typeof r === 'string') : [];\n  const mapped = roles.map((r) => policy.entraRoleMap?.[r]).filter((r): r is AppRole => r !== undefined);\n  if (mapped.length) return mapped.reduce((a, b) => (roleRank(b) > roleRank(a) ? b : a));\n  return policy.defaultRole ?? 'member';\n}\n\nconst roleRank = (r: AppRole) => APP_ROLES.indexOf(r);\n\n/** role が required 以上か（viewer < member < admin）。 */\nexport function hasRole(role: AppRole | null | undefined, required: AppRole): boolean {\n  return role != null && roleRank(role) >= roleRank(required);\n}\n\n/** JWT に載せる独自のクレーム。 */\nexport interface AppTokenClaims {\n  role?: AppRole;\n  provider?: string;\n}\n\n/**\n * jwt コールバックの中身。サインイン直後（account がある）にだけロールを決め、以後はトークンの値を使う。\n * ロールを変えたら再サインインが要る（JWT セッションのため）。即時に反映するならここで DB を引く。\n */\nexport function jwtWithRole<T extends Record<string, unknown>>(\n  params: { token: T; account?: { provider: string } | null; profile?: Record<string, unknown>; user?: { email?: string | null } },\n  policy: SignInPolicy,\n): T & AppTokenClaims {\n  const { token, account, profile, user } = params;\n  if (account) {\n    const email = (user?.email ?? (typeof token.email === 'string' ? token.email : '')).toLowerCase();\n    return { ...token, role: resolveRole(email, profile, policy), provider: account.provider };\n  }\n  const role = roleSchema.safeParse(token.role);\n  return { ...token, role: role.success ? role.data : undefined };\n}\n\n/** アプリで使うセッションのユーザー。 */\nexport interface AppSessionUser {\n  id: string;\n  email: string | null;\n  name: string | null;\n  image: string | null;\n  role: AppRole;\n}\n\n/** session コールバックの中身。token の sub と role を session.user に写す。 */\nexport function sessionWithRole<S extends { user?: { email?: string | null; name?: string | null; image?: string | null }; expires: string }>(\n  session: S,\n  token: { sub?: string; role?: unknown },\n): S & { user: AppSessionUser } {\n  const role = roleSchema.safeParse(token.role);\n  const user: AppSessionUser = {\n    id: token.sub ?? '',\n    email: session.user?.email ?? null,\n    name: session.user?.name ?? null,\n    image: session.user?.image ?? null,\n    role: role.success ? role.data : 'viewer',\n  };\n  return { ...session, user };\n}\n\nconst sessionUserSchema = z.object({\n  id: z.string().min(1),\n  email: z.string().nullable().optional(),\n  name: z.string().nullable().optional(),\n  image: z.string().nullable().optional(),\n  role: roleSchema,\n});\n\n/** auth() の戻り値から、検証したユーザーを取り出す（型拡張の代わり）。未ログイン・形が不正なら null。 */\nexport function getSessionUser(session: { user?: unknown } | null | undefined): AppSessionUser | null {\n  const r = sessionUserSchema.safeParse(session?.user);\n  if (!r.success) return null;\n  return { id: r.data.id, email: r.data.email ?? null, name: r.data.name ?? null, image: r.data.image ?? null, role: r.data.role };\n}\n\n/** redirect コールバック: 同じオリジンか相対パスだけを許す（オープン リダイレクト対策）。 */\nexport function safeRedirect(url: string, baseUrl: string): string {\n  if (url.startsWith('/') && !url.startsWith('//')) return `${baseUrl}${url}`;\n  try {\n    if (new URL(url).origin === new URL(baseUrl).origin) return url;\n  } catch {\n    /* 不正な URL は既定へ */\n  }\n  return baseUrl;\n}\n\nexport interface AccessRules {\n  /** ログインなしで見られるパス（前方一致。'/' は完全一致）。 */\n  publicPaths: string[];\n  /** ロールが要るパス（前方一致。長いものから判定）。 */\n  roleRequired?: { prefix: string; role: AppRole }[];\n}\n\nexport type AccessDecision = 'allow' | 'login' | 'forbidden';\n\nconst matchPrefix = (pathname: string, prefix: string) =>\n  prefix === '/' ? pathname === '/' : pathname === prefix || pathname.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`);\n\n/** パスとセッションから到達を判定する（proxy.ts の authorized コールバック用）。 */\nexport function decideAccess(pathname: string, user: AppSessionUser | null, rules: AccessRules): AccessDecision {\n  if (rules.publicPaths.some((p) => matchPrefix(pathname, p))) return 'allow';\n  if (!user) return 'login';\n  const rule = [...(rules.roleRequired ?? [])].sort((a, b) => b.prefix.length - a.prefix.length).find((r) => matchPrefix(pathname, r.prefix));\n  if (rule && !hasRole(user.role, rule.role)) return 'forbidden';\n  return 'allow';\n}\n\n/** 環境変数からポリシーを作る（AUTH_ALLOWED_DOMAINS など）。 */\nexport function policyFromEnv(env: Record<string, string | undefined>): SignInPolicy {\n  return {\n    allowedDomains: parseList(env.AUTH_ALLOWED_DOMAINS),\n    allowSubdomains: env.AUTH_ALLOW_SUBDOMAINS === 'true',\n    allowAnyDomain: env.AUTH_ALLOW_ANY_DOMAIN === 'true',\n    allowedTenantIds: parseList(env.AUTH_ALLOWED_TENANT_IDS),\n    trustGitHubEmail: env.AUTH_TRUST_GITHUB_EMAIL === 'true',\n    adminEmails: parseList(env.AUTH_ADMIN_EMAILS),\n    entraRoleMap: { 'App.Admin': 'admin', 'App.Member': 'member', 'App.Viewer': 'viewer' },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.tsx",
+      "language": "tsx",
+      "code": "/**\n * Auth.js v5 の組み込み例（Next.js 16 App Router）。1 ファイルにまとめてあるが、実際は下のコメントのファイルに分けて置く。\n *\n * 1) auth.ts（プロジェクト直下）: authjsConfig.ts をそのまま置く（authjsPolicy.ts も同じ場所に）。\n * 2) app/api/auth/[...nextauth]/route.ts:\n *      export { GET, POST } from '@/auth'          // handlers を分割代入で再エクスポートする形でもよい\n *    （このスニペットでは下の `GET` / `POST` の定義と同じ）\n * 3) proxy.ts（Next.js 16 で middleware.ts から改名。関数名も proxy）:\n *      export { auth as proxy } from '@/auth'      // callbacks.authorized が到達を判定する\n *      export const config = { matcher: ['/((?!_next/static|_next/image|favicon.ico).*)'] }\n *    config は proxy.ts の中に直接書く（ビルド時に静的に読まれるため、別ファイルからの再エクスポートは不可）。\n * 4) .env.local:\n *      AUTH_SECRET=...（npx auth secret）\n *      AUTH_ALLOWED_DOMAINS=example.co.jp\n *      AUTH_ADMIN_EMAILS=admin@example.co.jp\n *      AUTH_GOOGLE_ID=... / AUTH_GOOGLE_SECRET=...\n *      AUTH_MICROSOFT_ENTRA_ID_ID=... / AUTH_MICROSOFT_ENTRA_ID_SECRET=... / AUTH_MICROSOFT_ENTRA_ID_ISSUER=https://login.microsoftonline.com/<テナントID>/v2.0\n *    各プロバイダーのリダイレクト URI は https://<ホスト>/api/auth/callback/<github|google|microsoft-entra-id>。\n * 5) 権限不足の画面は /403 にリダイレクトされるので、app/403/page.tsx を用意する（ACCESS_RULES と合わせて変えてよい）。\n */\nimport { redirect } from 'next/navigation';\nimport { NextResponse } from 'next/server';\nimport { AuthzError, auth, handlers, requireRole, requireUser, signIn, signOut, withRole } from './authjsConfig';\nimport { getSessionUser, hasRole } from './authjsPolicy';\n\n// --- app/api/auth/[...nextauth]/route.ts ---\nexport const { GET, POST } = handlers;\n\n// --- proxy.ts（独自の処理を足す場合）---\n// auth(fn) で包むと req.auth にセッションが入る。到達判定は callbacks.authorized が先に行う。\nexport const proxy = auth((req) => {\n  const user = getSessionUser(req.auth);\n  const res = NextResponse.next();\n  if (user) res.headers.set('x-user-role', user.role);\n  return res;\n});\n\n// --- app/dashboard/page.tsx（Server Component）---\nexport async function DashboardPage() {\n  const user = getSessionUser(await auth());\n  if (!user) redirect('/login');\n  return (\n    <main>\n      <p>{user.name ?? user.email} さん（{user.role}）</p>\n      {hasRole(user.role, 'admin') && <a href=\"/admin\">管理画面</a>}\n      <form\n        action={async () => {\n          'use server';\n          await signOut({ redirectTo: '/' });\n        }}\n      >\n        <button type=\"submit\">ログアウト</button>\n      </form>\n    </main>\n  );\n}\n\n// --- app/login/page.tsx ---\nexport function LoginPage() {\n  return (\n    <main>\n      {(['google', 'microsoft-entra-id', 'github'] as const).map((provider) => (\n        <form\n          key={provider}\n          action={async () => {\n            'use server';\n            await signIn(provider, { redirectTo: '/dashboard' });\n          }}\n        >\n          <button type=\"submit\">{provider} でログイン</button>\n        </form>\n      ))}\n    </main>\n  );\n}\n\n// --- app/admin/actions.ts（'use server' をファイル先頭に書く）---\nexport async function deleteProject(formData: FormData): Promise<{ ok: true } | { ok: false; error: string }> {\n  'use server';\n  try {\n    const admin = await requireRole('admin'); // 画面を隠すだけでなく、Server Action の中で必ず確認する\n    const id = String(formData.get('id') ?? '');\n    if (!/^[0-9a-f-]{36}$/.test(id)) return { ok: false, error: 'id が不正です' };\n    console.info('削除', { id, by: admin.id });\n    return { ok: true };\n  } catch (e) {\n    if (e instanceof AuthzError) return { ok: false, error: e.message };\n    throw e;\n  }\n}\n\n// --- app/api/me/route.ts ---\nexport async function meRoute(): Promise<Response> {\n  try {\n    const user = await requireUser();\n    return Response.json({ id: user.id, role: user.role });\n  } catch (e) {\n    if (e instanceof AuthzError) return Response.json({ error: e.message }, { status: e.status });\n    throw e;\n  }\n}\n\n// --- app/api/admin/users/route.ts（withRole で包む）---\nexport const adminUsersRoute = withRole('admin', async (_req, user) => Response.json({ requestedBy: user.id, users: [] }));\n",
+      "role": "example"
+    },
+    {
+      "name": "authjsConfig.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it, vi } from 'vitest';\n\n// next-auth 本体は Next.js の実行環境（next/server の解決）を前提にするため、NextAuth() だけを偽物にする。\n// プロバイダー（@auth/core）と callbacks は本物を使う。\nvi.mock('next-auth', () => ({\n  default: () => ({ handlers: { GET: vi.fn(), POST: vi.fn() }, auth: vi.fn(), signIn: vi.fn(), signOut: vi.fn() }),\n}));\nimport {\n  decideAccess,\n  decideSignIn,\n  emailDomain,\n  getSessionUser,\n  hasRole,\n  jwtWithRole,\n  parseList,\n  policyFromEnv,\n  resolveRole,\n  safeRedirect,\n  sessionWithRole,\n  type AccessRules,\n  type SignInPolicy,\n} from './authjsPolicy';\n\nconst policy: SignInPolicy = {\n  allowedDomains: ['example.co.jp'],\n  allowedTenantIds: ['11111111-1111-1111-1111-111111111111'],\n  adminEmails: ['boss@example.co.jp'],\n  entraRoleMap: { 'App.Admin': 'admin', 'App.Viewer': 'viewer' },\n};\nconst google = { provider: 'google' };\nconst entra = { provider: 'microsoft-entra-id' };\nconst github = { provider: 'github' };\nconst TID = '11111111-1111-1111-1111-111111111111';\n\ndescribe('parseList / emailDomain', () => {\n  it('カンマ区切りを小文字にし、@ と空要素を除く', () => {\n    expect(parseList(' Example.co.jp, @Sub.Example.com ,, ')).toEqual(['example.co.jp', 'sub.example.com']);\n    expect(parseList(undefined)).toEqual([]);\n  });\n  it('メールのドメインを取り出す。形が不正なら null', () => {\n    expect(emailDomain('Taro@Example.CO.JP')).toBe('example.co.jp');\n    expect(emailDomain('no-at-mark')).toBeNull();\n    expect(emailDomain('a@localhost')).toBeNull();\n    expect(emailDomain(null)).toBeNull();\n  });\n});\n\ndescribe('decideSignIn', () => {\n  it('Google は email_verified が true で、許可ドメインなら通す', () => {\n    expect(decideSignIn({ user: { email: 'Taro@example.co.jp' }, account: google, profile: { email_verified: true } }, policy)).toEqual({ ok: true, email: 'taro@example.co.jp' });\n  });\n  it('Google でもメール未確認なら拒否する', () => {\n    expect(decideSignIn({ user: { email: 'taro@example.co.jp' }, account: google, profile: { email_verified: false } }, policy)).toEqual({ ok: false, reason: 'unverified-email' });\n  });\n  it('許可していないドメインと、ドメインの末尾だけ一致する偽装を拒否する', () => {\n    const p = { email_verified: true };\n    expect(decideSignIn({ user: { email: 'x@other.com' }, account: google, profile: p }, policy)).toMatchObject({ ok: false, reason: 'domain' });\n    expect(decideSignIn({ user: { email: 'x@evilexample.co.jp' }, account: google, profile: p }, policy)).toMatchObject({ ok: false, reason: 'domain' });\n    expect(decideSignIn({ user: { email: 'x@sub.example.co.jp' }, account: google, profile: p }, policy)).toMatchObject({ ok: false, reason: 'domain' });\n    expect(decideSignIn({ user: { email: 'x@sub.example.co.jp' }, account: google, profile: p }, { ...policy, allowSubdomains: true })).toMatchObject({ ok: true });\n  });\n  it('Entra は tid が許可テナントのときだけ通す', () => {\n    expect(decideSignIn({ user: { email: 'a@example.co.jp' }, account: entra, profile: { tid: TID } }, policy)).toMatchObject({ ok: true });\n    expect(decideSignIn({ user: { email: 'a@example.co.jp' }, account: entra, profile: { tid: '22222222-2222-2222-2222-222222222222' } }, policy)).toEqual({ ok: false, reason: 'tenant' });\n    expect(decideSignIn({ user: { email: 'a@example.co.jp' }, account: entra, profile: {} }, policy)).toEqual({ ok: false, reason: 'tenant' });\n  });\n  it('GitHub は既定では未確認扱い。trustGitHubEmail で許す', () => {\n    expect(decideSignIn({ user: { email: 'a@example.co.jp' }, account: github }, policy)).toEqual({ ok: false, reason: 'unverified-email' });\n    expect(decideSignIn({ user: { email: 'a@example.co.jp' }, account: github }, { ...policy, trustGitHubEmail: true })).toMatchObject({ ok: true });\n  });\n  it('メールがなければ拒否する。user にないときは profile.email を使う', () => {\n    expect(decideSignIn({ user: {}, account: google, profile: { email_verified: true } }, policy)).toEqual({ ok: false, reason: 'no-email' });\n    expect(decideSignIn({ user: {}, account: google, profile: { email: 'b@example.co.jp', email_verified: true } }, policy)).toMatchObject({ ok: true });\n  });\n  it('allowAnyDomain でもメールの確認は要る', () => {\n    const open: SignInPolicy = { allowedDomains: [], allowAnyDomain: true };\n    expect(decideSignIn({ user: { email: 'x@any.dev' }, account: google, profile: { email_verified: true } }, open)).toMatchObject({ ok: true });\n    expect(decideSignIn({ user: { email: 'x@any.dev' }, account: github }, open)).toMatchObject({ ok: false, reason: 'unverified-email' });\n  });\n});\n\ndescribe('ロール', () => {\n  it('admin のメール → Entra のアプリ ロール（高い方）→ 既定の順に決める', () => {\n    expect(resolveRole('Boss@example.co.jp', undefined, policy)).toBe('admin');\n    expect(resolveRole('a@example.co.jp', { roles: ['App.Viewer', 'App.Admin', 'Unknown'] }, policy)).toBe('admin');\n    expect(resolveRole('a@example.co.jp', { roles: ['App.Viewer'] }, policy)).toBe('viewer');\n    expect(resolveRole('a@example.co.jp', { roles: 'App.Admin' }, policy)).toBe('member');\n    expect(resolveRole('a@example.co.jp', undefined, { ...policy, defaultRole: 'viewer' })).toBe('viewer');\n  });\n  it('hasRole は viewer < member < admin', () => {\n    expect(hasRole('admin', 'member')).toBe(true);\n    expect(hasRole('member', 'member')).toBe(true);\n    expect(hasRole('viewer', 'member')).toBe(false);\n    expect(hasRole(null, 'viewer')).toBe(false);\n  });\n});\n\ndescribe('jwt / session コールバック', () => {\n  it('サインイン直後（account あり）にロールと provider を載せる', () => {\n    const t = jwtWithRole({ token: { sub: 'u1', email: 'boss@example.co.jp' }, account: entra, profile: {}, user: { email: 'boss@example.co.jp' } }, policy);\n    expect(t).toMatchObject({ sub: 'u1', role: 'admin', provider: 'microsoft-entra-id' });\n  });\n  it('以後はトークンの値を使い、不正な role は落とす', () => {\n    expect(jwtWithRole({ token: { sub: 'u1', role: 'member' } }, policy).role).toBe('member');\n    expect(jwtWithRole({ token: { sub: 'u1', role: 'superuser' } }, policy).role).toBeUndefined();\n  });\n  it('session.user に id と role を写し、getSessionUser で取り出せる', () => {\n    const s = sessionWithRole({ user: { email: 'a@example.co.jp', name: 'A' }, expires: '2030-01-01T00:00:00.000Z' }, { sub: 'u1', role: 'member' });\n    expect(s.user).toEqual({ id: 'u1', email: 'a@example.co.jp', name: 'A', image: null, role: 'member' });\n    expect(getSessionUser(s)).toEqual(s.user);\n  });\n  it('token に role がなければ最小の viewer にする', () => {\n    expect(sessionWithRole({ expires: 'x' }, { sub: 'u1' }).user.role).toBe('viewer');\n  });\n  it('getSessionUser は未ログイン・形が不正なら null', () => {\n    expect(getSessionUser(null)).toBeNull();\n    expect(getSessionUser({ user: { id: 'u1', role: 'root' } })).toBeNull();\n    expect(getSessionUser({ user: { id: '', role: 'admin' } })).toBeNull();\n  });\n});\n\ndescribe('safeRedirect', () => {\n  const base = 'https://app.example.co.jp';\n  it('相対パスと同じオリジンは通し、他のオリジンとプロトコル相対は既定に戻す', () => {\n    expect(safeRedirect('/dashboard?x=1', base)).toBe(`${base}/dashboard?x=1`);\n    expect(safeRedirect(`${base}/a`, base)).toBe(`${base}/a`);\n    expect(safeRedirect('https://evil.example.com/a', base)).toBe(base);\n    expect(safeRedirect('//evil.example.com', base)).toBe(base);\n    expect(safeRedirect('javascript:alert(1)', base)).toBe(base);\n  });\n});\n\ndescribe('decideAccess', () => {\n  const rules: AccessRules = { publicPaths: ['/', '/login', '/api/auth'], roleRequired: [{ prefix: '/admin', role: 'admin' }, { prefix: '/admin/reports', role: 'member' }] };\n  const member = { id: 'u1', email: null, name: null, image: null, role: 'member' as const };\n  it('公開パスはログインなしで通す（/ は完全一致）', () => {\n    expect(decideAccess('/', null, rules)).toBe('allow');\n    expect(decideAccess('/api/auth/callback/google', null, rules)).toBe('allow');\n    expect(decideAccess('/dashboard', null, rules)).toBe('login');\n    expect(decideAccess('/loginx', null, rules)).toBe('login');\n  });\n  it('ロールが要るパスは不足なら forbidden。長い prefix のルールを優先する', () => {\n    expect(decideAccess('/admin', member, rules)).toBe('forbidden');\n    expect(decideAccess('/admin/users', member, rules)).toBe('forbidden');\n    expect(decideAccess('/admin/reports/1', member, rules)).toBe('allow');\n    expect(decideAccess('/administrator', member, rules)).toBe('allow');\n    expect(decideAccess('/admin', { ...member, role: 'admin' }, rules)).toBe('allow');\n  });\n});\n\ndescribe('policyFromEnv', () => {\n  it('環境変数から読む', () => {\n    const p = policyFromEnv({ AUTH_ALLOWED_DOMAINS: 'example.co.jp', AUTH_ADMIN_EMAILS: 'Boss@example.co.jp', AUTH_TRUST_GITHUB_EMAIL: 'true' });\n    expect(p).toMatchObject({ allowedDomains: ['example.co.jp'], adminEmails: ['boss@example.co.jp'], trustGitHubEmail: true, allowAnyDomain: false });\n  });\n});\n\ndescribe('createAuthConfig（next-auth の設定）', () => {\n  const env = { AUTH_SECRET: 'x'.repeat(32), AUTH_ALLOWED_DOMAINS: 'example.co.jp', AUTH_GOOGLE_ID: 'gid', AUTH_GOOGLE_SECRET: 'gsecret' };\n  it('環境変数があるプロバイダーだけを有効にし、JWT セッションにする', async () => {\n    const { createAuthConfig } = await import('./authjsConfig');\n    const c = createAuthConfig(env);\n    expect(c.providers.map((p) => (typeof p === 'function' ? p() : p).id)).toEqual(['google']);\n    expect(c.session).toEqual({ strategy: 'jwt', maxAge: 8 * 60 * 60 });\n    const allowed = await c.callbacks!.signIn!({ user: { email: 'a@example.co.jp' }, account: { provider: 'google', type: 'oidc', providerAccountId: '1' }, profile: { email_verified: true } });\n    expect(allowed).toBe(true);\n  });\n  it('AUTH_SECRET が短い・ドメイン未設定・プロバイダーなし・Entra の issuer なしはエラー', async () => {\n    const { createAuthConfig } = await import('./authjsConfig');\n    expect(() => createAuthConfig({ ...env, AUTH_SECRET: 'short' })).toThrow(/AUTH_SECRET/);\n    expect(() => createAuthConfig({ ...env, AUTH_ALLOWED_DOMAINS: '' })).toThrow(/AUTH_ALLOWED_DOMAINS/);\n    expect(() => createAuthConfig({ AUTH_SECRET: env.AUTH_SECRET, AUTH_ALLOWED_DOMAINS: 'example.co.jp' })).toThrow(/プロバイダー/);\n    expect(() => createAuthConfig({ ...env, AUTH_MICROSOFT_ENTRA_ID_ID: 'id', AUTH_MICROSOFT_ENTRA_ID_SECRET: 's' })).toThrow(/ISSUER/);\n  });\n  it('authorized は API の未ログインに 401、権限不足に 403 を返す', async () => {\n    const { NextRequest } = await import('next/server');\n    const { createAuthConfig } = await import('./authjsConfig');\n    const authorized = createAuthConfig(env).callbacks!.authorized!;\n    const req = (path: string) => new NextRequest(`https://app.example.co.jp${path}`);\n    expect(await authorized({ request: req('/'), auth: null })).toBe(true);\n    expect(await authorized({ request: req('/dashboard'), auth: null })).toBe(false);\n    expect(((await authorized({ request: req('/api/items'), auth: null })) as Response).status).toBe(401);\n    const member = { user: { id: 'u1', role: 'member' }, expires: '2030-01-01T00:00:00.000Z' };\n    expect(((await authorized({ request: req('/api/admin/users'), auth: member })) as Response).status).toBe(403);\n    expect(((await authorized({ request: req('/admin'), auth: member })) as Response).headers.get('location')).toBe('https://app.example.co.jp/403');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "NextAuth({...}) から handlers / auth / signIn / signOut を export する auth.ts の土台。GitHub・Google・Microsoft Entra ID を環境変数があるものだけ有効にし、JWT セッションの callbacks で role を token と session.user に載せる。サインインを許すメールのドメイン（と Entra のテナント）を制限し、proxy.ts の authorized コールバックでパスごとに未ログイン・権限不足を振り分ける。",
+    "useCases": [
+      "認証サービスの組み込みを新しい案件に組み込むときの土台として。",
+      "NextAuth({...}) から handlers / auth / signIn / signOut を export する auth.ts の土台。GitHub・Google・Microsoft Entra ID を環境変数があるものだけ有効にし、JWT セッションの callbacks で role を token と session.user に載せる。サインインを許すメールのドメイン（と Entra のテナント）を制限し、proxy.ts の authorized コールバックでパスごとに未ログイン・権限不足を振り分ける。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "authjsConfig.ts",
+      "認証サービスの組み込み",
+      "Next.js にログインを付けたい",
+      "Auth.js で Google と Microsoft のログイン",
+      "会社のドメインだけログインを許したい",
+      "セッションにロールを載せたい",
+      "next-auth v5 の auth.ts",
+      "authjs",
+      "next-auth",
+      "oauth",
+      "oidc",
+      "entra-id",
+      "google",
+      "github",
+      "rbac",
+      "proxy"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "next-auth",
+        "range": "^5.0.0-beta.32",
+        "kind": "runtime",
+        "notes": "Auth.js の Next.js 版（v5 はベータ版。プロバイダーは next-auth/providers/*）。"
+      },
+      {
+        "name": "zod",
+        "range": "^4.6.7",
+        "kind": "runtime",
+        "notes": "環境変数とセッションの値の検証。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install next-auth zod。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "authjsConfig.ts",
+        "name": "ACCESS_RULES",
+        "declaration": "export const ACCESS_RULES: AccessRules"
+      },
+      {
+        "file": "authjsConfig.ts",
+        "name": "createAuthConfig",
+        "declaration": "export function createAuthConfig(rawEnv: Record<string, string | undefined> = process.env, policy: SignInPolicy = policyFromEnv(rawEnv)): NextAuthConfig;"
+      },
+      {
+        "file": "authjsConfig.ts",
+        "name": "{ handlers, auth, signIn, signOut }",
+        "declaration": "export const { handlers, auth, signIn, signOut }"
+      },
+      {
+        "file": "authjsConfig.ts",
+        "name": "AuthzError",
+        "declaration": "export class AuthzError"
+      },
+      {
+        "file": "authjsConfig.ts",
+        "name": "requireUser",
+        "declaration": "export async function requireUser(): Promise<AppSessionUser>;"
+      },
+      {
+        "file": "authjsConfig.ts",
+        "name": "requireRole",
+        "declaration": "export async function requireRole(role: AppRole): Promise<AppSessionUser>;"
+      },
+      {
+        "file": "authjsConfig.ts",
+        "name": "withRole",
+        "declaration": "export function withRole<C>(role: AppRole, handler: (req: Request, user: AppSessionUser, ctx: C) => Promise<Response>);"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "APP_ROLES",
+        "declaration": "export const APP_ROLES"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "AppRole",
+        "declaration": "export type AppRole = (typeof APP_ROLES)[number];"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "SignInPolicy",
+        "declaration": "export interface SignInPolicy {\n  /** サインインを許すメールのドメイン（小文字。例: example.co.jp）。空なら allowAnyDomain が true のときだけ全員を通す。 */\n  allowedDomains: string[];\n  /** true なら allowedDomains のサブドメイン（sub.example.co.jp）も許す。既定 false。 */\n  allowSubdomains?: boolean;\n  /** ドメインを制限しない（一般公開のサービス）。明示したときだけ有効にする。 */\n  allowAnyDomain?: boolean;\n  /** Entra ID でサインインを許すテナント ID（tid）。空なら tid は見ない（ドメインだけで判定）。 */\n  allowedTenantIds?: string[];\n  /** GitHub の primary メールを確認済みとして扱う（GitHub 側で未確認のこともある）。既定 false。 */\n  trustGitHubEmail?: boolean;\n  /** admin にするメール（小文字）。 */\n  adminEmails?: string[];\n  /** Entra のアプリ ロール（roles クレーム）から AppRole への対応。例: { 'App.Admin': 'admin' }。 */\n  entraRoleMap?: Record<string, AppRole>;\n  /** 何にも当たらないときのロール。既定 'member'。 */\n  defaultRole?: AppRole;\n}"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "parseList",
+        "declaration": "export function parseList(csv: string | undefined): string[];"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "emailDomain",
+        "declaration": "export function emailDomain(email: string | null | undefined): string | null;"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "isDomainAllowed",
+        "declaration": "export function isDomainAllowed(domain: string, policy: Pick<SignInPolicy, 'allowedDomains' | 'allowSubdomains'>): boolean;"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "SignInInput",
+        "declaration": "export interface SignInInput {\n  user: { email?: string | null };\n  account?: { provider: string } | null;\n  profile?: Record<string, unknown>;\n}"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "SignInDecision",
+        "declaration": "export type SignInDecision = { ok: true; email: string } | { ok: false; reason: 'no-email' | 'unverified-email' | 'domain' | 'tenant' };"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "decideSignIn",
+        "declaration": "export function decideSignIn(input: SignInInput, policy: SignInPolicy): SignInDecision;"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "resolveRole",
+        "declaration": "export function resolveRole(email: string, profile: Record<string, unknown> | undefined, policy: SignInPolicy): AppRole;"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "hasRole",
+        "declaration": "export function hasRole(role: AppRole | null | undefined, required: AppRole): boolean;"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "AppTokenClaims",
+        "declaration": "export interface AppTokenClaims {\n  role?: AppRole;\n  provider?: string;\n}"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "jwtWithRole",
+        "declaration": "export function jwtWithRole<T extends Record<string, unknown>>(\n  params: { token: T; account?: { provider: string } | null; profile?: Record<string, unknown>; user?: { email?: string | null } },\n  policy: SignInPolicy,\n): T & AppTokenClaims;"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "AppSessionUser",
+        "declaration": "export interface AppSessionUser {\n  id: string;\n  email: string | null;\n  name: string | null;\n  image: string | null;\n  role: AppRole;\n}"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "sessionWithRole",
+        "declaration": "export function sessionWithRole<S extends { user?: { email?: string | null; name?: string | null; image?: string | null }; expires: string }>(\n  session: S,\n  token: { sub?: string; role?: unknown },\n): S & { user: AppSessionUser };"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "getSessionUser",
+        "declaration": "export function getSessionUser(session: { user?: unknown } | null | undefined): AppSessionUser | null;"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "safeRedirect",
+        "declaration": "export function safeRedirect(url: string, baseUrl: string): string;"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "AccessRules",
+        "declaration": "export interface AccessRules {\n  /** ログインなしで見られるパス（前方一致。'/' は完全一致）。 */\n  publicPaths: string[];\n  /** ロールが要るパス（前方一致。長いものから判定）。 */\n  roleRequired?: { prefix: string; role: AppRole }[];\n}"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "AccessDecision",
+        "declaration": "export type AccessDecision = 'allow' | 'login' | 'forbidden';"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "decideAccess",
+        "declaration": "export function decideAccess(pathname: string, user: AppSessionUser | null, rules: AccessRules): AccessDecision;"
+      },
+      {
+        "file": "authjsPolicy.ts",
+        "name": "policyFromEnv",
+        "declaration": "export function policyFromEnv(env: Record<string, string | undefined>): SignInPolicy;"
+      }
+    ],
+    "exampleFiles": [
+      "example.tsx"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "authjsConfig.ts、authjsPolicy.ts を配置する（import のパスを調整する）。",
+      "example.tsx を参考に組み込む。",
+      "同梱のテスト（authjsConfig.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "next-auth v5 はベータ版で、マイナー更新でも API が変わることがある（版を固定する）。型拡張（declare module 'next-auth'）は使わず、getSessionUser() で session.user を検証して取り出す。JWT セッションなので、ロールの変更は再サインインまで反映されない（即時に反映するなら jwt コールバックで DB を引く）。GitHub のメールは確認済みとは限らないため、ドメイン制限をかけると既定では通さない（AUTH_TRUST_GITHUB_EMAIL で明示的に許す）。Entra ID の issuer は common ではなくテナント ID 入りにする。proxy.ts の config.matcher はファイル内に直接書く。既存の JWT 署名・パスワード ハッシュの自作スニペットとは別物で、OAuth / OIDC のサインインを Auth.js に任せる。",
+      "同梱テスト（authjsConfig.test.ts）で、ドメイン制限（サブドメイン・末尾一致の偽装）・Google の email_verified・Entra の tid・GitHub の扱い・ロールの決定・jwt / session コールバック・getSessionUser・オープン リダイレクト対策・パスごとの到達判定、createAuthConfig の環境変数の検証と authorized の 401 / 403 を確認（NextAuth() の呼び出しだけ偽物にし、プロバイダーは本物）。実際の OAuth プロバイダーとのサインインは未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（authjsConfig.test.ts）を実行する。",
+      "example.tsx の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/auth/authjsConfig.ts",
+    "commit": null,
+    "sha256": "3f32118bddf9015d33ef7b0c8c45944e9fb5a44a90ede885f741a7f2d252df4e",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "authjsConfig.ts",
+      "path": "scripts/catalog/stack-library/auth/authjsConfig.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "authjsPolicy.ts",
+      "path": "scripts/catalog/stack-library/auth/authjsPolicy.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "30dfbd9814623a94aef291ad27e4e122103a32db93351fbc09d94f3b942a0237",
+    "checkedAt": "2026-11-28T10:54:04.090Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.090Z"
+      }
+    ]
+  }
+}

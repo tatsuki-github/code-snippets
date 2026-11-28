@@ -1,0 +1,195 @@
+{
+  "schemaVersion": 2,
+  "id": "7562f4eb-711e-4dfd-a46c-dafe3741f7e6",
+  "title": "proxy.ts でのログイン保護（Next.js 16 の旧 middleware：保護パスの判定・jose でのセッション Cookie の検証・/login?callbackUrl= へのリダイレクト・API は 401 JSON・matcher）",
+  "description": "Next.js 16 で middleware から改名された proxy.ts で、保護するパスを境界つきの前方一致で判定し、セッション Cookie を差し替え可能な関数（同梱は jose の HS256 / JWKS 検証）で確かめる。未ログインのページは /login?callbackUrl=<元のパス> へ、API は 401 の JSON を返し、壊れた Cookie を消し、利用者 ID を偽装できないリクエスト ヘッダーで下流へ渡す。\n前提・注意: proxy は Node.js ランタイム固定で runtime を指定できない（edge が必要なら旧 middleware.ts のまま）。config.matcher はビルド時に静的解析されるので proxy.ts に字面で書く。proxy の判定は入口の楽観的な確認にすぎず、matcher の変更や Server Action の移動で外れることがあるので、データを返す Server Component・Route Handler・Server Action の中でも必ずセッションを確かめる。HS256 の鍵は 32 バイト以上。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install next jose。\n検証: 同梱テスト（authProxy.test.ts）で jose の SignJWT で作ったトークンと NextRequest を使い、境界つきのパス判定、callbackUrl の絞り込み（//・/\\・制御文字）、期限切れ・署名違い・iss 違いの拒否、ページのリダイレクトと API の 401、publicPaths、x-user-id の付与と偽装ヘッダーの除去、壊れた Cookie の削除、ログイン済みの /login からの戻り、Bearer の受け付けを確認。実際の Next.js のビルド（matcher の解析）と外部 IdP の JWKS への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Next.js",
+    "TypeScript",
+    "jose"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "nextjs",
+    "Next.js App Router",
+    "案件の土台",
+    "proxy",
+    "middleware",
+    "authentication",
+    "jwt",
+    "jose",
+    "session-cookie",
+    "open-redirect",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "authProxy.ts",
+      "language": "typescript",
+      "code": "/**\n * proxy.ts（Next.js 16 で middleware から改名）でのログイン保護。\n * - 保護するパスを前方一致（境界つき: '/dashboard' は '/dashboard/x' に効き '/dashboards' には効かない）で判定する。publicPaths が優先。\n * - セッション Cookie の検証は差し替え可能な関数（verifySession）。jose で JWT を検証する createJoseVerifier を同梱（HS256 の共有鍵 / JWKS）。\n * - 未ログイン: ページは /login?callbackUrl=<元のパス+クエリ> へリダイレクト、API（apiPrefix 配下）は 401 の JSON。\n * - 検証に失敗した Cookie は消す。ログイン済みで /login を開いたら callbackUrl（サイト内だけ）か '/' へ戻す。\n * - 下流（Server Components / Route Handlers）へ利用者 ID をリクエスト ヘッダー（既定 x-user-id）で渡す。外から送られた同名ヘッダーは必ず消す。\n *\n * 置き場所: プロジェクト直下（または src/）の proxy.ts。config.matcher はビルド時に静的解析されるので proxy.ts に直接書く（再エクスポートしない）:\n *   import { createAuthProxy, createJoseVerifier } from '@/lib/auth-proxy';\n *   export const proxy = createAuthProxy({ protectedPaths: ['/dashboard', '/api/private'], verifySession: createJoseVerifier({ secret: process.env.SESSION_SECRET! }) });\n *   export const config = { matcher: ['/((?!_next/static|_next/image|favicon.ico|sitemap.xml|robots.txt|.*\\\\.(?:png|jpg|svg|webp|ico)$).*)'] };\n * 注意:\n * - proxy は Node.js ランタイム固定（runtime の指定は不可）。edge が必要なら旧 middleware.ts のままにする。\n * - proxy の判定は「楽観的な」入口の確認にすぎない。matcher の変更や Server Action の移動で保護が外れることがあるので、\n *   データを返す Server Component / Route Handler / Server Action の中でも必ずセッションと権限を確かめる。\n * - proxy では DB を引かない（全リクエストで走るため遅くなる）。署名つきトークンの検証だけにする。\n */\nimport { createRemoteJWKSet, jwtVerify, type JWTPayload, type JWTVerifyGetKey } from 'jose';\nimport { NextResponse, type NextRequest } from 'next/server';\n\nexport type Session = { userId: string; claims: JWTPayload };\n/** トークンを検証し、正しければ Session、そうでなければ null を返す（例外は投げない）。 */\nexport type VerifySession = (token: string) => Promise<Session | null>;\n\nexport type JoseVerifierOptions = {\n  /** HS256 の共有鍵（32 バイト以上）。jwksUrl と排他。 */\n  secret?: string;\n  /** 外部 IdP の JWKS（https://…/.well-known/jwks.json）。 */\n  jwksUrl?: string;\n  issuer?: string;\n  audience?: string;\n  /** 既定は secret なら ['HS256']、JWKS なら ['RS256', 'ES256']。'none' は受け付けない。 */\n  algorithms?: string[];\n  /** 時計のずれの許容（秒、既定 5）。 */\n  clockToleranceSec?: number;\n};\n\n/** jose で JWT のセッション Cookie を検証する関数を作る。期限切れ・署名違い・iss/aud 違いは null。 */\nexport function createJoseVerifier(opts: JoseVerifierOptions): VerifySession {\n  if (!!opts.secret === !!opts.jwksUrl) throw new Error('secret と jwksUrl のどちらか一方を指定してください');\n  let key: Uint8Array | JWTVerifyGetKey;\n  if (opts.secret) {\n    key = new TextEncoder().encode(opts.secret);\n    if (key.byteLength < 32) throw new Error('secret は 32 バイト以上にしてください（openssl rand -base64 32 など）');\n  } else {\n    key = createRemoteJWKSet(new URL(opts.jwksUrl!)); // 鍵はキャッシュされ、kid が変わると取り直す\n  }\n  const algorithms = opts.algorithms ?? (opts.secret ? ['HS256'] : ['RS256', 'ES256']);\n  return async (token) => {\n    try {\n      const options = { algorithms, issuer: opts.issuer, audience: opts.audience, clockTolerance: opts.clockToleranceSec ?? 5, requiredClaims: ['sub', 'exp'] };\n      const { payload } = typeof key === 'function' ? await jwtVerify(token, key, options) : await jwtVerify(token, key, options);\n      return payload.sub ? { userId: payload.sub, claims: payload } : null;\n    } catch {\n      return null;\n    }\n  };\n}\n\n/** パスが prefixes のどれかに境界つきで前方一致するか。'/' は全体。末尾の '/*' は付けても付けなくても同じ。 */\nexport function matchesPath(pathname: string, prefixes: readonly string[]): boolean {\n  return prefixes.some((raw) => {\n    const p = raw.replace(/\\/\\*$/, '').replace(/\\/+$/, '') || '/';\n    return p === '/' || pathname === p || pathname.startsWith(`${p}/`);\n  });\n}\n\n/** callbackUrl をサイト内のパスだけに絞る（'//evil.example' や 'https://…' や '/\\\\evil' はオープンリダイレクトになる）。 */\nexport function safeCallbackUrl(value: string | null | undefined, fallback = '/'): string {\n  if (!value || !value.startsWith('/') || value.startsWith('//') || value.startsWith('/\\\\') || /[\\u0000-\\u001f]/.test(value)) return fallback;\n  try {\n    const u = new URL(value, 'http://localhost');\n    return u.origin === 'http://localhost' ? `${u.pathname}${u.search}${u.hash}` : fallback;\n  } catch {\n    return fallback;\n  }\n}\n\nexport type AuthProxyOptions = {\n  /** ログインが必要なパスの接頭辞（例: ['/dashboard', '/settings', '/api/private']）。 */\n  protectedPaths: readonly string[];\n  /** 保護の対象から外すパス（protectedPaths より優先。例: ['/api/private/webhook']）。 */\n  publicPaths?: readonly string[];\n  verifySession: VerifySession;\n  cookieName?: string;\n  loginPath?: string;\n  /** この接頭辞のパスはリダイレクトせず 401 の JSON を返す（既定 '/api'）。 */\n  apiPrefix?: string;\n  /** Authorization: Bearer <token> も受け付ける（API をアプリ以外から呼ぶとき）。既定 false。 */\n  allowBearer?: boolean;\n  /** 下流に渡す利用者 ID のヘッダー名（既定 x-user-id）。null で渡さない。 */\n  userHeader?: string | null;\n  /** ログイン済みなら callbackUrl へ戻すパス（既定 [loginPath]）。 */\n  redirectIfAuthenticated?: readonly string[];\n};\n\n/** proxy 関数を作る。戻り値をそのまま `export const proxy = …` にする。 */\nexport function createAuthProxy(opts: AuthProxyOptions): (req: NextRequest) => Promise<NextResponse> {\n  const cookieName = opts.cookieName ?? 'session';\n  const loginPath = opts.loginPath ?? '/login';\n  const apiPrefix = opts.apiPrefix ?? '/api';\n  const userHeader = opts.userHeader === undefined ? 'x-user-id' : opts.userHeader;\n  const guestOnly = opts.redirectIfAuthenticated ?? [loginPath];\n\n  return async (req) => {\n    const { pathname, search } = req.nextUrl;\n    const fromCookie = req.cookies.get(cookieName)?.value;\n    const bearer = opts.allowBearer ? /^Bearer\\s+(.+)$/i.exec(req.headers.get('authorization') ?? '')?.[1] : undefined;\n    const token = fromCookie || bearer;\n    const session = token ? await opts.verifySession(token) : null;\n\n    // 外から送られた利用者 ID のヘッダーを信用しない（偽装対策）。正しいセッションがあるときだけ付け直す\n    const headers = new Headers(req.headers);\n    if (userHeader) {\n      headers.delete(userHeader);\n      if (session) headers.set(userHeader, session.userId);\n    }\n    const dropBadCookie = (res: NextResponse) => {\n      if (fromCookie && !session) res.cookies.delete(cookieName);\n      return res;\n    };\n\n    if (session && matchesPath(pathname, guestOnly)) {\n      return NextResponse.redirect(new URL(safeCallbackUrl(req.nextUrl.searchParams.get('callbackUrl')), req.url));\n    }\n\n    const isProtected = matchesPath(pathname, opts.protectedPaths) && !matchesPath(pathname, opts.publicPaths ?? []);\n    if (isProtected && !session) {\n      if (matchesPath(pathname, [apiPrefix])) {\n        const res = NextResponse.json({ error: 'unauthorized', message: 'ログインが必要です' }, { status: 401, headers: { 'cache-control': 'no-store', ...(opts.allowBearer ? { 'www-authenticate': 'Bearer' } : {}) } });\n        return dropBadCookie(res);\n      }\n      const login = new URL(loginPath, req.url);\n      login.searchParams.set('callbackUrl', `${pathname}${search}`);\n      return dropBadCookie(NextResponse.redirect(login));\n    }\n    return dropBadCookie(NextResponse.next({ request: { headers } }));\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * 使用例: プロジェクト直下の proxy.ts（Next.js 16。旧 middleware.ts から `mv middleware.ts proxy.ts` で改名し、関数名も proxy にする）。\n * セッション Cookie はログイン処理（Server Action や Route Handler）で jose の SignJWT を使って発行する:\n *   const token = await new SignJWT({}).setProtectedHeader({ alg: 'HS256' }).setSubject(user.id).setIssuedAt().setExpirationTime('7d').sign(key);\n *   (await cookies()).set('session', token, { httpOnly: true, secure: true, sameSite: 'lax', path: '/', maxAge: 60 * 60 * 24 * 7 });\n * ログイン ページでは safeCallbackUrl(searchParams.callbackUrl) で戻り先を絞ってから redirect する。\n */\nimport type { NextRequest } from 'next/server';\nimport { createAuthProxy, createJoseVerifier } from './authProxy';\n\nconst verifySession = createJoseVerifier({\n  secret: process.env.SESSION_SECRET ?? '',\n  issuer: process.env.SESSION_ISSUER, // 発行時に setIssuer した値と合わせる（未設定なら確認しない）\n});\n// 外部 IdP の ID トークンを Cookie に入れている場合:\n// const verifySession = createJoseVerifier({ jwksUrl: process.env.OIDC_JWKS_URL!, issuer: process.env.OIDC_ISSUER, audience: process.env.OIDC_CLIENT_ID });\n\nconst authProxy = createAuthProxy({\n  protectedPaths: ['/dashboard', '/settings', '/api/private'],\n  publicPaths: ['/api/private/webhook'], // 署名で守る Webhook など、Cookie を持たない呼び出し\n  verifySession,\n});\n\nexport async function proxy(request: NextRequest) {\n  // ほかの処理（next-intl の createMiddleware など）と組み合わせるなら、止める応答（リダイレクト・401）だけ先に返す:\n  //   const auth = await authProxy(request);\n  //   if (!auth.headers.get('x-middleware-next')) return auth;\n  //   return intl(request); // この場合 x-user-id は下流へ渡らないので、下流で改めてセッションを確かめる\n  return authProxy(request);\n}\n\n// matcher はビルド時に静的解析されるので、定数をここに直接書く（変数や再エクスポートは無視される）\nexport const config = {\n  matcher: [\n    // 静的ファイル・画像最適化・メタデータのファイルを除く全パス\n    '/((?!_next/static|_next/image|favicon.ico|sitemap.xml|robots.txt|.*\\\\.(?:png|jpg|jpeg|gif|svg|webp|ico|txt)$).*)',\n  ],\n};\n",
+      "role": "example"
+    },
+    {
+      "name": "authProxy.test.ts",
+      "language": "typescript",
+      "code": "import { SignJWT } from 'jose';\nimport { NextRequest } from 'next/server';\nimport { describe, expect, it } from 'vitest';\nimport { createAuthProxy, createJoseVerifier, matchesPath, safeCallbackUrl, type VerifySession } from './authProxy';\n\nconst SECRET = 'test-secret-test-secret-test-secret-0123';\nconst key = new TextEncoder().encode(SECRET);\nconst sign = (sub: string, exp: string | number = '1h', iss = 'my-app') =>\n  new SignJWT({ role: 'member' }).setProtectedHeader({ alg: 'HS256' }).setSubject(sub).setIssuer(iss).setIssuedAt().setExpirationTime(exp).sign(key);\nconst verifySession = createJoseVerifier({ secret: SECRET, issuer: 'my-app' });\nconst proxy = createAuthProxy({ protectedPaths: ['/dashboard', '/api/private'], publicPaths: ['/api/private/webhook'], verifySession });\nconst req = (path: string, headers: Record<string, string> = {}) => new NextRequest(new URL(path, 'https://app.example.com'), { headers });\n\ndescribe('matchesPath / safeCallbackUrl', () => {\n  it('境界つきの前方一致', () => {\n    expect(matchesPath('/dashboard', ['/dashboard'])).toBe(true);\n    expect(matchesPath('/dashboard/a/b', ['/dashboard/*'])).toBe(true);\n    expect(matchesPath('/dashboards', ['/dashboard'])).toBe(false);\n    expect(matchesPath('/anything', ['/'])).toBe(true);\n  });\n  it('callbackUrl はサイト内のパスだけ通す', () => {\n    expect(safeCallbackUrl('/dashboard?tab=1#x')).toBe('/dashboard?tab=1#x');\n    for (const bad of ['//evil.example', 'https://evil.example', '/\\\\evil.example', 'javascript:alert(1)', '/a\\nb', '', null]) expect(safeCallbackUrl(bad)).toBe('/');\n  });\n});\n\ndescribe('createJoseVerifier', () => {\n  it('正しいトークンは Session、期限切れ・署名違い・iss 違い・壊れた値は null', async () => {\n    expect(await verifySession(await sign('u1'))).toMatchObject({ userId: 'u1', claims: { role: 'member' } });\n    expect(await verifySession(await sign('u1', Math.floor(Date.now() / 1000) - 60))).toBeNull();\n    expect(await verifySession(await sign('u1', '1h', 'other'))).toBeNull();\n    const forged = await new SignJWT({}).setProtectedHeader({ alg: 'HS256' }).setSubject('u1').setExpirationTime('1h').sign(new TextEncoder().encode('x'.repeat(40)));\n    expect(await verifySession(forged)).toBeNull();\n    expect(await verifySession('not-a-jwt')).toBeNull();\n  });\n  it('短すぎる鍵・指定の重複は設定の誤りとして拒む', () => {\n    expect(() => createJoseVerifier({ secret: 'short' })).toThrow(/32 バイト/);\n    expect(() => createJoseVerifier({})).toThrow(/どちらか一方/);\n  });\n});\n\ndescribe('createAuthProxy', () => {\n  it('未ログインのページは /login?callbackUrl=<パス+クエリ> へリダイレクト', async () => {\n    const res = await proxy(req('/dashboard/reports?month=2026-11'));\n    expect(res.status).toBe(307);\n    const loc = new URL(res.headers.get('location')!);\n    expect(loc.pathname).toBe('/login');\n    expect(loc.searchParams.get('callbackUrl')).toBe('/dashboard/reports?month=2026-11');\n  });\n\n  it('未ログインの API は 401 の JSON', async () => {\n    const res = await proxy(req('/api/private/items'));\n    expect(res.status).toBe(401);\n    expect(await res.json()).toMatchObject({ error: 'unauthorized' });\n  });\n\n  it('publicPaths と保護外のパスは素通し', async () => {\n    expect((await proxy(req('/api/private/webhook'))).headers.get('x-middleware-next')).toBe('1');\n    expect((await proxy(req('/about'))).headers.get('x-middleware-next')).toBe('1');\n  });\n\n  it('ログイン済みなら通し、下流へ x-user-id を渡す', async () => {\n    const res = await proxy(req('/dashboard', { cookie: `session=${await sign('u42')}` }));\n    expect(res.headers.get('x-middleware-next')).toBe('1');\n    expect(res.headers.get('x-middleware-request-x-user-id')).toBe('u42');\n  });\n\n  it('外から送られた x-user-id は消す（偽装対策）', async () => {\n    const res = await proxy(req('/about', { 'x-user-id': 'admin' }));\n    expect(res.headers.get('x-middleware-request-x-user-id')).toBeNull();\n    expect(res.headers.get('x-middleware-override-headers') ?? '').not.toContain('x-user-id');\n  });\n\n  it('検証に失敗した Cookie は消してからリダイレクトする', async () => {\n    const res = await proxy(req('/dashboard', { cookie: 'session=broken' }));\n    expect(res.status).toBe(307);\n    expect(res.headers.get('set-cookie')).toMatch(/session=;.*(Max-Age=0|Expires=Thu, 01 Jan 1970)/i);\n  });\n\n  it('ログイン済みで /login を開くと callbackUrl（サイト内だけ）へ戻す', async () => {\n    const cookie = `session=${await sign('u1')}`;\n    const back = await proxy(req('/login?callbackUrl=%2Fdashboard%3Ftab%3D2', { cookie }));\n    expect(new URL(back.headers.get('location')!).pathname + new URL(back.headers.get('location')!).search).toBe('/dashboard?tab=2');\n    const evil = await proxy(req('/login?callbackUrl=%2F%2Fevil.example', { cookie }));\n    expect(new URL(evil.headers.get('location')!).href).toBe('https://app.example.com/');\n  });\n\n  it('allowBearer なら Authorization: Bearer も受け付け、401 に WWW-Authenticate を付ける', async () => {\n    const api = createAuthProxy({ protectedPaths: ['/api'], verifySession, allowBearer: true });\n    expect((await api(req('/api/me', { authorization: `Bearer ${await sign('u7')}` }))).headers.get('x-middleware-request-x-user-id')).toBe('u7');\n    const res = await api(req('/api/me'));\n    expect(res.status).toBe(401);\n    expect(res.headers.get('www-authenticate')).toBe('Bearer');\n  });\n\n  it('verifySession は差し替えられる（Auth.js などのセッション確認に置き換える）', async () => {\n    const custom: VerifySession = async (t) => (t === 'ok' ? { userId: 'x', claims: {} } : null);\n    const p = createAuthProxy({ protectedPaths: ['/'], publicPaths: ['/login'], verifySession: custom, cookieName: 'sid' });\n    expect((await p(req('/', { cookie: 'sid=ok' }))).headers.get('x-middleware-next')).toBe('1');\n    expect((await p(req('/login'))).headers.get('x-middleware-next')).toBe('1');\n    expect((await p(req('/'))).status).toBe(307);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Next.js 16 で middleware から改名された proxy.ts で、保護するパスを境界つきの前方一致で判定し、セッション Cookie を差し替え可能な関数（同梱は jose の HS256 / JWKS 検証）で確かめる。未ログインのページは /login?callbackUrl=<元のパス> へ、API は 401 の JSON を返し、壊れた Cookie を消し、利用者 ID を偽装できないリクエスト ヘッダーで下流へ渡す。",
+    "useCases": [
+      "Next.js App Routerを新しい案件に組み込むときの土台として。",
+      "Next.js 16 で middleware から改名された proxy.ts で、保護するパスを境界つきの前方一致で判定し、セッション Cookie を差し替え可能な関数（同梱は jose の HS256 / JWKS 検証）で確かめる。未ログインのページは /login?callbackUrl=<元のパス> へ、API は 401 の JSON を返し、壊れた Cookie を消し、利用者 ID を偽装できないリクエスト ヘッダーで下流へ渡す。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "authProxy.ts",
+      "Next.js App Router",
+      "proxy.ts でログインしていない人をリダイレクトしたい",
+      "Next.js 16 の middleware で認証したい",
+      "JWT のセッション Cookie を検証したい",
+      "callbackUrl のオープンリダイレクトを防ぎたい",
+      "API だけ 401 を返したい",
+      "proxy",
+      "middleware",
+      "authentication",
+      "jwt",
+      "jose",
+      "session-cookie",
+      "open-redirect"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "jose",
+        "range": "^6.2.18",
+        "kind": "runtime",
+        "notes": "JWT の検証（jwtVerify・createRemoteJWKSet）。"
+      },
+      {
+        "name": "next",
+        "range": "^16.4.6",
+        "kind": "runtime",
+        "notes": "next/server の NextRequest・NextResponse。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install next jose。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "authProxy.ts",
+        "name": "Session",
+        "declaration": "export type Session = { userId: string; claims: JWTPayload };"
+      },
+      {
+        "file": "authProxy.ts",
+        "name": "VerifySession",
+        "declaration": "export type VerifySession = (token: string) => Promise<Session | null>;"
+      },
+      {
+        "file": "authProxy.ts",
+        "name": "JoseVerifierOptions",
+        "declaration": "export type JoseVerifierOptions = {\n  /** HS256 の共有鍵（32 バイト以上）。jwksUrl と排他。 */\n  secret?: string;\n  /** 外部 IdP の JWKS（https://…/.well-known/jwks.json）。 */\n  jwksUrl?: string;\n  issuer?: string;\n  audience?: string;\n  /** 既定は secret なら ['HS256']、JWKS なら ['RS256', 'ES256']。'none' は受け付けない。 */\n  algorithms?: string[];\n  /** 時計のずれの許容（秒、既定 5）。 */\n  clockToleranceSec?: number;\n};"
+      },
+      {
+        "file": "authProxy.ts",
+        "name": "createJoseVerifier",
+        "declaration": "export function createJoseVerifier(opts: JoseVerifierOptions): VerifySession;"
+      },
+      {
+        "file": "authProxy.ts",
+        "name": "matchesPath",
+        "declaration": "export function matchesPath(pathname: string, prefixes: readonly string[]): boolean;"
+      },
+      {
+        "file": "authProxy.ts",
+        "name": "safeCallbackUrl",
+        "declaration": "export function safeCallbackUrl(value: string | null | undefined, fallback = '/'): string;"
+      },
+      {
+        "file": "authProxy.ts",
+        "name": "AuthProxyOptions",
+        "declaration": "export type AuthProxyOptions = {\n  /** ログインが必要なパスの接頭辞（例: ['/dashboard', '/settings', '/api/private']）。 */\n  protectedPaths: readonly string[];\n  /** 保護の対象から外すパス（protectedPaths より優先。例: ['/api/private/webhook']）。 */\n  publicPaths?: readonly string[];\n  verifySession: VerifySession;\n  cookieName?: string;\n  loginPath?: string;\n  /** この接頭辞のパスはリダイレクトせず 401 の JSON を返す（既定 '/api'）。 */\n  apiPrefix?: string;\n  /** Authorization: Bearer <token> も受け付ける（API をアプリ以外から呼ぶとき）。既定 false。 */\n  allowBearer?: boolean;\n  /** 下流に渡す利用者 ID のヘッダー名（既定 x-user-id）。null で渡さない。 */\n  userHeader?: string | null;\n  /** ログイン済みなら callbackUrl へ戻すパス（既定 [loginPath]）。 */\n  redirectIfAuthenticated?: readonly string[];\n};"
+      },
+      {
+        "file": "authProxy.ts",
+        "name": "createAuthProxy",
+        "declaration": "export function createAuthProxy(opts: AuthProxyOptions): (req: NextRequest) => Promise<NextResponse>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "authProxy.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（authProxy.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "proxy は Node.js ランタイム固定で runtime を指定できない（edge が必要なら旧 middleware.ts のまま）。config.matcher はビルド時に静的解析されるので proxy.ts に字面で書く。proxy の判定は入口の楽観的な確認にすぎず、matcher の変更や Server Action の移動で外れることがあるので、データを返す Server Component・Route Handler・Server Action の中でも必ずセッションを確かめる。HS256 の鍵は 32 バイト以上。",
+      "同梱テスト（authProxy.test.ts）で jose の SignJWT で作ったトークンと NextRequest を使い、境界つきのパス判定、callbackUrl の絞り込み（//・/\\・制御文字）、期限切れ・署名違い・iss 違いの拒否、ページのリダイレクトと API の 401、publicPaths、x-user-id の付与と偽装ヘッダーの除去、壊れた Cookie の削除、ログイン済みの /login からの戻り、Bearer の受け付けを確認。実際の Next.js のビルド（matcher の解析）と外部 IdP の JWKS への接続は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（authProxy.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/nextjs/authProxy.ts",
+    "commit": null,
+    "sha256": "17eb958b1ac713d00c642c805c0bb50feea518dd65a30835eff39f442f557fae",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "authProxy.ts",
+      "path": "scripts/catalog/stack-library/nextjs/authProxy.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "a870d993d72d961771caca81606b6fd7f78d7b576a9a19cdcfdcb4ef49d9d8ce",
+    "checkedAt": "2026-11-28T10:54:04.103Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.103Z"
+      }
+    ]
+  }
+}

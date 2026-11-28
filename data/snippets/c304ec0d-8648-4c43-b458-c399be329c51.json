@@ -1,0 +1,264 @@
+{
+  "schemaVersion": 2,
+  "id": "c304ec0d-8648-4c43-b458-c399be329c51",
+  "title": "Cloudflare Workers の Hono API（Hono 4.13：Bindings の型・hono/cors と secure-headers・zod を hono/validator で検証・problem+json の onError / notFound・JWKS をキャッシュする Bearer JWT・D1 と KV のキャッシュ・wrangler.json）",
+  "description": "createApp() で Workers 用の Hono アプリを組み立てる。Bindings（D1・KV・環境変数）の型、許可リストの CORS、secureHeaders、リクエスト ID、本文サイズの上限、zod による検証（@hono/zod-validator を使わず hono/validator で包む）、エラーと 404 を application/problem+json で返す onError / notFound、JWKS を isolate 内でキャッシュして RS256 / ES256・iss・aud・exp を確かめる認証ミドルウェアとスコープの要求、/api 配下のルートのまとまり（D1 の CRUD と KV の読み取りキャッシュ）を `export default app` で出す。wrangler.json の雛形つき。\n前提・注意: hono/jwt の jwk ミドルウェアは JWKS を毎回取り直してキャッシュしないので、verifyWithJwks に自前のキャッシュ（10 分・未知の kid は 30 秒の cooldown つきで取り直し・取得失敗時は古い鍵）を渡している。キャッシュは isolate ごとで、isolate をまたいでは共有されない。hono の verify は exp のないトークンも通すため、exp と sub を別に必須にしている。CORS_ORIGINS は完全一致の許可リスト（* は使わない）。KV は結果整合（書き込みが他の地域に届くまで最大 60 秒ほど）なので、更新・削除のあとは KV のキーを消すが、すぐに古い値が返ることがある。wrangler.json の ID・ドメインは置き換える。D1 の作成と migrations の適用（wrangler d1 migrations apply）は別に行う。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install hono zod @cloudflare/workers-types。\n検証: 同梱テスト（vitest。node:sqlite で本物の SQL を実行する偽の D1・Map の偽の KV・crypto.subtle で作った RSA 鍵と hono の sign で署名したトークン、JWKS の取得は偽の fetch）で /healthz とセキュリティヘッダー、CORS の許可・拒否と preflight、トークンなし・期限切れ・aud 違い・exp なし・スコープ不足の 401 / 403 と WWW-Authenticate、JWKS のキャッシュと未知の kid での取り直し、zod の検証と JSON でない本文の 400（problem+json・場所つき）、作成・一覧・取得・削除、他人の item の 404、同名の 409、JWKS が取れないときの 503、KV のキャッシュ（X-Cache）、本文サイズの 413、404 と 500 の problem+json を app.request で確認。hono 4.13.23・zod 4.6.7・Node 22 で実行。wrangler dev・本番の Workers での動作は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Cloudflare Workers",
+    "TypeScript",
+    "Hono",
+    "D1",
+    "Workers KV",
+    "zod"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "cloudflare-workers",
+    "Cloudflare Workers（Hono / D1）",
+    "案件の土台",
+    "cloudflare-workers",
+    "hono",
+    "d1",
+    "workers-kv",
+    "zod",
+    "validation",
+    "cors",
+    "secure-headers",
+    "jwt",
+    "jwks",
+    "problem-details",
+    "error-handling",
+    "wrangler",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "honoWorkerApi.ts",
+      "language": "typescript",
+      "code": "/**\n * Cloudflare Workers の API（Hono 4.13）。D1・KV・環境変数の Bindings を型付きで受け、items の API を提供する。\n *\n * - ミドルウェア: request-id → secure-headers（API 向けに CSP default-src 'none'）→ CORS（CORS_ORIGINS の許可リスト）→ 本文サイズの上限。\n * - 入力検証: hono/validator と zod を組み合わせた zv()（@hono/zod-validator なしで同じ書き方）。誤りは 400 の problem+json。\n * - 認証: Bearer の JWT を JWKS で検証（hono/jwt の verifyWithJwks。RS256 / ES256 のみ）。iss・aud・exp を確かめ、\n *   exp のないトークンは拒否する（hono の verify は exp が無いと素通りするため）。requireScope() で 403。\n *   hono 組み込みの jwk ミドルウェアはリクエストごとに JWKS を取得するので、ここでは isolate 内に TTL つきでキャッシュする。\n * - エラー: app.onError と app.notFound で JSON（application/problem+json）。500 は中身を返さず console.error に出す。\n * - ルート: /healthz（公開）、/api/items（認証あり。GET 一覧・GET 1 件（KV に 60 秒キャッシュ）・POST・DELETE）。\n *\n * テーブル（d1Repository の 0001_init.sql と同じ items を使う。単体で使うなら最低限これを migrations/ に置く）:\n *   CREATE TABLE items (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, name TEXT NOT NULL, description TEXT,\n *     version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (owner_id, name));\n * 設定: 同梱の wrangler.json（D1・KV の ID はプレースホルダー）。秘密は `wrangler secret put` で入れる（この API は秘密を使わない）。\n * 注意: KV は結果整合（書き込みが他の拠点に届くまで最大 60 秒程度）。キャッシュの削除も即時には全拠点に届かない。\n */\nimport { Hono } from 'hono';\nimport type { Context, MiddlewareHandler, ValidationTargets } from 'hono';\nimport { bodyLimit } from 'hono/body-limit';\nimport { cors } from 'hono/cors';\nimport { HTTPException } from 'hono/http-exception';\nimport { decode, verifyWithJwks } from 'hono/jwt';\nimport { requestId } from 'hono/request-id';\nimport { secureHeaders } from 'hono/secure-headers';\nimport type { ContentfulStatusCode } from 'hono/utils/http-status';\nimport { validator } from 'hono/validator';\nimport type { D1Database, KVNamespace } from '@cloudflare/workers-types';\nimport { z } from 'zod';\n\nexport type Bindings = {\n  DB: D1Database;\n  CACHE: KVNamespace;\n  APP_ENV: 'development' | 'staging' | 'production';\n  /** 許可するオリジン（カンマ区切り）。例: https://app.example.com,http://localhost:5173 */\n  CORS_ORIGINS: string;\n  JWT_ISSUER: string;\n  /** 受け付ける aud（カンマ区切り可） */\n  JWT_AUDIENCE: string;\n  JWKS_URL: string;\n};\n\nexport type AuthUser = { sub: string; scopes: string[] };\nexport type AppEnv = { Bindings: Bindings; Variables: { user: AuthUser; requestId: string } };\n\ntype JsonWebKey = NonNullable<Parameters<typeof verifyWithJwks>[1]['keys']>[number];\ntype AllowedAlgorithms = Parameters<typeof verifyWithJwks>[1]['allowedAlgorithms'];\n\nexport const PROBLEM_JSON = 'application/problem+json';\nconst ALGORITHMS: AllowedAlgorithms = ['RS256', 'ES256'];\nconst STATUS_TITLES: Record<number, string> = { 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 413: 'Content Too Large', 415: 'Unsupported Media Type' };\n\n// --- problem+json ---------------------------------------------------------------------------\n\nexport function problem(c: Context, status: ContentfulStatusCode, title: string, detail?: string, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) {\n  const body = { type: 'about:blank', title, status, ...(detail ? { detail } : {}), instance: new URL(c.req.url).pathname, requestId: c.get('requestId'), ...extra };\n  return c.body(JSON.stringify(body), status, { 'Content-Type': PROBLEM_JSON, ...headers });\n}\n\n// --- 入力検証（hono/validator + zod）------------------------------------------------------------\n\n/** zod のスキーマで検証し、通れば型付きの値を c.req.valid(target) で受け取れるようにする。誤りは 400。 */\nexport function zv<Target extends keyof ValidationTargets, Schema extends z.ZodType>(target: Target, schema: Schema) {\n  return validator(target, async (value, c) => {\n    const result = await schema.safeParseAsync(value);\n    if (!result.success) {\n      const errors = result.error.issues.map((i) => ({ path: [target, ...i.path.map(String)], message: i.message, code: i.code }));\n      return problem(c, 400, 'Bad Request', '入力内容に誤りがある', { errors });\n    }\n    return result.data as z.output<Schema>;\n  });\n}\n\n// --- 認証（JWKS のキャッシュつき）---------------------------------------------------------------\n\nexport type JwksSource = (env: Bindings, options: { forceRefresh: boolean }) => Promise<JsonWebKey[]>;\n\nconst JWKS_TTL_MS = 10 * 60 * 1000;\nconst JWKS_REFRESH_COOLDOWN_MS = 30 * 1000;\nconst jwksCache = new Map<string, { keys: JsonWebKey[]; fetchedAt: number }>();\n\n/** JWKS_URL から取得し、isolate 内に 10 分キャッシュする。未知の kid のときは 30 秒に 1 回まで取り直す。失敗時は古い鍵で続ける。 */\nexport const fetchJwks: JwksSource = async (env, { forceRefresh }) => {\n  const cached = jwksCache.get(env.JWKS_URL);\n  const age = cached ? Date.now() - cached.fetchedAt : Infinity;\n  if (cached && age < JWKS_TTL_MS && (!forceRefresh || age < JWKS_REFRESH_COOLDOWN_MS)) return cached.keys;\n  try {\n    const res = await fetch(env.JWKS_URL, { signal: AbortSignal.timeout(5000), headers: { accept: 'application/json' } });\n    if (!res.ok) throw new Error(`JWKS の取得に失敗: ${res.status}`);\n    const data = (await res.json()) as { keys?: unknown };\n    if (!Array.isArray(data.keys)) throw new Error('JWKS の形式が不正');\n    const keys = data.keys as JsonWebKey[];\n    jwksCache.set(env.JWKS_URL, { keys, fetchedAt: Date.now() });\n    return keys;\n  } catch (err) {\n    if (cached) return cached.keys; // 一時的な障害では古い鍵で続ける\n    throw new JwksUnavailableError(err);\n  }\n};\n\nexport class JwksUnavailableError extends Error {\n  constructor(cause: unknown) {\n    super('JWKS を取得できない', { cause });\n    this.name = 'JwksUnavailableError';\n  }\n}\n\nfunction challenge(error?: string, description?: string, scope?: string) {\n  const params = ['realm=\"api\"', error && `error=\"${error}\"`, description && `error_description=\"${description}\"`, scope && `scope=\"${scope}\"`];\n  return `Bearer ${params.filter(Boolean).join(', ')}`;\n}\n\n/** Bearer の JWT を検証して c.var.user に入れる。 */\nexport function bearerJwt(jwks: JwksSource = fetchJwks): MiddlewareHandler<AppEnv> {\n  return async (c, next) => {\n    const header = c.req.header('Authorization');\n    if (!header) return problem(c, 401, 'Unauthorized', '認証が必要', {}, { 'WWW-Authenticate': challenge() });\n    const [scheme, token, ...rest] = header.trim().split(/\\s+/);\n    if (scheme?.toLowerCase() !== 'bearer' || !token || rest.length) {\n      return problem(c, 401, 'Unauthorized', 'Authorization は Bearer で送る', {}, { 'WWW-Authenticate': challenge('invalid_request') });\n    }\n    const reject = (description: string, detail: string) =>\n      problem(c, 401, 'Unauthorized', detail, {}, { 'WWW-Authenticate': challenge('invalid_token', description) });\n    let kid: string | undefined;\n    try {\n      kid = decode(token).header.kid;\n    } catch {\n      return reject('malformed token', 'トークンの形式が不正');\n    }\n    let payload: Record<string, unknown>;\n    try {\n      let keys = await jwks(c.env, { forceRefresh: false });\n      if (kid && !keys.some((k) => k.kid === kid)) keys = await jwks(c.env, { forceRefresh: true }); // 鍵のローテーション\n      payload = await verifyWithJwks(token, {\n        keys,\n        allowedAlgorithms: ALGORITHMS,\n        verification: { iss: c.env.JWT_ISSUER, aud: c.env.JWT_AUDIENCE.split(',').map((s) => s.trim()).filter(Boolean) },\n      });\n    } catch (err) {\n      if (err instanceof JwksUnavailableError) {\n        console.error('JWKS を取得できない', { requestId: c.get('requestId'), cause: String(err.cause) });\n        return problem(c, 503, 'Service Unavailable', '認証基盤に接続できない。しばらくして再試行する', {}, { 'Retry-After': '30' });\n      }\n      const name = err instanceof Error ? err.name : '';\n      return reject(name === 'JwtTokenExpired' ? 'token expired' : 'invalid token', 'トークンを検証できない');\n    }\n    if (typeof payload.exp !== 'number') return reject('missing claim exp', 'トークンに exp がない');\n    if (typeof payload.sub !== 'string' || !payload.sub) return reject('missing claim sub', 'トークンに sub がない');\n    const scopeClaim = payload.scope ?? payload.scp;\n    const scopes = typeof scopeClaim === 'string' ? scopeClaim.split(' ').filter(Boolean) : Array.isArray(scopeClaim) ? scopeClaim.filter((s): s is string => typeof s === 'string') : [];\n    c.set('user', { sub: payload.sub, scopes });\n    await next();\n  };\n}\n\n/** 指定のスコープをすべて要求する（bearerJwt の後に置く）。 */\nexport function requireScope(...scopes: string[]): MiddlewareHandler<AppEnv> {\n  return async (c, next) => {\n    const user = c.get('user');\n    if (!scopes.every((s) => user.scopes.includes(s))) {\n      return problem(c, 403, 'Forbidden', 'この操作に必要な権限（スコープ）がない', {}, { 'WWW-Authenticate': challenge('insufficient_scope', undefined, scopes.join(' ')) });\n    }\n    await next();\n  };\n}\n\n// --- items のルート -----------------------------------------------------------------------------\n\nconst ItemCreate = z.strictObject({\n  name: z.string().trim().min(1).max(100),\n  description: z.string().max(2000).nullish(),\n});\nconst ListQuery = z.object({\n  limit: z.coerce.number().int().min(1).max(100).default(20),\n  offset: z.coerce.number().int().min(0).max(10_000).default(0),\n});\nconst IdParam = z.object({ id: z.uuid() });\n\ntype ItemRow = { id: string; name: string; description: string | null; version: number; created_at: string; updated_at: string };\nconst ITEM_COLUMNS = 'id, name, description, version, created_at, updated_at';\nconst cacheKey = (owner: string, id: string) => `item:${owner}:${id}`;\n\nfunction itemsRoutes() {\n  return new Hono<AppEnv>()\n    .get('/', zv('query', ListQuery), async (c) => {\n      const { limit, offset } = c.req.valid('query');\n      const { results } = await c.env.DB.prepare(`SELECT ${ITEM_COLUMNS} FROM items WHERE owner_id = ?1 ORDER BY created_at, id LIMIT ?2 OFFSET ?3`)\n        .bind(c.var.user.sub, limit, offset)\n        .all<ItemRow>();\n      return c.json({ items: results, limit, offset });\n    })\n    .get('/:id', zv('param', IdParam), async (c) => {\n      const { id } = c.req.valid('param');\n      const key = cacheKey(c.var.user.sub, id);\n      const cached = await c.env.CACHE.get<ItemRow>(key, 'json');\n      if (cached) return c.json(cached, 200, { 'X-Cache': 'HIT' });\n      const row = await c.env.DB.prepare(`SELECT ${ITEM_COLUMNS} FROM items WHERE id = ?1 AND owner_id = ?2`).bind(id, c.var.user.sub).first<ItemRow>();\n      if (!row) return problem(c, 404, 'Not Found', 'item が見つからない');\n      // 書き込みは応答を待たせない（waitUntil）。テストなど executionCtx がない環境ではそのまま待つ。\n      const put = c.env.CACHE.put(key, JSON.stringify(row), { expirationTtl: 60 });\n      runInBackground(c, put);\n      return c.json(row, 200, { 'X-Cache': 'MISS' });\n    })\n    .post('/', requireScope('items:write'), zv('json', ItemCreate), async (c) => {\n      const input = c.req.valid('json');\n      const now = new Date().toISOString();\n      const row: ItemRow = { id: crypto.randomUUID(), name: input.name, description: input.description ?? null, version: 1, created_at: now, updated_at: now };\n      try {\n        await c.env.DB.prepare('INSERT INTO items (id, owner_id, name, description, version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)')\n          .bind(row.id, c.var.user.sub, row.name, row.description, now)\n          .run();\n      } catch (err) {\n        if (String(err instanceof Error ? err.message : err).includes('UNIQUE constraint failed')) {\n          return problem(c, 409, 'Conflict', '同じ名前の item がすでにある');\n        }\n        throw err;\n      }\n      return c.json(row, 201, { Location: `${new URL(c.req.url).pathname.replace(/\\/$/, '')}/${row.id}` });\n    })\n    .delete('/:id', requireScope('items:write'), zv('param', IdParam), async (c) => {\n      const { id } = c.req.valid('param');\n      const res = await c.env.DB.prepare('DELETE FROM items WHERE id = ?1 AND owner_id = ?2').bind(id, c.var.user.sub).run();\n      if (res.meta.changes === 0) return problem(c, 404, 'Not Found', 'item が見つからない');\n      runInBackground(c, c.env.CACHE.delete(cacheKey(c.var.user.sub, id)));\n      return c.body(null, 204);\n    });\n}\n\nfunction runInBackground(c: Context, promise: Promise<unknown>) {\n  const task = promise.catch((err) => console.error('バックグラウンド処理に失敗', err));\n  try {\n    c.executionCtx.waitUntil(task);\n  } catch {\n    // executionCtx がない（app.request() のテストなど）。task はそのまま進む。\n  }\n}\n\n// --- アプリ ---------------------------------------------------------------------------------------\n\nexport type CreateAppOptions = {\n  /** JWKS の取得元（テストで差し替える）。既定は JWKS_URL からキャッシュつきで取得。 */\n  jwks?: JwksSource;\n  maxBodyBytes?: number;\n};\n\nexport function createApp(options: CreateAppOptions = {}) {\n  const app = new Hono<AppEnv>();\n\n  app.use('*', requestId());\n  app.use('*', secureHeaders({ contentSecurityPolicy: { defaultSrc: [\"'none'\"], frameAncestors: [\"'none'\"] }, crossOriginResourcePolicy: 'same-site' }));\n  app.use(\n    '*',\n    cors({\n      origin: (origin, c) => {\n        const allowed = String(c.env?.CORS_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean);\n        return allowed.includes(origin) ? origin : null;\n      },\n      allowMethods: ['GET', 'POST', 'DELETE', 'OPTIONS'],\n      allowHeaders: ['Authorization', 'Content-Type'],\n      exposeHeaders: ['X-Request-Id', 'Location'],\n      maxAge: 600,\n    }),\n  );\n  app.use('*', bodyLimit({ maxSize: options.maxBodyBytes ?? 64 * 1024, onError: (c) => problem(c, 413, 'Content Too Large', '本文が大きすぎる') }));\n\n  app.get('/healthz', (c) => c.json({ status: 'ok', env: c.env.APP_ENV }));\n\n  const api = new Hono<AppEnv>();\n  api.use('*', bearerJwt(options.jwks));\n  api.route('/items', itemsRoutes());\n  app.route('/api', api);\n\n  app.notFound((c) => problem(c, 404, 'Not Found', 'パスが見つからない'));\n  app.onError((err, c) => {\n    if (err instanceof HTTPException) {\n      const res = err.getResponse();\n      const headers: Record<string, string> = {};\n      const www = res.headers.get('WWW-Authenticate');\n      if (www) headers['WWW-Authenticate'] = www;\n      return problem(c, err.status, res.statusText || STATUS_TITLES[err.status] || 'Error', err.message || undefined, {}, headers);\n    }\n    console.error('想定外の例外', { requestId: c.get('requestId'), path: c.req.path, error: err instanceof Error ? err.stack : String(err) });\n    return problem(c, 500, 'Internal Server Error', 'サーバー内部でエラーが発生した');\n  });\n  return app;\n}\n\nconst app = createApp();\nexport default app;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "wrangler.json",
+      "language": "json",
+      "code": "{\n  \"$schema\": \"node_modules/wrangler/config-schema.json\",\n  \"name\": \"items-api\",\n  \"main\": \"src/index.ts\",\n  \"compatibility_date\": \"2026-11-01\",\n  \"observability\": {\n    \"enabled\": true,\n    \"head_sampling_rate\": 1\n  },\n  \"upload_source_maps\": true,\n  \"vars\": {\n    \"APP_ENV\": \"development\",\n    \"CORS_ORIGINS\": \"http://localhost:5173\",\n    \"JWT_ISSUER\": \"https://your-tenant.example.com/\",\n    \"JWT_AUDIENCE\": \"https://api.example.com\",\n    \"JWKS_URL\": \"https://your-tenant.example.com/.well-known/jwks.json\"\n  },\n  \"d1_databases\": [\n    {\n      \"binding\": \"DB\",\n      \"database_name\": \"items-db-dev\",\n      \"database_id\": \"00000000-0000-0000-0000-000000000000\",\n      \"migrations_dir\": \"migrations\"\n    }\n  ],\n  \"kv_namespaces\": [\n    {\n      \"binding\": \"CACHE\",\n      \"id\": \"00000000000000000000000000000000\"\n    }\n  ],\n  \"env\": {\n    \"production\": {\n      \"name\": \"items-api-production\",\n      \"routes\": [{ \"pattern\": \"api.example.com\", \"custom_domain\": true }],\n      \"observability\": {\n        \"enabled\": true,\n        \"head_sampling_rate\": 0.1\n      },\n      \"vars\": {\n        \"APP_ENV\": \"production\",\n        \"CORS_ORIGINS\": \"https://app.example.com\",\n        \"JWT_ISSUER\": \"https://your-tenant.example.com/\",\n        \"JWT_AUDIENCE\": \"https://api.example.com\",\n        \"JWKS_URL\": \"https://your-tenant.example.com/.well-known/jwks.json\"\n      },\n      \"d1_databases\": [\n        {\n          \"binding\": \"DB\",\n          \"database_name\": \"items-db\",\n          \"database_id\": \"11111111-1111-1111-1111-111111111111\",\n          \"migrations_dir\": \"migrations\"\n        }\n      ],\n      \"kv_namespaces\": [\n        {\n          \"binding\": \"CACHE\",\n          \"id\": \"11111111111111111111111111111111\"\n        }\n      ]\n    }\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * 使用例: src/index.ts に置く。wrangler.json（同梱）の main が src/index.ts を指す。\n *\n * 準備:\n *   npx wrangler d1 create items-db            → 出力の database_id を wrangler.json に書く\n *   npx wrangler kv namespace create CACHE     → 出力の id を wrangler.json に書く\n *   npx wrangler d1 migrations apply items-db --local   （migrations/ に items の CREATE TABLE を置く）\n *   npx wrangler dev                            → http://localhost:8787/healthz\n *   npx wrangler deploy --env production\n * 型: `npx wrangler types` で Env の型を生成できるが、ここでは honoWorkerApi.ts の Bindings を正とする（vars を増やしたら両方そろえる）。\n * JWT の発行元（Auth0・Entra ID・Supabase など）に合わせて JWT_ISSUER / JWT_AUDIENCE / JWKS_URL を設定する。\n */\nimport { Hono } from 'hono';\nimport app, { createApp, requireScope, zv, type AppEnv } from './honoWorkerApi';\nimport { z } from 'zod';\n\n// 1) そのまま公開する場合\nexport default app;\n\n// 2) ルートを足す場合: createApp() で作ったアプリに、同じ AppEnv 型のサブアプリを足す\nconst reports = new Hono<AppEnv>().get('/', requireScope('reports:read'), zv('query', z.object({ month: z.string().regex(/^\\d{4}-\\d{2}$/) })), async (c) => {\n  const { month } = c.req.valid('query');\n  const { results } = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM items WHERE owner_id = ?1 AND substr(created_at, 1, 7) = ?2')\n    .bind(c.var.user.sub, month)\n    .all<{ n: number }>();\n  return c.json({ month, created: results[0]?.n ?? 0 });\n});\nexport const extended = createApp();\n// /api 配下は bearerJwt が掛かっている。別の接頭辞に置くなら、その接頭辞にも bearerJwt() を use する。\nextended.route('/api/reports', reports);\n",
+      "role": "example"
+    },
+    {
+      "name": "honoWorkerApi.test.ts",
+      "language": "typescript",
+      "code": "/**\n * honoWorkerApi のテスト。app.request() に偽の D1（node:sqlite のメモリ DB で SQL を実行し、文と bind を記録）と\n * 偽の KV（Map）を Bindings として渡す。JWT は crypto.subtle で作った RSA 鍵で署名し、JWKS の取得は差し替える。\n */\nimport { DatabaseSync } from 'node:sqlite';\nimport type { D1Database, KVNamespace } from '@cloudflare/workers-types';\nimport { sign } from 'hono/jwt';\nimport { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';\nimport { PROBLEM_JSON, createApp, fetchJwks, type Bindings, type JwksSource } from './honoWorkerApi';\n\nconst SCHEMA = `CREATE TABLE items (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, name TEXT NOT NULL, description TEXT,\n  version INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (owner_id, name));`;\n\nclass FakeD1 {\n  readonly calls: { sql: string; binds: unknown[] }[] = [];\n  readonly sqlite = new DatabaseSync(':memory:');\n  constructor() {\n    this.sqlite.exec(SCHEMA);\n  }\n  prepare(sql: string) {\n    const db = this;\n    const make = (binds: unknown[]) => ({\n      bind: (...v: unknown[]) => make(v),\n      exec() {\n        db.calls.push({ sql, binds });\n        try {\n          const st = db.sqlite.prepare(sql);\n          const params = binds as (string | number | null)[];\n          if (st.columns().length) return { success: true, results: st.all(...params).map((r) => ({ ...r })), meta: { changes: 0 } };\n          return { success: true, results: [], meta: { changes: Number(st.run(...params).changes) } };\n        } catch (err) {\n          throw new Error(`D1_ERROR: ${(err as Error).message}: SQLITE_CONSTRAINT`);\n        }\n      },\n      async all() {\n        return this.exec();\n      },\n      async run() {\n        return this.exec();\n      },\n      async first() {\n        return this.exec().results[0] ?? null;\n      },\n    });\n    return make([]);\n  }\n}\n\nclass FakeKV {\n  readonly store = new Map<string, string>();\n  readonly puts: { key: string; options: unknown }[] = [];\n  async get(key: string, type?: string) {\n    const v = this.store.get(key);\n    return v === undefined ? null : type === 'json' ? JSON.parse(v) : v;\n  }\n  async put(key: string, value: string, options?: unknown) {\n    this.puts.push({ key, options });\n    this.store.set(key, value);\n  }\n  async delete(key: string) {\n    this.store.delete(key);\n  }\n}\n\nconst ISS = 'https://issuer.example.com/';\nconst AUD = 'https://api.example.com';\nlet privateJwk: JsonWebKey & { kid: string; alg: string };\nlet publicJwk: JsonWebKey & { kid: string; alg: string };\n\nbeforeAll(async () => {\n  const pair = (await crypto.subtle.generateKey(\n    { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },\n    true,\n    ['sign', 'verify'],\n  )) as CryptoKeyPair;\n  privateJwk = { ...(await crypto.subtle.exportKey('jwk', pair.privateKey)), kid: 'k1', alg: 'RS256' };\n  publicJwk = { ...(await crypto.subtle.exportKey('jwk', pair.publicKey)), kid: 'k1', alg: 'RS256' };\n});\n\nasync function token(overrides: Record<string, unknown> = {}, key: JsonWebKey = privateJwk) {\n  const now = Math.floor(Date.now() / 1000);\n  const claims = { iss: ISS, aud: AUD, sub: 'user-1', iat: now, exp: now + 600, scope: 'items:read items:write', ...overrides };\n  for (const [k, v] of Object.entries(claims)) if (v === undefined) delete (claims as Record<string, unknown>)[k];\n  return sign(claims, key as Parameters<typeof sign>[1]);\n}\n\ndescribe('honoWorkerApi', () => {\n  let db: FakeD1;\n  let kv: FakeKV;\n  let env: Bindings;\n  let jwks: ReturnType<typeof vi.fn<JwksSource>>;\n  let waits: Promise<unknown>[];\n  let app: ReturnType<typeof createApp>;\n\n  beforeEach(() => {\n    db = new FakeD1();\n    kv = new FakeKV();\n    env = {\n      DB: db as unknown as D1Database,\n      CACHE: kv as unknown as KVNamespace,\n      APP_ENV: 'development',\n      CORS_ORIGINS: 'https://app.example.com, http://localhost:5173',\n      JWT_ISSUER: ISS,\n      JWT_AUDIENCE: AUD,\n      JWKS_URL: 'https://issuer.example.com/.well-known/jwks.json',\n    };\n    jwks = vi.fn<JwksSource>(async () => [publicJwk]);\n    waits = [];\n    app = createApp({ jwks, maxBodyBytes: 1024 });\n  });\n\n  const ctx = () => ({ waitUntil: (p: Promise<unknown>) => void waits.push(p), passThroughOnException: () => {}, props: {} });\n  const call = async (path: string, init: RequestInit & { auth?: string | null } = {}) => {\n    const headers = new Headers(init.headers);\n    const auth = init.auth === undefined ? await token() : init.auth;\n    if (auth) headers.set('Authorization', `Bearer ${auth}`);\n    return app.request(path, { ...init, headers }, env, ctx());\n  };\n  const post = (body: unknown, init: RequestInit & { auth?: string | null } = {}) =>\n    call('/api/items', { method: 'POST', body: JSON.stringify(body), ...init, headers: { 'Content-Type': 'application/json', ...init.headers } });\n\n  it('healthz は認証なしで返し、セキュリティヘッダーとリクエスト ID を付ける', async () => {\n    const res = await app.request('/healthz', {}, env);\n    expect(res.status).toBe(200);\n    expect(await res.json()).toEqual({ status: 'ok', env: 'development' });\n    expect(res.headers.get('content-security-policy')).toContain(\"default-src 'none'\");\n    expect(res.headers.get('x-content-type-options')).toBe('nosniff');\n    expect(res.headers.get('x-request-id')).toMatch(/^[\\w-]+$/);\n  });\n\n  it('作成・取得（KV に 60 秒キャッシュ）・一覧・削除', async () => {\n    const created = await post({ name: '  見積書  ', description: 'メモ' });\n    expect(created.status).toBe(201);\n    const item = (await created.json()) as { id: string; name: string };\n    expect(item.name).toBe('見積書');\n    expect(created.headers.get('location')).toBe(`/api/items/${item.id}`);\n    expect(db.calls.at(-1)?.binds.slice(1, 4)).toEqual(['user-1', '見積書', 'メモ']);\n\n    const first = await call(`/api/items/${item.id}`);\n    expect(first.headers.get('x-cache')).toBe('MISS');\n    await Promise.all(waits);\n    expect(kv.puts).toEqual([{ key: `item:user-1:${item.id}`, options: { expirationTtl: 60 } }]);\n    const second = await call(`/api/items/${item.id}`);\n    expect(second.headers.get('x-cache')).toBe('HIT');\n    expect(((await second.json()) as { name: string }).name).toBe('見積書');\n\n    const list = (await (await call('/api/items?limit=10')).json()) as { items: unknown[]; limit: number };\n    expect(list.items).toHaveLength(1);\n    expect(list.limit).toBe(10);\n\n    expect((await call(`/api/items/${item.id}`, { method: 'DELETE' })).status).toBe(204);\n    await Promise.all(waits);\n    expect(kv.store.size).toBe(0);\n    expect((await call(`/api/items/${item.id}`, { method: 'DELETE' })).status).toBe(404);\n  });\n\n  it('他人の item は 404（所有者で絞る）', async () => {\n    const item = (await (await post({ name: 'a' })).json()) as { id: string };\n    const res = await call(`/api/items/${item.id}`, { auth: await token({ sub: 'user-2' }) });\n    expect(res.status).toBe(404);\n    expect(res.headers.get('content-type')).toBe(PROBLEM_JSON);\n  });\n\n  it('同名は 409（D1 の UNIQUE 制約違反を変換）', async () => {\n    await post({ name: 'same' });\n    const res = await post({ name: 'same' });\n    expect(res.status).toBe(409);\n    expect(await res.json()).toMatchObject({ title: 'Conflict', detail: '同じ名前の item がすでにある', instance: '/api/items' });\n  });\n\n  it('入力の誤りは 400 の problem+json（場所つき）', async () => {\n    const res = await post({ name: '', extra: 1 });\n    expect(res.status).toBe(400);\n    const body = (await res.json()) as { errors: { path: string[] }[] };\n    expect(body.errors.map((e) => e.path.join('.'))).toEqual(expect.arrayContaining(['json.name']));\n    expect((await call('/api/items?limit=0')).status).toBe(400);\n    expect((await call('/api/items/not-a-uuid')).status).toBe(400);\n    // JSON ではない本文\n    const bad = await call('/api/items', { method: 'POST', body: '{', headers: { 'Content-Type': 'application/json' } });\n    expect(bad.status).toBe(400);\n    expect(bad.headers.get('content-type')).toBe(PROBLEM_JSON);\n    expect(((await bad.json()) as { title: string }).title).toBe('Bad Request');\n  });\n\n  it('本文サイズの上限で 413', async () => {\n    const res = await post({ name: 'a', description: 'x'.repeat(2000) });\n    expect(res.status).toBe(413);\n    expect(res.headers.get('content-type')).toBe(PROBLEM_JSON);\n  });\n\n  it('認証: なし・形式違い・期限切れ・aud 違い・exp なし・別の鍵は 401', async () => {\n    const none = await call('/api/items', { auth: null });\n    expect(none.status).toBe(401);\n    expect(none.headers.get('www-authenticate')).toBe('Bearer realm=\"api\"');\n    const basic = await app.request('/api/items', { headers: { Authorization: 'Basic abc' } }, env);\n    expect(basic.headers.get('www-authenticate')).toContain('error=\"invalid_request\"');\n    const now = Math.floor(Date.now() / 1000);\n    const cases: [Promise<string> | string, string][] = [\n      [token({ exp: now - 10 }), 'token expired'],\n      [token({ aud: 'https://other.example.com' }), 'invalid token'],\n      [token({ iss: 'https://evil.example.com/' }), 'invalid token'],\n      [token({ exp: undefined }), 'missing claim exp'],\n      [token({ sub: undefined }), 'missing claim sub'],\n      ['abc.def', 'malformed token'],\n    ];\n    for (const [t, description] of cases) {\n      const res = await call('/api/items', { auth: await t });\n      expect(res.status, description).toBe(401);\n      expect(res.headers.get('www-authenticate')).toBe(`Bearer realm=\"api\", error=\"invalid_token\", error_description=\"${description}\"`);\n    }\n    // 同じ kid を名乗る別の鍵\n    const other = (await crypto.subtle.generateKey(\n      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },\n      true,\n      ['sign', 'verify'],\n    )) as CryptoKeyPair;\n    const forged = await token({}, { ...(await crypto.subtle.exportKey('jwk', other.privateKey)), kid: 'k1', alg: 'RS256' } as JsonWebKey);\n    expect((await call('/api/items', { auth: forged })).status).toBe(401);\n    // HS256（共有秘密）は受け付けない\n    const hs = await sign({ iss: ISS, aud: AUD, sub: 'x', exp: now + 60 }, 'secret', 'HS256');\n    expect((await call('/api/items', { auth: hs })).status).toBe(401);\n  });\n\n  it('未知の kid のときだけ JWKS を取り直す', async () => {\n    await call('/api/items');\n    expect(jwks).toHaveBeenCalledTimes(1);\n    expect(jwks.mock.calls[0]?.[1]).toEqual({ forceRefresh: false });\n    await call('/api/items', { auth: await token({}, { ...privateJwk, kid: 'k2' } as JsonWebKey) });\n    expect(jwks.mock.calls.at(-1)?.[1]).toEqual({ forceRefresh: true });\n  });\n\n  it('JWKS が取れないときは 503', async () => {\n    const down = createApp({ jwks: async () => fetchJwks({ ...env, JWKS_URL: 'https://down.example.com/jwks' }, { forceRefresh: false }) });\n    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('network down'));\n    try {\n      const res = await down.request('/api/items', { headers: { Authorization: `Bearer ${await token()}` } }, env);\n      expect(res.status).toBe(503);\n      expect(res.headers.get('retry-after')).toBe('30');\n    } finally {\n      fetchSpy.mockRestore();\n    }\n  });\n\n  it('fetchJwks はキャッシュし、障害時は古い鍵で続ける', async () => {\n    const url = `https://issuer.example.com/jwks-${Math.random()}`;\n    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ keys: [publicJwk] }));\n    try {\n      const e = { ...env, JWKS_URL: url };\n      expect(await fetchJwks(e, { forceRefresh: false })).toEqual([publicJwk]);\n      expect(await fetchJwks(e, { forceRefresh: false })).toEqual([publicJwk]);\n      expect(await fetchJwks(e, { forceRefresh: true })).toEqual([publicJwk]); // cooldown 中は取り直さない\n      expect(fetchSpy).toHaveBeenCalledTimes(1);\n      expect(fetchSpy.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);\n    } finally {\n      fetchSpy.mockRestore();\n    }\n  });\n\n  it('スコープ不足は 403 insufficient_scope', async () => {\n    const res = await post({ name: 'a' }, { auth: await token({ scope: 'items:read' }) });\n    expect(res.status).toBe(403);\n    expect(res.headers.get('www-authenticate')).toBe('Bearer realm=\"api\", error=\"insufficient_scope\", scope=\"items:write\"');\n    // Entra ID 形式の scp も読む\n    expect((await post({ name: 'b' }, { auth: await token({ scope: undefined, scp: 'items:write' }) })).status).toBe(201);\n  });\n\n  it('CORS は許可したオリジンだけ', async () => {\n    const pre = (origin: string) =>\n      app.request('/api/items', { method: 'OPTIONS', headers: { Origin: origin, 'Access-Control-Request-Method': 'POST' } }, env);\n    expect((await pre('https://app.example.com')).headers.get('access-control-allow-origin')).toBe('https://app.example.com');\n    expect((await pre('https://evil.example.com')).headers.get('access-control-allow-origin')).toBeNull();\n  });\n\n  it('存在しないパスと想定外の例外は JSON（500 は中身を出さない）', async () => {\n    const nf = await app.request('/nope', {}, env);\n    expect(nf.status).toBe(404);\n    expect(nf.headers.get('content-type')).toBe(PROBLEM_JSON);\n    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});\n    db.sqlite.exec('DROP TABLE items');\n    const res = await call('/api/items');\n    expect(res.status).toBe(500);\n    expect(await res.text()).not.toContain('no such table');\n    expect(errSpy).toHaveBeenCalled();\n    errSpy.mockRestore();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:42:06.606Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "createApp() で Workers 用の Hono アプリを組み立てる。Bindings（D1・KV・環境変数）の型、許可リストの CORS、secureHeaders、リクエスト ID、本文サイズの上限、zod による検証（@hono/zod-validator を使わず hono/validator で包む）、エラーと 404 を application/problem+json で返す onError / notFound、JWKS を isolate 内でキャッシュして RS256 / ES256・iss・aud・exp を確かめる認証ミドルウェアとスコープの要求、/api 配下のルートのまとまり（D1 の CRUD と KV の読み取りキャッシュ）を `export default app` で出す。wrangler.json の雛形つき。",
+    "useCases": [
+      "Cloudflare Workers（Hono / D1）を新しい案件に組み込むときの土台として。",
+      "createApp() で Workers 用の Hono アプリを組み立てる。Bindings（D1・KV・環境変数）の型、許可リストの CORS、secureHeaders、リクエスト ID、本文サイズの上限、zod による検証（@hono/zod-validator を使わず hono/validator で包む）、エラーと 404 を application/problem+json で返す onError / notFound、JWKS を isolate 内でキャッシュして RS256 / ES256・iss・aud・exp を確かめる認証ミドルウェアとスコープの要求、/api 配下のルートのまとまり（D1 の CRUD と KV の読み取りキャッシュ）を `export default app` で出す。wrangler.json の雛形つき。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "honoWorkerApi.ts",
+      "Cloudflare Workers（Hono / D1）",
+      "Cloudflare Workers で API を作りたい",
+      "Hono で REST API を作りたい",
+      "Hono で zod の検証をしたい",
+      "Workers で JWT を検証したい",
+      "Hono のエラーを JSON で返したい",
+      "wrangler.json の雛形が欲しい",
+      "cloudflare-workers",
+      "hono",
+      "d1",
+      "workers-kv",
+      "zod",
+      "validation",
+      "cors",
+      "secure-headers",
+      "jwt",
+      "jwks",
+      "problem-details",
+      "error-handling",
+      "wrangler"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "hono",
+        "range": "^4.13.0",
+        "kind": "runtime",
+        "notes": "Web フレームワーク（hono/cors・hono/secure-headers・hono/jwt・hono/validator・hono/body-limit・hono/request-id を使う）。"
+      },
+      {
+        "name": "@cloudflare/workers-types",
+        "range": "^5.20261128.0",
+        "kind": "runtime",
+        "notes": "D1Database・KVNamespace の型（import type だけ。npm install -D で入れる）。"
+      },
+      {
+        "name": "zod",
+        "range": "^4.6.7",
+        "kind": "runtime",
+        "notes": "入力の検証（z.uuid・z.strictObject など zod 4 の書き方）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install hono zod @cloudflare/workers-types。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "honoWorkerApi.ts",
+        "name": "Bindings",
+        "declaration": "export type Bindings = {\n  DB: D1Database;\n  CACHE: KVNamespace;\n  APP_ENV: 'development' | 'staging' | 'production';\n  /** 許可するオリジン（カンマ区切り）。例: https://app.example.com,http://localhost:5173 */\n  CORS_ORIGINS: string;\n  JWT_ISSUER: string;\n  /** 受け付ける aud（カンマ区切り可） */\n  JWT_AUDIENCE: string;\n  JWKS_URL: string;\n};"
+      },
+      {
+        "file": "honoWorkerApi.ts",
+        "name": "AuthUser",
+        "declaration": "export type AuthUser = { sub: string; scopes: string[] };"
+      },
+      {
+        "file": "honoWorkerApi.ts",
+        "name": "AppEnv",
+        "declaration": "export type AppEnv = { Bindings: Bindings; Variables: { user: AuthUser; requestId: string } };"
+      },
+      {
+        "file": "honoWorkerApi.ts",
+        "name": "PROBLEM_JSON",
+        "declaration": "export const PROBLEM_JSON"
+      },
+      {
+        "file": "honoWorkerApi.ts",
+        "name": "problem",
+        "declaration": "export function problem(c: Context, status: ContentfulStatusCode, title: string, detail?: string, extra: Record<string, unknown> = {}, headers: Record<string, string> = {});"
+      },
+      {
+        "file": "honoWorkerApi.ts",
+        "name": "zv",
+        "declaration": "export function zv<Target extends keyof ValidationTargets, Schema extends z.ZodType>(target: Target, schema: Schema);"
+      },
+      {
+        "file": "honoWorkerApi.ts",
+        "name": "JwksSource",
+        "declaration": "export type JwksSource = (env: Bindings, options: { forceRefresh: boolean }) => Promise<JsonWebKey[]>;"
+      },
+      {
+        "file": "honoWorkerApi.ts",
+        "name": "fetchJwks",
+        "declaration": "export const fetchJwks: JwksSource"
+      },
+      {
+        "file": "honoWorkerApi.ts",
+        "name": "JwksUnavailableError",
+        "declaration": "export class JwksUnavailableError"
+      },
+      {
+        "file": "honoWorkerApi.ts",
+        "name": "bearerJwt",
+        "declaration": "export function bearerJwt(jwks: JwksSource = fetchJwks): MiddlewareHandler<AppEnv>;"
+      },
+      {
+        "file": "honoWorkerApi.ts",
+        "name": "requireScope",
+        "declaration": "export function requireScope(...scopes: string[]): MiddlewareHandler<AppEnv>;"
+      },
+      {
+        "file": "honoWorkerApi.ts",
+        "name": "CreateAppOptions",
+        "declaration": "export type CreateAppOptions = {\n  /** JWKS の取得元（テストで差し替える）。既定は JWKS_URL からキャッシュつきで取得。 */\n  jwks?: JwksSource;\n  maxBodyBytes?: number;\n};"
+      },
+      {
+        "file": "honoWorkerApi.ts",
+        "name": "createApp",
+        "declaration": "export function createApp(options: CreateAppOptions = {});"
+      },
+      {
+        "file": "honoWorkerApi.ts",
+        "name": "default",
+        "declaration": "export default"
+      },
+      {
+        "file": "wrangler.json",
+        "name": "wrangler",
+        "declaration": "# wrangler.json"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "honoWorkerApi.ts、wrangler.json を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（honoWorkerApi.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "hono/jwt の jwk ミドルウェアは JWKS を毎回取り直してキャッシュしないので、verifyWithJwks に自前のキャッシュ（10 分・未知の kid は 30 秒の cooldown つきで取り直し・取得失敗時は古い鍵）を渡している。キャッシュは isolate ごとで、isolate をまたいでは共有されない。hono の verify は exp のないトークンも通すため、exp と sub を別に必須にしている。CORS_ORIGINS は完全一致の許可リスト（* は使わない）。KV は結果整合（書き込みが他の地域に届くまで最大 60 秒ほど）なので、更新・削除のあとは KV のキーを消すが、すぐに古い値が返ることがある。wrangler.json の ID・ドメインは置き換える。D1 の作成と migrations の適用（wrangler d1 migrations apply）は別に行う。",
+      "同梱テスト（vitest。node:sqlite で本物の SQL を実行する偽の D1・Map の偽の KV・crypto.subtle で作った RSA 鍵と hono の sign で署名したトークン、JWKS の取得は偽の fetch）で /healthz とセキュリティヘッダー、CORS の許可・拒否と preflight、トークンなし・期限切れ・aud 違い・exp なし・スコープ不足の 401 / 403 と WWW-Authenticate、JWKS のキャッシュと未知の kid での取り直し、zod の検証と JSON でない本文の 400（problem+json・場所つき）、作成・一覧・取得・削除、他人の item の 404、同名の 409、JWKS が取れないときの 503、KV のキャッシュ（X-Cache）、本文サイズの 413、404 と 500 の problem+json を app.request で確認。hono 4.13.23・zod 4.6.7・Node 22 で実行。wrangler dev・本番の Workers での動作は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（honoWorkerApi.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/workers/honoWorkerApi.ts",
+    "commit": null,
+    "sha256": "cea1fa9183c2a38f1ae0d9b1e407d91e28953bc71422f570d88309336f9864a8",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "honoWorkerApi.ts",
+      "path": "scripts/catalog/stack-library/workers/honoWorkerApi.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "wrangler.json",
+      "path": "scripts/catalog/stack-library/workers/wrangler.json",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "d660e018e4b492c2d5b5332fb3bd781769396b35b60d5b45828a27256d5d5ae0",
+    "checkedAt": "2026-11-28T10:54:04.124Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.124Z"
+      }
+    ]
+  }
+}

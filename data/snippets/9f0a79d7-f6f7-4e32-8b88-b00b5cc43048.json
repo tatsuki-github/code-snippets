@@ -1,0 +1,196 @@
+{
+  "schemaVersion": 2,
+  "id": "9f0a79d7-f6f7-4e32-8b88-b00b5cc43048",
+  "title": "Application Insights を Node.js アプリに入れる（@azure/monitor-opentelemetry の useAzureMonitor：接続文字列・マネージド ID・サンプリング・クラウド ロール名・二重初期化の防止）",
+  "description": "Azure Monitor OpenTelemetry Distro の useAzureMonitor で、Express や Next.js（instrumentation.ts の nodejs ランタイム）に Application Insights を入れる。接続文字列は APPLICATIONINSIGHTS_CONNECTION_STRING から読み、マネージド ID の credential・割合 / 毎秒上限のサンプリング・クラウド ロール名とインスタンス（resource の service.*）を設定し、プロセスで 1 回だけ開始して SIGTERM で送り残しを送る。\n前提・注意: 起動の最初に読み込む（node --import か、エントリーの 1 行目）。後から読み込んだ http・pg などは計装されない。Next.js では instrumentation.ts で NEXT_RUNTIME === 'nodejs' のときだけ動的 import し、serverExternalPackages に入れる（Edge では動かない）。サンプリングの割合（samplingRatio）を使うときは tracesPerSecond（既定 5）を 0 にしないと割合が効かない（このスニペットが自動で行う）。マネージド ID で送るには Application Insights リソースで Monitoring Metrics Publisher ロールが要る。取り込み量（GB）で課金される。App Service の自動計装や他の OpenTelemetry の登録（Sentry・@vercel/otel）と同時に使わない。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/monitor-opentelemetry @azure/identity @opentelemetry/sdk-node。\n検証: 同梱テスト（appInsights.test.ts）で、useAzureMonitor を偽物にし、接続文字列の検証、resource の service.name / namespace / instance.id / version / deployment.environment.name、credential の受け渡し、samplingRatio と tracesPerSecond の組み立て、不正な値のエラー、二重初期化の防止、開発 / 本番での接続文字列なしの扱い、shutdown と SIGTERM の処理を確認。実際の Application Insights への送信・自動計装は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Node.js",
+    "TypeScript",
+    "Azure Monitor",
+    "Application Insights",
+    "OpenTelemetry"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "observability",
+    "監視（Sentry / Application Insights / OpenTelemetry）",
+    "案件の土台",
+    "application-insights",
+    "azure-monitor",
+    "opentelemetry",
+    "managed-identity",
+    "sampling",
+    "app-service",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "appInsights.ts",
+      "language": "typescript",
+      "code": "/**\n * Azure Monitor OpenTelemetry Distro（@azure/monitor-opentelemetry の useAzureMonitor）で、Node.js アプリに Application Insights を入れる。\n * - 接続文字列は環境変数 APPLICATIONINSIGHTS_CONNECTION_STRING（App Service / Container Apps のアプリ設定に入れる）。\n * - マネージド ID で送る（Entra 認証）なら credential に DefaultAzureCredential / ManagedIdentityCredential を渡す。\n *   Application Insights リソースで、その ID に「Monitoring Metrics Publisher」ロールが要る（ローカル認証を無効にするなら必須）。\n * - サンプリング: samplingRatio（0〜1。割合）か tracesPerSecond（毎秒の上限。Distro の既定は 5）。割合を使うときは tracesPerSecond を 0 にする。\n * - クラウド ロール名（アプリケーション マップの名前）は service.name、ロール インスタンスは service.instance.id。\n * 注意:\n *   - 起動の最初に読み込む。http・pg・redis などの計装は、それらのモジュールが読み込まれる前に useAzureMonitor が呼ばれている必要がある。\n *     Express: node --import ./telemetry.js server.js（ESM）/ server.ts の 1 行目で import './telemetry'（CJS）。\n *     Next.js: instrumentation.ts の register() で NEXT_RUNTIME === 'nodejs' のときだけ動的 import する（Edge では動かない）。\n *   - 二度呼ぶと前の SDK を止めて作り直し、テレメトリが欠ける。開発サーバーの再読み込みでも 1 回だけにするため globalThis に印を付ける。\n *   - 取り込み量（GB）で課金される。本番はサンプリングと、ヘルスチェックの除外を検討する。\n *   - App Service の「Application Insights を有効にする」（自動計装）と同時に使わない（二重に送られる）。\n */\nimport { shutdownAzureMonitor, useAzureMonitor, type AzureMonitorOpenTelemetryOptions } from '@azure/monitor-opentelemetry';\nimport type { TokenCredential } from '@azure/identity';\nimport { resources } from '@opentelemetry/sdk-node';\n\nexport interface AppInsightsOptions {\n  /** クラウド ロール名（例: 'orders-api'、'web'）。アプリケーション マップに出る。 */\n  roleName: string;\n  /** ロール インスタンス（既定はホスト名。App Service では WEBSITE_INSTANCE_ID を Distro が自動で付ける）。 */\n  roleInstance?: string;\n  /** 同じシステムの別のサービスをまとめる名前（service.namespace）。 */\n  namespace?: string;\n  serviceVersion?: string;\n  /** deployment.environment.name（production / staging など）。 */\n  environment?: string;\n  /** 既定は環境変数 APPLICATIONINSIGHTS_CONNECTION_STRING。 */\n  connectionString?: string;\n  /** マネージド ID などで送る（Entra 認証）。 */\n  credential?: TokenCredential;\n  /** 0〜1 の割合でトレースを残す。指定すると tracesPerSecond は使わない。 */\n  samplingRatio?: number;\n  /** 毎秒のトレース数の上限（Distro の既定 5）。samplingRatio と同時には使わない。 */\n  tracesPerSecond?: number;\n  /** ライブ メトリック（既定 true）。 */\n  enableLiveMetrics?: boolean;\n  /** 計装の有効・無効（例: { postgreSql: { enabled: true }, redis: { enabled: false } }）。 */\n  instrumentationOptions?: AzureMonitorOpenTelemetryOptions['instrumentationOptions'];\n  /** 接続文字列がないとき例外にする（本番で付け忘れに気づく）。既定は NODE_ENV === 'production'。 */\n  required?: boolean;\n}\n\ntype Env = Record<string, string | undefined>;\n\n/** 接続文字列の形を確かめる（InstrumentationKey と IngestionEndpoint を含む）。値そのものはログに出さない。 */\nexport function isValidConnectionString(cs: string | undefined): cs is string {\n  if (!cs) return false;\n  const parts = Object.fromEntries(cs.split(';').filter(Boolean).map((p) => { const i = p.indexOf('='); return [p.slice(0, i).trim().toLowerCase(), p.slice(i + 1).trim()]; }));\n  return /^[0-9a-f-]{36}$/i.test(parts.instrumentationkey ?? '') && /^https:\\/\\//.test(parts.ingestionendpoint ?? '');\n}\n\n/** useAzureMonitor に渡すオプションを作る（テストできるように切り離す）。 */\nexport function buildAzureMonitorOptions(o: AppInsightsOptions, env: Env = process.env): AzureMonitorOpenTelemetryOptions {\n  const connectionString = o.connectionString ?? env.APPLICATIONINSIGHTS_CONNECTION_STRING;\n  if (!isValidConnectionString(connectionString)) throw new Error('APPLICATIONINSIGHTS_CONNECTION_STRING が未設定か、形式が不正です');\n  if (!o.roleName.trim()) throw new Error('roleName（クラウド ロール名）を指定してください');\n  if (o.samplingRatio !== undefined && !(o.samplingRatio >= 0 && o.samplingRatio <= 1)) throw new Error('samplingRatio は 0〜1 で指定してください');\n  if (o.samplingRatio !== undefined && o.tracesPerSecond !== undefined) throw new Error('samplingRatio と tracesPerSecond は同時に指定できません');\n\n  const attributes: Record<string, string> = { 'service.name': o.roleName };\n  if (o.roleInstance) attributes['service.instance.id'] = o.roleInstance;\n  if (o.namespace) attributes['service.namespace'] = o.namespace;\n  const version = o.serviceVersion ?? env.APP_VERSION ?? env.npm_package_version;\n  if (version) attributes['service.version'] = version;\n  const environment = o.environment ?? env.APP_ENV ?? env.NODE_ENV;\n  if (environment) attributes['deployment.environment.name'] = environment;\n\n  return {\n    azureMonitorExporterOptions: { connectionString, ...(o.credential && { credential: o.credential }) },\n    resource: resources.resourceFromAttributes(attributes),\n    // 割合を使うときは毎秒の上限（既定 5）を 0 にしないと割合が効かない\n    ...(o.samplingRatio !== undefined ? { samplingRatio: o.samplingRatio, tracesPerSecond: 0 } : {}),\n    ...(o.tracesPerSecond !== undefined ? { tracesPerSecond: o.tracesPerSecond } : {}),\n    enableLiveMetrics: o.enableLiveMetrics ?? true,\n    ...(o.instrumentationOptions && { instrumentationOptions: o.instrumentationOptions }),\n  };\n}\n\nconst STARTED = Symbol.for('app.appInsights.started');\nconst g = globalThis as unknown as Record<symbol, { roleName: string } | undefined>;\n\nexport type StartResult = { started: true } | { started: false; reason: 'already-started' | 'no-connection-string' };\n\n/**\n * Application Insights を開始する（プロセスで 1 回だけ）。接続文字列がないときは、required なら例外、そうでなければ何もしない。\n * 起動の最初に呼ぶこと（後から読み込まれたモジュールしか計装されない）。\n */\nexport function startAppInsights(o: AppInsightsOptions, env: Env = process.env): StartResult {\n  if (g[STARTED]) {\n    if (g[STARTED].roleName !== o.roleName) console.warn('[appInsights] すでに別のロール名で開始済みです', { current: g[STARTED].roleName, requested: o.roleName });\n    return { started: false, reason: 'already-started' };\n  }\n  const cs = o.connectionString ?? env.APPLICATIONINSIGHTS_CONNECTION_STRING;\n  if (!cs) {\n    if (o.required ?? env.NODE_ENV === 'production') throw new Error('APPLICATIONINSIGHTS_CONNECTION_STRING が未設定です');\n    console.info('[appInsights] 接続文字列がないため送信しません（開発環境）');\n    return { started: false, reason: 'no-connection-string' };\n  }\n  useAzureMonitor(buildAzureMonitorOptions(o, env));\n  g[STARTED] = { roleName: o.roleName };\n  return { started: true };\n}\n\n/** 送り残しを送って止める（SIGTERM・テスト用）。開始していなければ何もしない。 */\nexport async function stopAppInsights(): Promise<void> {\n  if (!g[STARTED]) return;\n  g[STARTED] = undefined;\n  await shutdownAzureMonitor();\n}\n\n/**\n * SIGTERM / SIGINT で送り残しを送ってから終了する（App Service・コンテナーの停止時）。\n * 既存のシャットダウン処理（サーバーの close）があるなら、そちらの最後で stopAppInsights() を呼ぶ方がよい。\n */\nexport function stopAppInsightsOnSignal(proc: Pick<NodeJS.Process, 'once' | 'exit'> = process, timeoutMs = 5000): void {\n  const handler = (signal: string) => {\n    const timer = setTimeout(() => proc.exit(1), timeoutMs);\n    void stopAppInsights()\n      .catch((e: unknown) => console.error('[appInsights] 停止に失敗', { signal, error: e instanceof Error ? e.message : String(e) }))\n      .finally(() => {\n        clearTimeout(timer);\n        proc.exit(0);\n      });\n  };\n  proc.once('SIGTERM', () => handler('SIGTERM'));\n  proc.once('SIGINT', () => handler('SIGINT'));\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * Application Insights（Azure Monitor OpenTelemetry Distro）の組み込み例。\n *\n * ■ Express（一般の Node.js サーバー）\n *   telemetry.ts を作り、サーバーの「最初」に読み込む:\n *     - ESM: node --import ./dist/telemetry.js ./dist/server.js（package.json の start に書く）\n *     - CJS: server.ts の 1 行目で import './telemetry'（express・pg より前）\n *   App Service のアプリ設定: APPLICATIONINSIGHTS_CONNECTION_STRING、APP_ENV=production\n *   マネージド ID で送るなら、Application Insights リソースで Web アプリの ID に「Monitoring Metrics Publisher」を付ける。\n *\n * ■ Next.js（instrumentation.ts）\n *   export async function register() {\n *     if (process.env.NEXT_RUNTIME === 'nodejs') {\n *       const { startAppInsights } = await import('./lib/appInsights')   // Edge のバンドルに入れないため動的 import\n *       startAppInsights({ roleName: 'web' })\n *     }\n *   }\n *   next.config.ts: serverExternalPackages: ['@azure/monitor-opentelemetry']（バンドルせず node_modules から読む。計装が効かなくなるのを防ぐ）\n *   Sentry / @vercel/otel と同時に OpenTelemetry のプロバイダーを登録しない（どちらか 1 つにする）。\n */\nimport { DefaultAzureCredential, ManagedIdentityCredential } from '@azure/identity';\nimport { trace } from '@opentelemetry/api';\nimport { startAppInsights, stopAppInsightsOnSignal } from './appInsights';\n\n// --- telemetry.ts ---\nconst onAzure = Boolean(process.env.WEBSITE_SITE_NAME || process.env.CONTAINER_APP_NAME);\nstartAppInsights({\n  roleName: 'orders-api',\n  namespace: 'shop',\n  // Azure 上ではマネージド ID（ユーザー割り当てなら clientId を渡す）、ローカルでは az login の資格情報\n  credential: onAzure\n    ? new ManagedIdentityCredential(process.env.AZURE_CLIENT_ID ? { clientId: process.env.AZURE_CLIENT_ID } : undefined)\n    : new DefaultAzureCredential(),\n  // 本番は 20% だけ残す（取り込み量の課金を抑える）。開発は全部\n  samplingRatio: process.env.APP_ENV === 'production' ? 0.2 : 1,\n  instrumentationOptions: { postgreSql: { enabled: true }, redis: { enabled: false } },\n});\nstopAppInsightsOnSignal();\n\n// --- 任意の処理を span にする（OpenTelemetry の API をそのまま使う。otelNodeSdk.ts の traced() も使える）---\nconst tracer = trace.getTracer('orders-api');\nexport async function settleOrders(ids: string[]) {\n  return tracer.startActiveSpan('settle-orders', async (span) => {\n    span.setAttribute('orders.count', ids.length); // 注文番号の一覧や個人情報は属性に入れない\n    try {\n      return ids.length;\n    } finally {\n      span.end();\n    }\n  });\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "appInsights.test.ts",
+      "language": "typescript",
+      "code": "import type { TokenCredential } from '@azure/identity';\nimport { afterEach, describe, expect, it, vi } from 'vitest';\n\n// Distro 本体は偽物にする（計装・送信をしない）。渡したオプションを確かめる。\nconst useAzureMonitor = vi.fn();\nconst shutdownAzureMonitor = vi.fn(async () => {});\nvi.mock('@azure/monitor-opentelemetry', () => ({ useAzureMonitor, shutdownAzureMonitor }));\nconst { buildAzureMonitorOptions, isValidConnectionString, startAppInsights, stopAppInsights, stopAppInsightsOnSignal } = await import('./appInsights');\n\nconst CS = 'InstrumentationKey=00000000-0000-0000-0000-000000000000;IngestionEndpoint=https://japaneast-1.in.applicationinsights.azure.com/;LiveEndpoint=https://japaneast.livediagnostics.monitor.azure.com/';\nconst credential: TokenCredential = { getToken: async () => ({ token: 't', expiresOnTimestamp: Date.now() + 60_000 }) };\n\nafterEach(async () => {\n  await stopAppInsights();\n  vi.clearAllMocks();\n});\n\ndescribe('isValidConnectionString', () => {\n  it('InstrumentationKey（GUID）と https の IngestionEndpoint があれば正しい', () => {\n    expect(isValidConnectionString(CS)).toBe(true);\n    expect(isValidConnectionString('instrumentationkey=00000000-0000-0000-0000-000000000000;ingestionendpoint=https://x/')).toBe(true);\n    expect(isValidConnectionString('InstrumentationKey=abc;IngestionEndpoint=https://x/')).toBe(false);\n    expect(isValidConnectionString('InstrumentationKey=00000000-0000-0000-0000-000000000000')).toBe(false);\n    expect(isValidConnectionString(undefined)).toBe(false);\n  });\n});\n\ndescribe('buildAzureMonitorOptions', () => {\n  it('接続文字列は環境変数から読み、ロール名などを resource に入れる', () => {\n    const o = buildAzureMonitorOptions({ roleName: 'orders-api', namespace: 'shop', roleInstance: 'i-1', serviceVersion: '1.2.0', environment: 'production' }, { APPLICATIONINSIGHTS_CONNECTION_STRING: CS });\n    expect(o.azureMonitorExporterOptions).toEqual({ connectionString: CS });\n    expect(o.resource?.attributes).toEqual({\n      'service.name': 'orders-api', 'service.namespace': 'shop', 'service.instance.id': 'i-1', 'service.version': '1.2.0', 'deployment.environment.name': 'production',\n    });\n    expect(o.enableLiveMetrics).toBe(true);\n    expect(o.samplingRatio).toBeUndefined(); // Distro の既定（毎秒 5 トレース）に任せる\n  });\n  it('マネージド ID の credential を exporter に渡す', () => {\n    const o = buildAzureMonitorOptions({ roleName: 'web', credential, connectionString: CS }, {});\n    expect(o.azureMonitorExporterOptions?.credential).toBe(credential);\n  });\n  it('samplingRatio を指定すると tracesPerSecond を 0 にして割合を効かせる', () => {\n    expect(buildAzureMonitorOptions({ roleName: 'web', samplingRatio: 0.2, connectionString: CS }, {})).toMatchObject({ samplingRatio: 0.2, tracesPerSecond: 0 });\n    expect(buildAzureMonitorOptions({ roleName: 'web', tracesPerSecond: 2, connectionString: CS }, {})).toMatchObject({ tracesPerSecond: 2 });\n    expect(buildAzureMonitorOptions({ roleName: 'web', samplingRatio: 0, connectionString: CS }, {})).toMatchObject({ samplingRatio: 0, tracesPerSecond: 0 });\n  });\n  it('不正な値はエラー（接続文字列・ロール名・割合の範囲・両方の指定）', () => {\n    expect(() => buildAzureMonitorOptions({ roleName: 'web' }, {})).toThrow(/APPLICATIONINSIGHTS_CONNECTION_STRING/);\n    expect(() => buildAzureMonitorOptions({ roleName: ' ', connectionString: CS }, {})).toThrow(/roleName/);\n    expect(() => buildAzureMonitorOptions({ roleName: 'web', samplingRatio: 1.5, connectionString: CS }, {})).toThrow(/0〜1/);\n    expect(() => buildAzureMonitorOptions({ roleName: 'web', samplingRatio: 0.5, tracesPerSecond: 5, connectionString: CS }, {})).toThrow(/同時/);\n  });\n  it('version と environment は環境変数からも取る', () => {\n    const o = buildAzureMonitorOptions({ roleName: 'web', connectionString: CS }, { APP_VERSION: '9.9.9', APP_ENV: 'staging', NODE_ENV: 'production' });\n    expect(o.resource?.attributes).toMatchObject({ 'service.version': '9.9.9', 'deployment.environment.name': 'staging' });\n  });\n});\n\ndescribe('startAppInsights / stopAppInsights', () => {\n  it('1 回だけ開始し、2 回目は何もしない（二重初期化の防止）', () => {\n    vi.spyOn(console, 'warn').mockImplementation(() => {});\n    expect(startAppInsights({ roleName: 'web' }, { APPLICATIONINSIGHTS_CONNECTION_STRING: CS })).toEqual({ started: true });\n    expect(startAppInsights({ roleName: 'worker' }, { APPLICATIONINSIGHTS_CONNECTION_STRING: CS })).toEqual({ started: false, reason: 'already-started' });\n    expect(useAzureMonitor).toHaveBeenCalledTimes(1);\n    expect(console.warn).toHaveBeenCalled();\n  });\n  it('接続文字列がなければ、開発では何もせず、本番（または required）では例外', () => {\n    vi.spyOn(console, 'info').mockImplementation(() => {});\n    expect(startAppInsights({ roleName: 'web' }, { NODE_ENV: 'development' })).toEqual({ started: false, reason: 'no-connection-string' });\n    expect(() => startAppInsights({ roleName: 'web' }, { NODE_ENV: 'production' })).toThrow(/未設定/);\n    expect(() => startAppInsights({ roleName: 'web', required: true }, {})).toThrow(/未設定/);\n    expect(useAzureMonitor).not.toHaveBeenCalled();\n  });\n  it('stop は開始していたときだけ shutdownAzureMonitor を呼び、また開始できる', async () => {\n    await stopAppInsights();\n    expect(shutdownAzureMonitor).not.toHaveBeenCalled();\n    startAppInsights({ roleName: 'web' }, { APPLICATIONINSIGHTS_CONNECTION_STRING: CS });\n    await stopAppInsights();\n    expect(shutdownAzureMonitor).toHaveBeenCalledTimes(1);\n    expect(startAppInsights({ roleName: 'web' }, { APPLICATIONINSIGHTS_CONNECTION_STRING: CS })).toEqual({ started: true });\n  });\n  it('SIGTERM で送り残しを送ってから exit(0) する', async () => {\n    const handlers = new Map<string, () => void>();\n    const proc = { once: vi.fn((s: string, h: () => void) => handlers.set(s, h)), exit: vi.fn() };\n    startAppInsights({ roleName: 'web' }, { APPLICATIONINSIGHTS_CONNECTION_STRING: CS });\n    stopAppInsightsOnSignal(proc as never);\n    handlers.get('SIGTERM')!();\n    await vi.waitFor(() => expect(proc.exit).toHaveBeenCalledWith(0));\n    expect(shutdownAzureMonitor).toHaveBeenCalledTimes(1);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Azure Monitor OpenTelemetry Distro の useAzureMonitor で、Express や Next.js（instrumentation.ts の nodejs ランタイム）に Application Insights を入れる。接続文字列は APPLICATIONINSIGHTS_CONNECTION_STRING から読み、マネージド ID の credential・割合 / 毎秒上限のサンプリング・クラウド ロール名とインスタンス（resource の service.*）を設定し、プロセスで 1 回だけ開始して SIGTERM で送り残しを送る。",
+    "useCases": [
+      "監視（Sentry / Application Insights / OpenTelemetry）を新しい案件に組み込むときの土台として。",
+      "Azure Monitor OpenTelemetry Distro の useAzureMonitor で、Express や Next.js（instrumentation.ts の nodejs ランタイム）に Application Insights を入れる。接続文字列は APPLICATIONINSIGHTS_CONNECTION_STRING から読み、マネージド ID の credential・割合 / 毎秒上限のサンプリング・クラウド ロール名とインスタンス（resource の service.*）を設定し、プロセスで 1 回だけ開始して SIGTERM で送り残しを送る。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "appInsights.ts",
+      "監視（Sentry / Application Insights / OpenTelemetry）",
+      "Node.js に Application Insights を入れたい",
+      "useAzureMonitor の設定",
+      "Application Insights のクラウドロール名を変えたい",
+      "マネージド ID で Application Insights に送る",
+      "App Insights のサンプリング",
+      "application-insights",
+      "azure-monitor",
+      "opentelemetry",
+      "managed-identity",
+      "sampling",
+      "app-service"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@azure/monitor-opentelemetry",
+        "range": "^1.21.0",
+        "kind": "runtime",
+        "notes": "Azure Monitor OpenTelemetry Distro（useAzureMonitor / shutdownAzureMonitor）。"
+      },
+      {
+        "name": "@azure/identity",
+        "range": "^4.14.1",
+        "kind": "runtime",
+        "notes": "TokenCredential の型（マネージド ID で送るとき）。"
+      },
+      {
+        "name": "@opentelemetry/sdk-node",
+        "range": "^0.221.0",
+        "kind": "runtime",
+        "notes": "resources.resourceFromAttributes（クラウド ロール名などの resource）。Distro の依存に含まれる。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/monitor-opentelemetry @azure/identity @opentelemetry/sdk-node。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "appInsights.ts",
+        "name": "AppInsightsOptions",
+        "declaration": "export interface AppInsightsOptions {\n  /** クラウド ロール名（例: 'orders-api'、'web'）。アプリケーション マップに出る。 */\n  roleName: string;\n  /** ロール インスタンス（既定はホスト名。App Service では WEBSITE_INSTANCE_ID を Distro が自動で付ける）。 */\n  roleInstance?: string;\n  /** 同じシステムの別のサービスをまとめる名前（service.namespace）。 */\n  namespace?: string;\n  serviceVersion?: string;\n  /** deployment.environment.name（production / staging など）。 */\n  environment?: string;\n  /** 既定は環境変数 APPLICATIONINSIGHTS_CONNECTION_STRING。 */\n  connectionString?: string;\n  /** マネージド ID などで送る（Entra 認証）。 */\n  credential?: TokenCredential;\n  /** 0〜1 の割合でトレースを残す。指定すると tracesPerSecond は使わない。 */\n  samplingRatio?: number;\n  /** 毎秒のトレース数の上限（Distro の既定 5）。samplingRatio と同時には使わない。 */\n  tracesPerSecond?: number;\n  /** ライブ メトリック（既定 true）。 */\n  enableLiveMetrics?: boolean;\n  /** 計装の有効・無効（例: { postgreSql: { enabled: true }, redis: { enabled: false } }）。 */\n  instrumentationOptions?: AzureMonitorOpenTelemetryOptions['instrumentationOptions'];\n  /** 接続文字列がないとき例外にする（本番で付け忘れに気づく）。既定は NODE_ENV === 'production'。 */\n  required?: boolean;\n}"
+      },
+      {
+        "file": "appInsights.ts",
+        "name": "isValidConnectionString",
+        "declaration": "export function isValidConnectionString(cs: string | undefined): cs is string;"
+      },
+      {
+        "file": "appInsights.ts",
+        "name": "buildAzureMonitorOptions",
+        "declaration": "export function buildAzureMonitorOptions(o: AppInsightsOptions, env: Env = process.env): AzureMonitorOpenTelemetryOptions;"
+      },
+      {
+        "file": "appInsights.ts",
+        "name": "StartResult",
+        "declaration": "export type StartResult = { started: true } | { started: false; reason: 'already-started' | 'no-connection-string' };"
+      },
+      {
+        "file": "appInsights.ts",
+        "name": "startAppInsights",
+        "declaration": "export function startAppInsights(o: AppInsightsOptions, env: Env = process.env): StartResult;"
+      },
+      {
+        "file": "appInsights.ts",
+        "name": "stopAppInsights",
+        "declaration": "export async function stopAppInsights(): Promise<void>;"
+      },
+      {
+        "file": "appInsights.ts",
+        "name": "stopAppInsightsOnSignal",
+        "declaration": "export function stopAppInsightsOnSignal(proc: Pick<NodeJS.Process, 'once' | 'exit'> = process, timeoutMs = 5000): void;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "appInsights.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（appInsights.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "起動の最初に読み込む（node --import か、エントリーの 1 行目）。後から読み込んだ http・pg などは計装されない。Next.js では instrumentation.ts で NEXT_RUNTIME === 'nodejs' のときだけ動的 import し、serverExternalPackages に入れる（Edge では動かない）。サンプリングの割合（samplingRatio）を使うときは tracesPerSecond（既定 5）を 0 にしないと割合が効かない（このスニペットが自動で行う）。マネージド ID で送るには Application Insights リソースで Monitoring Metrics Publisher ロールが要る。取り込み量（GB）で課金される。App Service の自動計装や他の OpenTelemetry の登録（Sentry・@vercel/otel）と同時に使わない。",
+      "同梱テスト（appInsights.test.ts）で、useAzureMonitor を偽物にし、接続文字列の検証、resource の service.name / namespace / instance.id / version / deployment.environment.name、credential の受け渡し、samplingRatio と tracesPerSecond の組み立て、不正な値のエラー、二重初期化の防止、開発 / 本番での接続文字列なしの扱い、shutdown と SIGTERM の処理を確認。実際の Application Insights への送信・自動計装は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（appInsights.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/observability/appInsights.ts",
+    "commit": null,
+    "sha256": "6d5842f2796dc0336db2f8a913c9fa37d7d2a8849114455dbbeb4392d0738689",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "appInsights.ts",
+      "path": "scripts/catalog/stack-library/observability/appInsights.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "7bb6639fe927a6009579733840682bb2916f84423e19552599873d705555b9aa",
+    "checkedAt": "2026-11-28T10:54:04.107Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.107Z"
+      }
+    ]
+  }
+}

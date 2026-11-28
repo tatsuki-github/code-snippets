@@ -1,0 +1,235 @@
+{
+  "schemaVersion": 2,
+  "id": "448fbe06-bb62-4269-94c7-ea9cf05e3102",
+  "title": "Route Handler の共通ヘルパー（Next.js 16：JSON 本文の zod 検証・problem+json のエラー・本文サイズの上限・Promise の params・クエリの検証・CORS の許可オリジンとプリフライト）",
+  "description": "app/**/route.ts のハンドラーを defineRoute で包み、HttpError を application/problem+json（RFC 9457）に、想定外の例外を中身を隠した 500 に揃える。readJson は Content-Type（415）・本文サイズ（413、読み取り中も数える）・JSON 構文（400）・zod 検証（422）を、readParams は Next.js 16 の Promise の params を、readQuery はクエリを検証する。CORS は許可したオリジンだけに返し、OPTIONS のプリフライトを作る。\n前提・注意: CORS は認可ではないので、認証・権限は各ハンドラーで確かめる。credentials: true と '*' は併用できない（設定の誤りとして例外にする）。export しないメソッドには Next.js が 405 を返す。GET の Route Handler は既定で動的（キャッシュしない）。既存の「API エラー応答の統一（RFC 9457）」は汎用の自作版で、こちらは Next.js の Route Handler に組み込む版。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install next zod。\n検証: 同梱テスト（routeHandler.test.ts）で Request を直接渡し、415 / 400 / 422 / 413（Content-Length と Content-Length なしのストリームの両方）・上限ちょうど・+json の受け入れ、Promise の params の 404、クエリの配列と 400、problem+json の形と拡張メンバー、500 の伏せ字、本物の redirect() の投げ直し、CORS の許可・不許可・エラー応答への付与・プリフライトを確認。実際の Next.js のルーティングでの動作は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Next.js",
+    "TypeScript",
+    "zod"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "nextjs",
+    "Next.js App Router",
+    "案件の土台",
+    "route-handler",
+    "problem-details",
+    "rfc9457",
+    "zod",
+    "cors",
+    "body-size-limit",
+    "dynamic-params",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "routeHandler.ts",
+      "language": "typescript",
+      "code": "/**\n * Route Handler（app/**\\/route.ts）の共通ヘルパー（Next.js 16 App Router・zod 4）。\n * - defineRoute(handler, options) で包むと、HttpError → application/problem+json（RFC 9457）、想定外の例外 → 500（中身は隠す）に揃う。\n * - readJson: Content-Type の確認（415）・本文サイズの上限（413、Content-Length と実際の読み取りの両方で数える）・JSON の構文（400）・zod の検証（422）。\n * - readParams: Next.js 16 では動的セグメントの params が Promise。await して zod で検証する（不正なら 404）。\n * - readQuery: URLSearchParams を zod で検証する（同名キーは配列、不正なら 400）。\n * - CORS: 許可したオリジンだけに Access-Control-Allow-Origin を返し、OPTIONS（プリフライト）を createCorsPreflight で返す。\n *\n * 置き場所: lib/route.ts など。メソッドごとに export する（export しないメソッドには Next.js が 405 を返す）:\n *   // app/api/items/[id]/route.ts\n *   export const GET = defineRoute(async (req, ctx) => { const { id } = await readParams(ctx, z.object({ id: z.uuid() })); ... }, { cors });\n *   export const OPTIONS = createCorsPreflight(cors);\n * 注意:\n * - CORS は「ブラウザに読ませてよいか」の宣言であって認可ではない。認証・権限は各ハンドラーで確かめる。\n * - credentials: true のときは '*' を使えない（オリジンを 1 つずつ書く）。Vary: Origin を付けて CDN のキャッシュ混線を防ぐ。\n * - GET の Route Handler は既定で動的（キャッシュしない）。キャッシュしたいなら 'use cache' や Cache-Control を明示する。\n */\nimport { unstable_rethrow } from 'next/navigation';\nimport { z } from 'zod';\n\n/** 問題の詳細（RFC 9457）。拡張メンバー（errors など）も載せられる。 */\nexport type ProblemDetails = { type?: string; title: string; status: number; detail?: string; instance?: string; [ext: string]: unknown };\n\n/** 利用者に返してよい HTTP エラー。detail と extra は応答に出る。 */\nexport class HttpError extends Error {\n  constructor(readonly status: number, readonly title: string, readonly detail?: string, readonly extra: Record<string, unknown> = {}, readonly headers: HeadersInit = {}) {\n    super(detail ?? title);\n    this.name = 'HttpError';\n  }\n}\n\n/** application/problem+json の応答を作る。 */\nexport function problem(p: ProblemDetails, init: ResponseInit = {}): Response {\n  const headers = new Headers(init.headers);\n  headers.set('content-type', 'application/problem+json; charset=utf-8');\n  headers.set('cache-control', 'no-store');\n  return new Response(JSON.stringify({ type: 'about:blank', ...p }), { ...init, status: p.status, headers });\n}\n\n/** JSON の応答（Response.json と同じだが、既定で no-store）。 */\nexport function json(data: unknown, init: ResponseInit = {}): Response {\n  const headers = new Headers(init.headers);\n  if (!headers.has('cache-control')) headers.set('cache-control', 'no-store');\n  return Response.json(data, { ...init, headers });\n}\n\nconst issuesOf = (error: z.ZodError) => error.issues.map((i) => ({ path: i.path.map(String).join('.'), message: i.message, code: i.code }));\n\nexport type ReadJsonOptions = { /** 本文の上限（バイト、既定 1MB）。 */ maxBytes?: number };\n\n/** 本文を上限つきで読む。上限を超えた時点で読み取りをやめる（Content-Length がない・偽っている場合にも効く）。 */\nexport async function readBodyText(req: Request, maxBytes = 1_000_000): Promise<string> {\n  const declared = req.headers.get('content-length');\n  if (declared && Number(declared) > maxBytes) throw new HttpError(413, 'Payload Too Large', `本文は ${maxBytes} バイトまでです`);\n  if (!req.body) return '';\n  const reader = req.body.getReader();\n  const chunks: Uint8Array[] = [];\n  let total = 0;\n  for (;;) {\n    const { done, value } = await reader.read();\n    if (done) break;\n    total += value.byteLength;\n    if (total > maxBytes) {\n      await reader.cancel().catch(() => {});\n      throw new HttpError(413, 'Payload Too Large', `本文は ${maxBytes} バイトまでです`);\n    }\n    chunks.push(value);\n  }\n  const all = new Uint8Array(total);\n  let offset = 0;\n  for (const c of chunks) {\n    all.set(c, offset);\n    offset += c.byteLength;\n  }\n  return new TextDecoder('utf-8', { fatal: true }).decode(all);\n}\n\n/** JSON 本文を読み、zod で検証する。失敗は HttpError（415 / 413 / 400 / 422）。 */\nexport async function readJson<S extends z.ZodType>(req: Request, schema: S, opts: ReadJsonOptions = {}): Promise<z.output<S>> {\n  const type = req.headers.get('content-type') ?? '';\n  if (!/^application\\/([\\w.+-]+\\+)?json\\s*(;|$)/i.test(type)) throw new HttpError(415, 'Unsupported Media Type', 'Content-Type は application/json にしてください');\n  let text: string;\n  try {\n    text = await readBodyText(req, opts.maxBytes);\n  } catch (e) {\n    if (e instanceof HttpError) throw e;\n    throw new HttpError(400, 'Bad Request', '本文を UTF-8 として読めません');\n  }\n  let raw: unknown;\n  try {\n    raw = JSON.parse(text);\n  } catch {\n    throw new HttpError(400, 'Bad Request', '本文が JSON として正しくありません');\n  }\n  const parsed = schema.safeParse(raw);\n  if (!parsed.success) throw new HttpError(422, 'Unprocessable Content', '入力内容に誤りがあります', { errors: issuesOf(parsed.error) });\n  return parsed.data;\n}\n\n/** 動的セグメントの params（Next.js 16 では Promise）を await して検証する。不正な値は 404 として扱う。 */\nexport async function readParams<S extends z.ZodType>(ctx: { params: Promise<unknown> }, schema: S): Promise<z.output<S>> {\n  const parsed = schema.safeParse(await ctx.params);\n  if (!parsed.success) throw new HttpError(404, 'Not Found');\n  return parsed.data;\n}\n\n/** クエリ文字列を検証する。同名キーは配列になる（z.array を使う項目は 1 個でも配列にしたいなら z.preprocess で包む）。 */\nexport function readQuery<S extends z.ZodType>(req: Request, schema: S): z.output<S> {\n  const params = new URL(req.url).searchParams;\n  const obj: Record<string, string | string[]> = {};\n  for (const key of new Set(params.keys())) {\n    const all = params.getAll(key);\n    obj[key] = all.length === 1 ? all[0]! : all;\n  }\n  const parsed = schema.safeParse(obj);\n  if (!parsed.success) throw new HttpError(400, 'Bad Request', 'クエリ文字列に誤りがあります', { errors: issuesOf(parsed.error) });\n  return parsed.data;\n}\n\nexport type CorsOptions = {\n  /** 許可するオリジン（'https://app.example.com' のように完全一致）。'*' は credentials なしのときだけ。 */\n  origins: readonly string[];\n  methods?: readonly string[];\n  headers?: readonly string[];\n  exposeHeaders?: readonly string[];\n  credentials?: boolean;\n  /** プリフライトの結果をブラウザが覚える秒数（既定 600）。 */\n  maxAge?: number;\n};\n\nfunction allowedOrigin(req: Request, cors: CorsOptions): string | null {\n  const origin = req.headers.get('origin');\n  if (!origin) return null;\n  if (cors.origins.includes('*')) {\n    if (cors.credentials) throw new Error(\"credentials: true のときは origins に '*' を使えません\");\n    return '*';\n  }\n  return cors.origins.includes(origin) ? origin : null;\n}\n\n/** 応答に CORS のヘッダーを足す（許可していないオリジンには何も足さない）。 */\nexport function applyCors(req: Request, res: Response, cors: CorsOptions): Response {\n  const origin = allowedOrigin(req, cors);\n  const headers = new Headers(res.headers);\n  headers.append('vary', 'Origin');\n  if (origin) {\n    headers.set('access-control-allow-origin', origin);\n    if (cors.credentials) headers.set('access-control-allow-credentials', 'true');\n    if (cors.exposeHeaders?.length) headers.set('access-control-expose-headers', cors.exposeHeaders.join(', '));\n  }\n  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });\n}\n\n/** OPTIONS（プリフライト）のハンドラー。許可していないオリジンには CORS のヘッダーなしの 204 を返す（ブラウザが止める）。 */\nexport function createCorsPreflight(cors: CorsOptions): (req: Request) => Response {\n  return (req) => {\n    const headers = new Headers({ vary: 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers' });\n    const origin = allowedOrigin(req, cors);\n    if (origin) {\n      headers.set('access-control-allow-origin', origin);\n      headers.set('access-control-allow-methods', (cors.methods ?? ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).join(', '));\n      const requested = req.headers.get('access-control-request-headers');\n      headers.set('access-control-allow-headers', (cors.headers ?? (requested ? requested.split(',').map((h) => h.trim()) : ['content-type'])).join(', '));\n      headers.set('access-control-max-age', String(cors.maxAge ?? 600));\n      if (cors.credentials) headers.set('access-control-allow-credentials', 'true');\n    }\n    return new Response(null, { status: 204, headers });\n  };\n}\n\n/** Next.js が渡す第 2 引数。params は Promise（動的セグメントがないルートでは空のオブジェクト）。 */\nexport type RouteContext = { params: Promise<Record<string, string | string[] | undefined>> };\nexport type RouteHandler = (req: Request, ctx: RouteContext) => Response | Promise<Response>;\n\nexport type DefineRouteOptions = {\n  cors?: CorsOptions;\n  /** 想定外の例外の記録（既定 console.error）。応答には出さない。 */\n  onError?: (error: unknown, req: Request) => void;\n};\n\n/** ハンドラーを包み、エラーを problem+json に揃え、CORS のヘッダーを付ける。 */\nexport function defineRoute(handler: RouteHandler, opts: DefineRouteOptions = {}): RouteHandler {\n  const onError = opts.onError ?? ((e: unknown, req: Request) => console.error('[route]', req.method, new URL(req.url).pathname, e));\n  return async (req, ctx) => {\n    let res: Response;\n    try {\n      res = await handler(req, ctx);\n    } catch (error) {\n      unstable_rethrow(error); // redirect() / notFound() などの Next.js の制御用の例外は Next.js に任せる\n      if (error instanceof HttpError) {\n        res = problem({ title: error.title, status: error.status, ...(error.detail ? { detail: error.detail } : {}), ...error.extra }, { headers: error.headers });\n      } else {\n        onError(error, req);\n        res = problem({ title: 'Internal Server Error', status: 500 });\n      }\n    }\n    return opts.cors ? applyCors(req, res, opts.cors) : res;\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * 使用例: app/api/items/[id]/route.ts\n * 一覧（app/api/items/route.ts）も同じ書き方。params のないルートでは readParams を呼ばない。\n */\nimport { z } from 'zod';\nimport { HttpError, createCorsPreflight, defineRoute, json, readJson, readParams, readQuery, type CorsOptions } from './routeHandler';\n\n// 許可するオリジンは環境変数から（例: CORS_ORIGINS=\"https://app.example.com,https://admin.example.com\"）\nconst cors: CorsOptions = {\n  origins: (process.env.CORS_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean),\n  methods: ['GET', 'PATCH', 'DELETE'],\n  headers: ['content-type', 'authorization'],\n  credentials: true,\n};\n\nconst Params = z.object({ id: z.uuid() });\nconst Query = z.object({ fields: z.enum(['summary', 'full']).default('summary') });\nconst Patch = z.object({ name: z.string().trim().min(1).max(100).optional(), done: z.boolean().optional() }).refine((v) => Object.keys(v).length > 0, '変更する項目がありません');\n\n/** 例: 認証（Auth.js の auth() など）に置き換える。 */\nasync function requireUser(req: Request): Promise<{ id: string }> {\n  if (!req.headers.get('authorization')) throw new HttpError(401, 'Unauthorized', 'ログインが必要です', {}, { 'www-authenticate': 'Bearer' });\n  return { id: 'u_1' };\n}\n\nexport const GET = defineRoute(async (req, ctx) => {\n  const user = await requireUser(req);\n  const { id } = await readParams(ctx, Params);\n  const { fields } = readQuery(req, Query);\n  // const item = await db.query.items.findFirst({ where: and(eq(items.id, id), eq(items.ownerId, user.id)) });\n  const item = { id, ownerId: user.id, name: '例', done: false };\n  if (!item) throw new HttpError(404, 'Not Found');\n  return json(fields === 'full' ? item : { id: item.id, name: item.name });\n}, { cors });\n\nexport const PATCH = defineRoute(async (req, ctx) => {\n  await requireUser(req);\n  const { id } = await readParams(ctx, Params);\n  const patch = await readJson(req, Patch, { maxBytes: 16_000 });\n  return json({ id, ...patch });\n}, { cors });\n\nexport const DELETE = defineRoute(async (req, ctx) => {\n  await requireUser(req);\n  await readParams(ctx, Params);\n  return new Response(null, { status: 204 });\n}, { cors });\n\nexport const OPTIONS = createCorsPreflight(cors);\n",
+      "role": "example"
+    },
+    {
+      "name": "routeHandler.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it, vi } from 'vitest';\nimport { redirect } from 'next/navigation';\nimport { z } from 'zod';\nimport { HttpError, createCorsPreflight, defineRoute, json, readJson, readParams, readQuery } from './routeHandler';\n\nconst ctx = (params: Record<string, string | string[]> = {}) => ({ params: Promise.resolve(params) });\nconst post = (body: BodyInit | null, headers: Record<string, string> = { 'content-type': 'application/json' }) =>\n  new Request('https://api.example.com/api/items', { method: 'POST', body, headers });\nconst Item = z.object({ name: z.string().min(1), qty: z.number().int().positive() });\n\n/** readJson を使うハンドラーを包んで、応答を返す。 */\nconst run = async (req: Request, maxBytes?: number) =>\n  defineRoute(async (r) => json(await readJson(r, Item, { maxBytes })), { onError: () => {} })(req, ctx());\n\ndescribe('readJson', () => {\n  it('正しい本文は検証後の値を返す', async () => {\n    const res = await run(post(JSON.stringify({ name: 'a', qty: 2 })));\n    expect(res.status).toBe(200);\n    expect(await res.json()).toEqual({ name: 'a', qty: 2 });\n  });\n  it('Content-Type が JSON でなければ 415', async () => {\n    const res = await run(post('{}', { 'content-type': 'text/plain' }));\n    expect(res.status).toBe(415);\n    expect(res.headers.get('content-type')).toMatch(/^application\\/problem\\+json/);\n  });\n  it('application/merge-patch+json のような +json も受け付ける', async () => {\n    const res = await run(post(JSON.stringify({ name: 'a', qty: 1 }), { 'content-type': 'application/merge-patch+json; charset=utf-8' }));\n    expect(res.status).toBe(200);\n  });\n  it('JSON の構文エラーは 400', async () => {\n    const res = await run(post('{\"name\":'));\n    expect(res.status).toBe(400);\n    expect(await res.json()).toMatchObject({ type: 'about:blank', title: 'Bad Request', status: 400 });\n  });\n  it('検証エラーは 422 で項目ごとの errors を返す', async () => {\n    const res = await run(post(JSON.stringify({ name: '', qty: 0 })));\n    expect(res.status).toBe(422);\n    const body = (await res.json()) as { errors: { path: string }[] };\n    expect(body.errors.map((e) => e.path).sort()).toEqual(['name', 'qty']);\n  });\n  it('Content-Length が上限を超えれば読まずに 413', async () => {\n    const req = post(JSON.stringify({ name: 'a', qty: 1 }), { 'content-type': 'application/json', 'content-length': '999999' });\n    expect((await run(req, 100)).status).toBe(413);\n  });\n  it('Content-Length がなくても、読み取った量が上限を超えた時点で 413', async () => {\n    const big = new ReadableStream<Uint8Array>({\n      start(c) {\n        for (let i = 0; i < 10; i++) c.enqueue(new TextEncoder().encode('x'.repeat(50)));\n        c.close();\n      },\n    });\n    const req = new Request('https://api.example.com/x', { method: 'POST', body: big, headers: { 'content-type': 'application/json' }, duplex: 'half' } as RequestInit);\n    expect((await run(req, 100)).status).toBe(413);\n  });\n  it('上限ちょうどは通す', async () => {\n    const body = JSON.stringify({ name: 'a', qty: 1 });\n    expect((await run(post(body), new TextEncoder().encode(body).byteLength)).status).toBe(200);\n  });\n});\n\ndescribe('readParams / readQuery', () => {\n  it('Promise の params を検証し、不正なら 404', async () => {\n    const h = defineRoute(async (_r, c) => json(await readParams(c, z.object({ id: z.uuid() }))));\n    const ok = await h(new Request('https://x/api/items/1'), ctx({ id: '0b6c4c0e-6f7c-4c56-9a49-8f1d0a5c6b1e' }));\n    expect(ok.status).toBe(200);\n    expect((await h(new Request('https://x/api/items/1'), ctx({ id: 'abc' }))).status).toBe(404);\n  });\n  it('クエリの同名キーは配列、不正なら 400', async () => {\n    const Q = z.object({ tag: z.array(z.string()), page: z.coerce.number().int().min(1).default(1) });\n    expect(readQuery(new Request('https://x/?tag=a&tag=b&page=2'), Q)).toEqual({ tag: ['a', 'b'], page: 2 });\n    const h = defineRoute(async (r) => json(readQuery(r, Q)));\n    expect((await h(new Request('https://x/?tag=a&tag=b&page=0'), ctx())).status).toBe(400);\n  });\n});\n\ndescribe('defineRoute', () => {\n  it('HttpError は status・detail・拡張メンバー・ヘッダーを problem+json で返す', async () => {\n    const h = defineRoute(() => { throw new HttpError(401, 'Unauthorized', 'ログインが必要です', { code: 'login' }, { 'www-authenticate': 'Bearer' }); });\n    const res = await h(new Request('https://x/'), ctx());\n    expect(res.status).toBe(401);\n    expect(res.headers.get('www-authenticate')).toBe('Bearer');\n    expect(await res.json()).toEqual({ type: 'about:blank', title: 'Unauthorized', status: 401, detail: 'ログインが必要です', code: 'login' });\n  });\n  it('想定外の例外は 500 で中身を隠し、onError に渡す', async () => {\n    const onError = vi.fn();\n    const h = defineRoute(() => { throw new Error('secret connection string'); }, { onError });\n    const res = await h(new Request('https://x/'), ctx());\n    expect(res.status).toBe(500);\n    expect(await res.text()).not.toContain('secret');\n    expect(onError).toHaveBeenCalledOnce();\n  });\n});\n\ndescribe('Next.js の制御用の例外', () => {\n  it('ハンドラーの中の redirect() は 500 にせず投げ直す', async () => {\n    const onError = vi.fn();\n    const h = defineRoute(() => redirect('/login'), { onError });\n    await expect(h(new Request('https://x/'), ctx())).rejects.toMatchObject({ digest: expect.stringMatching(/^NEXT_REDIRECT/) });\n    expect(onError).not.toHaveBeenCalled();\n  });\n});\n\ndescribe('CORS', () => {\n  const cors = { origins: ['https://app.example.com'], credentials: true, methods: ['GET', 'POST'], headers: ['content-type'] };\n  it('許可したオリジンにだけ Allow-Origin と Allow-Credentials を返し、Vary: Origin を付ける', async () => {\n    const h = defineRoute(() => json({ ok: true }), { cors });\n    const ok = await h(new Request('https://x/', { headers: { origin: 'https://app.example.com' } }), ctx());\n    expect(ok.headers.get('access-control-allow-origin')).toBe('https://app.example.com');\n    expect(ok.headers.get('access-control-allow-credentials')).toBe('true');\n    expect(ok.headers.get('vary')).toContain('Origin');\n    const ng = await h(new Request('https://x/', { headers: { origin: 'https://evil.example' } }), ctx());\n    expect(ng.headers.get('access-control-allow-origin')).toBeNull();\n  });\n  it('エラー応答にも CORS のヘッダーを付ける（ブラウザがエラーの中身を読める）', async () => {\n    const h = defineRoute(() => { throw new HttpError(400, 'Bad Request'); }, { cors });\n    const res = await h(new Request('https://x/', { headers: { origin: 'https://app.example.com' } }), ctx());\n    expect(res.status).toBe(400);\n    expect(res.headers.get('access-control-allow-origin')).toBe('https://app.example.com');\n  });\n  it('プリフライトは許可したオリジンにだけメソッドとヘッダーを返す', () => {\n    const pre = createCorsPreflight(cors);\n    const ok = pre(new Request('https://x/', { method: 'OPTIONS', headers: { origin: 'https://app.example.com', 'access-control-request-method': 'POST' } }));\n    expect(ok.status).toBe(204);\n    expect(ok.headers.get('access-control-allow-methods')).toBe('GET, POST');\n    expect(ok.headers.get('access-control-max-age')).toBe('600');\n    const ng = pre(new Request('https://x/', { method: 'OPTIONS', headers: { origin: 'https://evil.example' } }));\n    expect(ng.headers.get('access-control-allow-origin')).toBeNull();\n  });\n  it(\"credentials と '*' の組み合わせは設定の誤りとして拒む\", () => {\n    const pre = createCorsPreflight({ origins: ['*'], credentials: true });\n    expect(() => pre(new Request('https://x/', { method: 'OPTIONS', headers: { origin: 'https://a.example' } }))).toThrow(/'\\*'/);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "app/**/route.ts のハンドラーを defineRoute で包み、HttpError を application/problem+json（RFC 9457）に、想定外の例外を中身を隠した 500 に揃える。readJson は Content-Type（415）・本文サイズ（413、読み取り中も数える）・JSON 構文（400）・zod 検証（422）を、readParams は Next.js 16 の Promise の params を、readQuery はクエリを検証する。CORS は許可したオリジンだけに返し、OPTIONS のプリフライトを作る。",
+    "useCases": [
+      "Next.js App Routerを新しい案件に組み込むときの土台として。",
+      "app/**/route.ts のハンドラーを defineRoute で包み、HttpError を application/problem+json（RFC 9457）に、想定外の例外を中身を隠した 500 に揃える。readJson は Content-Type（415）・本文サイズ（413、読み取り中も数える）・JSON 構文（400）・zod 検証（422）を、readParams は Next.js 16 の Promise の params を、readQuery はクエリを検証する。CORS は許可したオリジンだけに返し、OPTIONS のプリフライトを作る。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "routeHandler.ts",
+      "Next.js App Router",
+      "Route Handler で JSON を検証したい",
+      "API のエラーを problem+json で返したい",
+      "Route Handler に CORS を設定したい",
+      "リクエスト本文の大きさを制限したい",
+      "Next.js 16 の params を await して検証したい",
+      "route-handler",
+      "problem-details",
+      "rfc9457",
+      "zod",
+      "cors",
+      "body-size-limit",
+      "dynamic-params"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "next",
+        "range": "^16.4.6",
+        "kind": "runtime",
+        "notes": "next/navigation の unstable_rethrow（redirect / notFound を投げ直す）。"
+      },
+      {
+        "name": "zod",
+        "range": "^4.6.7",
+        "kind": "runtime",
+        "notes": "本文・params・クエリの検証（zod 4）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install next zod。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "routeHandler.ts",
+        "name": "ProblemDetails",
+        "declaration": "export type ProblemDetails = { type?: string; title: string; status: number; detail?: string; instance?: string; [ext: string]: unknown };"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "HttpError",
+        "declaration": "export class HttpError"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "problem",
+        "declaration": "export function problem(p: ProblemDetails, init: ResponseInit = {}): Response;"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "json",
+        "declaration": "export function json(data: unknown, init: ResponseInit = {}): Response;"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "ReadJsonOptions",
+        "declaration": "export type ReadJsonOptions = { /** 本文の上限（バイト、既定 1MB）。 */ maxBytes?: number };"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "readBodyText",
+        "declaration": "export async function readBodyText(req: Request, maxBytes = 1_000_000): Promise<string>;"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "readJson",
+        "declaration": "export async function readJson<S extends z.ZodType>(req: Request, schema: S, opts: ReadJsonOptions = {}): Promise<z.output<S>>;"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "readParams",
+        "declaration": "export async function readParams<S extends z.ZodType>(ctx: { params: Promise<unknown> }, schema: S): Promise<z.output<S>>;"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "readQuery",
+        "declaration": "export function readQuery<S extends z.ZodType>(req: Request, schema: S): z.output<S>;"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "CorsOptions",
+        "declaration": "export type CorsOptions = {\n  /** 許可するオリジン（'https://app.example.com' のように完全一致）。'*' は credentials なしのときだけ。 */\n  origins: readonly string[];\n  methods?: readonly string[];\n  headers?: readonly string[];\n  exposeHeaders?: readonly string[];\n  credentials?: boolean;\n  /** プリフライトの結果をブラウザが覚える秒数（既定 600）。 */\n  maxAge?: number;\n};"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "applyCors",
+        "declaration": "export function applyCors(req: Request, res: Response, cors: CorsOptions): Response;"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "createCorsPreflight",
+        "declaration": "export function createCorsPreflight(cors: CorsOptions): (req: Request) => Response;"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "RouteContext",
+        "declaration": "export type RouteContext = { params: Promise<Record<string, string | string[] | undefined>> };"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "RouteHandler",
+        "declaration": "export type RouteHandler = (req: Request, ctx: RouteContext) => Response | Promise<Response>;"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "DefineRouteOptions",
+        "declaration": "export type DefineRouteOptions = {\n  cors?: CorsOptions;\n  /** 想定外の例外の記録（既定 console.error）。応答には出さない。 */\n  onError?: (error: unknown, req: Request) => void;\n};"
+      },
+      {
+        "file": "routeHandler.ts",
+        "name": "defineRoute",
+        "declaration": "export function defineRoute(handler: RouteHandler, opts: DefineRouteOptions = {}): RouteHandler;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "routeHandler.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（routeHandler.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "CORS は認可ではないので、認証・権限は各ハンドラーで確かめる。credentials: true と '*' は併用できない（設定の誤りとして例外にする）。export しないメソッドには Next.js が 405 を返す。GET の Route Handler は既定で動的（キャッシュしない）。既存の「API エラー応答の統一（RFC 9457）」は汎用の自作版で、こちらは Next.js の Route Handler に組み込む版。",
+      "同梱テスト（routeHandler.test.ts）で Request を直接渡し、415 / 400 / 422 / 413（Content-Length と Content-Length なしのストリームの両方）・上限ちょうど・+json の受け入れ、Promise の params の 404、クエリの配列と 400、problem+json の形と拡張メンバー、500 の伏せ字、本物の redirect() の投げ直し、CORS の許可・不許可・エラー応答への付与・プリフライトを確認。実際の Next.js のルーティングでの動作は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（routeHandler.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/nextjs/routeHandler.ts",
+    "commit": null,
+    "sha256": "9c0a082a8873dbe27bcf7c3c1a15b17f826201bfeff0cfb5a2c90acdcc92ef8f",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "routeHandler.ts",
+      "path": "scripts/catalog/stack-library/nextjs/routeHandler.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "4238b53558ab5aa0e8e9c8cd9217354538aa697141fb13e1c733f5923b8bc96b",
+    "checkedAt": "2026-11-28T10:54:04.078Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.078Z"
+      }
+    ]
+  }
+}

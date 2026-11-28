@@ -1,0 +1,438 @@
+{
+  "schemaVersion": 2,
+  "id": "4fde0a4c-7c98-4700-a9d9-2be7cac45f96",
+  "title": "Drizzle ORM + node-postgres の接続とトランザクション（Pool を globalThis に 1 つ・サーバーレス向けの max・TLS 検証・statement_timeout・40001 / 40P01 の再試行・テナントで絞るリポジトリ）",
+  "description": "pg の Pool から Drizzle を作り、Next.js の開発時ホットリロードやサーバーレスで接続が増えないよう globalThis に保持する。TLS の検証・サーバー側のタイムアウト・接続文字列の sslmode の扱いを整え、直列化失敗とデッドロックを指数バックオフで再試行するトランザクションのヘルパーと、所属とロールを確かめてから必ず organization_id で絞る案件のリポジトリ（zod の入力検証・403 / 404 / 409 のエラー）を含む。\n前提・注意: サーバー専用（クライアント コンポーネントから import しない。Edge ランタイムでは pg が動かないので runtime = 'nodejs'）。max は 1 インスタンスあたりの接続数で、サーバーレスでは同時インスタンス数を掛けた数が DB の上限を超えないようにする（PgBouncer / Supavisor の transaction モードでは SET やセッション単位の機能が使えない）。sslMode の require は証明書を検証しない。withTransaction は処理を丸ごと再実行するため、中に DB 以外の副作用を入れない。drizzleSchema.ts は drizzleSchema スニペットと同じもの（スキーマを変えたらリポジトリも合わせる）。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install pg drizzle-orm zod。\n検証: 同梱テスト（drizzleClient.test.ts）で、PoolConfig の既定値・TLS の 3 方式・接続文字列の sslmode の除去・入力の誤りの拒否、globalThis での保持と破棄、DrizzleQueryError の cause からの SQLSTATE の取得、偽の Pool で 40001 の再試行（BEGIN の分離レベル・ROLLBACK・接続の返却）・40P01 の上限・他のエラーの非再試行、リポジトリが organization_id で絞る SQL と権限・404・409 を確認。実際の PostgreSQL への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "PostgreSQL",
+    "Drizzle ORM",
+    "node-postgres",
+    "Next.js",
+    "TypeScript",
+    "Zod"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "postgres",
+    "Postgres（Drizzle / Prisma）",
+    "案件の土台",
+    "drizzle",
+    "node-postgres",
+    "pg-pool",
+    "connection-pool",
+    "transaction",
+    "retry",
+    "serialization-failure",
+    "deadlock",
+    "multi-tenant",
+    "repository",
+    "serverless",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "drizzleClient.ts",
+      "language": "typescript",
+      "code": "/**\n * node-postgres（pg 8）の Pool で Drizzle ORM（0.45）を作る。Next.js（App Router）・サーバーレスの両方を想定。\n * - Pool は globalThis に 1 つだけ保持する（next dev のホットリロードでモジュールが読み直されても接続が増えない）。\n * - サーバーレス（Vercel Functions など）はインスタンスごとに Pool ができるため、max は小さく（既定 5）、\n *   アイドル接続は早めに閉じる。DB 側の接続上限 ÷ 同時インスタンス数を目安にし、可能なら PgBouncer / Supavisor\n *   （transaction モード）を前に置く。transaction モードの pooler では名前付きプリペアドステートメントと\n *   セッション変数（SET）が使えない点に注意。\n * - statement_timeout（1 文の上限）と idle_in_transaction_session_timeout（BEGIN のまま放置）をサーバー側で効かせる。\n * - TLS は既定で証明書を検証する（verify-full）。接続文字列の sslmode=… は pg が ssl 設定を上書きするため取り除き、\n *   sslMode で指定する。\n * - withTransaction: 直列化失敗（40001）・デッドロック（40P01）を指数バックオフで再試行する。\n *   再試行されるので、トランザクション内の処理は「DB 以外の副作用（メール送信・外部 API）」を持たないこと。\n * 前提: 環境変数 DATABASE_URL。サーバー専用（クライアント コンポーネントから import しない）。\n */\nimport { Pool, type PoolConfig } from 'pg';\nimport { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';\nimport type { PgTransactionConfig } from 'drizzle-orm/pg-core';\nimport { z } from 'zod';\nimport * as schema from './drizzleSchema';\n\nexport type Db = NodePgDatabase<typeof schema>;\n/** db.transaction のコールバックが受け取る tx の型。 */\nexport type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];\n\nexport const PgConnectionOptions = z.object({\n  connectionString: z\n    .string()\n    .min(1, 'DATABASE_URL を設定してください')\n    .refine((s) => /^postgres(ql)?:\\/\\//.test(s), 'postgres:// または postgresql:// で始まる接続文字列を指定してください'),\n  /** 1 インスタンスあたりの最大接続数。サーバーレスは 1〜5、常駐サーバーは 10〜20 が目安。 */\n  max: z.number().int().min(1).max(100).default(5),\n  /** disable: 平文（ローカルの Docker だけ）。require: 暗号化のみ（証明書を検証しない）。verify-full: 検証する（既定）。 */\n  sslMode: z.enum(['disable', 'require', 'verify-full']).default('verify-full'),\n  /** 自己署名・クラウド固有の CA を使うときの PEM（例: RDS の global-bundle.pem の中身）。 */\n  ca: z.string().optional(),\n  statementTimeoutMs: z.number().int().min(100).max(600_000).default(15_000),\n  idleInTransactionTimeoutMs: z.number().int().min(1_000).max(600_000).default(30_000),\n  connectionTimeoutMs: z.number().int().min(100).max(60_000).default(5_000),\n  idleTimeoutMs: z.number().int().min(1_000).max(600_000).default(10_000),\n  applicationName: z.string().max(63).default('app'),\n});\nexport type PgConnectionOptionsInput = z.input<typeof PgConnectionOptions>;\n\n/** 接続文字列から TLS 関連のクエリを取り除く（pg は接続文字列の値で ssl 設定を上書きするため）。 */\nexport function stripSslParams(connectionString: string): string {\n  const url = new URL(connectionString);\n  for (const k of ['sslmode', 'ssl', 'sslcert', 'sslkey', 'sslrootcert', 'uselibpqcompat']) url.searchParams.delete(k);\n  return url.toString();\n}\n\n/** 検証済みの PoolConfig を作る（純粋関数。テストしやすいよう Pool の生成と分ける）。 */\nexport function buildPoolConfig(input: PgConnectionOptionsInput): PoolConfig {\n  const o = PgConnectionOptions.parse(input);\n  return {\n    connectionString: stripSslParams(o.connectionString),\n    max: o.max,\n    ssl: o.sslMode === 'disable' ? false : o.sslMode === 'require' ? { rejectUnauthorized: false } : { rejectUnauthorized: true, ...(o.ca ? { ca: o.ca } : {}) },\n    statement_timeout: o.statementTimeoutMs,\n    idle_in_transaction_session_timeout: o.idleInTransactionTimeoutMs,\n    // サーバーが応答しないときのクライアント側の上限（statement_timeout より少し長く）\n    query_timeout: o.statementTimeoutMs + 5_000,\n    connectionTimeoutMillis: o.connectionTimeoutMs,\n    idleTimeoutMillis: o.idleTimeoutMs,\n    // 長時間使い回した接続を定期的に作り直す（フェイルオーバー後の古い接続を残さない）\n    maxLifetimeSeconds: 60 * 30,\n    application_name: o.applicationName,\n    // 処理が終わったら Node.js プロセスを終了させる（スクリプト・テスト用。常駐サーバーでも害はない）\n    allowExitOnIdle: true,\n  };\n}\n\nexport function createPool(input: PgConnectionOptionsInput): Pool {\n  const pool = new Pool(buildPoolConfig(input));\n  // アイドル中の接続が切れたときの error を拾わないとプロセスが落ちる。Pool は該当接続を捨てて作り直す。\n  pool.on('error', (err) => console.error('[pg] アイドル接続でエラーが発生しました', { message: err.message }));\n  return pool;\n}\n\nexport function createDb(pool: Pool): Db {\n  return drizzle({ client: pool, schema });\n}\n\nconst POOL_KEY = Symbol.for('app.db.pgPool');\nconst DB_KEY = Symbol.for('app.db.drizzle');\ntype Store = { [POOL_KEY]?: Pool; [DB_KEY]?: Db };\nconst store = globalThis as typeof globalThis & Store;\n\n/**\n * アプリ全体で共有する Pool と Drizzle を返す（初回だけ作る）。\n * env は既定で process.env。DATABASE_URL と、任意で DATABASE_POOL_MAX / DATABASE_SSL_MODE / DATABASE_CA_PEM を読む。\n */\nexport function getDb(env: Record<string, string | undefined> = process.env): Db {\n  const cached = store[DB_KEY];\n  if (cached) return cached;\n  const pool = createPool({\n    connectionString: env.DATABASE_URL ?? '',\n    max: env.DATABASE_POOL_MAX ? Number(env.DATABASE_POOL_MAX) : undefined,\n    sslMode: (env.DATABASE_SSL_MODE as 'disable' | 'require' | 'verify-full' | undefined) ?? undefined,\n    ca: env.DATABASE_CA_PEM,\n  });\n  const db = createDb(pool);\n  store[POOL_KEY] = pool;\n  store[DB_KEY] = db;\n  return db;\n}\n\n/** 終了処理（スクリプトの最後・SIGTERM で呼ぶ）。次の getDb() で作り直される。 */\nexport async function closeDb(): Promise<void> {\n  const pool = store[POOL_KEY];\n  delete store[POOL_KEY];\n  delete store[DB_KEY];\n  if (pool) await pool.end();\n}\n\n/** エラー（Drizzle の DrizzleQueryError は cause に pg のエラーを持つ）から SQLSTATE を取り出す。 */\nexport function pgErrorCode(err: unknown): string | undefined {\n  let e: unknown = err;\n  for (let depth = 0; depth < 5 && e && typeof e === 'object'; depth++) {\n    const code = (e as { code?: unknown }).code;\n    if (typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code)) return code;\n    e = (e as { cause?: unknown }).cause;\n  }\n  return undefined;\n}\n\n/** 一意制約違反（23505）なら制約名を返す。 */\nexport function uniqueViolation(err: unknown): { constraint: string | undefined } | null {\n  if (pgErrorCode(err) !== '23505') return null;\n  let e: unknown = err;\n  for (let depth = 0; depth < 5 && e && typeof e === 'object'; depth++) {\n    const c = (e as { constraint?: unknown }).constraint;\n    if (typeof c === 'string') return { constraint: c };\n    e = (e as { cause?: unknown }).cause;\n  }\n  return { constraint: undefined };\n}\n\nexport const RETRYABLE_TX_CODES = new Set(['40001', '40P01']);\n\nexport interface TransactionOptions extends PgTransactionConfig {\n  /** 最初の 1 回を含む試行回数（既定 3）。 */\n  maxAttempts?: number;\n  /** バックオフの基準（ミリ秒、既定 50）。attempt ごとに 2 倍 + ゆらぎ。 */\n  baseDelayMs?: number;\n  signal?: AbortSignal;\n  /** テスト用。 */\n  sleep?: (ms: number) => Promise<void>;\n}\n\n/** 呼び出し側の db でトランザクションを実行し、直列化失敗・デッドロックなら再試行する。 */\nexport async function withTransaction<T>(\n  db: Pick<Db, 'transaction'>,\n  fn: (tx: Tx, attempt: number) => Promise<T>,\n  options: TransactionOptions = {},\n): Promise<T> {\n  const { maxAttempts = 3, baseDelayMs = 50, signal, sleep = defaultSleep, ...config } = options;\n  if (!Number.isInteger(maxAttempts) || maxAttempts < 1) throw new RangeError('maxAttempts は 1 以上の整数にしてください');\n  const txConfig = Object.keys(config).length ? config : undefined;\n  for (let attempt = 1; ; attempt++) {\n    signal?.throwIfAborted();\n    try {\n      return await db.transaction((tx) => fn(tx, attempt), txConfig);\n    } catch (err) {\n      const code = pgErrorCode(err);\n      if (!code || !RETRYABLE_TX_CODES.has(code) || attempt >= maxAttempts) throw err;\n      const delay = baseDelayMs * 2 ** (attempt - 1) * (0.5 + Math.random());\n      await sleep(delay);\n    }\n  }\n}\n\nconst defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));\n",
+      "role": "implementation"
+    },
+    {
+      "name": "tenantRepository.ts",
+      "language": "typescript",
+      "code": "/**\n * テナント（organization）で必ず絞るリポジトリの例（Drizzle + drizzleSchema の projects）。\n * - 入口で resolveTenantContext により「その利用者がそのテナントに所属しているか・ロールは何か」を DB で確かめる。\n *   organizationId はクライアントから来る値なので、所属の確認なしに使わない。\n * - リポジトリのすべての where に organization_id を入れる（id だけで引かない＝他テナントの行に触れない）。\n * - 書き込みの権限: 作成・更新は member 以上、アーカイブ・削除は admin 以上。\n * - 一覧は limit/offset（offset の上限あり）。深いページが必要なら keyset ページング（既存スニペット keyset_pagination）にする。\n * Postgres の RLS を併用する場合も、アプリ側のこの絞り込みは残す（多層防御）。\n */\nimport { and, count, desc, eq } from 'drizzle-orm';\nimport { z } from 'zod';\nimport type { Db } from './drizzleClient';\nimport { uniqueViolation } from './drizzleClient';\nimport { memberships, projects, type MembershipRole, type Project, type ProjectStatus } from './drizzleSchema';\n\nexport class ForbiddenError extends Error {\n  readonly status = 403;\n  constructor(message = 'このテナントの操作は許可されていません') {\n    super(message);\n    this.name = 'ForbiddenError';\n  }\n}\nexport class NotFoundError extends Error {\n  readonly status = 404;\n  constructor(message = '対象が見つかりません') {\n    super(message);\n    this.name = 'NotFoundError';\n  }\n}\nexport class ConflictError extends Error {\n  readonly status = 409;\n  constructor(message: string) {\n    super(message);\n    this.name = 'ConflictError';\n  }\n}\n\nexport interface TenantContext {\n  organizationId: string;\n  userId: string;\n  role: MembershipRole;\n}\n\nconst Uuid = z.uuid('ID の形式が不正です');\nconst RANK: Record<MembershipRole, number> = { member: 1, admin: 2, owner: 3 };\n\nexport function hasRole(ctx: TenantContext, required: MembershipRole): boolean {\n  return RANK[ctx.role] >= RANK[required];\n}\nfunction requireRole(ctx: TenantContext, required: MembershipRole): void {\n  if (!hasRole(ctx, required)) throw new ForbiddenError(`この操作には ${required} 以上のロールが必要です`);\n}\n\n/** 認証済みの userId と、要求の organizationId から TenantContext を作る。所属がなければ ForbiddenError。 */\nexport async function resolveTenantContext(db: Db, input: { organizationId: string; userId: string }): Promise<TenantContext> {\n  const organizationId = Uuid.parse(input.organizationId);\n  const userId = Uuid.parse(input.userId);\n  const [row] = await db\n    .select({ role: memberships.role })\n    .from(memberships)\n    .where(and(eq(memberships.organizationId, organizationId), eq(memberships.userId, userId)))\n    .limit(1);\n  // 所属していないテナントは「存在しない」と区別せず 403 にする（テナントの存在を漏らさない）\n  if (!row) throw new ForbiddenError();\n  return { organizationId, userId, role: row.role };\n}\n\nexport const CreateProjectInput = z.object({\n  name: z.string().trim().min(1, '名前を入力してください').max(120),\n  description: z.string().trim().max(2000).nullish(),\n});\nexport const UpdateProjectInput = CreateProjectInput.partial().refine((v) => Object.keys(v).length > 0, '変更する項目がありません');\nexport const ListProjectsInput = z.object({\n  status: z.enum(['active', 'archived']).optional(),\n  limit: z.number().int().min(1).max(100).default(20),\n  offset: z.number().int().min(0).max(10_000).default(0),\n});\n\nexport interface ProjectPage {\n  items: Project[];\n  total: number;\n  limit: number;\n  offset: number;\n}\n\nexport function createProjectRepository(db: Db, ctx: TenantContext) {\n  const inTenant = (...conds: Parameters<typeof and>) => and(eq(projects.organizationId, ctx.organizationId), ...conds);\n\n  return {\n    async list(input: z.input<typeof ListProjectsInput> = {}): Promise<ProjectPage> {\n      const { status, limit, offset } = ListProjectsInput.parse(input);\n      const where = inTenant(status ? eq(projects.status, status) : undefined);\n      const [items, [totalRow]] = await Promise.all([\n        db.select().from(projects).where(where).orderBy(desc(projects.createdAt), desc(projects.id)).limit(limit).offset(offset),\n        db.select({ n: count() }).from(projects).where(where),\n      ]);\n      return { items, total: totalRow?.n ?? 0, limit, offset };\n    },\n\n    async get(id: string): Promise<Project> {\n      const [row] = await db.select().from(projects).where(inTenant(eq(projects.id, Uuid.parse(id)))).limit(1);\n      if (!row) throw new NotFoundError();\n      return row;\n    },\n\n    async create(input: z.input<typeof CreateProjectInput>): Promise<Project> {\n      requireRole(ctx, 'member');\n      const v = CreateProjectInput.parse(input);\n      try {\n        const [row] = await db\n          .insert(projects)\n          // organizationId と作成者はサーバーの値で固定する（入力から受け取らない）\n          .values({ name: v.name, description: v.description ?? null, organizationId: ctx.organizationId, createdById: ctx.userId })\n          .returning();\n        return row!;\n      } catch (err) {\n        if (uniqueViolation(err)) throw new ConflictError('同じ名前の案件がすでにあります');\n        throw err;\n      }\n    },\n\n    async update(id: string, input: z.input<typeof UpdateProjectInput>): Promise<Project> {\n      requireRole(ctx, 'member');\n      const v = UpdateProjectInput.parse(input);\n      try {\n        const [row] = await db\n          .update(projects)\n          .set({ ...(v.name !== undefined ? { name: v.name } : {}), ...(v.description !== undefined ? { description: v.description } : {}) })\n          .where(inTenant(eq(projects.id, Uuid.parse(id))))\n          .returning();\n        if (!row) throw new NotFoundError();\n        return row;\n      } catch (err) {\n        if (uniqueViolation(err)) throw new ConflictError('同じ名前の案件がすでにあります');\n        throw err;\n      }\n    },\n\n    async setStatus(id: string, status: ProjectStatus): Promise<Project> {\n      requireRole(ctx, 'admin');\n      const [row] = await db\n        .update(projects)\n        .set({ status: z.enum(['active', 'archived']).parse(status) })\n        .where(inTenant(eq(projects.id, Uuid.parse(id))))\n        .returning();\n      if (!row) throw new NotFoundError();\n      return row;\n    },\n\n    async remove(id: string): Promise<void> {\n      requireRole(ctx, 'admin');\n      const deleted = await db.delete(projects).where(inTenant(eq(projects.id, Uuid.parse(id)))).returning({ id: projects.id });\n      if (deleted.length === 0) throw new NotFoundError();\n    },\n  };\n}\nexport type ProjectRepository = ReturnType<typeof createProjectRepository>;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "drizzleSchema.ts",
+      "language": "typescript",
+      "code": "/**\n * Drizzle ORM（drizzle-orm 0.45 の pg-core）で書く、マルチテナントの業務スキーマの土台。\n * - organizations（テナント）/ users / memberships（所属とロール）/ projects（テナントに属する業務データ）。\n * - 主キーは uuid（gen_random_uuid()。PostgreSQL 13 以上は拡張なしで使える）。時刻は timestamptz。\n * - updated_at は Drizzle の $onUpdate で「Drizzle 経由の update」のときだけ更新する。SQL を直接流す運用もあるなら\n *   DB 側のトリガー（既存スニペット updated_at_trigger）も併用する。\n * - メールアドレスは小文字で保存する（check 制約）。入力側で toLowerCase してから入れる。\n * 置き場所の例: src/db/schema.ts（drizzle.config.ts の schema と合わせる）。\n * 注意: 列やテーブルの名前を変えると drizzle-kit generate が「削除して追加」と判断することがある。生成された SQL を必ず読む。\n */\nimport { relations, sql } from 'drizzle-orm';\nimport { check, index, pgEnum, pgTable, text, timestamp, unique, uniqueIndex, uuid } from 'drizzle-orm/pg-core';\n\n/** 所属のロール。追加はできるが、値の削除・改名は enum の作り直しになるので慎重に。 */\nexport const membershipRole = pgEnum('membership_role', ['owner', 'admin', 'member']);\nexport const projectStatus = pgEnum('project_status', ['active', 'archived']);\n\nexport const MEMBERSHIP_ROLES = membershipRole.enumValues;\nexport type MembershipRole = (typeof MEMBERSHIP_ROLES)[number];\nexport type ProjectStatus = (typeof projectStatus.enumValues)[number];\n\n/** 作成・更新日時。テーブルごとに列を作るため、関数で毎回新しい列ビルダーを返す。 */\nconst timestamps = () => ({\n  createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).notNull().defaultNow(),\n  updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'date' })\n    .notNull()\n    .defaultNow()\n    .$onUpdate(() => new Date()),\n});\n\nexport const organizations = pgTable(\n  'organizations',\n  {\n    id: uuid('id').primaryKey().defaultRandom(),\n    name: text('name').notNull(),\n    /** URL に使う識別子（英小文字・数字・ハイフン）。 */\n    slug: text('slug').notNull(),\n    ...timestamps(),\n  },\n  (t) => [\n    uniqueIndex('organizations_slug_key').on(t.slug),\n    check('organizations_slug_format', sql`${t.slug} ~ '^[a-z0-9]+(-[a-z0-9]+)*$'`),\n  ],\n);\n\nexport const users = pgTable(\n  'users',\n  {\n    id: uuid('id').primaryKey().defaultRandom(),\n    email: text('email').notNull(),\n    displayName: text('display_name'),\n    ...timestamps(),\n  },\n  (t) => [uniqueIndex('users_email_key').on(t.email), check('users_email_lowercase', sql`${t.email} = lower(${t.email})`)],\n);\n\nexport const memberships = pgTable(\n  'memberships',\n  {\n    id: uuid('id').primaryKey().defaultRandom(),\n    organizationId: uuid('organization_id')\n      .notNull()\n      .references(() => organizations.id, { onDelete: 'cascade' }),\n    userId: uuid('user_id')\n      .notNull()\n      .references(() => users.id, { onDelete: 'cascade' }),\n    role: membershipRole('role').notNull().default('member'),\n    ...timestamps(),\n  },\n  (t) => [\n    // 同じテナントに同じ人を二重に所属させない（onConflictDoNothing の対象にもなる）\n    unique('memberships_organization_user_key').on(t.organizationId, t.userId),\n    // 「自分の所属テナント一覧」を引くための索引（organization_id 側は複合ユニークの先頭列で足りる）\n    index('memberships_user_id_idx').on(t.userId),\n  ],\n);\n\nexport const projects = pgTable(\n  'projects',\n  {\n    id: uuid('id').primaryKey().defaultRandom(),\n    organizationId: uuid('organization_id')\n      .notNull()\n      .references(() => organizations.id, { onDelete: 'cascade' }),\n    name: text('name').notNull(),\n    description: text('description'),\n    status: projectStatus('status').notNull().default('active'),\n    /** 作成者が退会しても案件は残す（set null）。 */\n    createdById: uuid('created_by_id').references(() => users.id, { onDelete: 'set null' }),\n    ...timestamps(),\n  },\n  (t) => [\n    unique('projects_organization_name_key').on(t.organizationId, t.name),\n    // テナント内の一覧（状態で絞り、新しい順）に効く複合索引\n    index('projects_organization_status_created_idx').on(t.organizationId, t.status, t.createdAt.desc()),\n    // 外部キーの参照元には索引を張る（users の削除時の set null が全表走査にならないように）\n    index('projects_created_by_id_idx').on(t.createdById),\n  ],\n);\n\nexport const organizationsRelations = relations(organizations, ({ many }) => ({\n  memberships: many(memberships),\n  projects: many(projects),\n}));\n\nexport const usersRelations = relations(users, ({ many }) => ({\n  memberships: many(memberships),\n  createdProjects: many(projects),\n}));\n\nexport const membershipsRelations = relations(memberships, ({ one }) => ({\n  organization: one(organizations, { fields: [memberships.organizationId], references: [organizations.id] }),\n  user: one(users, { fields: [memberships.userId], references: [users.id] }),\n}));\n\nexport const projectsRelations = relations(projects, ({ one }) => ({\n  organization: one(organizations, { fields: [projects.organizationId], references: [organizations.id] }),\n  createdBy: one(users, { fields: [projects.createdById], references: [users.id] }),\n}));\n\nexport type Organization = typeof organizations.$inferSelect;\nexport type NewOrganization = typeof organizations.$inferInsert;\nexport type User = typeof users.$inferSelect;\nexport type NewUser = typeof users.$inferInsert;\nexport type Membership = typeof memberships.$inferSelect;\nexport type NewMembership = typeof memberships.$inferInsert;\nexport type Project = typeof projects.$inferSelect;\nexport type NewProject = typeof projects.$inferInsert;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * 使用例: Next.js の Route Handler（app/api/orgs/[orgId]/projects/route.ts）でテナントを確かめてから操作する。\n * ファイル配置の例: src/db/schema.ts（drizzleSchema.ts）、src/db/client.ts（drizzleClient.ts）、src/db/projects.ts（tenantRepository.ts）。\n * route.ts には `export { GET, POST } from '@/server/projectsRoute'` のように再エクスポートしてもよい。\n * 認証は案件の仕組み（Auth.js / Clerk / Supabase Auth など）で userId を得る部分を差し替える。\n * 環境変数: DATABASE_URL（必須）、DATABASE_POOL_MAX、DATABASE_SSL_MODE（disable / require / verify-full）、DATABASE_CA_PEM。\n */\nimport { eq, sql } from 'drizzle-orm';\nimport { ZodError } from 'zod';\nimport { getDb, withTransaction } from './drizzleClient';\nimport { projects } from './drizzleSchema';\nimport { ConflictError, ForbiddenError, NotFoundError, createProjectRepository, resolveTenantContext } from './tenantRepository';\n\nexport const runtime = 'nodejs'; // pg は Node.js ランタイムが必要（Edge では動かない）\n\n/** 案件の認証に置き換える。未ログインなら null。 */\nasync function currentUserId(_req: Request): Promise<string | null> {\n  return null;\n}\n\nfunction toResponse(err: unknown): Response {\n  if (err instanceof ZodError) return Response.json({ error: { code: 'invalid_input', issues: err.issues } }, { status: 400 });\n  if (err instanceof ForbiddenError) return Response.json({ error: { code: 'forbidden', message: err.message } }, { status: 403 });\n  if (err instanceof NotFoundError) return Response.json({ error: { code: 'not_found', message: err.message } }, { status: 404 });\n  if (err instanceof ConflictError) return Response.json({ error: { code: 'conflict', message: err.message } }, { status: 409 });\n  console.error(err);\n  return Response.json({ error: { code: 'internal', message: 'サーバーでエラーが発生しました' } }, { status: 500 });\n}\n\ntype Ctx = { params: Promise<{ orgId: string }> };\n\nexport async function GET(req: Request, { params }: Ctx): Promise<Response> {\n  try {\n    const userId = await currentUserId(req);\n    if (!userId) return Response.json({ error: { code: 'unauthorized' } }, { status: 401 });\n    const db = getDb();\n    const ctx = await resolveTenantContext(db, { organizationId: (await params).orgId, userId });\n    const url = new URL(req.url);\n    const page = await createProjectRepository(db, ctx).list({\n      status: (url.searchParams.get('status') as 'active' | 'archived' | null) ?? undefined,\n      limit: Number(url.searchParams.get('limit') ?? 20),\n      offset: Number(url.searchParams.get('offset') ?? 0),\n    });\n    return Response.json(page);\n  } catch (err) {\n    return toResponse(err);\n  }\n}\n\nexport async function POST(req: Request, { params }: Ctx): Promise<Response> {\n  try {\n    const userId = await currentUserId(req);\n    if (!userId) return Response.json({ error: { code: 'unauthorized' } }, { status: 401 });\n    const db = getDb();\n    const ctx = await resolveTenantContext(db, { organizationId: (await params).orgId, userId });\n    const project = await createProjectRepository(db, ctx).create(await req.json());\n    return Response.json(project, { status: 201 });\n  } catch (err) {\n    return toResponse(err);\n  }\n}\n\n/** 直列化レベルのトランザクション。競合したら withTransaction が自動で再試行する。 */\nexport async function archiveIfEmpty(organizationId: string): Promise<number> {\n  return withTransaction(\n    getDb(),\n    async (tx) => {\n      const rows = await tx\n        .update(projects)\n        .set({ status: 'archived' })\n        .where(sql`${projects.organizationId} = ${organizationId} and ${projects.description} is null`)\n        .returning({ id: projects.id });\n      await tx.select().from(projects).where(eq(projects.organizationId, organizationId)).limit(1);\n      return rows.length;\n    },\n    { isolationLevel: 'serializable', maxAttempts: 4 },\n  );\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "drizzleClient.test.ts",
+      "language": "typescript",
+      "code": "import { describe, it, expect, vi, afterEach } from 'vitest';\nimport { drizzle } from 'drizzle-orm/node-postgres';\nimport type { Pool } from 'pg';\nimport * as schema from './drizzleSchema';\nimport { buildPoolConfig, closeDb, getDb, pgErrorCode, stripSslParams, uniqueViolation, withTransaction, type Db } from './drizzleClient';\nimport { ConflictError, ForbiddenError, NotFoundError, createProjectRepository, resolveTenantContext, type TenantContext } from './tenantRepository';\n\ntype Call = { text: string; params: unknown[]; rowMode?: string; via: 'pool' | 'client' };\ntype Responder = (call: Call) => { rows: unknown[] } | Error;\n\n/** DB に接続しない偽の Pool。Drizzle は名前に Pool を含むクラスを Pool として扱い、transaction で connect() する。 */\nclass FakePool {\n  calls: Call[] = [];\n  released = 0;\n  constructor(private respond: Responder = () => ({ rows: [] })) {}\n  private run(via: Call['via'], cfg: unknown, params?: unknown[]) {\n    const c = typeof cfg === 'string' ? { text: cfg } : (cfg as { text: string; rowMode?: string });\n    const call: Call = { text: c.text, params: params ?? [], rowMode: c.rowMode, via };\n    this.calls.push(call);\n    const r = this.respond(call);\n    if (r instanceof Error) return Promise.reject(r);\n    return Promise.resolve({ rows: r.rows, rowCount: r.rows.length, command: '', fields: [] });\n  }\n  query(cfg: unknown, params?: unknown[]) {\n    return this.run('pool', cfg, params);\n  }\n  async connect() {\n    return { query: (cfg: unknown, params?: unknown[]) => this.run('client', cfg, params), release: () => void this.released++ };\n  }\n}\nconst dbOf = (pool: FakePool) => drizzle({ client: pool as unknown as Pool, schema }) as unknown as Db;\nconst pgError = (code: string, extra: Record<string, unknown> = {}) => Object.assign(new Error(`pg ${code}`), { code, ...extra });\n\nconst ORG = '11111111-1111-4111-8111-111111111111';\nconst USER = '22222222-2222-4222-8222-222222222222';\nconst PROJECT = '33333333-3333-4333-8333-333333333333';\n\nafterEach(async () => {\n  await closeDb();\n});\n\ndescribe('buildPoolConfig', () => {\n  it('既定はサーバーレス向けの小さな max・証明書の検証・サーバー側のタイムアウト', () => {\n    const c = buildPoolConfig({ connectionString: 'postgres://u:p@db.example.com:5432/app?sslmode=require' });\n    expect(c.max).toBe(5);\n    expect(c.ssl).toEqual({ rejectUnauthorized: true });\n    expect(c.statement_timeout).toBe(15_000);\n    expect(c.idle_in_transaction_session_timeout).toBe(30_000);\n    expect(c.connectionString).toBe('postgres://u:p@db.example.com:5432/app');\n  });\n  it('disable は平文、require は暗号化のみ、CA を渡せる', () => {\n    expect(buildPoolConfig({ connectionString: 'postgres://localhost/app', sslMode: 'disable' }).ssl).toBe(false);\n    expect(buildPoolConfig({ connectionString: 'postgres://localhost/app', sslMode: 'require' }).ssl).toEqual({ rejectUnauthorized: false });\n    expect(buildPoolConfig({ connectionString: 'postgres://h/app', ca: 'PEM' }).ssl).toEqual({ rejectUnauthorized: true, ca: 'PEM' });\n  });\n  it('接続文字列の誤り・範囲外の max を拒否する', () => {\n    expect(() => buildPoolConfig({ connectionString: '' })).toThrow(/DATABASE_URL/);\n    expect(() => buildPoolConfig({ connectionString: 'mysql://h/app' })).toThrow();\n    expect(() => buildPoolConfig({ connectionString: 'postgres://h/app', max: 0 })).toThrow();\n  });\n  it('stripSslParams は他のクエリを残す', () => {\n    expect(stripSslParams('postgresql://h/db?application_name=x&sslmode=verify-full&sslrootcert=/a.pem')).toBe('postgresql://h/db?application_name=x');\n  });\n});\n\ndescribe('getDb', () => {\n  it('globalThis に 1 つだけ保持し、closeDb で捨てる', async () => {\n    const env = { DATABASE_URL: 'postgres://u:p@127.0.0.1:1/app', DATABASE_SSL_MODE: 'disable' };\n    const a = getDb(env);\n    expect(getDb(env)).toBe(a);\n    await closeDb();\n    expect(getDb(env)).not.toBe(a);\n  });\n  it('DATABASE_URL がなければ分かるエラー', () => {\n    expect(() => getDb({})).toThrow(/DATABASE_URL/);\n  });\n});\n\ndescribe('pgErrorCode / uniqueViolation', () => {\n  it('DrizzleQueryError の cause をたどる', () => {\n    const wrapped = Object.assign(new Error('Failed query'), { cause: pgError('23505', { constraint: 'projects_organization_name_key' }) });\n    expect(pgErrorCode(wrapped)).toBe('23505');\n    expect(uniqueViolation(wrapped)).toEqual({ constraint: 'projects_organization_name_key' });\n    expect(pgErrorCode(new Error('x'))).toBeUndefined();\n    expect(uniqueViolation(pgError('23503'))).toBeNull();\n  });\n});\n\ndescribe('withTransaction', () => {\n  it('40001 なら再試行し、BEGIN に分離レベルを付け、接続を返す', async () => {\n    let failures = 1;\n    const pool = new FakePool((c) => (c.text.startsWith('update') && failures-- > 0 ? pgError('40001') : { rows: [] }));\n    const sleep = vi.fn(async () => {});\n    const attempts: number[] = [];\n    const result = await withTransaction(\n      dbOf(pool),\n      async (tx, attempt) => {\n        attempts.push(attempt);\n        await tx.update(schema.projects).set({ name: 'x' });\n        return 'ok';\n      },\n      { isolationLevel: 'serializable', sleep },\n    );\n    expect(result).toBe('ok');\n    expect(attempts).toEqual([1, 2]);\n    expect(sleep).toHaveBeenCalledTimes(1);\n    const texts = pool.calls.map((c) => c.text);\n    expect(texts.filter((t) => t === 'begin isolation level serializable')).toHaveLength(2);\n    expect(texts).toContain('rollback');\n    expect(texts.at(-1)).toBe('commit');\n    expect(pool.released).toBe(2);\n  });\n  it('デッドロックでも上限回数で諦め、それ以外のエラーは再試行しない', async () => {\n    const dead = new FakePool((c) => (c.text.startsWith('update') ? pgError('40P01') : { rows: [] }));\n    const fn = vi.fn(async (tx: Parameters<Parameters<typeof withTransaction>[1]>[0]) => {\n      await tx.update(schema.projects).set({ name: 'x' });\n    });\n    await expect(withTransaction(dbOf(dead), fn, { maxAttempts: 3, sleep: async () => {} })).rejects.toThrow();\n    expect(fn).toHaveBeenCalledTimes(3);\n\n    const other = new FakePool((c) => (c.text.startsWith('update') ? pgError('23505') : { rows: [] }));\n    const fn2 = vi.fn(async (tx: Parameters<Parameters<typeof withTransaction>[1]>[0]) => {\n      await tx.update(schema.projects).set({ name: 'x' });\n    });\n    await expect(withTransaction(dbOf(other), fn2, { sleep: async () => {} })).rejects.toThrow();\n    expect(fn2).toHaveBeenCalledTimes(1);\n  });\n  it('中断済みの signal なら始めない', async () => {\n    const ac = new AbortController();\n    ac.abort();\n    await expect(withTransaction(dbOf(new FakePool()), async () => 1, { signal: ac.signal })).rejects.toThrow();\n  });\n});\n\ndescribe('tenantRepository', () => {\n  it('所属がなければ 403、あればロールを返す', async () => {\n    await expect(resolveTenantContext(dbOf(new FakePool()), { organizationId: ORG, userId: USER })).rejects.toBeInstanceOf(ForbiddenError);\n    const pool = new FakePool(() => ({ rows: [['admin']] }));\n    await expect(resolveTenantContext(dbOf(pool), { organizationId: ORG, userId: USER })).resolves.toEqual({ organizationId: ORG, userId: USER, role: 'admin' });\n    expect(pool.calls[0]!.params).toEqual([ORG, USER, 1]);\n    await expect(resolveTenantContext(dbOf(pool), { organizationId: 'not-uuid', userId: USER })).rejects.toThrow();\n  });\n\n  const ctx = (role: TenantContext['role']): TenantContext => ({ organizationId: ORG, userId: USER, role });\n\n  it('一覧・取得は必ず organization_id で絞る', async () => {\n    const pool = new FakePool((c) => (c.text.includes('count(') ? { rows: [[0]] } : { rows: [] }));\n    const repo = createProjectRepository(dbOf(pool), ctx('member'));\n    await expect(repo.list({ status: 'active', limit: 10 })).resolves.toMatchObject({ items: [], total: 0, limit: 10, offset: 0 });\n    for (const c of pool.calls) {\n      expect(c.text).toContain('\"projects\".\"organization_id\" = $1');\n      expect(c.params[0]).toBe(ORG);\n    }\n    await expect(repo.get(PROJECT)).rejects.toBeInstanceOf(NotFoundError);\n    expect(pool.calls.at(-1)!.text).toMatch(/\"organization_id\" = \\$1 and \"projects\"\\.\"id\" = \\$2/);\n    await expect(repo.list({ limit: 101 })).rejects.toThrow();\n  });\n\n  it('作成はテナントと作成者をサーバーの値で固定し、一意制約違反は 409', async () => {\n    const pool = new FakePool(() => pgError('23505', { constraint: 'projects_organization_name_key' }));\n    const repo = createProjectRepository(dbOf(pool), ctx('member'));\n    await expect(repo.create({ name: '  新規案件  ' })).rejects.toBeInstanceOf(ConflictError);\n    const insert = pool.calls[0]!;\n    expect(insert.text).toMatch(/^insert into \"projects\"/);\n    expect(insert.params).toEqual(expect.arrayContaining([ORG, '新規案件', USER]));\n    await expect(repo.create({ name: '' })).rejects.toThrow();\n  });\n\n  it('アーカイブ・削除は admin 以上', async () => {\n    const pool = new FakePool();\n    await expect(createProjectRepository(dbOf(pool), ctx('member')).remove(PROJECT)).rejects.toBeInstanceOf(ForbiddenError);\n    expect(pool.calls).toHaveLength(0);\n    await expect(createProjectRepository(dbOf(pool), ctx('owner')).remove(PROJECT)).rejects.toBeInstanceOf(NotFoundError);\n    expect(pool.calls[0]!.text).toMatch(/^delete from \"projects\" where \\(\"projects\"\\.\"organization_id\" = \\$1 and \"projects\"\\.\"id\" = \\$2\\)/);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "pg の Pool から Drizzle を作り、Next.js の開発時ホットリロードやサーバーレスで接続が増えないよう globalThis に保持する。TLS の検証・サーバー側のタイムアウト・接続文字列の sslmode の扱いを整え、直列化失敗とデッドロックを指数バックオフで再試行するトランザクションのヘルパーと、所属とロールを確かめてから必ず organization_id で絞る案件のリポジトリ（zod の入力検証・403 / 404 / 409 のエラー）を含む。",
+    "useCases": [
+      "Postgres（Drizzle / Prisma）を新しい案件に組み込むときの土台として。",
+      "pg の Pool から Drizzle を作り、Next.js の開発時ホットリロードやサーバーレスで接続が増えないよう globalThis に保持する。TLS の検証・サーバー側のタイムアウト・接続文字列の sslmode の扱いを整え、直列化失敗とデッドロックを指数バックオフで再試行するトランザクションのヘルパーと、所属とロールを確かめてから必ず organization_id で絞る案件のリポジトリ（zod の入力検証・403 / 404 / 409 のエラー）を含む。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "drizzleClient.ts",
+      "Postgres（Drizzle / Prisma）",
+      "Next.js で Drizzle の接続を使い回したい",
+      "ホットリロードで DB 接続が増える",
+      "サーバーレスで Postgres の接続数を抑えたい",
+      "トランザクションの直列化失敗を再試行したい",
+      "テナントで必ず絞るリポジトリ",
+      "pg の Pool の設定",
+      "statement_timeout を設定したい",
+      "drizzle",
+      "node-postgres",
+      "pg-pool",
+      "connection-pool",
+      "transaction",
+      "retry",
+      "serialization-failure",
+      "deadlock",
+      "multi-tenant",
+      "repository",
+      "serverless"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "pg",
+        "range": "^8.23.1",
+        "kind": "runtime",
+        "notes": "node-postgres。型は @types/pg（npm install -D @types/pg）。"
+      },
+      {
+        "name": "drizzle-orm",
+        "range": "^0.45.4",
+        "kind": "runtime",
+        "notes": "Drizzle ORM（node-postgres ドライバー）。"
+      },
+      {
+        "name": "zod",
+        "range": "^4.6.7",
+        "kind": "runtime",
+        "notes": "接続設定と入力の検証。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install pg drizzle-orm zod。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "drizzleClient.ts",
+        "name": "Db",
+        "declaration": "export type Db = NodePgDatabase<typeof schema>;"
+      },
+      {
+        "file": "drizzleClient.ts",
+        "name": "Tx",
+        "declaration": "export type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];"
+      },
+      {
+        "file": "drizzleClient.ts",
+        "name": "PgConnectionOptions",
+        "declaration": "export const PgConnectionOptions"
+      },
+      {
+        "file": "drizzleClient.ts",
+        "name": "PgConnectionOptionsInput",
+        "declaration": "export type PgConnectionOptionsInput = z.input<typeof PgConnectionOptions>;"
+      },
+      {
+        "file": "drizzleClient.ts",
+        "name": "stripSslParams",
+        "declaration": "export function stripSslParams(connectionString: string): string;"
+      },
+      {
+        "file": "drizzleClient.ts",
+        "name": "buildPoolConfig",
+        "declaration": "export function buildPoolConfig(input: PgConnectionOptionsInput): PoolConfig;"
+      },
+      {
+        "file": "drizzleClient.ts",
+        "name": "createPool",
+        "declaration": "export function createPool(input: PgConnectionOptionsInput): Pool;"
+      },
+      {
+        "file": "drizzleClient.ts",
+        "name": "createDb",
+        "declaration": "export function createDb(pool: Pool): Db;"
+      },
+      {
+        "file": "drizzleClient.ts",
+        "name": "getDb",
+        "declaration": "export function getDb(env: Record<string, string | undefined> = process.env): Db;"
+      },
+      {
+        "file": "drizzleClient.ts",
+        "name": "closeDb",
+        "declaration": "export async function closeDb(): Promise<void>;"
+      },
+      {
+        "file": "drizzleClient.ts",
+        "name": "pgErrorCode",
+        "declaration": "export function pgErrorCode(err: unknown): string | undefined;"
+      },
+      {
+        "file": "drizzleClient.ts",
+        "name": "uniqueViolation",
+        "declaration": "export function uniqueViolation(err: unknown): { constraint: string | undefined } | null;"
+      },
+      {
+        "file": "drizzleClient.ts",
+        "name": "RETRYABLE_TX_CODES",
+        "declaration": "export const RETRYABLE_TX_CODES"
+      },
+      {
+        "file": "drizzleClient.ts",
+        "name": "TransactionOptions",
+        "declaration": "export interface TransactionOptions extends PgTransactionConfig {\n  /** 最初の 1 回を含む試行回数（既定 3）。 */\n  maxAttempts?: number;\n  /** バックオフの基準（ミリ秒、既定 50）。attempt ごとに 2 倍 + ゆらぎ。 */\n  baseDelayMs?: number;\n  signal?: AbortSignal;\n  /** テスト用。 */\n  sleep?: (ms: number) => Promise<void>;\n}"
+      },
+      {
+        "file": "drizzleClient.ts",
+        "name": "withTransaction",
+        "declaration": "export async function withTransaction<T>(\n  db: Pick<Db, 'transaction'>,\n  fn: (tx: Tx, attempt: number) => Promise<T>,\n  options: TransactionOptions = {},\n): Promise<T>;"
+      },
+      {
+        "file": "tenantRepository.ts",
+        "name": "ForbiddenError",
+        "declaration": "export class ForbiddenError"
+      },
+      {
+        "file": "tenantRepository.ts",
+        "name": "NotFoundError",
+        "declaration": "export class NotFoundError"
+      },
+      {
+        "file": "tenantRepository.ts",
+        "name": "ConflictError",
+        "declaration": "export class ConflictError"
+      },
+      {
+        "file": "tenantRepository.ts",
+        "name": "TenantContext",
+        "declaration": "export interface TenantContext {\n  organizationId: string;\n  userId: string;\n  role: MembershipRole;\n}"
+      },
+      {
+        "file": "tenantRepository.ts",
+        "name": "hasRole",
+        "declaration": "export function hasRole(ctx: TenantContext, required: MembershipRole): boolean;"
+      },
+      {
+        "file": "tenantRepository.ts",
+        "name": "resolveTenantContext",
+        "declaration": "export async function resolveTenantContext(db: Db, input: { organizationId: string; userId: string }): Promise<TenantContext>;"
+      },
+      {
+        "file": "tenantRepository.ts",
+        "name": "CreateProjectInput",
+        "declaration": "export const CreateProjectInput"
+      },
+      {
+        "file": "tenantRepository.ts",
+        "name": "UpdateProjectInput",
+        "declaration": "export const UpdateProjectInput"
+      },
+      {
+        "file": "tenantRepository.ts",
+        "name": "ListProjectsInput",
+        "declaration": "export const ListProjectsInput"
+      },
+      {
+        "file": "tenantRepository.ts",
+        "name": "ProjectPage",
+        "declaration": "export interface ProjectPage {\n  items: Project[];\n  total: number;\n  limit: number;\n  offset: number;\n}"
+      },
+      {
+        "file": "tenantRepository.ts",
+        "name": "createProjectRepository",
+        "declaration": "export function createProjectRepository(db: Db, ctx: TenantContext);"
+      },
+      {
+        "file": "tenantRepository.ts",
+        "name": "ProjectRepository",
+        "declaration": "export type ProjectRepository = ReturnType<typeof createProjectRepository>;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "membershipRole",
+        "declaration": "export const membershipRole"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "projectStatus",
+        "declaration": "export const projectStatus"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "MEMBERSHIP_ROLES",
+        "declaration": "export const MEMBERSHIP_ROLES"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "MembershipRole",
+        "declaration": "export type MembershipRole = (typeof MEMBERSHIP_ROLES)[number];"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "ProjectStatus",
+        "declaration": "export type ProjectStatus = (typeof projectStatus.enumValues)[number];"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "organizations",
+        "declaration": "export const organizations"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "users",
+        "declaration": "export const users"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "memberships",
+        "declaration": "export const memberships"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "projects",
+        "declaration": "export const projects"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "organizationsRelations",
+        "declaration": "export const organizationsRelations"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "usersRelations",
+        "declaration": "export const usersRelations"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "membershipsRelations",
+        "declaration": "export const membershipsRelations"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "projectsRelations",
+        "declaration": "export const projectsRelations"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "Organization",
+        "declaration": "export type Organization = typeof organizations.$inferSelect;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "NewOrganization",
+        "declaration": "export type NewOrganization = typeof organizations.$inferInsert;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "User",
+        "declaration": "export type User = typeof users.$inferSelect;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "NewUser",
+        "declaration": "export type NewUser = typeof users.$inferInsert;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "Membership",
+        "declaration": "export type Membership = typeof memberships.$inferSelect;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "NewMembership",
+        "declaration": "export type NewMembership = typeof memberships.$inferInsert;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "Project",
+        "declaration": "export type Project = typeof projects.$inferSelect;"
+      },
+      {
+        "file": "drizzleSchema.ts",
+        "name": "NewProject",
+        "declaration": "export type NewProject = typeof projects.$inferInsert;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "drizzleClient.ts、tenantRepository.ts、drizzleSchema.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（drizzleClient.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "サーバー専用（クライアント コンポーネントから import しない。Edge ランタイムでは pg が動かないので runtime = 'nodejs'）。max は 1 インスタンスあたりの接続数で、サーバーレスでは同時インスタンス数を掛けた数が DB の上限を超えないようにする（PgBouncer / Supavisor の transaction モードでは SET やセッション単位の機能が使えない）。sslMode の require は証明書を検証しない。withTransaction は処理を丸ごと再実行するため、中に DB 以外の副作用を入れない。drizzleSchema.ts は drizzleSchema スニペットと同じもの（スキーマを変えたらリポジトリも合わせる）。",
+      "同梱テスト（drizzleClient.test.ts）で、PoolConfig の既定値・TLS の 3 方式・接続文字列の sslmode の除去・入力の誤りの拒否、globalThis での保持と破棄、DrizzleQueryError の cause からの SQLSTATE の取得、偽の Pool で 40001 の再試行（BEGIN の分離レベル・ROLLBACK・接続の返却）・40P01 の上限・他のエラーの非再試行、リポジトリが organization_id で絞る SQL と権限・404・409 を確認。実際の PostgreSQL への接続は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（drizzleClient.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/postgres/drizzleClient.ts",
+    "commit": null,
+    "sha256": "5956b2f1ece3a781ada1c6c44a541502a36b8b6ceb494f0cda4846652b5d3481",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "drizzleClient.ts",
+      "path": "scripts/catalog/stack-library/postgres/drizzleClient.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "tenantRepository.ts",
+      "path": "scripts/catalog/stack-library/postgres/tenantRepository.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "drizzleSchema.ts",
+      "path": "scripts/catalog/stack-library/postgres/drizzleSchema.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "7112da1029340ec3b22fc793831a2bad4c883b20c2f7e83e4bf2c67da1b11f49",
+    "checkedAt": "2026-11-28T10:54:04.086Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.086Z"
+      }
+    ]
+  }
+}

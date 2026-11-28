@@ -1,0 +1,229 @@
+{
+  "schemaVersion": 2,
+  "id": "1cbd3ec7-940e-44a5-8e1d-fd7266a5d275",
+  "title": "Hono RPC の型付きクライアント（hono/client の hc<AppType>：メソッドチェーンで定義したサーバーのルートから型を得る・Bearer トークンの付与・タイムアウトと中断・エラーを ApiError にそろえる unwrap）",
+  "description": "サーバー（rpcServer.ts：basePath('/api') の下にメソッドチェーンで todos の CRUD を定義し、zod の入力の型を z.input で出す）の AppType を使い、createApiClient() で hc<AppType> の型付きクライアントを作る。呼ぶたびに getToken で Authorization を付け、タイムアウトと呼び出し側の AbortSignal を合わせ、unwrap() で成功時の本文の型を取り出し、4xx / 5xx・タイムアウト・中断・接続失敗を ApiError（status・code・issues・retryable）にそろえる。\n前提・注意: 型はルートをメソッドチェーンで続けて書いたときだけ伝わる（app.get(...); app.post(...) と分けると AppType が空になる）。notFound と onError はチェーンの外に足す（型に影響しない）。hono/validator の素の型は出力の型を入力に使うため、zod の default() の項目がクライアントで必須になる。そのため zv で z.input を入力の型に明示している。クライアントは import type { AppType } だけを使い、サーバーのコードを束ねない。ルートが多いと tsc が遅くなる（Hono の勧めに従い、ルートを分けて型を作るか、事前にコンパイルした型を使う）。AbortSignal.any と AbortSignal.timeout の組み合わせが Node で発火しなかったため、タイムアウトは AbortController と setTimeout で作っている。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install hono zod。\n検証: 同梱テスト（vitest。hc の fetch にサーバーの app.request を渡し、ネットワークに出ない）で作成・取得・一覧・更新・削除の型（expectTypeOf）と値、res.status で絞り込んだ本文の型、409 / 400（issues）/ 404 の ApiError、getToken による Authorization の付与、$url、タイムアウトと中断（status 0）、接続失敗と JSON でない 502、サーバーの想定外の例外の 500 を確認。hono 4.13.23・zod 4.6.7・Node 22 で実行。ブラウザ・本番の Workers との通信は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Cloudflare Workers",
+    "TypeScript",
+    "Hono",
+    "zod"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "cloudflare-workers",
+    "Cloudflare Workers（Hono / D1）",
+    "案件の土台",
+    "hono",
+    "hono-rpc",
+    "typed-client",
+    "api-client",
+    "cloudflare-workers",
+    "zod",
+    "timeout",
+    "abort-signal",
+    "error-handling",
+    "end-to-end-types",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "honoRpcClient.ts",
+      "language": "typescript",
+      "code": "/**\n * Hono RPC の型付きクライアント（hc<AppType>）。サーバー（rpcServer.ts）のルートの型から、パス・引数・応答の型が決まる。\n *\n * - createApiClient: hc に認証ヘッダー（getToken。毎回呼ぶので更新されたトークンを使える）・タイムアウト（応答ヘッダーが届くまで。\n *   呼び出し側の signal とも合成する）・差し替え可能な fetch（テスト・Service Binding）を足す。\n *   AbortSignal.any(AbortSignal.timeout()) の組み合わせは、Node.js でタイマー側の signal が回収されて発火しないことがあるため、\n *   AbortController と setTimeout で組む。\n * - unwrap: 応答が 2xx なら本文（204 なら undefined）を成功時の型で返し、それ以外はサーバーの { error: { code, message } } を\n *   ApiError に変換して投げる。ネットワークの失敗・タイムアウトも ApiError（status 0）にそろえる。\n * - 状態コードごとに分けたいときは unwrap を使わず、`if (res.status === 404)` で絞り込むと本文の型が決まる。\n *\n * 前提: クライアントとサーバーで同じ hono の版を使い、tsconfig は strict。サーバーの型だけを import type で読む\n * （実装は束に入らない）。ルートが多いと型検査が重くなるので、その場合はサブアプリごとに hc を分ける。\n * 注意: hc はステータスコードを返すだけで、4xx / 5xx でも例外にしない。unwrap か res.ok の確認を忘れない。\n */\nimport { hc } from 'hono/client';\nimport type { ClientResponse } from 'hono/client';\nimport type { SuccessStatusCode } from 'hono/utils/http-status';\nimport type { ApiErrorBody, AppType } from './rpcServer';\n\nexport type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Response | Promise<Response>;\n\nexport type ApiClientOptions = {\n  /** 例: https://api.example.com（basePath の /api は含めない） */\n  baseUrl: string;\n  /** Bearer トークン。未ログインなら undefined を返す。 */\n  getToken?: () => string | undefined | Promise<string | undefined>;\n  /** 1 回の呼び出しの上限（ミリ秒）。既定 10 秒。 */\n  timeoutMs?: number;\n  /** 既定は globalThis.fetch。テストでは app.request、Workers 同士なら env.API.fetch（Service Binding）を渡す。 */\n  fetch?: FetchLike;\n  headers?: Record<string, string>;\n};\n\nexport class ApiError extends Error {\n  constructor(\n    readonly status: number,\n    readonly code: string,\n    message: string,\n    readonly issues: { path: string; message: string }[] = [],\n    options?: { cause?: unknown },\n  ) {\n    super(message, options);\n    this.name = 'ApiError';\n  }\n\n  get isNotFound() {\n    return this.status === 404;\n  }\n\n  /** 再試行してよい失敗か（ネットワーク・タイムアウト・429・5xx）。POST の再試行は冪等性を確かめてから。 */\n  get retryable() {\n    return this.status === 0 || this.status === 429 || this.status >= 500;\n  }\n}\n\nexport function createApiClient(options: ApiClientOptions) {\n  const timeoutMs = options.timeoutMs ?? 10_000;\n  const baseFetch: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));\n  const fetchWithTimeout: FetchLike = async (input, init) => {\n    const controller = new AbortController();\n    const outer = init?.signal ?? undefined;\n    const onAbort = () => controller.abort(outer?.reason);\n    if (outer?.aborted) onAbort();\n    else outer?.addEventListener('abort', onAbort, { once: true });\n    const timer = setTimeout(() => controller.abort(new DOMException('タイムアウト', 'TimeoutError')), timeoutMs);\n    try {\n      return await baseFetch(input, { ...init, signal: controller.signal });\n    } finally {\n      clearTimeout(timer);\n      outer?.removeEventListener('abort', onAbort);\n    }\n  };\n  return hc<AppType>(options.baseUrl, {\n    fetch: fetchWithTimeout as typeof fetch,\n    headers: async () => {\n      const token = await options.getToken?.();\n      return { ...options.headers, ...(token ? { Authorization: `Bearer ${token}` } : {}) };\n    },\n  });\n}\n\nexport type ApiClient = ReturnType<typeof createApiClient>;\n\n/** 成功（2xx）の応答の本文の型。 */\nexport type SuccessBody<R> = R extends ClientResponse<infer T, infer S, infer _F> ? (S extends SuccessStatusCode ? (S extends 204 ? undefined : T) : never) : never;\n\n/** 2xx なら本文を返し、それ以外は ApiError を投げる。 */\nexport async function unwrap<R extends ClientResponse<unknown, number, string>>(request: Promise<R>): Promise<SuccessBody<R>> {\n  let res: R;\n  try {\n    res = await request;\n  } catch (err) {\n    const name = err instanceof Error ? err.name : '';\n    if (name === 'TimeoutError') throw new ApiError(0, 'timeout', 'サーバーが時間内に応答しない', [], { cause: err });\n    if (name === 'AbortError') throw new ApiError(0, 'aborted', '呼び出しを中断した', [], { cause: err });\n    throw new ApiError(0, 'network_error', 'サーバーに接続できない', [], { cause: err });\n  }\n  if (res.ok) {\n    if (res.status === 204 || res.headers.get('content-length') === '0') return undefined as SuccessBody<R>;\n    return (await res.json()) as SuccessBody<R>;\n  }\n  const body = (await res.json().catch(() => null)) as Partial<ApiErrorBody> | null;\n  const error = body?.error;\n  throw new ApiError(res.status, error?.code ?? `http_${res.status}`, error?.message ?? (res.statusText || `HTTP ${res.status}`), error?.issues ?? []);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "rpcServer.ts",
+      "language": "typescript",
+      "code": "/**\n * Hono RPC のサーバー側（honoRpcClient.ts の型の元）。ルートをメソッドチェーンで定義し、その型を AppType として export する。\n *\n * - チェーンで書くのが要点: `const app = new Hono(); app.get(...)` と別々の文にすると、ルートの型が app の型に残らず、\n *   クライアント（hc<AppType>）が何も補完できない。\n * - 入力は hono/validator + zod で検証する。検証後の型が、そのままクライアントの引数の型になる。\n * - 応答は c.json(本文, 状態コード) と状態コードを明示する。クライアントは res.status で絞り込むと本文の型が決まる。\n * - エラーの本文は { error: { code, message } } にそろえる（クライアントの ApiError に変換する）。\n *\n * ストアはメモリ上の Map（例示用）。D1 を使う場合は d1Repository.ts と同じ形で置き換える。\n */\nimport { Hono } from 'hono';\nimport type { MiddlewareHandler, TypedResponse, ValidationTargets } from 'hono';\nimport { validator } from 'hono/validator';\nimport { z } from 'zod';\n\nexport type Todo = { id: string; title: string; done: boolean; due: string | null; createdAt: string };\nexport type ApiErrorBody = { error: { code: string; message: string; issues?: { path: string; message: string }[] } };\n\nconst TodoCreate = z.strictObject({ title: z.string().trim().min(1).max(200), due: z.iso.date().nullish() });\nconst TodoPatch = z\n  .strictObject({ title: z.string().trim().min(1).max(200).optional(), done: z.boolean().optional(), due: z.iso.date().nullable().optional() })\n  .refine((v) => Object.keys(v).length > 0, { message: '更新する項目を 1 つ以上指定する' });\nconst ListQuery = z.object({ done: z.enum(['true', 'false']).optional(), limit: z.coerce.number().int().min(1).max(100).default(50) });\nconst IdParam = z.object({ id: z.uuid() });\n\nconst errorBody = (code: string, message: string, issues?: { path: string; message: string }[]): ApiErrorBody => ({\n  error: { code, message, ...(issues ? { issues } : {}) },\n});\n\n/**\n * hono/validator + zod。戻り値の型を明示して、クライアントの引数の型を z.input（既定値つきの項目は省略可）にする\n * （validator をそのまま使うと検証後の型 z.output が入力の型にもなり、default() の項目までクライアントで必須になる）。\n * 失敗時の 400 の本文の型も応答の型に含める。\n */\nfunction zv<Target extends keyof ValidationTargets, Schema extends z.ZodType>(\n  target: Target,\n  schema: Schema,\n): MiddlewareHandler<any, string, { in: { [K in Target]: z.input<Schema> }; out: { [K in Target]: z.output<Schema> } }, TypedResponse<ApiErrorBody, 400, 'json'>> {\n  return validator(target, async (value, c) => {\n    const r = await schema.safeParseAsync(value);\n    if (!r.success) {\n      const issues = r.error.issues.map((i) => ({ path: [target, ...i.path.map(String)].join('.'), message: i.message }));\n      return c.json(errorBody('invalid_request', '入力内容に誤りがある', issues), 400);\n    }\n    return r.data as z.output<Schema>;\n  }) as never;\n}\n\nexport function createRpcApp(store: Map<string, Todo> = new Map()) {\n  const app = new Hono()\n    .basePath('/api')\n    .get('/todos', zv('query', ListQuery), (c) => {\n      const { done, limit } = c.req.valid('query');\n      const items = [...store.values()].filter((t) => done === undefined || t.done === (done === 'true')).slice(0, limit);\n      return c.json({ items }, 200);\n    })\n    .post('/todos', zv('json', TodoCreate), (c) => {\n      const input = c.req.valid('json');\n      if ([...store.values()].some((t) => t.title === input.title)) return c.json(errorBody('duplicate', '同じタイトルの todo がある'), 409);\n      const todo: Todo = { id: crypto.randomUUID(), title: input.title, done: false, due: input.due ?? null, createdAt: new Date().toISOString() };\n      store.set(todo.id, todo);\n      return c.json(todo, 201);\n    })\n    .get('/todos/:id', zv('param', IdParam), (c) => {\n      const todo = store.get(c.req.valid('param').id);\n      if (!todo) return c.json(errorBody('not_found', 'todo が見つからない'), 404);\n      return c.json(todo, 200);\n    })\n    .patch('/todos/:id', zv('param', IdParam), zv('json', TodoPatch), (c) => {\n      const { id } = c.req.valid('param');\n      const todo = store.get(id);\n      if (!todo) return c.json(errorBody('not_found', 'todo が見つからない'), 404);\n      const patch = c.req.valid('json');\n      const updated: Todo = {\n        ...todo,\n        ...(patch.title !== undefined ? { title: patch.title } : {}),\n        ...(patch.done !== undefined ? { done: patch.done } : {}),\n        ...(patch.due !== undefined ? { due: patch.due } : {}),\n      };\n      store.set(id, updated);\n      return c.json(updated, 200);\n    })\n    .delete('/todos/:id', zv('param', IdParam), (c) => {\n      if (!store.delete(c.req.valid('param').id)) return c.json(errorBody('not_found', 'todo が見つからない'), 404);\n      return c.body(null, 204);\n    });\n  // onError / notFound はチェーンの外で足す（ルートの型には影響しない）\n  app.notFound((c) => c.json(errorBody('not_found', 'パスが見つからない'), 404));\n  app.onError((err, c) => {\n    console.error('想定外の例外', err);\n    return c.json(errorBody('internal', 'サーバー内部でエラーが発生した'), 500);\n  });\n  return app;\n}\n\n/** クライアントが import するのはこの型だけ（実装は import しないので、サーバーのコードはクライアントの束に入らない）。 */\nexport type AppType = ReturnType<typeof createRpcApp>;\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "/**\n * 使用例: フロントエンド（React / Next.js など）から Workers の API を型付きで呼ぶ。\n *\n * サーバー側（Worker の src/index.ts）:\n *   import { createRpcApp } from './rpcServer';\n *   export default createRpcApp();          // 本番はストアを D1 に置き換える\n * クライアント側は `import type { AppType } from '<サーバーのパス>/rpcServer'` だけを使う（モノレポなら共有パッケージに置く）。\n * 別オリジンから呼ぶならサーバーに hono/cors を足す（honoWorkerApi.ts を参照）。\n */\nimport { ApiError, createApiClient, unwrap } from './honoRpcClient';\n\nconst api = createApiClient({\n  baseUrl: 'https://api.example.com',\n  getToken: async () => sessionStorage.getItem('access_token') ?? undefined, // 実際は認証 SDK の getAccessToken() など\n  timeoutMs: 8000,\n});\n\nexport async function addTodo(title: string, due?: string) {\n  try {\n    return await unwrap(api.api.todos.$post({ json: { title, due } })); // 型: Todo\n  } catch (err) {\n    if (err instanceof ApiError && err.code === 'duplicate') return null; // 画面で「すでにある」と出す\n    if (err instanceof ApiError && err.status === 400) console.warn('入力の誤り', err.issues);\n    throw err;\n  }\n}\n\nexport async function openTodos(signal?: AbortSignal) {\n  // signal（React の useEffect の後片付けなど）で中断できる。limit は既定値があるので省略可。\n  const { items } = await unwrap(api.api.todos.$get({ query: { done: 'false' } }, { init: { signal } }));\n  return items;\n}\n\nexport async function completeTodo(id: string) {\n  const res = await api.api.todos[':id'].$patch({ param: { id }, json: { done: true } });\n  if (res.status === 404) return undefined; // 状態コードで絞ると本文の型が決まる\n  if (!res.ok) throw new Error(`更新に失敗: ${res.status}`);\n  return res.json();\n}\n\n// Worker から別の Worker を Service Binding で呼ぶ場合（ネットワークを経由しない）:\n//   const internal = createApiClient({ baseUrl: 'https://internal', fetch: (input, init) => env.TODO_API.fetch(new Request(input, init)) });\n",
+      "role": "example"
+    },
+    {
+      "name": "honoRpcClient.test.ts",
+      "language": "typescript",
+      "code": "/**\n * honoRpcClient のテスト。hc の fetch にサーバー（rpcServer.ts）の app.request を渡し、ネットワークに出ずに\n * 型付きの呼び出し・認証ヘッダー・ApiError への変換・タイムアウトと中断を確かめる。\n */\nimport { describe, expect, expectTypeOf, it, vi } from 'vitest';\nimport { ApiError, createApiClient, unwrap, type FetchLike } from './honoRpcClient';\nimport { createRpcApp, type Todo } from './rpcServer';\n\nfunction setup(extra: { getToken?: () => string | undefined; timeoutMs?: number; fetch?: FetchLike } = {}) {\n  const app = createRpcApp();\n  const seen: Request[] = [];\n  const fetchFn: FetchLike =\n    extra.fetch ??\n    (async (input, init) => {\n      const req = new Request(input, init);\n      seen.push(req.clone());\n      return app.request(req);\n    });\n  const client = createApiClient({ baseUrl: 'http://api.test', getToken: extra.getToken, timeoutMs: extra.timeoutMs, fetch: fetchFn });\n  return { client, seen };\n}\n\ndescribe('honoRpcClient', () => {\n  it('作成・取得・一覧・更新・削除を型付きで呼べる', async () => {\n    const { client } = setup();\n    const todo = await unwrap(client.api.todos.$post({ json: { title: '  請求書を送る ', due: '2026-12-01' } }));\n    expectTypeOf(todo).toEqualTypeOf<Todo>();\n    expect(todo).toMatchObject({ title: '請求書を送る', done: false, due: '2026-12-01' });\n\n    const got = await unwrap(client.api.todos[':id'].$get({ param: { id: todo.id } }));\n    expect(got.id).toBe(todo.id);\n\n    const updated = await unwrap(client.api.todos[':id'].$patch({ param: { id: todo.id }, json: { done: true } }));\n    expect(updated.done).toBe(true);\n\n    const list = await unwrap(client.api.todos.$get({ query: { done: 'true' } }));\n    expectTypeOf(list.items).toEqualTypeOf<Todo[]>();\n    expect(list.items.map((t) => t.id)).toEqual([todo.id]);\n\n    const deleted = await unwrap(client.api.todos[':id'].$delete({ param: { id: todo.id } }));\n    expect(deleted).toBeUndefined();\n  });\n\n  it('res.status で絞り込むと本文の型が決まる', async () => {\n    const { client } = setup();\n    const res = await client.api.todos[':id'].$get({ param: { id: crypto.randomUUID() } });\n    expect(res.status).toBe(404);\n    if (res.status === 404) {\n      const body = await res.json();\n      expectTypeOf(body.error.code).toEqualTypeOf<string>();\n      expect(body.error.code).toBe('not_found');\n    }\n  });\n\n  it('4xx は ApiError（code・issues つき）', async () => {\n    const { client } = setup();\n    await unwrap(client.api.todos.$post({ json: { title: 'a' } }));\n    const dup = await unwrap(client.api.todos.$post({ json: { title: 'a' } })).catch((e: unknown) => e);\n    expect(dup).toBeInstanceOf(ApiError);\n    expect(dup).toMatchObject({ status: 409, code: 'duplicate', retryable: false });\n\n    const invalid = (await unwrap(client.api.todos.$post({ json: { title: '', due: '2026-13-40' } })).catch((e: unknown) => e)) as ApiError;\n    expect(invalid.status).toBe(400);\n    expect(invalid.issues.map((i) => i.path).sort()).toEqual(['json.due', 'json.title']);\n\n    const notFound = (await unwrap(client.api.todos[':id'].$get({ param: { id: 'not-uuid' } })).catch((e: unknown) => e)) as ApiError;\n    expect(notFound.status).toBe(400);\n  });\n\n  it('getToken を毎回呼んで Authorization を付ける', async () => {\n    let n = 0;\n    const { client, seen } = setup({ getToken: () => `token-${++n}` });\n    await unwrap(client.api.todos.$get({ query: {} }));\n    await unwrap(client.api.todos.$get({ query: {} }));\n    expect(seen.map((r) => r.headers.get('authorization'))).toEqual(['Bearer token-1', 'Bearer token-2']);\n    const anon = setup({ getToken: () => undefined });\n    await unwrap(anon.client.api.todos.$get({ query: {} }));\n    expect(anon.seen[0]?.headers.get('authorization')).toBeNull();\n  });\n\n  it('URL を組み立てられる（$url）', () => {\n    const { client } = setup();\n    expect(client.api.todos[':id'].$url({ param: { id: 'abc' } }).href).toBe('http://api.test/api/todos/abc');\n  });\n\n  it('タイムアウトと中断は status 0 の ApiError', async () => {\n    // 応答しないサーバー（本物の fetch と同じく、中断済みの signal ならすぐ失敗する）\n    const hang: FetchLike = (_input, init) =>\n      new Promise((_resolve, reject) => {\n        if (init?.signal?.aborted) return reject(init.signal.reason);\n        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });\n      });\n    const slow = setup({ fetch: hang, timeoutMs: 20 });\n    const timeout = (await unwrap(slow.client.api.todos.$get({ query: {} })).catch((e: unknown) => e)) as ApiError;\n    expect(timeout).toMatchObject({ status: 0, code: 'timeout', retryable: true });\n\n    const controller = new AbortController();\n    const pending = unwrap(slow.client.api.todos.$get({ query: {} }, { init: { signal: controller.signal } }));\n    controller.abort();\n    await expect(pending).rejects.toMatchObject({ code: 'aborted' });\n  });\n\n  it('接続できない・JSON でない 5xx も ApiError にそろえる', async () => {\n    const down = setup({ fetch: async () => Promise.reject(new TypeError('fetch failed')) });\n    await expect(unwrap(down.client.api.todos.$get({ query: {} }))).rejects.toMatchObject({ status: 0, code: 'network_error' });\n    const html = setup({ fetch: async () => new Response('<h1>Bad Gateway</h1>', { status: 502, statusText: 'Bad Gateway' }) });\n    await expect(unwrap(html.client.api.todos.$get({ query: {} }))).rejects.toMatchObject({ status: 502, code: 'http_502', message: 'Bad Gateway', retryable: true });\n  });\n\n  it('サーバーの想定外の例外は 500 の JSON', async () => {\n    const store = new Map<string, Todo>();\n    const app = createRpcApp(store);\n    vi.spyOn(store, 'values').mockImplementation(() => {\n      throw new Error('壊れた');\n    });\n    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});\n    const client = createApiClient({ baseUrl: 'http://api.test', fetch: (input, init) => app.request(new Request(input, init)) });\n    await expect(unwrap(client.api.todos.$get({ query: {} }))).rejects.toMatchObject({ status: 500, code: 'internal' });\n    errSpy.mockRestore();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T10:41:42.000Z",
+  "updatedAt": "2026-11-28T10:41:42.000Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "サーバー（rpcServer.ts：basePath('/api') の下にメソッドチェーンで todos の CRUD を定義し、zod の入力の型を z.input で出す）の AppType を使い、createApiClient() で hc<AppType> の型付きクライアントを作る。呼ぶたびに getToken で Authorization を付け、タイムアウトと呼び出し側の AbortSignal を合わせ、unwrap() で成功時の本文の型を取り出し、4xx / 5xx・タイムアウト・中断・接続失敗を ApiError（status・code・issues・retryable）にそろえる。",
+    "useCases": [
+      "Cloudflare Workers（Hono / D1）を新しい案件に組み込むときの土台として。",
+      "サーバー（rpcServer.ts：basePath('/api') の下にメソッドチェーンで todos の CRUD を定義し、zod の入力の型を z.input で出す）の AppType を使い、createApiClient() で hc<AppType> の型付きクライアントを作る。呼ぶたびに getToken で Authorization を付け、タイムアウトと呼び出し側の AbortSignal を合わせ、unwrap() で成功時の本文の型を取り出し、4xx / 5xx・タイムアウト・中断・接続失敗を ApiError（status・code・issues・retryable）にそろえる。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "honoRpcClient.ts",
+      "Cloudflare Workers（Hono / D1）",
+      "Hono の RPC で型付きのクライアントを作りたい",
+      "hc<AppType> の使い方を知りたい",
+      "Workers の API をフロントから型付きで呼びたい",
+      "API クライアントにタイムアウトを付けたい",
+      "API のエラーを 1 つの型にそろえたい",
+      "hono",
+      "hono-rpc",
+      "typed-client",
+      "api-client",
+      "cloudflare-workers",
+      "zod",
+      "timeout",
+      "abort-signal",
+      "error-handling",
+      "end-to-end-types"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "hono",
+        "range": "^4.13.0",
+        "kind": "runtime",
+        "notes": "サーバーの Hono と hono/client の hc。クライアント側も同じ版にそろえる（型がずれる）。"
+      },
+      {
+        "name": "zod",
+        "range": "^4.6.7",
+        "kind": "runtime",
+        "notes": "サーバー側（rpcServer.ts）の入力の検証。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install hono zod。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "honoRpcClient.ts",
+        "name": "FetchLike",
+        "declaration": "export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Response | Promise<Response>;"
+      },
+      {
+        "file": "honoRpcClient.ts",
+        "name": "ApiClientOptions",
+        "declaration": "export type ApiClientOptions = {\n  /** 例: https://api.example.com（basePath の /api は含めない） */\n  baseUrl: string;\n  /** Bearer トークン。未ログインなら undefined を返す。 */\n  getToken?: () => string | undefined | Promise<string | undefined>;\n  /** 1 回の呼び出しの上限（ミリ秒）。既定 10 秒。 */\n  timeoutMs?: number;\n  /** 既定は globalThis.fetch。テストでは app.request、Workers 同士なら env.API.fetch（Service Binding）を渡す。 */\n  fetch?: FetchLike;\n  headers?: Record<string, string>;\n};"
+      },
+      {
+        "file": "honoRpcClient.ts",
+        "name": "ApiError",
+        "declaration": "export class ApiError"
+      },
+      {
+        "file": "honoRpcClient.ts",
+        "name": "createApiClient",
+        "declaration": "export function createApiClient(options: ApiClientOptions);"
+      },
+      {
+        "file": "honoRpcClient.ts",
+        "name": "ApiClient",
+        "declaration": "export type ApiClient = ReturnType<typeof createApiClient>;"
+      },
+      {
+        "file": "honoRpcClient.ts",
+        "name": "SuccessBody",
+        "declaration": "export type SuccessBody<R> = R extends ClientResponse<infer T, infer S, infer _F> ? (S extends SuccessStatusCode ? (S extends 204 ? undefined : T) : never) : never;"
+      },
+      {
+        "file": "honoRpcClient.ts",
+        "name": "unwrap",
+        "declaration": "export async function unwrap<R extends ClientResponse<unknown, number, string>>(request: Promise<R>): Promise<SuccessBody<R>>;"
+      },
+      {
+        "file": "rpcServer.ts",
+        "name": "Todo",
+        "declaration": "export type Todo = { id: string; title: string; done: boolean; due: string | null; createdAt: string };"
+      },
+      {
+        "file": "rpcServer.ts",
+        "name": "ApiErrorBody",
+        "declaration": "export type ApiErrorBody = { error: { code: string; message: string; issues?: { path: string; message: string }[] } };"
+      },
+      {
+        "file": "rpcServer.ts",
+        "name": "createRpcApp",
+        "declaration": "export function createRpcApp(store: Map<string, Todo> = new Map());"
+      },
+      {
+        "file": "rpcServer.ts",
+        "name": "AppType",
+        "declaration": "export type AppType = ReturnType<typeof createRpcApp>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "honoRpcClient.ts、rpcServer.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（honoRpcClient.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "型はルートをメソッドチェーンで続けて書いたときだけ伝わる（app.get(...); app.post(...) と分けると AppType が空になる）。notFound と onError はチェーンの外に足す（型に影響しない）。hono/validator の素の型は出力の型を入力に使うため、zod の default() の項目がクライアントで必須になる。そのため zv で z.input を入力の型に明示している。クライアントは import type { AppType } だけを使い、サーバーのコードを束ねない。ルートが多いと tsc が遅くなる（Hono の勧めに従い、ルートを分けて型を作るか、事前にコンパイルした型を使う）。AbortSignal.any と AbortSignal.timeout の組み合わせが Node で発火しなかったため、タイムアウトは AbortController と setTimeout で作っている。",
+      "同梱テスト（vitest。hc の fetch にサーバーの app.request を渡し、ネットワークに出ない）で作成・取得・一覧・更新・削除の型（expectTypeOf）と値、res.status で絞り込んだ本文の型、409 / 400（issues）/ 404 の ApiError、getToken による Authorization の付与、$url、タイムアウトと中断（status 0）、接続失敗と JSON でない 502、サーバーの想定外の例外の 500 を確認。hono 4.13.23・zod 4.6.7・Node 22 で実行。ブラウザ・本番の Workers との通信は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（honoRpcClient.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/workers/honoRpcClient.ts",
+    "commit": null,
+    "sha256": "968f8292d7f6f59c7ad5bad3784a59a58594aca721543a41fa7baa17bfd672c8",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "honoRpcClient.ts",
+      "path": "scripts/catalog/stack-library/workers/honoRpcClient.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    },
+    {
+      "file": "rpcServer.ts",
+      "path": "scripts/catalog/stack-library/workers/rpcServer.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "903a4c0d93bb759d560025fe1f0b67d4f31e1a4bae8a7c763d883c187645fa9f",
+    "checkedAt": "2026-11-28T10:54:04.068Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T10:54:04.068Z"
+      }
+    ]
+  }
+}
