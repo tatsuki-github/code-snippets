@@ -1,0 +1,272 @@
+{
+  "schemaVersion": 2,
+  "id": "a636e3d2-3a14-4258-a280-3c63aa56bbf2",
+  "title": "Amazon SQS の送受信（Python・boto3 公式 SDK 版・IAM ロール：バッチ送信と再送・FIFO・ロングポーリングの受信ループ・可視性の延長スレッド・停止フラグ）",
+  "description": "send_message_batch を 10 件・合計サイズの上限で分割して送り、サーバー側の失敗だけを再送する。受信はロングポーリングのループで、処理中は別スレッドで可視性タイムアウトを延ばし、成功分を delete_message_batch で消し、threading.Event で止める。\n前提・注意: 必要な権限は sqs:SendMessage / ReceiveMessage / DeleteMessage / ChangeMessageVisibility。受信中のロングポーリングは中断できないため、停止まで最大 wait_time_seconds かかる。配信は少なくとも 1 回なのでハンドラーは冪等にする。\n動作環境: Python 3.10 以上。pip install boto3 botocore。\n認証: 認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。\n検証: 同梱テスト（botocore の Stubber と呼び出しを記録する偽の client）で分割・SenderFault の扱い・FIFO の属性、削除対象、可視性の延長、FIFO のグループ単位の飛ばし、停止を確認。boto3 1.44.13 で実行。実際の AWS への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "AWS",
+    "Python",
+    "SQS"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "aws",
+    "クラウド",
+    "公式SDK",
+    "SQS",
+    "aws",
+    "sqs",
+    "queue",
+    "fifo",
+    "long-polling",
+    "boto3",
+    "python",
+    "official-sdk",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "aws_sqs_queue.py",
+      "language": "python",
+      "code": "\"\"\"Amazon SQS の送受信（boto3・公式 SDK 版）。資格情報は既定のチェーン（IAM ロール）。\n\n送信: send_message_batch を 10 件・合計サイズの上限で分割し、Failed のうちサーバー側の失敗だけ再送する。FIFO は MessageGroupId 必須。\n受信: ロングポーリング（WaitTimeSeconds 20）のループ。処理中は別スレッドで change_message_visibility を呼んで延長し、\n成功分を delete_message_batch で消す。失敗分は消さず、可視性タイムアウト後に再配信させる（DLQ は redrive ポリシーで）。\n停止は threading.Event。受信中のロングポーリングは中断できないので、止まるまで最大 wait_time_seconds かかる。\n少なくとも 1 回の配信なので、ハンドラーは冪等にする。\n\"\"\"\nfrom __future__ import annotations\n\nimport logging\nimport os\nimport threading\nimport time\nfrom dataclasses import dataclass, field\nfrom typing import Any, Callable, Mapping, Optional\n\nimport boto3\nfrom botocore.config import Config\n\nlogger = logging.getLogger(__name__)\n\nSQS_BATCH_MAX_ENTRIES = 10\n#: 既定の合計サイズの上限。キューの MaximumMessageSize を上げている場合は max_batch_bytes で広げる。\nSQS_DEFAULT_MAX_BATCH_BYTES = 256 * 1024\n\n\ndef create_sqs_client(region: Optional[str] = None) -> Any:\n    region = region or os.environ.get(\"AWS_REGION\")\n    if not region:\n        raise ValueError(\"リージョンを引数か環境変数 AWS_REGION で指定してください\")\n    # read_timeout はロングポーリング（20 秒）より長くする\n    return boto3.client(\"sqs\", region_name=region, config=Config(retries={\"mode\": \"standard\"}, read_timeout=30))\n\n\n@dataclass\nclass OutgoingMessage:\n    body: str\n    group_id: Optional[str] = None  # FIFO では必須\n    deduplication_id: Optional[str] = None  # FIFO で ContentBasedDeduplication が無効なら必須（5 分間有効）\n    delay_seconds: Optional[int] = None  # 標準キューのみ\n    attributes: Mapping[str, str] = field(default_factory=dict)\n\n\n@dataclass\nclass SendResult:\n    sent: int = 0\n    failed: list[tuple[OutgoingMessage, str]] = field(default_factory=list)  # (メッセージ, エラーコード)\n\n\ndef sqs_message_size(m: OutgoingMessage) -> int:\n    \"\"\"SQS が数えるサイズ（本文＋属性の名前・型・値）。\"\"\"\n    return len(m.body.encode(\"utf-8\")) + sum(len(k.encode()) + len(b\"String\") + len(v.encode()) for k, v in m.attributes.items())\n\n\ndef chunk_sqs_batch(messages: list[OutgoingMessage], max_bytes: int = SQS_DEFAULT_MAX_BATCH_BYTES) -> list[list[OutgoingMessage]]:\n    \"\"\"10 件かつ合計 max_bytes 以下に分ける。1 件で上限を超えるものは ValueError（S3 に置いてキーだけ送る等）。\"\"\"\n    out: list[list[OutgoingMessage]] = []\n    cur: list[OutgoingMessage] = []\n    size = 0\n    for m in messages:\n        s = sqs_message_size(m)\n        if s > max_bytes:\n            raise ValueError(f\"メッセージが {max_bytes} バイトを超えています（{s} バイト）\")\n        if len(cur) == SQS_BATCH_MAX_ENTRIES or size + s > max_bytes:\n            out.append(cur)\n            cur, size = [], 0\n        cur.append(m)\n        size += s\n    if cur:\n        out.append(cur)\n    return out\n\n\ndef _entry(m: OutgoingMessage, entry_id: str, fifo: bool) -> dict[str, Any]:\n    if fifo and not m.group_id:\n        raise ValueError(\"FIFO キューには group_id（MessageGroupId）が必要です\")\n    e: dict[str, Any] = {\"Id\": entry_id, \"MessageBody\": m.body}\n    if m.attributes:\n        e[\"MessageAttributes\"] = {k: {\"DataType\": \"String\", \"StringValue\": v} for k, v in m.attributes.items()}\n    if fifo:\n        e[\"MessageGroupId\"] = m.group_id\n        if m.deduplication_id:\n            e[\"MessageDeduplicationId\"] = m.deduplication_id\n    elif m.delay_seconds is not None:\n        e[\"DelaySeconds\"] = m.delay_seconds\n    return e\n\n\ndef send_messages(\n    client: Any, queue_url: str, messages: list[OutgoingMessage], *,\n    max_attempts: int = 3, max_batch_bytes: int = SQS_DEFAULT_MAX_BATCH_BYTES, sleep: Callable[[float], None] = time.sleep,\n) -> SendResult:\n    \"\"\"まとめて送る。SenderFault（入力の誤り）は再送せず failed に、サーバー側の失敗は max_attempts 回まで再送する。\"\"\"\n    fifo = queue_url.endswith(\".fifo\")\n    result = SendResult()\n    for chunk in chunk_sqs_batch(messages, max_batch_bytes):\n        pending = {str(i): m for i, m in enumerate(chunk)}\n        attempt = 1\n        while pending:\n            if attempt > 1:\n                sleep(min(0.1 * 2**attempt, 3.0))\n            res = client.send_message_batch(QueueUrl=queue_url, Entries=[_entry(m, i, fifo) for i, m in pending.items()])\n            result.sent += len(res.get(\"Successful\", []))\n            retry: dict[str, OutgoingMessage] = {}\n            for f in res.get(\"Failed\", []):\n                m = pending.get(f[\"Id\"])\n                if m is None:\n                    continue\n                if not f.get(\"SenderFault\") and attempt < max_attempts:\n                    retry[f[\"Id\"]] = m\n                else:\n                    result.failed.append((m, str(f.get(\"Code\"))))\n            pending = retry\n            attempt += 1\n    return result\n\n\nclass _Heartbeat:\n    \"\"\"処理中のメッセージの可視性タイムアウトを interval 秒ごとに延ばすスレッド。\"\"\"\n\n    def __init__(self, client: Any, queue_url: str, receipt: str, timeout: int, interval: float) -> None:\n        self._done = threading.Event()\n        self._args = (client, queue_url, receipt, timeout, interval)\n        self._thread = threading.Thread(target=self._run, daemon=True)\n\n    def _run(self) -> None:\n        client, queue_url, receipt, timeout, interval = self._args\n        while not self._done.wait(interval):\n            try:\n                client.change_message_visibility(QueueUrl=queue_url, ReceiptHandle=receipt, VisibilityTimeout=timeout)\n            except Exception:  # noqa: BLE001 - 延長の失敗で処理は止めない（再配信されるだけ）\n                logger.warning(\"可視性タイムアウトの延長に失敗しました\", exc_info=True)\n\n    def __enter__(self) -> \"_Heartbeat\":\n        self._thread.start()\n        return self\n\n    def __exit__(self, *exc: object) -> None:\n        self._done.set()\n        self._thread.join()\n\n\ndef run_consumer(\n    client: Any, queue_url: str, handler: Callable[[Mapping[str, Any]], None], stop: threading.Event, *,\n    max_messages: int = 10, wait_time_seconds: int = 20, visibility_timeout: int = 30, heartbeat_interval: Optional[float] = None,\n    on_error: Optional[Callable[[BaseException, Optional[Mapping[str, Any]]], None]] = None,\n) -> None:\n    \"\"\"stop がセットされるまで受信・処理・削除を繰り返す。1 回の受信分は順に処理する（FIFO の順序も保たれる）。\n\n    FIFO は失敗したメッセージと同じグループの後続を処理せず残す（順序を崩さないため）。\n    \"\"\"\n    fifo = queue_url.endswith(\".fifo\")\n    interval = heartbeat_interval if heartbeat_interval is not None else visibility_timeout / 2\n    report = on_error or (lambda e, m: logger.error(\"SQS の処理に失敗しました: %s\", e))\n    while not stop.is_set():\n        try:\n            res = client.receive_message(\n                QueueUrl=queue_url, MaxNumberOfMessages=max_messages, WaitTimeSeconds=wait_time_seconds, VisibilityTimeout=visibility_timeout,\n                MessageSystemAttributeNames=[\"ApproximateReceiveCount\", \"MessageGroupId\"], MessageAttributeNames=[\"All\"],\n            )\n        except Exception as e:  # noqa: BLE001 - botocore の再試行を使い切った後。少し待って続ける\n            report(e, None)\n            stop.wait(1.0)\n            continue\n        done: list[Mapping[str, Any]] = []\n        failed_groups: set[str] = set()\n        for m in res.get(\"Messages\", []):\n            group = m.get(\"Attributes\", {}).get(\"MessageGroupId\", \"\")\n            if fifo and group in failed_groups:\n                continue\n            try:\n                with _Heartbeat(client, queue_url, m[\"ReceiptHandle\"], visibility_timeout, interval):\n                    handler(m)\n                done.append(m)\n            except Exception as e:  # noqa: BLE001 - 1 件の失敗で他を止めない\n                report(e, m)\n                failed_groups.add(group)\n        if done:\n            out = client.delete_message_batch(QueueUrl=queue_url, Entries=[{\"Id\": str(i), \"ReceiptHandle\": m[\"ReceiptHandle\"]} for i, m in enumerate(done)])\n            for f in out.get(\"Failed\", []):  # 消せなかった分は再配信される（冪等なハンドラーなら害はない）\n                report(RuntimeError(f\"delete_message_batch に失敗: {f.get('Code')}\"), done[int(f[\"Id\"])])\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"使用例: ECS タスクなど常駐プロセスでの送信と受信ループ。\n\nIAM ロールに sqs:SendMessage / ReceiveMessage / DeleteMessage / ChangeMessageVisibility を付ける。\n\"\"\"\nimport json\nimport os\nimport signal\nimport threading\n\nfrom aws_sqs_queue import OutgoingMessage, create_sqs_client, run_consumer, send_messages\n\nsqs = create_sqs_client()\nqueue_url = os.environ.get(\"QUEUE_URL\", \"https://sqs.ap-northeast-1.amazonaws.com/123456789012/jobs.fifo\")\n\nresult = send_messages(sqs, queue_url, [\n    OutgoingMessage(json.dumps({\"type\": \"invoice.created\", \"id\": \"inv-1\"}), group_id=\"tenant-1\", deduplication_id=\"invoice.created:inv-1\"),\n    OutgoingMessage(json.dumps({\"type\": \"invoice.paid\", \"id\": \"inv-1\"}), group_id=\"tenant-1\", deduplication_id=\"invoice.paid:inv-1\"),\n])\nprint(f\"送信 {result.sent} 件、失敗 {len(result.failed)} 件\")\n\n# SIGTERM（ECS の停止・デプロイ）で受信をやめ、処理中の分を終えてから抜ける（最大 20 秒のロングポーリング分は待つ）\nstop = threading.Event()\nsignal.signal(signal.SIGTERM, lambda *_: stop.set())\n\n\ndef handle(message):\n    job = json.loads(message[\"Body\"])\n    print(\"処理\", job[\"type\"], job[\"id\"], \"受信回数\", message.get(\"Attributes\", {}).get(\"ApproximateReceiveCount\"))\n    # ここで業務処理（冪等に）。例外を投げると削除されず、可視性タイムアウト後に再配信される\n\n\nrun_consumer(sqs, queue_url, handle, stop, visibility_timeout=60)\n",
+      "role": "example"
+    },
+    {
+      "name": "test_aws_sqs_queue.py",
+      "language": "python",
+      "code": "\"\"\"aws_sqs_queue のテスト。送信と基本の受信は botocore の Stubber、可視性の延長（別スレッド）は呼び出しを記録する偽の client で確かめる。\"\"\"\nfrom __future__ import annotations\n\nimport threading\nimport time\nfrom typing import Any\n\nimport boto3\nimport pytest\nfrom botocore.stub import ANY, Stubber\n\nfrom aws_sqs_queue import OutgoingMessage, chunk_sqs_batch, run_consumer, send_messages, sqs_message_size\n\nSTD = \"https://sqs.ap-northeast-1.amazonaws.com/123456789012/jobs\"\nFIFO = STD + \".fifo\"\n\n\n@pytest.fixture()\ndef client():\n    # テスト用のダミー資格情報（Stubber が応答するので送信はされない）\n    return boto3.client(\"sqs\", region_name=\"ap-northeast-1\", aws_access_key_id=\"AKIDTESTONLY\", aws_secret_access_key=\"test-only-secret\")\n\n\ndef test_chunk_は10件とサイズで分ける():\n    assert [len(c) for c in chunk_sqs_batch([OutgoingMessage(f\"m{i}\") for i in range(23)])] == [10, 10, 3]\n    assert [len(c) for c in chunk_sqs_batch([OutgoingMessage(\"x\" * 100 * 1024) for _ in range(4)])] == [2, 2]\n    with pytest.raises(ValueError):\n        chunk_sqs_batch([OutgoingMessage(\"x\" * (256 * 1024 + 1))])\n    assert sqs_message_size(OutgoingMessage(\"あ\", attributes={\"k\": \"v\"})) == 3 + 1 + 6 + 1\n\n\ndef test_send_はサーバー側の失敗だけ再送する(client):\n    msgs = [OutgoingMessage(\"a\"), OutgoingMessage(\"b\"), OutgoingMessage(\"c\", attributes={\"type\": \"x\"})]\n    with Stubber(client) as st:\n        st.add_response(\n            \"send_message_batch\",\n            {\"Successful\": [{\"Id\": \"2\", \"MessageId\": \"m2\", \"MD5OfMessageBody\": \"x\"}],\n             \"Failed\": [{\"Id\": \"0\", \"SenderFault\": False, \"Code\": \"InternalError\"}, {\"Id\": \"1\", \"SenderFault\": True, \"Code\": \"InvalidParameterValue\"}]},\n            {\"QueueUrl\": STD, \"Entries\": [{\"Id\": \"0\", \"MessageBody\": \"a\"}, {\"Id\": \"1\", \"MessageBody\": \"b\"},\n                                          {\"Id\": \"2\", \"MessageBody\": \"c\", \"MessageAttributes\": {\"type\": {\"DataType\": \"String\", \"StringValue\": \"x\"}}}]},\n        )\n        st.add_response(\"send_message_batch\", {\"Successful\": [{\"Id\": \"0\", \"MessageId\": \"m0\", \"MD5OfMessageBody\": \"x\"}], \"Failed\": []},\n                        {\"QueueUrl\": STD, \"Entries\": [{\"Id\": \"0\", \"MessageBody\": \"a\"}]})\n        r = send_messages(client, STD, msgs, sleep=lambda s: None)\n        st.assert_no_pending_responses()\n    assert r.sent == 2\n    assert [(m.body, code) for m, code in r.failed] == [(\"b\", \"InvalidParameterValue\")]\n\n\ndef test_FIFO_は_MessageGroupId_を付け_無ければ送らない(client):\n    with Stubber(client) as st:\n        st.add_response(\"send_message_batch\", {\"Successful\": [{\"Id\": \"0\", \"MessageId\": \"m\", \"MD5OfMessageBody\": \"x\"}], \"Failed\": []},\n                        {\"QueueUrl\": FIFO, \"Entries\": [{\"Id\": \"0\", \"MessageBody\": \"a\", \"MessageGroupId\": \"user-1\", \"MessageDeduplicationId\": \"evt-1\"}]})\n        assert send_messages(client, FIFO, [OutgoingMessage(\"a\", group_id=\"user-1\", deduplication_id=\"evt-1\", delay_seconds=5)]).sent == 1\n    with pytest.raises(ValueError, match=\"group_id\"):\n        send_messages(client, FIFO, [OutgoingMessage(\"b\")])\n\n\ndef test_受信ループは成功分だけ削除し_stop_で止まる(client):\n    stop = threading.Event()\n    recv = {\"QueueUrl\": STD, \"MaxNumberOfMessages\": 10, \"WaitTimeSeconds\": 20, \"VisibilityTimeout\": 30, \"MessageSystemAttributeNames\": ANY, \"MessageAttributeNames\": [\"All\"]}\n    with Stubber(client) as st:\n        st.add_response(\"receive_message\", {\"Messages\": [{\"MessageId\": \"1\", \"ReceiptHandle\": \"r1\", \"Body\": \"ok\"}, {\"MessageId\": \"2\", \"ReceiptHandle\": \"r2\", \"Body\": \"ng\"}]}, recv)\n        st.add_response(\"delete_message_batch\", {\"Successful\": [{\"Id\": \"0\"}], \"Failed\": []}, {\"QueueUrl\": STD, \"Entries\": [{\"Id\": \"0\", \"ReceiptHandle\": \"r1\"}]})\n        st.add_response(\"receive_message\", {}, recv)\n        errors: list[BaseException] = []\n\n        def handler(m: Any) -> None:\n            if m[\"Body\"] == \"ng\":\n                raise RuntimeError(\"処理失敗\")\n\n        def on_error(e: BaseException, m: Any) -> None:\n            errors.append(e)\n\n        calls = {\"n\": 0}\n        orig = client.receive_message\n\n        def receive_then_stop(**kw: Any) -> Any:\n            calls[\"n\"] += 1\n            if calls[\"n\"] == 2:\n                stop.set()\n            return orig(**kw)\n\n        client.receive_message = receive_then_stop  # type: ignore[method-assign]\n        run_consumer(client, STD, handler, stop, heartbeat_interval=60, on_error=on_error)\n        st.assert_no_pending_responses()\n    assert len(errors) == 1\n\n\nclass _RecordingClient:\n    \"\"\"呼び出しを記録する偽の SQS client（別スレッドからの change_message_visibility を数える）。\"\"\"\n\n    def __init__(self, batches: list[list[dict[str, Any]]], stop: threading.Event) -> None:\n        self.batches, self.stop = batches, stop\n        self.calls: list[tuple[str, dict[str, Any]]] = []\n        self.lock = threading.Lock()\n\n    def _rec(self, name: str, kw: dict[str, Any]) -> None:\n        with self.lock:\n            self.calls.append((name, kw))\n\n    def receive_message(self, **kw: Any) -> dict[str, Any]:\n        self._rec(\"receive\", kw)\n        if not self.batches:\n            self.stop.set()\n            return {}\n        return {\"Messages\": self.batches.pop(0)}\n\n    def change_message_visibility(self, **kw: Any) -> dict[str, Any]:\n        self._rec(\"extend\", kw)\n        return {}\n\n    def delete_message_batch(self, **kw: Any) -> dict[str, Any]:\n        self._rec(\"delete\", kw)\n        return {\"Successful\": [{\"Id\": e[\"Id\"]} for e in kw[\"Entries\"]], \"Failed\": []}\n\n\ndef test_処理中は可視性タイムアウトを延ばす():\n    stop = threading.Event()\n    c = _RecordingClient([[{\"MessageId\": \"1\", \"ReceiptHandle\": \"r1\", \"Body\": \"slow\"}]], stop)\n    run_consumer(c, STD, lambda m: time.sleep(0.08), stop, visibility_timeout=60, heartbeat_interval=0.02)\n    ext = [kw for name, kw in c.calls if name == \"extend\"]\n    assert len(ext) >= 2\n    assert all(kw[\"ReceiptHandle\"] == \"r1\" and kw[\"VisibilityTimeout\"] == 60 for kw in ext)\n    names = [n for n, _ in c.calls]\n    assert names.index(\"delete\") > max(i for i, n in enumerate(names) if n == \"extend\")  # 延長は削除より前に止まる\n\n\ndef test_FIFO_は失敗したグループの後続を残す():\n    stop = threading.Event()\n    msg = lambda i, g: {\"MessageId\": i, \"ReceiptHandle\": f\"r{i}\", \"Body\": i, \"Attributes\": {\"MessageGroupId\": g}}  # noqa: E731\n    c = _RecordingClient([[msg(\"1\", \"A\"), msg(\"2\", \"B\"), msg(\"3\", \"A\"), msg(\"4\", \"B\")]], stop)\n    seen: list[str] = []\n\n    def handler(m: Any) -> None:\n        seen.append(m[\"Body\"])\n        if m[\"Body\"] == \"1\":\n            raise RuntimeError(\"x\")\n\n    run_consumer(c, FIFO, handler, stop, on_error=lambda e, m: None)\n    assert seen == [\"1\", \"2\", \"4\"]\n    deletes = [kw for n, kw in c.calls if n == \"delete\"]\n    assert [e[\"ReceiptHandle\"] for e in deletes[0][\"Entries\"]] == [\"r2\", \"r4\"]\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "send_message_batch を 10 件・合計サイズの上限で分割して送り、サーバー側の失敗だけを再送する。受信はロングポーリングのループで、処理中は別スレッドで可視性タイムアウトを延ばし、成功分を delete_message_batch で消し、threading.Event で止める。",
+    "useCases": [
+      "AWS の SQS を Python から公式 SDK で使う案件の実装で。",
+      "send_message_batch を 10 件・合計サイズの上限で分割して送り、サーバー側の失敗だけを再送する。受信はロングポーリングのループで、処理中は別スレッドで可視性タイムアウトを延ばし、成功分を delete_message_batch で消し、threading.Event で止める。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "aws_sqs_queue.py",
+      "AWS",
+      "SQS",
+      "boto3 で SQS を使いたい",
+      "boto3 で SQS のバッチ送信",
+      "boto3 で SQS の受信ループ",
+      "aws",
+      "sqs",
+      "queue",
+      "fifo",
+      "long-polling",
+      "boto3",
+      "python",
+      "official-sdk"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "logging",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "os",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "threading",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "time",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "boto3",
+        "range": ">=1.35.0",
+        "kind": "runtime",
+        "notes": "pip install boto3。pip install boto3。公式 SDK。receive_message の MessageSystemAttributeNames を使う。"
+      },
+      {
+        "name": "botocore.config",
+        "range": ">=1.35.0",
+        "kind": "runtime",
+        "notes": "pip install botocore。boto3 に同梱（Config）。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install boto3 botocore。",
+      "認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "aws_sqs_queue.py",
+        "name": "create_sqs_client",
+        "declaration": "def create_sqs_client(...)"
+      },
+      {
+        "file": "aws_sqs_queue.py",
+        "name": "OutgoingMessage",
+        "declaration": "class OutgoingMessage"
+      },
+      {
+        "file": "aws_sqs_queue.py",
+        "name": "SendResult",
+        "declaration": "class SendResult"
+      },
+      {
+        "file": "aws_sqs_queue.py",
+        "name": "sqs_message_size",
+        "declaration": "def sqs_message_size(...)"
+      },
+      {
+        "file": "aws_sqs_queue.py",
+        "name": "chunk_sqs_batch",
+        "declaration": "def chunk_sqs_batch(...)"
+      },
+      {
+        "file": "aws_sqs_queue.py",
+        "name": "_entry",
+        "declaration": "def _entry(...)"
+      },
+      {
+        "file": "aws_sqs_queue.py",
+        "name": "send_messages",
+        "declaration": "def send_messages(...)"
+      },
+      {
+        "file": "aws_sqs_queue.py",
+        "name": "_Heartbeat",
+        "declaration": "class _Heartbeat"
+      },
+      {
+        "file": "aws_sqs_queue.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "aws_sqs_queue.py",
+        "name": "_run",
+        "declaration": "def _run(...)"
+      },
+      {
+        "file": "aws_sqs_queue.py",
+        "name": "__enter__",
+        "declaration": "def __enter__(...)"
+      },
+      {
+        "file": "aws_sqs_queue.py",
+        "name": "__exit__",
+        "declaration": "def __exit__(...)"
+      },
+      {
+        "file": "aws_sqs_queue.py",
+        "name": "run_consumer",
+        "declaration": "def run_consumer(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル aws_sqs_queue.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_aws_sqs_queue.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "必要な権限は sqs:SendMessage / ReceiveMessage / DeleteMessage / ChangeMessageVisibility。受信中のロングポーリングは中断できないため、停止まで最大 wait_time_seconds かかる。配信は少なくとも 1 回なのでハンドラーは冪等にする。",
+      "同梱テスト（botocore の Stubber と呼び出しを記録する偽の client）で分割・SenderFault の扱い・FIFO の属性、削除対象、可視性の延長、FIFO のグループ単位の飛ばし、停止を確認。boto3 1.44.13 で実行。実際の AWS への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_aws_sqs_queue.py）を実行する（pip install boto3 botocore pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/aws/aws_sqs_queue.py",
+    "commit": null,
+    "sha256": "c7fcefd6015e6986a7834469d42b9b1e718cb78593c4e6afc8f8135d3df61676",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "aws_sqs_queue.py",
+      "path": "scripts/catalog/cloud-library/aws/aws_sqs_queue.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "2db79c8047c136aba905b9950ae330f47892577d322504df62e0ac8c3254d8e0",
+    "checkedAt": "2026-11-28T09:27:02.851Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（6 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.782Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.851Z"
+      }
+    ]
+  }
+}

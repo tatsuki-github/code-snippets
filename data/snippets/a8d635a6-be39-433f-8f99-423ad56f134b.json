@@ -1,0 +1,326 @@
+{
+  "schemaVersion": 2,
+  "id": "a8d635a6-be39-433f-8f99-423ad56f134b",
+  "title": "Cloud Run functions の Python ハンドラー（functions-framework：@functions_framework.http・@functions_framework.cloud_event の Pub/Sub と Storage）",
+  "description": "functions-framework で、JSON の HTTP 関数本体（405・415・400・500 の統一したエラー応答）、messagePublished の CloudEvent の base64 デコード、Cloud Storage の finalized イベントの解析と絞り込みを、テストしやすい本体関数として提供する。デコレーターを付けたエントリーポイントを名前から作る関数付き。\n前提・注意: --retry を付けた関数は失敗すると最長 7 日再試行されるため、形が不正なイベントは例外にせず記録して終える。functions-framework は関数名で登録し、--entry-point と同名のモジュール属性を呼ぶので、生成したエントリーポイントは同じ名前の変数に代入する。同じバケットへの書き戻しは無限起動に注意。\n動作環境: Python 3.10 以上。pip install functions-framework Flask cloudevents。\n認証: 認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。\n検証: 同梱テスト（Flask の test_request_context と cloudevents の CloudEvent で本体を直接呼ぶ）で HTTP の各エラー応答、base64 の厳密なデコード、古い・重複・不正なイベントの除外、接頭辞・フォルダー・サイズの絞り込み、デコレーターと生成関数の登録を確認。実際のデプロイは未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Google Cloud",
+    "Python",
+    "Cloud Functions"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "gcp",
+    "クラウド",
+    "公式SDK",
+    "Cloud Functions",
+    "cloud-functions",
+    "cloud-run-functions",
+    "cloudevents",
+    "pubsub",
+    "cloud-storage",
+    "python",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "gcp_cloud_functions_handlers.py",
+      "language": "python",
+      "code": "\"\"\"Cloud Run functions（Cloud Functions 第 2 世代）の Python ハンドラー（functions-framework）。\n\n提供: HTTP 関数の本体（メソッド・Content-Type・JSON の検証と統一したエラー応答）、\nCloudEvent の Pub/Sub メッセージ（messagePublished。base64 のデコード）、Cloud Storage のオブジェクト作成（finalized）。\nエントリーポイントは main.py で ``@functions_framework.http`` / ``@functions_framework.cloud_event`` を付けた関数から\nここの本体を呼ぶか、http_entrypoint / pubsub_entrypoint / storage_entrypoint で作る（使用例を参照）。\n本体が別関数なので、テストは Flask の request や CloudEvent を作って直接呼べる。\n認証は実行サービスアカウント（ADC）。関数から他の GCP API を呼ぶときも鍵ファイルは使わない。\n\"\"\"\nfrom __future__ import annotations\n\nimport base64\nimport binascii\nimport datetime as dt\nimport json\nimport logging\nimport re\nfrom dataclasses import dataclass, field\nfrom typing import Any, Callable, Optional, TypeVar\n\nimport flask\nimport functions_framework\nfrom cloudevents.http import CloudEvent\n\nlogger = logging.getLogger(__name__)\n\nIn = TypeVar(\"In\")\n\nPUBSUB_PUBLISHED = \"google.cloud.pubsub.topic.v1.messagePublished\"\nSTORAGE_FINALIZED = \"google.cloud.storage.object.v1.finalized\"\n\n#: (本文, ステータス, ヘッダー)。Flask / functions-framework がそのまま応答にする。\nHttpResult = tuple[Any, int, dict[str, str]]\n\n\nclass HttpError(Exception):\n    \"\"\"呼び出し側に見せてよいエラー（status と code を応答に出す）。それ以外の例外は 500 で中身を隠す。\"\"\"\n\n    def __init__(self, status: int, code: str, message: str) -> None:\n        super().__init__(message)\n        self.status, self.code, self.message = status, code, message\n\n\nclass InvalidEventError(Exception):\n    \"\"\"形が不正なイベント。再試行しても直らないので、ハンドラーは例外にせず記録して正常終了する。\"\"\"\n\n\ndef _error(status: int, code: str, message: str, headers: Optional[dict[str, str]] = None) -> HttpResult:\n    return {\"error\": {\"code\": code, \"message\": message}}, status, {\"Content-Type\": \"application/json\", **(headers or {})}\n\n\ndef handle_json_request(\n    request: flask.Request,\n    parse: Callable[[Any], In],\n    handle: Callable[[In], Any],\n    *,\n    methods: tuple[str, ...] = (\"POST\",),\n    success_status: int = 200,\n) -> HttpResult:\n    \"\"\"Flask の request を検証して handle を呼び、(本文, ステータス, ヘッダー) を返す。\n\n    parse が例外（HttpError 以外も）を投げたら 400、handle の HttpError はその status、それ以外は 500（内容は出さない）。\n    \"\"\"\n    allow = {\"Allow\": \", \".join(methods)}\n    if request.method == \"OPTIONS\":\n        return \"\", 204, allow\n    if request.method not in methods:\n        return _error(405, \"method_not_allowed\", f\"{request.method} は使えません\", allow)\n    has_body = request.method not in (\"GET\", \"DELETE\")\n    if has_body and not request.is_json:\n        return _error(415, \"unsupported_media_type\", \"Content-Type は application/json にしてください\")\n    try:\n        body = request.get_json(silent=True) if has_body else request.args.to_dict()\n        if has_body and body is None:\n            raise HttpError(400, \"invalid_argument\", \"本文が JSON ではありません\")\n        data = parse(body)\n    except HttpError as e:\n        return _error(e.status, e.code, e.message)\n    except Exception as e:  # noqa: BLE001 - 検証エラーはすべて 400\n        return _error(400, \"invalid_argument\", str(e))\n    try:\n        out = handle(data)\n    except HttpError as e:\n        return _error(e.status, e.code, e.message)\n    except Exception:  # noqa: BLE001\n        logger.exception(\"HTTP 関数の処理に失敗しました\")  # Cloud Logging に ERROR で出る（本文は出さない）\n        return _error(500, \"internal\", \"内部エラーが発生しました\")\n    return out, success_status, {\"Content-Type\": \"application/json\"}\n\n\n# ---------- CloudEvent 共通 ----------\n\n\n@dataclass\nclass EventGuards:\n    \"\"\"古すぎるイベントと重複を除く設定。\"\"\"\n\n    #: 再試行を有効にした関数は最長 7 日失敗し続けるので、古いイベントは捨てる（既定 1 時間）。\n    max_event_age: dt.timedelta = dt.timedelta(hours=1)\n    #: 初めて見たイベント ID なら True（Firestore の create などで記録する）。\n    first_seen: Optional[Callable[[str], bool]] = None\n    now: Callable[[], dt.datetime] = field(default=lambda: dt.datetime.now(dt.timezone.utc))\n\n\ndef _parse_time(value: Any) -> Optional[dt.datetime]:\n    \"\"\"RFC 3339 の時刻を解析する（小数秒は 6 桁に切り詰める。Python 3.10 の fromisoformat に合わせる）。\"\"\"\n    if not value:\n        return None\n    m = re.match(r\"^(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2})(?:\\.(\\d+))?(Z|[+-]\\d{2}:\\d{2})$\", str(value))\n    if not m:\n        return None\n    frac = f\".{(m.group(2) or '0')[:6]:0<6}\"\n    tz = \"+00:00\" if m.group(3) == \"Z\" else m.group(3)\n    return dt.datetime.fromisoformat(m.group(1) + frac + tz)\n\n\ndef _skip_reason(cloud_event: CloudEvent, g: EventGuards) -> Optional[str]:\n    when = _parse_time(cloud_event.get(\"time\"))\n    if when is not None:\n        if g.now() - when > g.max_event_age:\n            return f\"古いイベントを捨てました: {cloud_event['id']}\"\n    if g.first_seen is not None and not g.first_seen(cloud_event[\"id\"]):\n        return f\"処理済みのイベントです: {cloud_event['id']}\"\n    return None\n\n\n# ---------- Pub/Sub ----------\n\n\n@dataclass(frozen=True)\nclass PubSubMessage:\n    message_id: str\n    data: bytes\n    attributes: dict[str, str]\n    publish_time: Optional[str] = None\n    ordering_key: Optional[str] = None\n    subscription: Optional[str] = None\n\n\n_B64 = re.compile(r\"^[A-Za-z0-9+/]*={0,2}$\")\n\n\ndef decode_pubsub_event(cloud_event: CloudEvent) -> PubSubMessage:\n    \"\"\"messagePublished の CloudEvent から本文（base64）を厳密にデコードする。\"\"\"\n    if cloud_event[\"type\"] != PUBSUB_PUBLISHED:\n        raise InvalidEventError(f\"想定外のイベント種別です: {cloud_event['type']}\")\n    data = cloud_event.data if isinstance(cloud_event.data, dict) else {}\n    msg = data.get(\"message\")\n    if not isinstance(msg, dict) or not msg.get(\"messageId\"):\n        raise InvalidEventError(\"message.messageId がありません\")\n    raw = msg.get(\"data\") or \"\"\n    if not isinstance(raw, str) or len(raw) % 4 or not _B64.match(raw):\n        raise InvalidEventError(f\"message.data が base64 ではありません: {msg['messageId']}\")\n    try:\n        body = base64.b64decode(raw, validate=True)\n    except binascii.Error as e:\n        raise InvalidEventError(f\"message.data が base64 ではありません: {msg['messageId']}\") from e\n    return PubSubMessage(\n        message_id=str(msg[\"messageId\"]),\n        data=body,\n        attributes=dict(msg.get(\"attributes\") or {}),\n        publish_time=msg.get(\"publishTime\"),\n        ordering_key=msg.get(\"orderingKey\") or None,\n        subscription=data.get(\"subscription\"),\n    )\n\n\ndef handle_pubsub_event(cloud_event: CloudEvent, handle: Callable[[PubSubMessage], None], guards: Optional[EventGuards] = None) -> bool:\n    \"\"\"Pub/Sub トリガーの本体。処理したら True、不正・古い・重複で捨てたら False。\n\n    handle が投げた例外はそのまま投げる（関数が失敗し、再試行を有効にしていれば再配信される）。\n    \"\"\"\n    g = guards or EventGuards()\n    try:\n        message = decode_pubsub_event(cloud_event)\n    except InvalidEventError as e:\n        logger.warning(\"%s\", e)\n        return False\n    reason = _skip_reason(cloud_event, g)\n    if reason:\n        logger.warning(\"%s\", reason)\n        return False\n    handle(message)\n    return True\n\n\ndef decode_json_message(message: PubSubMessage) -> Any:\n    \"\"\"本文を JSON として解析する。不正なら InvalidEventError（再試行しない）。\"\"\"\n    try:\n        return json.loads(message.data.decode(\"utf-8\"))\n    except (UnicodeDecodeError, json.JSONDecodeError) as e:\n        raise InvalidEventError(f\"メッセージ {message.message_id} は JSON ではありません\") from e\n\n\n# ---------- Cloud Storage ----------\n\n\n@dataclass(frozen=True)\nclass StorageObject:\n    bucket: str\n    name: str\n    size: int\n    generation: str\n    content_type: Optional[str] = None\n    time_created: Optional[str] = None\n\n\ndef parse_storage_event(cloud_event: CloudEvent) -> StorageObject:\n    \"\"\"finalized の CloudEvent からオブジェクトの情報を取り出す（size・generation は文字列で届く）。\"\"\"\n    if cloud_event[\"type\"] != STORAGE_FINALIZED:\n        raise InvalidEventError(f\"想定外のイベント種別です: {cloud_event['type']}\")\n    d = cloud_event.data if isinstance(cloud_event.data, dict) else {}\n    if not d.get(\"bucket\") or not d.get(\"name\") or not d.get(\"generation\"):\n        raise InvalidEventError(\"bucket / name / generation がありません\")\n    try:\n        size = int(d.get(\"size\") or 0)\n    except ValueError as e:\n        raise InvalidEventError(f\"size が不正です: {d.get('size')}\") from e\n    if size < 0:\n        raise InvalidEventError(f\"size が不正です: {size}\")\n    return StorageObject(bucket=d[\"bucket\"], name=d[\"name\"], size=size, generation=str(d[\"generation\"]), content_type=d.get(\"contentType\"), time_created=d.get(\"timeCreated\"))\n\n\ndef handle_storage_finalized(\n    cloud_event: CloudEvent,\n    handle: Callable[[StorageObject], None],\n    *,\n    prefix: str = \"\",\n    max_size_bytes: Optional[int] = None,\n    guards: Optional[EventGuards] = None,\n) -> bool:\n    \"\"\"オブジェクト作成イベントの本体。処理したら True、対象外・不正で捨てたら False。\n\n    同じバケットへ書き戻すと自分のイベントで無限に起動するので、出力は別の接頭辞か別のバケットにする。\n    \"\"\"\n    g = guards or EventGuards()\n    try:\n        obj = parse_storage_event(cloud_event)\n    except InvalidEventError as e:\n        logger.warning(\"%s\", e)\n        return False\n    if obj.name.endswith(\"/\") or not obj.name.startswith(prefix):\n        return False  # フォルダーの目印・対象外の接頭辞\n    if max_size_bytes is not None and obj.size > max_size_bytes:\n        logger.warning(\"大きすぎるため処理しません: gs://%s/%s（%d バイト）\", obj.bucket, obj.name, obj.size)\n        return False\n    reason = _skip_reason(cloud_event, g)\n    if reason:\n        logger.warning(\"%s\", reason)\n        return False\n    handle(obj)\n    return True\n\n\n# ---------- エントリーポイントの生成 ----------\n# functions-framework は「関数名」で登録し、デプロイ時の --entry-point と同名のモジュール属性を呼ぶ。\n# 生成した関数は main.py で同じ名前の変数に代入する（例: create_user = http_entrypoint(\"create_user\", ...)）。\n\n\ndef http_entrypoint(\n    name: str,\n    parse: Callable[[Any], In],\n    handle: Callable[[In], Any],\n    *,\n    methods: tuple[str, ...] = (\"POST\",),\n    success_status: int = 200,\n) -> Callable[[flask.Request], HttpResult]:\n    def entry(request: flask.Request) -> HttpResult:\n        return handle_json_request(request, parse, handle, methods=methods, success_status=success_status)\n\n    entry.__name__ = entry.__qualname__ = name\n    return functions_framework.http(entry)\n\n\ndef pubsub_entrypoint(name: str, handle: Callable[[PubSubMessage], None], guards: Optional[EventGuards] = None) -> Callable[[CloudEvent], None]:\n    def entry(cloud_event: CloudEvent) -> None:\n        handle_pubsub_event(cloud_event, handle, guards)\n\n    entry.__name__ = entry.__qualname__ = name\n    return functions_framework.cloud_event(entry)\n\n\ndef storage_entrypoint(\n    name: str,\n    handle: Callable[[StorageObject], None],\n    *,\n    prefix: str = \"\",\n    max_size_bytes: Optional[int] = None,\n    guards: Optional[EventGuards] = None,\n) -> Callable[[CloudEvent], None]:\n    def entry(cloud_event: CloudEvent) -> None:\n        handle_storage_finalized(cloud_event, handle, prefix=prefix, max_size_bytes=max_size_bytes, guards=guards)\n\n    entry.__name__ = entry.__qualname__ = name\n    return functions_framework.cloud_event(entry)\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"main.py の例（Cloud Run functions。エントリーポイント名 = 関数名）。\n\nデプロイ例:\n  gcloud functions deploy create_user --gen2 --runtime=python312 --trigger-http --entry-point=create_user \\\n    --service-account=fn-runtime@PROJECT.iam.gserviceaccount.com --no-allow-unauthenticated\n  gcloud functions deploy on_order_published --gen2 --runtime=python312 --trigger-topic=orders --entry-point=on_order_published --retry\n  gcloud functions deploy on_upload --gen2 --runtime=python312 --entry-point=on_upload \\\n    --trigger-event-filters=\"type=google.cloud.storage.object.v1.finalized\" --trigger-event-filters=\"bucket=my-uploads\"\n\"\"\"\nimport datetime as dt\nimport logging\nfrom typing import Any\n\nimport flask\nimport functions_framework\nfrom cloudevents.http import CloudEvent\n\nfrom gcp_cloud_functions_handlers import (\n    EventGuards,\n    HttpError,\n    PubSubMessage,\n    StorageObject,\n    decode_json_message,\n    handle_json_request,\n    handle_pubsub_event,\n    storage_entrypoint,\n)\n\nlogging.basicConfig(level=logging.INFO)\n\n\ndef parse_create_user(body: Any) -> dict[str, str]:\n    email = body.get(\"email\") if isinstance(body, dict) else None\n    if not isinstance(email, str) or \"@\" not in email:\n        raise HttpError(400, \"invalid_argument\", \"email が不正です\")\n    return {\"email\": email}\n\n\ndef create_user_body(u: dict[str, str]) -> dict[str, str]:\n    return {\"id\": \"u-\" + u[\"email\"].split(\"@\")[0]}\n\n\n@functions_framework.http\ndef create_user(request: flask.Request):\n    return handle_json_request(request, parse_create_user, create_user_body, success_status=201)\n\n\ndef process_order(message: PubSubMessage) -> None:\n    order = decode_json_message(message)\n    logging.info(\"注文を受信 %s (messageId=%s)\", order.get(\"orderId\"), message.message_id)\n\n\n@functions_framework.cloud_event\ndef on_order_published(cloud_event: CloudEvent) -> None:\n    handle_pubsub_event(cloud_event, process_order, EventGuards(max_event_age=dt.timedelta(minutes=30)))\n\n\ndef process_upload(obj: StorageObject) -> None:\n    logging.info(\"アップロードを検知 gs://%s/%s (%d バイト)\", obj.bucket, obj.name, obj.size)\n\n\n# デコレーターを書く代わりに生成してもよい（変数名とエントリーポイント名を揃える）\non_upload = storage_entrypoint(\"on_upload\", process_upload, prefix=\"incoming/\", max_size_bytes=100 * 1024 * 1024)\n",
+      "role": "example"
+    },
+    {
+      "name": "test_gcp_cloud_functions_handlers.py",
+      "language": "python",
+      "code": "\"\"\"gcp_cloud_functions_handlers のテスト（ネットワークなし。Flask の request と CloudEvent を作って本体を直接呼ぶ）。\"\"\"\nfrom __future__ import annotations\n\nimport base64\nimport datetime as dt\nimport logging\nfrom typing import Any\n\nimport flask\nimport functions_framework\nimport pytest\nfrom cloudevents.http import CloudEvent\n\nfrom gcp_cloud_functions_handlers import (\n    PUBSUB_PUBLISHED,\n    STORAGE_FINALIZED,\n    EventGuards,\n    HttpError,\n    InvalidEventError,\n    PubSubMessage,\n    StorageObject,\n    _parse_time,\n    decode_json_message,\n    decode_pubsub_event,\n    handle_json_request,\n    handle_pubsub_event,\n    handle_storage_finalized,\n    http_entrypoint,\n    parse_storage_event,\n    pubsub_entrypoint,\n    storage_entrypoint,\n)\n\napp = flask.Flask(__name__)\nNOW = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)\n\n\ndef parse_user(body: Any) -> dict[str, str]:\n    if not isinstance(body, dict) or \"@\" not in str(body.get(\"email\", \"\")):\n        raise ValueError(\"email が不正です\")\n    return {\"email\": body[\"email\"]}\n\n\ndef create_user(u: dict[str, str]) -> dict[str, str]:\n    if u[\"email\"] == \"dup@example.com\":\n        raise HttpError(409, \"already_exists\", \"登録済みです\")\n    if u[\"email\"] == \"boom@example.com\":\n        raise RuntimeError(\"接続文字列 secret=xyz\")\n    return {\"id\": \"u-\" + u[\"email\"].split(\"@\")[0]}\n\n\ndef call(**kw: Any) -> tuple[Any, int, dict[str, str]]:\n    with app.test_request_context(\"/\", **kw):\n        return handle_json_request(flask.request, parse_user, create_user, success_status=201)\n\n\ndef test_http_success_and_errors(caplog: pytest.LogCaptureFixture) -> None:\n    assert call(method=\"POST\", json={\"email\": \"a@example.com\"})[:2] == ({\"id\": \"u-a\"}, 201)\n    body, status, headers = call(method=\"PUT\", json={})\n    assert status == 405 and headers[\"Allow\"] == \"POST\"\n    assert call(method=\"POST\", data=\"x\", content_type=\"text/plain\")[1] == 415\n    body, status, _ = call(method=\"POST\", json={\"email\": \"x\"})\n    assert status == 400 and body[\"error\"] == {\"code\": \"invalid_argument\", \"message\": \"email が不正です\"}\n    assert call(method=\"POST\", data=\"{\", content_type=\"application/json\")[1] == 400\n    assert call(method=\"POST\", json={\"email\": \"dup@example.com\"})[:2] == ({\"error\": {\"code\": \"already_exists\", \"message\": \"登録済みです\"}}, 409)\n    with caplog.at_level(logging.ERROR):\n        body, status, _ = call(method=\"POST\", json={\"email\": \"boom@example.com\"})\n    assert status == 500 and \"secret\" not in str(body)\n    assert call(method=\"OPTIONS\")[1] == 204\n\n\ndef test_http_get_uses_query() -> None:\n    with app.test_request_context(\"/?id=7\", method=\"GET\"):\n        out = handle_json_request(flask.request, lambda q: q, lambda q: {\"echo\": q[\"id\"]}, methods=(\"GET\",))\n    assert out[:2] == ({\"echo\": \"7\"}, 200)\n\n\ndef test_decorated_entrypoint_calls_body() -> None:\n    @functions_framework.http\n    def create_user_fn(request: flask.Request) -> Any:\n        return handle_json_request(request, parse_user, create_user, success_status=201)\n\n    assert functions_framework._function_registry.REGISTRY_MAP[\"create_user_fn\"] == \"http\"\n    with app.test_request_context(\"/\", method=\"POST\", json={\"email\": \"b@example.com\"}):\n        assert create_user_fn(flask.request)[:2] == ({\"id\": \"u-b\"}, 201)\n\n\ndef pubsub_event(message: dict[str, Any], **attrs: Any) -> CloudEvent:\n    return CloudEvent({\"type\": PUBSUB_PUBLISHED, \"source\": \"//pubsub.googleapis.com/projects/p/topics/t\", \"id\": \"ev-1\", \"time\": \"2026-11-27T23:59:00.123456789Z\", **attrs}, {\"message\": message, \"subscription\": \"projects/p/subscriptions/s\"})\n\n\ndef b64(s: str) -> str:\n    return base64.b64encode(s.encode()).decode()\n\n\ndef test_decode_pubsub_event() -> None:\n    m = decode_pubsub_event(pubsub_event({\"messageId\": \"m1\", \"data\": b64('{\"a\":\"日本\"}'), \"attributes\": {\"k\": \"v\"}, \"orderingKey\": \"o\"}))\n    assert decode_json_message(m) == {\"a\": \"日本\"}\n    assert (m.attributes, m.ordering_key, m.subscription) == ({\"k\": \"v\"}, \"o\", \"projects/p/subscriptions/s\")\n    assert decode_pubsub_event(pubsub_event({\"messageId\": \"m2\"})).data == b\"\"\n    with pytest.raises(InvalidEventError):\n        decode_pubsub_event(pubsub_event({\"messageId\": \"m3\", \"data\": \"***\"}))\n    with pytest.raises(InvalidEventError):\n        decode_pubsub_event(pubsub_event({}))\n    with pytest.raises(InvalidEventError):\n        decode_pubsub_event(pubsub_event({\"messageId\": \"x\"}, type=\"other\"))\n    with pytest.raises(InvalidEventError):\n        decode_json_message(PubSubMessage(\"x\", b\"{\", {}))\n\n\ndef test_pubsub_handler_skips_invalid_old_and_duplicate() -> None:\n    seen: set[str] = set()\n\n    def first_seen(event_id: str) -> bool:\n        if event_id in seen:\n            return False\n        seen.add(event_id)\n        return True\n\n    g = EventGuards(first_seen=first_seen, now=lambda: NOW)\n    handled: list[str] = []\n\n    def handle(m: PubSubMessage) -> None:\n        if m.message_id == \"fail\":\n            raise RuntimeError(\"一時的\")\n        handled.append(m.message_id)\n\n    assert handle_pubsub_event(pubsub_event({\"messageId\": \"m1\", \"data\": b64(\"x\")}), handle, g) is True\n    assert handle_pubsub_event(pubsub_event({\"messageId\": \"m1\", \"data\": b64(\"x\")}), handle, g) is False  # 重複\n    assert handle_pubsub_event(pubsub_event({\"messageId\": \"old\"}, id=\"ev-2\", time=\"2026-11-27T00:00:00Z\"), handle, g) is False\n    assert handle_pubsub_event(pubsub_event({\"messageId\": \"bad\", \"data\": \"%%\"}, id=\"ev-3\"), handle, g) is False\n    with pytest.raises(RuntimeError):\n        handle_pubsub_event(pubsub_event({\"messageId\": \"fail\"}, id=\"ev-4\"), handle, g)\n    assert handled == [\"m1\"]\n\n\ndef test_parse_time_variants() -> None:\n    assert _parse_time(\"2026-11-27T23:59:00Z\") == dt.datetime(2026, 11, 27, 23, 59, tzinfo=dt.timezone.utc)\n    assert _parse_time(\"2026-11-27T23:59:00.1+09:00\") == dt.datetime(2026, 11, 27, 23, 59, 0, 100000, tzinfo=dt.timezone(dt.timedelta(hours=9)))\n    assert _parse_time(\"2026-11-27T23:59:00.123456789Z\").microsecond == 123456\n    assert _parse_time(\"yesterday\") is None and _parse_time(None) is None\n\n\ndef gcs_event(data: dict[str, Any]) -> CloudEvent:\n    return CloudEvent({\"type\": STORAGE_FINALIZED, \"source\": \"//storage.googleapis.com/projects/_/buckets/b\", \"id\": \"g-1\", \"subject\": f\"objects/{data.get('name')}\", \"time\": \"2026-11-27T23:59:30Z\"}, data)\n\n\ndef test_storage_finalized() -> None:\n    assert parse_storage_event(gcs_event({\"bucket\": \"b\", \"name\": \"in/a.csv\", \"size\": \"120\", \"generation\": \"17\", \"contentType\": \"text/csv\"})) == StorageObject(\"b\", \"in/a.csv\", 120, \"17\", \"text/csv\", None)\n    got: list[str] = []\n    g = EventGuards(now=lambda: NOW)\n    h = lambda e: handle_storage_finalized(e, lambda o: got.append(o.name), prefix=\"in/\", max_size_bytes=1000, guards=g)  # noqa: E731\n    assert h(gcs_event({\"bucket\": \"b\", \"name\": \"in/a.csv\", \"size\": \"10\", \"generation\": \"1\"})) is True\n    assert h(gcs_event({\"bucket\": \"b\", \"name\": \"out/a.csv\", \"size\": \"10\", \"generation\": \"1\"})) is False\n    assert h(gcs_event({\"bucket\": \"b\", \"name\": \"in/folder/\", \"size\": \"0\", \"generation\": \"1\"})) is False\n    assert h(gcs_event({\"bucket\": \"b\", \"name\": \"in/big.csv\", \"size\": \"5000\", \"generation\": \"1\"})) is False\n    assert h(gcs_event({\"bucket\": \"b\", \"name\": \"in/x.csv\"})) is False\n    assert h(gcs_event({\"bucket\": \"b\", \"name\": \"in/y.csv\", \"size\": \"abc\", \"generation\": \"1\"})) is False\n    assert got == [\"in/a.csv\"]\n\n\ndef test_decorated_cloud_event_entrypoint() -> None:\n    got: list[str] = []\n\n    @functions_framework.cloud_event\n    def on_upload(cloud_event: CloudEvent) -> None:\n        handle_storage_finalized(cloud_event, lambda o: got.append(o.name), guards=EventGuards(now=lambda: NOW))\n\n    assert functions_framework._function_registry.REGISTRY_MAP[\"on_upload\"] == \"cloudevent\"\n    on_upload(gcs_event({\"bucket\": \"b\", \"name\": \"x.png\", \"size\": \"1\", \"generation\": \"1\"}))\n    assert got == [\"x.png\"]\n\n\ndef test_entrypoint_factories_register_by_name() -> None:\n    create = http_entrypoint(\"create_user_v2\", parse_user, create_user, success_status=201)\n    got: list[str] = []\n    on_msg = pubsub_entrypoint(\"on_msg_v2\", lambda m: got.append(m.message_id), EventGuards(now=lambda: NOW))\n    on_obj = storage_entrypoint(\"on_obj_v2\", lambda o: got.append(o.name), prefix=\"in/\", guards=EventGuards(now=lambda: NOW))\n    reg = functions_framework._function_registry.REGISTRY_MAP\n    assert (reg[\"create_user_v2\"], reg[\"on_msg_v2\"], reg[\"on_obj_v2\"]) == (\"http\", \"cloudevent\", \"cloudevent\")\n    assert create.__name__ == \"create_user_v2\"\n    with app.test_request_context(\"/\", method=\"POST\", json={\"email\": \"c@example.com\"}):\n        assert create(flask.request)[:2] == ({\"id\": \"u-c\"}, 201)\n    on_msg(pubsub_event({\"messageId\": \"m9\"}))\n    on_obj(gcs_event({\"bucket\": \"b\", \"name\": \"in/z.csv\", \"size\": \"1\", \"generation\": \"1\"}))\n    on_obj(gcs_event({\"bucket\": \"b\", \"name\": \"out/z.csv\", \"size\": \"1\", \"generation\": \"1\"}))\n    assert got == [\"m9\", \"in/z.csv\"]\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "functions-framework で、JSON の HTTP 関数本体（405・415・400・500 の統一したエラー応答）、messagePublished の CloudEvent の base64 デコード、Cloud Storage の finalized イベントの解析と絞り込みを、テストしやすい本体関数として提供する。デコレーターを付けたエントリーポイントを名前から作る関数付き。",
+    "useCases": [
+      "Google Cloud の Cloud Functions を Python から公式 SDK で使う案件の実装で。",
+      "functions-framework で、JSON の HTTP 関数本体（405・415・400・500 の統一したエラー応答）、messagePublished の CloudEvent の base64 デコード、Cloud Storage の finalized イベントの解析と絞り込みを、テストしやすい本体関数として提供する。デコレーターを付けたエントリーポイントを名前から作る関数付き。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "gcp_cloud_functions_handlers.py",
+      "Google Cloud",
+      "Cloud Functions",
+      "Cloud Functions を Python で書きたい",
+      "functions_framework.cloud_event の Pub/Sub",
+      "GCS のアップロードで Python の関数を動かしたい",
+      "cloud-functions",
+      "cloud-run-functions",
+      "cloudevents",
+      "pubsub",
+      "cloud-storage",
+      "python"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "base64",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "binascii",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "datetime",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "json",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "logging",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "flask",
+        "range": ">=3.1.3",
+        "kind": "runtime",
+        "notes": "pip install Flask。functions-framework の依存。HTTP 関数の request の型に使う。"
+      },
+      {
+        "name": "functions_framework",
+        "range": ">=3.10.2",
+        "kind": "runtime",
+        "notes": "pip install functions-framework。pip install functions-framework。公式の Functions Framework。"
+      },
+      {
+        "name": "cloudevents.http",
+        "range": ">=1.12.0",
+        "kind": "runtime",
+        "notes": "pip install cloudevents。functions-framework の依存。CloudEvent の型に使う。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install functions-framework Flask cloudevents。",
+      "認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "HttpError",
+        "declaration": "class HttpError"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "InvalidEventError",
+        "declaration": "class InvalidEventError"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "_error",
+        "declaration": "def _error(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "handle_json_request",
+        "declaration": "def handle_json_request(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "EventGuards",
+        "declaration": "class EventGuards"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "_parse_time",
+        "declaration": "def _parse_time(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "_skip_reason",
+        "declaration": "def _skip_reason(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "PubSubMessage",
+        "declaration": "class PubSubMessage"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "decode_pubsub_event",
+        "declaration": "def decode_pubsub_event(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "handle_pubsub_event",
+        "declaration": "def handle_pubsub_event(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "decode_json_message",
+        "declaration": "def decode_json_message(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "StorageObject",
+        "declaration": "class StorageObject"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "parse_storage_event",
+        "declaration": "def parse_storage_event(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "handle_storage_finalized",
+        "declaration": "def handle_storage_finalized(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "http_entrypoint",
+        "declaration": "def http_entrypoint(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "entry",
+        "declaration": "def entry(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "pubsub_entrypoint",
+        "declaration": "def pubsub_entrypoint(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "entry",
+        "declaration": "def entry(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "storage_entrypoint",
+        "declaration": "def storage_entrypoint(...)"
+      },
+      {
+        "file": "gcp_cloud_functions_handlers.py",
+        "name": "entry",
+        "declaration": "def entry(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル gcp_cloud_functions_handlers.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_gcp_cloud_functions_handlers.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "--retry を付けた関数は失敗すると最長 7 日再試行されるため、形が不正なイベントは例外にせず記録して終える。functions-framework は関数名で登録し、--entry-point と同名のモジュール属性を呼ぶので、生成したエントリーポイントは同じ名前の変数に代入する。同じバケットへの書き戻しは無限起動に注意。",
+      "同梱テスト（Flask の test_request_context と cloudevents の CloudEvent で本体を直接呼ぶ）で HTTP の各エラー応答、base64 の厳密なデコード、古い・重複・不正なイベントの除外、接頭辞・フォルダー・サイズの絞り込み、デコレーターと生成関数の登録を確認。実際のデプロイは未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_gcp_cloud_functions_handlers.py）を実行する（pip install functions-framework Flask cloudevents pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/gcp/gcp_cloud_functions_handlers.py",
+    "commit": null,
+    "sha256": "4dbb3197d22e54a512c5a8167d05e33d8a3e0a06842f6bac10d2a25a2db62570",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "gcp_cloud_functions_handlers.py",
+      "path": "scripts/catalog/cloud-library/gcp/gcp_cloud_functions_handlers.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "7024e37f1b6ff9b2730de15fa87b6120cbb3baca3b3c93ee3567ffa5964b7356",
+    "checkedAt": "2026-11-28T09:27:02.853Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（9 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.780Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.853Z"
+      }
+    ]
+  }
+}

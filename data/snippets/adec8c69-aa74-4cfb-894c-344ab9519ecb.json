@@ -1,0 +1,283 @@
+{
+  "schemaVersion": 2,
+  "id": "adec8c69-aa74-4cfb-894c-344ab9519ecb",
+  "title": "AWS Secrets Manager の TTL つきキャッシュ（Python・boto3 公式 SDK 版・スレッドセーフ：同時取得の重複排除・JSON の秘密の取り出し・ResourceNotFound のエラー）",
+  "description": "get_secret_value の結果を TTL だけ保持するスレッドセーフなキャッシュ。秘密ごとのロックで同時取得を 1 回にまとめ、JSON の秘密から項目を取り出し、見つからない秘密は SecretNotFoundError にする。\n前提・注意: 必要な権限は secretsmanager:GetSecretValue（カスタマー管理の KMS キーなら kms:Decrypt も）。ローテーション後も TTL の間は古い値が返るので、認証エラー時に invalidate() する。値はログや例外メッセージに出さない。\n動作環境: Python 3.10 以上。pip install boto3 botocore。\n認証: 認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。\n検証: 同梱テスト（botocore の Stubber と遅い偽の client）で TTL・invalidate・VersionStage 別の保持・8 スレッド同時取得で 1 回の呼び出し・ResourceNotFoundException の変換・stale_if_error を確認。boto3 1.44.13 で実行。実際の AWS への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "AWS",
+    "Python",
+    "Secrets Manager"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "aws",
+    "クラウド",
+    "公式SDK",
+    "Secrets Manager",
+    "aws",
+    "secrets-manager",
+    "secrets",
+    "cache",
+    "thread-safe",
+    "boto3",
+    "python",
+    "official-sdk",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "aws_secrets_manager.py",
+      "language": "python",
+      "code": "\"\"\"AWS Secrets Manager の秘密を TTL つきでキャッシュして読む（boto3・公式 SDK 版・スレッドセーフ）。\n\n資格情報は既定のチェーン（IAM ロール）。提供: get_secret_value の結果を TTL（既定 5 分）だけ保持・\n同じ秘密の同時取得は秘密ごとのロックで 1 回の API 呼び出しにまとめる・JSON の秘密の取り出し・\nResourceNotFoundException → SecretNotFoundError・任意で取得失敗時に期限切れの値を使う。\nローテーション後も TTL 以内は古い値が返るので、認証エラー時に invalidate() して取り直す。値はログ・例外メッセージに出さない。\n\"\"\"\nfrom __future__ import annotations\n\nimport json\nimport logging\nimport os\nimport threading\nimport time\nfrom dataclasses import dataclass\nfrom typing import Any, Callable, Optional, Union\n\nimport boto3\nfrom botocore.config import Config\nfrom botocore.exceptions import ClientError\n\nlogger = logging.getLogger(__name__)\n\n\ndef create_secrets_manager_client(region: Optional[str] = None) -> Any:\n    region = region or os.environ.get(\"AWS_REGION\")\n    if not region:\n        raise ValueError(\"リージョンを引数か環境変数 AWS_REGION で指定してください\")\n    return boto3.client(\"secretsmanager\", region_name=region, config=Config(retries={\"mode\": \"standard\"}))\n\n\nclass SecretNotFoundError(Exception):\n    def __init__(self, secret_id: str) -> None:\n        super().__init__(f\"秘密 {secret_id} が見つかりません（名前・ARN・リージョン・削除予定を確認）\")\n        self.secret_id = secret_id\n\n\n@dataclass\nclass _Entry:\n    value: Union[str, bytes]\n    version_id: Optional[str]\n    expires_at: float\n\n\nclass SecretCache:\n    \"\"\"スレッド間で共有してよい TTL キャッシュ。client は boto3.client('secretsmanager')。\"\"\"\n\n    def __init__(\n        self, client: Any, *, ttl_seconds: float = 300.0, stale_if_error: bool = False, clock: Callable[[], float] = time.monotonic,\n    ) -> None:\n        self.client = client\n        self.ttl = ttl_seconds\n        self.stale_if_error = stale_if_error\n        self._clock = clock\n        self._cache: dict[tuple[str, str], _Entry] = {}\n        self._locks: dict[tuple[str, str], threading.Lock] = {}\n        self._guard = threading.Lock()\n\n    def _lock_for(self, key: tuple[str, str]) -> threading.Lock:\n        with self._guard:\n            return self._locks.setdefault(key, threading.Lock())\n\n    def _load(self, secret_id: str, version_stage: Optional[str]) -> _Entry:\n        if not secret_id:\n            raise ValueError(\"secret_id（名前か ARN）が必要です\")\n        key = (secret_id, version_stage or \"AWSCURRENT\")\n        hit = self._cache.get(key)\n        if hit and hit.expires_at > self._clock():\n            return hit\n        # 秘密ごとのロック: 同時に来た呼び出しは 1 つだけが取得し、残りはその結果を使う\n        with self._lock_for(key):\n            hit = self._cache.get(key)\n            if hit and hit.expires_at > self._clock():\n                return hit\n            params: dict[str, str] = {\"SecretId\": secret_id}\n            if version_stage:\n                params[\"VersionStage\"] = version_stage\n            try:\n                res = self.client.get_secret_value(**params)\n            except ClientError as e:\n                code = str(e.response.get(\"Error\", {}).get(\"Code\", \"\"))\n                if code == \"ResourceNotFoundException\":\n                    self._cache.pop(key, None)\n                    raise SecretNotFoundError(secret_id) from None\n                if self.stale_if_error and hit:\n                    logger.warning(\"秘密 %s の取得に失敗したため、期限切れの値を使います: %s\", secret_id, code)\n                    return hit\n                raise\n            value = res.get(\"SecretString\")\n            if value is None:\n                value = res.get(\"SecretBinary\")\n            if value is None:\n                raise ValueError(f\"秘密 {secret_id} に値がありません\")\n            entry = _Entry(value=value, version_id=res.get(\"VersionId\"), expires_at=self._clock() + self.ttl)\n            if self.ttl > 0:\n                self._cache[key] = entry\n            return entry\n\n    def get_string(self, secret_id: str, *, version_stage: Optional[str] = None) -> str:\n        \"\"\"文字列の秘密。SecretBinary で保存されたものは UTF-8 として読む。\"\"\"\n        v = self._load(secret_id, version_stage).value\n        return v if isinstance(v, str) else v.decode(\"utf-8\")\n\n    def get_binary(self, secret_id: str, *, version_stage: Optional[str] = None) -> bytes:\n        v = self._load(secret_id, version_stage).value\n        return v.encode(\"utf-8\") if isinstance(v, str) else v\n\n    def get_json(self, secret_id: str, *, version_stage: Optional[str] = None) -> Any:\n        \"\"\"JSON の秘密を読む。壊れていても例外に値を含めない。\"\"\"\n        s = self.get_string(secret_id, version_stage=version_stage)\n        try:\n            return json.loads(s)\n        except ValueError:\n            raise ValueError(f\"秘密 {secret_id} は JSON ではありません\") from None\n\n    def get_field(self, secret_id: str, field: str, *, version_stage: Optional[str] = None) -> str:\n        \"\"\"JSON の秘密から 1 項目を文字列で取り出す（無ければ KeyError）。\"\"\"\n        obj = self.get_json(secret_id, version_stage=version_stage)\n        v = obj.get(field) if isinstance(obj, dict) else None\n        if v is None or isinstance(v, (dict, list)):\n            raise KeyError(f\"秘密 {secret_id} に項目 {field} がありません\")\n        return str(v)\n\n    def invalidate(self, secret_id: Optional[str] = None) -> None:\n        \"\"\"キャッシュを捨てる（引数なしで全部）。認証エラー＝ローテーション済みの可能性があるときに呼ぶ。\"\"\"\n        with self._guard:\n            for k in list(self._cache):\n                if secret_id is None or k[0] == secret_id:\n                    del self._cache[k]\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"使用例: Lambda で RDS の資格情報（Secrets Manager の JSON）を読む。\n\nIAM ロールに secretsmanager:GetSecretValue（カスタマー管理の KMS キーなら kms:Decrypt も）を付ける。\n\"\"\"\nimport os\n\nfrom aws_secrets_manager import SecretCache, create_secrets_manager_client\n\n# モジュールの読み込み時に作り、ウォームスタートで使い回す（スレッド間で共有してよい）\nsecrets = SecretCache(create_secrets_manager_client(), ttl_seconds=300, stale_if_error=True)\nSECRET_ID = os.environ.get(\"DB_SECRET_ARN\", \"prod/app/db\")\n\n\ndef connect_db():\n    db = secrets.get_json(SECRET_ID)\n    try:\n        print(f\"DB に接続: {db['username']}@{db['host']}:{db['port']}/{db['dbname']}\")  # password はログに出さない\n        # psycopg.connect(user=db[\"username\"], password=db[\"password\"], ...)\n    except Exception:\n        # 認証エラーならローテーション直後の可能性があるので、次の呼び出しで取り直す\n        secrets.invalidate(SECRET_ID)\n        raise\n\n\ndef handler(event, context):\n    connect_db()\n    api_key = secrets.get_field(\"prod/app/external-api\", \"apiKey\")\n    return {\"ok\": bool(api_key)}\n",
+      "role": "example"
+    },
+    {
+      "name": "test_aws_secrets_manager.py",
+      "language": "python",
+      "code": "\"\"\"aws_secrets_manager のテスト。キャッシュの振る舞いは botocore の Stubber、同時取得の重複排除は遅い偽の client で確かめる。\"\"\"\nfrom __future__ import annotations\n\nimport json\nimport threading\nimport time\nfrom concurrent.futures import ThreadPoolExecutor\nfrom typing import Any\n\nimport boto3\nimport pytest\nfrom botocore.exceptions import ClientError\nfrom botocore.stub import Stubber\n\nfrom aws_secrets_manager import SecretCache, SecretNotFoundError, create_secrets_manager_client\n\nDB = json.dumps({\"username\": \"app\", \"password\": \"p@ss\", \"port\": 5432})\n\n\n@pytest.fixture()\ndef client():\n    # テスト用のダミー資格情報（Stubber が応答するので送信はされない）\n    return boto3.client(\"secretsmanager\", region_name=\"ap-northeast-1\", aws_access_key_id=\"AKIDTESTONLY\", aws_secret_access_key=\"test-only-secret\")\n\n\ndef ok(secret: str = DB) -> dict[str, Any]:\n    return {\"ARN\": \"arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:db-AbCdEf\", \"Name\": \"db\", \"VersionId\": \"v1\" * 16, \"SecretString\": secret}\n\n\ndef test_TTL_の間は呼ばず_期限切れと_invalidate_で取り直す(client):\n    now = [0.0]\n    cache = SecretCache(client, ttl_seconds=10, clock=lambda: now[0])\n    with Stubber(client) as st:\n        for _ in range(3):\n            st.add_response(\"get_secret_value\", ok(), {\"SecretId\": \"db\"})\n        assert cache.get_field(\"db\", \"username\") == \"app\"\n        assert cache.get_field(\"db\", \"port\") == \"5432\"\n        now[0] = 11\n        cache.get_string(\"db\")\n        cache.invalidate(\"db\")\n        cache.get_string(\"db\")\n        st.assert_no_pending_responses()\n\n\ndef test_versionStage_ごとに別に持つ(client):\n    cache = SecretCache(client)\n    with Stubber(client) as st:\n        st.add_response(\"get_secret_value\", ok(), {\"SecretId\": \"db\"})\n        st.add_response(\"get_secret_value\", ok(), {\"SecretId\": \"db\", \"VersionStage\": \"AWSPREVIOUS\"})\n        cache.get_string(\"db\")\n        cache.get_string(\"db\", version_stage=\"AWSPREVIOUS\")\n        cache.get_string(\"db\")\n        st.assert_no_pending_responses()\n\n\ndef test_見つからない_JSON_でない_項目なし(client):\n    cache = SecretCache(client)\n    with Stubber(client) as st:\n        st.add_client_error(\"get_secret_value\", service_error_code=\"ResourceNotFoundException\", http_status_code=400)\n        st.add_response(\"get_secret_value\", ok(\"not-json-secret-value\"), {\"SecretId\": \"plain\"})\n        with pytest.raises(SecretNotFoundError):\n            cache.get_string(\"none\")\n        with pytest.raises(ValueError) as ei:\n            cache.get_json(\"plain\")\n        assert \"not-json-secret-value\" not in str(ei.value)\n    cache2 = SecretCache(client)\n    with Stubber(client) as st:\n        st.add_response(\"get_secret_value\", ok(), {\"SecretId\": \"db\"})\n        with pytest.raises(KeyError, match=\"host\"):\n            cache2.get_field(\"db\", \"host\")\n\n\ndef test_バイナリの秘密(client):\n    cache = SecretCache(client)\n    with Stubber(client) as st:\n        st.add_response(\"get_secret_value\", {\"Name\": \"cert\", \"SecretBinary\": b\"-----BEGIN-----\"}, {\"SecretId\": \"cert\"})\n        assert cache.get_binary(\"cert\") == b\"-----BEGIN-----\"\n        assert cache.get_string(\"cert\") == \"-----BEGIN-----\"\n\n\ndef test_stale_if_error_は期限切れの値を返し_既定では投げる(client, caplog):\n    now = [0.0]\n    stale = SecretCache(client, ttl_seconds=1, stale_if_error=True, clock=lambda: now[0])\n    strict = SecretCache(client, ttl_seconds=1, clock=lambda: now[0])\n    with Stubber(client) as st:\n        st.add_response(\"get_secret_value\", ok(), {\"SecretId\": \"db\"})\n        st.add_response(\"get_secret_value\", ok(), {\"SecretId\": \"db\"})\n        st.add_client_error(\"get_secret_value\", service_error_code=\"ThrottlingException\", http_status_code=400)\n        st.add_client_error(\"get_secret_value\", service_error_code=\"ThrottlingException\", http_status_code=400)\n        stale.get_string(\"db\")\n        strict.get_string(\"db\")\n        now[0] = 5\n        assert stale.get_field(\"db\", \"username\") == \"app\"\n        assert \"ThrottlingException\" in caplog.text and \"p@ss\" not in caplog.text\n        with pytest.raises(ClientError):\n            strict.get_string(\"db\")\n\n\nclass _SlowClient:\n    def __init__(self) -> None:\n        self.calls = 0\n        self.lock = threading.Lock()\n\n    def get_secret_value(self, **kw: Any) -> dict[str, Any]:\n        with self.lock:\n            self.calls += 1\n        time.sleep(0.05)\n        return ok()\n\n\ndef test_同時の取得は_1_回にまとめる():\n    c = _SlowClient()\n    cache = SecretCache(c)\n    with ThreadPoolExecutor(max_workers=8) as ex:\n        results = list(ex.map(lambda _: cache.get_field(\"db\", \"password\"), range(8)))\n    assert results == [\"p@ss\"] * 8\n    assert c.calls == 1\n\n\ndef test_create_client_はリージョンが必要(monkeypatch):\n    monkeypatch.delenv(\"AWS_REGION\", raising=False)\n    with pytest.raises(ValueError):\n        create_secrets_manager_client()\n    assert create_secrets_manager_client(\"ap-northeast-1\").meta.region_name == \"ap-northeast-1\"\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "get_secret_value の結果を TTL だけ保持するスレッドセーフなキャッシュ。秘密ごとのロックで同時取得を 1 回にまとめ、JSON の秘密から項目を取り出し、見つからない秘密は SecretNotFoundError にする。",
+    "useCases": [
+      "AWS の Secrets Manager を Python から公式 SDK で使う案件の実装で。",
+      "get_secret_value の結果を TTL だけ保持するスレッドセーフなキャッシュ。秘密ごとのロックで同時取得を 1 回にまとめ、JSON の秘密から項目を取り出し、見つからない秘密は SecretNotFoundError にする。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "aws_secrets_manager.py",
+      "AWS",
+      "Secrets Manager",
+      "boto3 で Secrets Manager の値をキャッシュ",
+      "Python で RDS の資格情報を Secrets Manager から読む",
+      "aws",
+      "secrets-manager",
+      "secrets",
+      "cache",
+      "thread-safe",
+      "boto3",
+      "python",
+      "official-sdk"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "json",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "logging",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "os",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "threading",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "time",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "boto3",
+        "range": ">=1.35.0",
+        "kind": "runtime",
+        "notes": "pip install boto3。pip install boto3。公式 SDK。"
+      },
+      {
+        "name": "botocore.config",
+        "range": ">=1.35.0",
+        "kind": "runtime",
+        "notes": "pip install botocore。boto3 に同梱（Config・ClientError）。"
+      },
+      {
+        "name": "botocore.exceptions",
+        "range": ">=1.35.0",
+        "kind": "runtime",
+        "notes": "pip install botocore。boto3 に同梱（Config・ClientError）。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install boto3 botocore。",
+      "認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "aws_secrets_manager.py",
+        "name": "create_secrets_manager_client",
+        "declaration": "def create_secrets_manager_client(...)"
+      },
+      {
+        "file": "aws_secrets_manager.py",
+        "name": "SecretNotFoundError",
+        "declaration": "class SecretNotFoundError"
+      },
+      {
+        "file": "aws_secrets_manager.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "aws_secrets_manager.py",
+        "name": "_Entry",
+        "declaration": "class _Entry"
+      },
+      {
+        "file": "aws_secrets_manager.py",
+        "name": "SecretCache",
+        "declaration": "class SecretCache"
+      },
+      {
+        "file": "aws_secrets_manager.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "aws_secrets_manager.py",
+        "name": "_lock_for",
+        "declaration": "def _lock_for(...)"
+      },
+      {
+        "file": "aws_secrets_manager.py",
+        "name": "_load",
+        "declaration": "def _load(...)"
+      },
+      {
+        "file": "aws_secrets_manager.py",
+        "name": "get_string",
+        "declaration": "def get_string(...)"
+      },
+      {
+        "file": "aws_secrets_manager.py",
+        "name": "get_binary",
+        "declaration": "def get_binary(...)"
+      },
+      {
+        "file": "aws_secrets_manager.py",
+        "name": "get_json",
+        "declaration": "def get_json(...)"
+      },
+      {
+        "file": "aws_secrets_manager.py",
+        "name": "get_field",
+        "declaration": "def get_field(...)"
+      },
+      {
+        "file": "aws_secrets_manager.py",
+        "name": "invalidate",
+        "declaration": "def invalidate(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル aws_secrets_manager.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_aws_secrets_manager.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "必要な権限は secretsmanager:GetSecretValue（カスタマー管理の KMS キーなら kms:Decrypt も）。ローテーション後も TTL の間は古い値が返るので、認証エラー時に invalidate() する。値はログや例外メッセージに出さない。",
+      "同梱テスト（botocore の Stubber と遅い偽の client）で TTL・invalidate・VersionStage 別の保持・8 スレッド同時取得で 1 回の呼び出し・ResourceNotFoundException の変換・stale_if_error を確認。boto3 1.44.13 で実行。実際の AWS への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_aws_secrets_manager.py）を実行する（pip install boto3 botocore pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/aws/aws_secrets_manager.py",
+    "commit": null,
+    "sha256": "854ada602e4ae9be201db89e8a024529446b6fc62c6ca60b3310ec4ba506f5a5",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "aws_secrets_manager.py",
+      "path": "scripts/catalog/cloud-library/aws/aws_secrets_manager.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "fa18263807de23b7f646f56d15bbf7ab0b5afc14279a8ec98d0c657c6100bad8",
+    "checkedAt": "2026-11-28T09:27:02.856Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（7 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.783Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.856Z"
+      }
+    ]
+  }
+}

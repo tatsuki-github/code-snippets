@@ -1,0 +1,276 @@
+{
+  "schemaVersion": 2,
+  "id": "f37a8911-e2bf-49df-bff6-5db46a06995f",
+  "title": "Azure Service Bus キューの送受信（Python・公式 SDK・マネージド ID：サイズ上限でのバッチ分割・message_id / session_id・PEEK_LOCK で complete / abandon / デッドレター）",
+  "description": "ServiceBusClient(fully_qualified_namespace, credential) でキューへ送る。create_message_batch に詰めて上限で分割し、message_id（重複検出）と session_id を付ける。受信は PEEK_LOCK で、成功は complete、恒久的な失敗は dead_letter_message、それ以外は abandon_message にし、max_wait_time で待ちを打ち切り、with で正常に閉じる。\n前提・注意: 送信は「Azure Service Bus データ送信者」、受信は「データ受信者」が必要。バッチの上限は Standard 256 KB・Premium 1 MB 以上で、1 件で超えると ValueError。配信は少なくとも 1 回なのでハンドラーは冪等にし、ロック期間より長い処理は AutoLockRenewer を付ける。再試行は ServiceBusClient の既定に任せる。\n動作環境: Python 3.10 以上。pip install azure-servicebus azure-core。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テスト（本物の ServiceBusMessageBatch でサイズを計算する偽の送信者、偽の受信者）でバッチ分割と順序・1 件超過の ValueError・complete / dead_letter / abandon / ロック喪失・空バッチでの終了・PEEK_LOCK と with での終了を確認。実際の Azure への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "Python",
+    "Service Bus"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Service Bus",
+    "azure",
+    "python",
+    "service-bus",
+    "messaging",
+    "queue",
+    "dead-letter",
+    "managed-identity",
+    "official-sdk",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azure_service_bus.py",
+      "language": "python",
+      "code": "\"\"\"Azure Service Bus キューの送受信（azure-servicebus + マネージド ID / DefaultAzureCredential）。\n\n送信: ``create_message_batch`` に詰め、サイズ上限（Standard 256 KB / Premium 1 MB 以上）に達したら送って次のバッチへ。\n      ``message_id`` は重複検出（キューの設定）に使われるので、業務上の一意キー（注文 ID など）を入れる。\n      セッション有効キューでは ``session_id`` が必須（同じセッションは順序どおり 1 受信者に届く）。\n受信: PEEK_LOCK で受け取り、成功 → complete、恒久的な失敗（PermanentMessageError）→ dead_letter_message、\n      それ以外の例外 → abandon_message（すぐ再配信。MaxDeliveryCount を超えると Service Bus が自動でデッドレターへ）。\n      ``max_wait_time`` 秒メッセージが来なければ終わる。``with`` で受信者・送信者・クライアントを必ず閉じる。\n\n再試行（retry_total など）は ServiceBusClient の既定に任せ、ここでは重ねない。\n必要なロール: 送信「Azure Service Bus データ送信者」、受信「Azure Service Bus データ受信者」。\n\"\"\"\nfrom __future__ import annotations\n\nimport json\nimport logging\nimport uuid\nfrom collections.abc import Callable, Iterable, Mapping\nfrom dataclasses import dataclass, field\nfrom datetime import timedelta\nfrom typing import Any, Optional, Union\n\nfrom azure.core.credentials import TokenCredential\nfrom azure.servicebus import (\n    ServiceBusClient,\n    ServiceBusMessage,\n    ServiceBusReceivedMessage,\n    ServiceBusReceiveMode,\n    ServiceBusReceiver,\n    ServiceBusSender,\n)\nfrom azure.servicebus.exceptions import MessageLockLostError, MessageSizeExceededError\n\nlog = logging.getLogger(__name__)\n\nBody = Union[str, bytes, Mapping[str, Any], list[Any]]\n\n\nclass PermanentMessageError(Exception):\n    \"\"\"再試行しても成功しないメッセージ（形式不正など）。デッドレターへ送る。\"\"\"\n\n\n@dataclass\nclass OutgoingMessage:\n    body: Body\n    message_id: Optional[str] = None  # 省略時は UUID（重複検出を効かせるなら業務キーを入れる）\n    session_id: Optional[str] = None\n    subject: Optional[str] = None\n    correlation_id: Optional[str] = None\n    application_properties: dict[str, Union[str, int, float, bool]] = field(default_factory=dict)\n    time_to_live: Optional[timedelta] = None\n\n\n@dataclass\nclass ProcessStats:\n    completed: int = 0\n    abandoned: int = 0\n    dead_lettered: int = 0\n    lock_lost: int = 0\n\n\ndef create_service_bus_client(namespace: str, credential: TokenCredential, **kwargs: Any) -> ServiceBusClient:\n    \"\"\"名前空間名（my-ns）か FQDN（my-ns.servicebus.windows.net）で接続する。\"\"\"\n    fqdn = namespace if \".\" in namespace else f\"{namespace}.servicebus.windows.net\"\n    return ServiceBusClient(fully_qualified_namespace=fqdn, credential=credential, **kwargs)\n\n\ndef to_service_bus_message(m: OutgoingMessage) -> ServiceBusMessage:\n    if isinstance(m.body, (str, bytes)):\n        body, content_type = m.body, (\"text/plain\" if isinstance(m.body, str) else \"application/octet-stream\")\n    else:\n        body, content_type = json.dumps(m.body, ensure_ascii=False), \"application/json\"\n    return ServiceBusMessage(\n        body,\n        message_id=m.message_id or str(uuid.uuid4()),\n        session_id=m.session_id,\n        subject=m.subject,\n        correlation_id=m.correlation_id,\n        content_type=content_type,\n        application_properties=dict(m.application_properties) or None,  # type: ignore[arg-type]\n        time_to_live=m.time_to_live,\n    )\n\n\ndef send_in_batches(\n    sender: ServiceBusSender, messages: Iterable[OutgoingMessage], max_size_in_bytes: Optional[int] = None\n) -> int:\n    \"\"\"サイズ上限で分割して送る。送った件数を返す。1 件で上限を超えるものは ValueError。\"\"\"\n    sent = 0\n    batch = sender.create_message_batch(max_size_in_bytes=max_size_in_bytes)\n    for m in messages:\n        sbm = to_service_bus_message(m)\n        try:\n            batch.add_message(sbm)\n            continue\n        except MessageSizeExceededError:\n            if len(batch) == 0:\n                raise ValueError(f\"メッセージ 1 件がバッチの上限を超えています: message_id={sbm.message_id}\") from None\n        sender.send_messages(batch)\n        sent += len(batch)\n        batch = sender.create_message_batch(max_size_in_bytes=max_size_in_bytes)\n        try:\n            batch.add_message(sbm)\n        except MessageSizeExceededError:\n            raise ValueError(f\"メッセージ 1 件がバッチの上限を超えています: message_id={sbm.message_id}\") from None\n    if len(batch) > 0:\n        sender.send_messages(batch)\n        sent += len(batch)\n    return sent\n\n\ndef send_to_queue(client: ServiceBusClient, queue_name: str, messages: Iterable[OutgoingMessage]) -> int:\n    with client.get_queue_sender(queue_name) as sender:  # with を抜けると AMQP リンクを閉じる\n        return send_in_batches(sender, messages)\n\n\ndef body_bytes(message: ServiceBusReceivedMessage) -> bytes:\n    \"\"\"受信メッセージの本文をバイト列で返す（本文はバイト列の連なりとして届くことがある）。\"\"\"\n    body: Any = message.body\n    if isinstance(body, (bytes, bytearray)):\n        return bytes(body)\n    if isinstance(body, str):\n        return body.encode(\"utf-8\")\n    return b\"\".join(bytes(part) for part in body)\n\n\ndef body_json(message: ServiceBusReceivedMessage) -> Any:\n    \"\"\"JSON として読む。壊れていれば PermanentMessageError（再試行しても直らない）。\"\"\"\n    try:\n        return json.loads(body_bytes(message))\n    except (ValueError, UnicodeDecodeError) as e:\n        raise PermanentMessageError(f\"JSON として読めません: {e}\") from e\n\n\ndef process_messages(\n    receiver: ServiceBusReceiver,\n    handler: Callable[[ServiceBusReceivedMessage], None],\n    *,\n    max_message_count: int = 10,\n    max_wait_time: float = 5.0,\n    max_batches: Optional[int] = None,\n    should_stop: Callable[[], bool] = lambda: False,\n) -> ProcessStats:\n    \"\"\"受信して 1 件ずつ handler を呼ぶ。max_wait_time 秒何も来なければ戻る。\n\n    ロック期間（既定 30 秒〜最大 5 分）より長く処理するなら AutoLockRenewer を受信者に付ける。\n    \"\"\"\n    stats = ProcessStats()\n    batches = 0\n    while not should_stop() and (max_batches is None or batches < max_batches):\n        received = receiver.receive_messages(max_message_count=max_message_count, max_wait_time=max_wait_time)\n        batches += 1\n        if not received:\n            break\n        for msg in received:\n            try:\n                handler(msg)\n                receiver.complete_message(msg)\n                stats.completed += 1\n            except MessageLockLostError:\n                # complete が間に合わなかった。再配信されるので handler は冪等に作る。\n                log.warning(\"ロックを失いました（再配信されます）: message_id=%s\", msg.message_id)\n                stats.lock_lost += 1\n            except PermanentMessageError as e:\n                receiver.dead_letter_message(msg, reason=\"PermanentFailure\", error_description=str(e)[:1024])\n                stats.dead_lettered += 1\n            except Exception:  # noqa: BLE001 — 想定外は再試行に回す\n                log.exception(\"処理に失敗しました（再試行します）: message_id=%s delivery_count=%s\",\n                              msg.message_id, msg.delivery_count)\n                receiver.abandon_message(msg)\n                stats.abandoned += 1\n    return stats\n\n\ndef drain_queue(\n    client: ServiceBusClient,\n    queue_name: str,\n    handler: Callable[[ServiceBusReceivedMessage], None],\n    *,\n    max_wait_time: float = 5.0,\n    session_id: Optional[str] = None,\n) -> ProcessStats:\n    \"\"\"キューが空になるまで処理して閉じる（バッチジョブ向け）。セッション有効キューは session_id を渡す。\"\"\"\n    kwargs: dict[str, Any] = {\"receive_mode\": ServiceBusReceiveMode.PEEK_LOCK, \"max_wait_time\": max_wait_time}\n    if session_id is not None:\n        kwargs[\"session_id\"] = session_id\n    with client.get_queue_receiver(queue_name, **kwargs) as receiver:\n        return process_messages(receiver, handler, max_wait_time=max_wait_time)\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"Service Bus キューへバッチ送信し、PEEK_LOCK で処理する例（マネージド ID / az login、接続文字列なし）。\n\n前提: 送信側に「Azure Service Bus データ送信者」、受信側に「Azure Service Bus データ受信者」を割り当てる。\n環境変数: SERVICEBUS_NAMESPACE（my-ns または my-ns.servicebus.windows.net）、SERVICEBUS_QUEUE。\n\"\"\"\nimport os\n\nfrom azure.identity import DefaultAzureCredential\n\nfrom azure_service_bus import (\n    OutgoingMessage,\n    PermanentMessageError,\n    body_json,\n    create_service_bus_client,\n    drain_queue,\n    send_to_queue,\n)\n\nqueue = os.environ[\"SERVICEBUS_QUEUE\"]\ncredential = DefaultAzureCredential()\n\nwith create_service_bus_client(os.environ[\"SERVICEBUS_NAMESPACE\"], credential) as client:\n    orders = [{\"orderId\": f\"o-{i}\", \"amount\": i * 100} for i in range(500)]\n    # message_id に業務キーを入れておくと、キューの重複検出で二重送信を捨てられる\n    sent = send_to_queue(client, queue, (OutgoingMessage(o, message_id=o[\"orderId\"], subject=\"order.created\") for o in orders))\n    print(\"sent\", sent)\n\n    def handle(message):\n        order = body_json(message)  # 壊れた JSON は PermanentMessageError → デッドレター\n        if \"amount\" not in order:\n            raise PermanentMessageError(\"amount がありません\")\n        # ここで DB 更新など。再配信されても大丈夫なように冪等にする（orderId で upsert など）。\n\n    stats = drain_queue(client, queue, handle, max_wait_time=5)\n    print(stats)\n\ncredential.close()\n",
+      "role": "example"
+    },
+    {
+      "name": "test_azure_service_bus.py",
+      "language": "python",
+      "code": "import json\nfrom types import SimpleNamespace\nfrom unittest import mock\n\nimport pytest\nfrom azure.servicebus import ServiceBusMessageBatch, ServiceBusReceiveMode\nfrom azure.servicebus.exceptions import MessageLockLostError\n\nfrom azure_service_bus import (\n    OutgoingMessage,\n    PermanentMessageError,\n    body_json,\n    drain_queue,\n    process_messages,\n    send_in_batches,\n    to_service_bus_message,\n)\n\n\nclass FakeSender:\n    \"\"\"create_message_batch は本物の ServiceBusMessageBatch（サイズ計算も本物）を返す。\"\"\"\n\n    def __init__(self, max_size: int) -> None:\n        self.max_size = max_size\n        self.sent: list[list] = []\n\n    def create_message_batch(self, max_size_in_bytes=None):\n        return ServiceBusMessageBatch(max_size_in_bytes=max_size_in_bytes or self.max_size)\n\n    def send_messages(self, batch):\n        self.sent.append([m.message_id for m in batch._messages])\n\n\ndef test_to_message_sets_ids_and_json_content_type():\n    m = to_service_bus_message(OutgoingMessage({\"orderId\": 1, \"名前\": \"テスト\"}, message_id=\"order-1\", session_id=\"cust-9\"))\n    assert m.message_id == \"order-1\" and m.session_id == \"cust-9\" and m.content_type == \"application/json\"\n    assert json.loads(str(m)) == {\"orderId\": 1, \"名前\": \"テスト\"}\n    assert to_service_bus_message(OutgoingMessage(\"x\")).message_id  # UUID が入る\n\n\ndef test_send_splits_batches_by_size():\n    sender = FakeSender(max_size=600)\n    msgs = [OutgoingMessage(\"x\" * 150, message_id=f\"m{i}\") for i in range(7)]\n    assert send_in_batches(sender, msgs) == 7  # type: ignore[arg-type]\n    assert len(sender.sent) >= 2\n    assert [i for b in sender.sent for i in b] == [f\"m{i}\" for i in range(7)]\n\n\ndef test_send_rejects_single_oversized_message():\n    sender = FakeSender(max_size=300)\n    with pytest.raises(ValueError, match=\"big\"):\n        send_in_batches(sender, [OutgoingMessage(\"y\" * 10, message_id=\"ok\"), OutgoingMessage(\"z\" * 1000, message_id=\"big\")])  # type: ignore[arg-type]\n    with pytest.raises(ValueError):\n        send_in_batches(FakeSender(max_size=300), [OutgoingMessage(\"z\" * 1000)])  # type: ignore[arg-type]\n\n\ndef msg(body: bytes, mid: str):\n    return SimpleNamespace(body=iter([body]), message_id=mid, delivery_count=1)\n\n\nclass FakeReceiver:\n    def __init__(self, batches):\n        self.batches = list(batches)\n        self.actions: list = []\n        self.waits: list = []\n\n    def receive_messages(self, max_message_count, max_wait_time):\n        self.waits.append((max_message_count, max_wait_time))\n        return self.batches.pop(0) if self.batches else []\n\n    def complete_message(self, m):\n        if m.message_id == \"slow\":\n            raise MessageLockLostError(message=\"lock lost\")\n        self.actions.append((\"complete\", m.message_id))\n\n    def abandon_message(self, m):\n        self.actions.append((\"abandon\", m.message_id))\n\n    def dead_letter_message(self, m, reason=None, error_description=None):\n        self.actions.append((\"dead_letter\", m.message_id, reason))\n\n\ndef test_process_completes_abandons_dead_letters():\n    receiver = FakeReceiver([\n        [msg(b'{\"ok\": true}', \"a\"), msg(b\"not json\", \"b\"), msg(b'{\"boom\": 1}', \"c\")],\n        [msg(b'{\"ok\": 1}', \"slow\")],\n    ])\n\n    def handler(m):\n        data = body_json(m)\n        if \"boom\" in data:\n            raise RuntimeError(\"一時的な失敗\")\n\n    stats = process_messages(receiver, handler, max_message_count=5, max_wait_time=2)  # type: ignore[arg-type]\n    assert receiver.actions == [(\"complete\", \"a\"), (\"dead_letter\", \"b\", \"PermanentFailure\"), (\"abandon\", \"c\")]\n    assert (stats.completed, stats.dead_lettered, stats.abandoned, stats.lock_lost) == (1, 1, 1, 1)\n    assert receiver.waits[0] == (5, 2) and len(receiver.waits) == 3  # 空のバッチで終わる\n\n\ndef test_process_respects_stop_and_max_batches():\n    receiver = FakeReceiver([[msg(b\"{}\", \"a\")], [msg(b\"{}\", \"b\")]])\n    stats = process_messages(receiver, lambda m: None, max_batches=1)  # type: ignore[arg-type]\n    assert stats.completed == 1\n    assert process_messages(receiver, lambda m: None, should_stop=lambda: True).completed == 0  # type: ignore[arg-type]\n\n\ndef test_permanent_error_is_raised_by_body_json():\n    with pytest.raises(PermanentMessageError):\n        body_json(msg(b\"\\xff\", \"x\"))  # type: ignore[arg-type]\n\n\ndef test_drain_queue_uses_peek_lock_and_closes_receiver():\n    receiver = FakeReceiver([[msg(b\"{}\", \"a\")]])\n    cm = mock.MagicMock()\n    cm.__enter__.return_value = receiver\n    client = mock.Mock()\n    client.get_queue_receiver.return_value = cm\n    stats = drain_queue(client, \"orders\", lambda m: None, max_wait_time=1, session_id=\"s1\")\n    _, kwargs = client.get_queue_receiver.call_args\n    assert kwargs == {\"receive_mode\": ServiceBusReceiveMode.PEEK_LOCK, \"max_wait_time\": 1, \"session_id\": \"s1\"}\n    cm.__exit__.assert_called_once()\n    assert stats.completed == 1\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "ServiceBusClient(fully_qualified_namespace, credential) でキューへ送る。create_message_batch に詰めて上限で分割し、message_id（重複検出）と session_id を付ける。受信は PEEK_LOCK で、成功は complete、恒久的な失敗は dead_letter_message、それ以外は abandon_message にし、max_wait_time で待ちを打ち切り、with で正常に閉じる。",
+    "useCases": [
+      "Azure の Service Bus を Python から公式 SDK で使う案件の実装で。",
+      "ServiceBusClient(fully_qualified_namespace, credential) でキューへ送る。create_message_batch に詰めて上限で分割し、message_id（重複検出）と session_id を付ける。受信は PEEK_LOCK で、成功は complete、恒久的な失敗は dead_letter_message、それ以外は abandon_message にし、max_wait_time で待ちを打ち切り、with で正常に閉じる。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azure_service_bus.py",
+      "Azure",
+      "Service Bus",
+      "Python で Service Bus に送受信したい",
+      "Service Bus のバッチ送信（Python）",
+      "Service Bus のデッドレターに送る",
+      "マネージド ID で Service Bus に接続",
+      "PEEK_LOCK で受信して complete",
+      "azure",
+      "python",
+      "service-bus",
+      "messaging",
+      "queue",
+      "dead-letter",
+      "managed-identity",
+      "official-sdk"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "json",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "logging",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "uuid",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "collections.abc",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "datetime",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "azure.core.credentials",
+        "range": ">=1.31.0",
+        "kind": "runtime",
+        "notes": "pip install azure-core。pip install azure-core（各 Azure SDK の依存として入る）。例外・MatchConditions・資格情報の型。"
+      },
+      {
+        "name": "azure.servicebus",
+        "range": ">=7.11.0",
+        "kind": "runtime",
+        "notes": "pip install azure-servicebus。pip install azure-servicebus。公式 SDK。7.15 で検証。"
+      },
+      {
+        "name": "azure.servicebus.exceptions",
+        "range": ">=7.11.0",
+        "kind": "runtime",
+        "notes": "pip install azure-servicebus。pip install azure-servicebus。公式 SDK。7.15 で検証。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install azure-servicebus azure-core。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azure_service_bus.py",
+        "name": "PermanentMessageError",
+        "declaration": "class PermanentMessageError"
+      },
+      {
+        "file": "azure_service_bus.py",
+        "name": "OutgoingMessage",
+        "declaration": "class OutgoingMessage"
+      },
+      {
+        "file": "azure_service_bus.py",
+        "name": "ProcessStats",
+        "declaration": "class ProcessStats"
+      },
+      {
+        "file": "azure_service_bus.py",
+        "name": "create_service_bus_client",
+        "declaration": "def create_service_bus_client(...)"
+      },
+      {
+        "file": "azure_service_bus.py",
+        "name": "to_service_bus_message",
+        "declaration": "def to_service_bus_message(...)"
+      },
+      {
+        "file": "azure_service_bus.py",
+        "name": "send_in_batches",
+        "declaration": "def send_in_batches(...)"
+      },
+      {
+        "file": "azure_service_bus.py",
+        "name": "send_to_queue",
+        "declaration": "def send_to_queue(...)"
+      },
+      {
+        "file": "azure_service_bus.py",
+        "name": "body_bytes",
+        "declaration": "def body_bytes(...)"
+      },
+      {
+        "file": "azure_service_bus.py",
+        "name": "body_json",
+        "declaration": "def body_json(...)"
+      },
+      {
+        "file": "azure_service_bus.py",
+        "name": "process_messages",
+        "declaration": "def process_messages(...)"
+      },
+      {
+        "file": "azure_service_bus.py",
+        "name": "drain_queue",
+        "declaration": "def drain_queue(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azure_service_bus.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_azure_service_bus.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "送信は「Azure Service Bus データ送信者」、受信は「データ受信者」が必要。バッチの上限は Standard 256 KB・Premium 1 MB 以上で、1 件で超えると ValueError。配信は少なくとも 1 回なのでハンドラーは冪等にし、ロック期間より長い処理は AutoLockRenewer を付ける。再試行は ServiceBusClient の既定に任せる。",
+      "同梱テスト（本物の ServiceBusMessageBatch でサイズを計算する偽の送信者、偽の受信者）でバッチ分割と順序・1 件超過の ValueError・complete / dead_letter / abandon / ロック喪失・空バッチでの終了・PEEK_LOCK と with での終了を確認。実際の Azure への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_azure_service_bus.py）を実行する（pip install azure-servicebus azure-core pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azure_service_bus.py",
+    "commit": null,
+    "sha256": "4e25b3a604b998cd5b63d770a202ee93861854855c26869fb15c4010f7163b74",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azure_service_bus.py",
+      "path": "scripts/catalog/cloud-library/azure/azure_service_bus.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "f77aea3ca7bf7a8d7c7266bf0b0d29568155dca275d921f9e313c42ff0c85839",
+    "checkedAt": "2026-11-28T09:27:02.872Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（7 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.798Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.872Z"
+      }
+    ]
+  }
+}

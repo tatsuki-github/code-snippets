@@ -1,0 +1,187 @@
+{
+  "schemaVersion": 2,
+  "id": "0fa6ec6c-7799-4545-b392-59a4ed03d230",
+  "title": "Azure Key Vault のシークレットを読む（公式 SDK・マネージド ID：TTL キャッシュ・同時取得の重複排除・見つからない／無効／期限切れのエラー）",
+  "description": "SecretClient を資格情報で使い、シークレットを TTL つきでメモリにキャッシュし、同じ名前の同時取得を 1 回の要求にまとめる。404・無効化・期限切れ・まだ有効でない・権限なしを区別したエラーを返し、ローテーション時の invalidate も持つ。\n前提・注意: RBAC モードの Vault では MI に Key Vault Secrets User が必要。ローテーション後も TTL の間は古い値が使われる。無効化されたシークレットの 403 は例外メッセージ（disabled）で判定しているため、権限不足の 403 と区別できない場合がある。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/keyvault-secrets @azure/identity。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テスト（偽の getSecret）で TTL・同時取得の重複排除・期限による短縮・版指定のキャッシュ・各エラーの区別・invalidate を確認。実際の Key Vault への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "TypeScript",
+    "Key Vault"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Key Vault",
+    "key-vault",
+    "secrets",
+    "managed-identity",
+    "cache",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azureKeyVaultSecrets.ts",
+      "language": "typescript",
+      "code": "/**\n * Azure Key Vault のシークレットを公式 SDK（@azure/keyvault-secrets）+ マネージド ID で読む。\n * - TTL つきのメモリキャッシュ（Key Vault には 1 コンテナーあたりの要求数の制限があり、要求のたびに読むと 429 になる）。\n * - 同じ名前の同時取得は 1 回の要求にまとめる（起動直後に多数のリクエストが同じシークレットを読むとき）。\n * - 見つからない（404）・無効化（403 + disabled）・期限切れ / まだ有効でない を区別したエラーにする。\n * - 値はログ・例外メッセージに出さない。\n * 必要なロール: Key Vault Secrets User（RBAC モードの Vault）。アクセス ポリシー モードなら get 権限。\n * App Service / Functions のアプリ設定なら、コードで読まず「Key Vault 参照」（@Microsoft.KeyVault(...)）でも渡せる。\n */\nimport { SecretClient } from '@azure/keyvault-secrets';\nimport type { TokenCredential } from '@azure/identity';\n\nexport class SecretNotFoundError extends Error {\n  constructor(readonly secretName: string) { super(`シークレットが見つかりません: ${secretName}`); this.name = 'SecretNotFoundError'; }\n}\nexport class SecretUnavailableError extends Error {\n  constructor(readonly secretName: string, readonly reason: 'disabled' | 'expired' | 'not-yet-valid' | 'forbidden' | 'empty') {\n    super(`シークレットを使えません（${reason}）: ${secretName}`);\n    this.name = 'SecretUnavailableError';\n  }\n}\n\n/** Key Vault の URL（https://<name>.vault.azure.net）から SecretClient を作る。再試行（429 / 5xx）は SDK の既定に任せる。 */\nexport function createSecretClient(vaultUrl: string, credential: TokenCredential): SecretClient {\n  if (!/^https:\\/\\/[a-z0-9-]{3,24}\\.vault\\.(azure\\.net|azure\\.cn|usgovcloudapi\\.net)\\/?$/i.test(vaultUrl)) throw new Error(`Key Vault の URL が不正です: ${vaultUrl}`);\n  return new SecretClient(vaultUrl, credential);\n}\n\n/** getSecret だけを使う（テストで偽物を渡せるよう、SecretClient の一部の形にしておく）。 */\nexport type SecretReader = Pick<SecretClient, 'getSecret'>;\n\nexport interface SecretCacheOptions {\n  /** キャッシュの有効期間（既定 5 分）。ローテーション後、最長でこの時間は古い値が使われる。 */\n  ttlMs?: number;\n  now?: () => number;\n}\n\ninterface Entry { value: string; version?: string; expiresAt: number }\n\nexport class KeyVaultSecretCache {\n  private readonly cache = new Map<string, Entry>();\n  private readonly inflight = new Map<string, Promise<Entry>>();\n  private readonly ttlMs: number;\n  private readonly now: () => number;\n\n  constructor(private readonly client: SecretReader, o: SecretCacheOptions = {}) {\n    this.ttlMs = o.ttlMs ?? 5 * 60_000;\n    this.now = o.now ?? Date.now;\n  }\n\n  /** 最新版の値を返す（キャッシュが新しければ要求しない）。version を指定するとその版（版は不変なので期限なしでキャッシュ）。 */\n  async get(name: string, o: { version?: string } = {}): Promise<string> {\n    checkName(name);\n    const key = o.version ? `${name}/${o.version}` : name;\n    const hit = this.cache.get(key);\n    if (hit && hit.expiresAt > this.now()) return hit.value;\n    const pending = this.inflight.get(key);\n    if (pending) return (await pending).value;\n    const p = this.fetch(name, o.version).finally(() => this.inflight.delete(key));\n    this.inflight.set(key, p);\n    const entry = await p;\n    this.cache.set(key, entry);\n    return entry.value;\n  }\n\n  /** 複数をまとめて取る（並列）。1 つでも失敗すれば例外。 */\n  async getMany<K extends string>(names: readonly K[]): Promise<Record<K, string>> {\n    const values = await Promise.all(names.map((n) => this.get(n)));\n    return Object.fromEntries(names.map((n, i) => [n, values[i]])) as Record<K, string>;\n  }\n\n  /** ローテーションを検知したとき（認証エラーなど）にキャッシュを捨てて、次回読み直させる。 */\n  invalidate(name?: string): void {\n    if (!name) { this.cache.clear(); return; }\n    for (const k of [...this.cache.keys()]) if (k === name || k.startsWith(`${name}/`)) this.cache.delete(k);\n  }\n\n  private async fetch(name: string, version?: string): Promise<Entry> {\n    let secret;\n    try {\n      secret = await this.client.getSecret(name, version ? { version } : {});\n    } catch (e) {\n      const status = (e as { statusCode?: number }).statusCode;\n      if (status === 404) throw new SecretNotFoundError(name);\n      // 無効化されたシークレットは 403（Operation get is not allowed on a disabled secret）。権限不足も 403 なのでメッセージで分ける。\n      if (status === 403) throw new SecretUnavailableError(name, /disabled/i.test(String((e as Error).message)) ? 'disabled' : 'forbidden');\n      throw e;\n    }\n    const p = secret.properties;\n    const now = this.now();\n    if (p.enabled === false) throw new SecretUnavailableError(name, 'disabled');\n    if (p.expiresOn && p.expiresOn.getTime() <= now) throw new SecretUnavailableError(name, 'expired');\n    if (p.notBefore && p.notBefore.getTime() > now) throw new SecretUnavailableError(name, 'not-yet-valid');\n    if (secret.value === undefined || secret.value === '') throw new SecretUnavailableError(name, 'empty');\n    // 期限付きのシークレットは、期限を過ぎてまでキャッシュしない\n    const ttlEnd = version ? Number.POSITIVE_INFINITY : now + this.ttlMs;\n    const expiresAt = Math.min(ttlEnd, p.expiresOn?.getTime() ?? Number.POSITIVE_INFINITY);\n    return { value: secret.value, version: p.version, expiresAt };\n  }\n}\n\n/** シークレット名は 1〜127 文字の英数字とハイフン。 */\nfunction checkName(name: string): void {\n  if (!/^[0-9a-zA-Z-]{1,127}$/.test(name)) throw new RangeError(`シークレット名が不正です（英数字とハイフン、127 文字まで）: ${name}`);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// 起動時に必要なシークレットをまとめて読み、以降はキャッシュから使う例。\nimport { DefaultAzureCredential } from '@azure/identity';\nimport { KeyVaultSecretCache, SecretNotFoundError, createSecretClient } from './azureKeyVaultSecrets';\n\nconst client = createSecretClient(process.env.KEY_VAULT_URL!, new DefaultAzureCredential()); // https://<vault>.vault.azure.net\nconst secrets = new KeyVaultSecretCache(client, { ttlMs: 10 * 60_000 });\n\n// 起動時: 足りなければここで落とす（リクエストの途中で気づくより早い）\nconst { 'stripe-api-key': stripeKey, 'webhook-signing-secret': webhookSecret } = await secrets.getMany(['stripe-api-key', 'webhook-signing-secret'] as const);\nvoid stripeKey; void webhookSecret; // 値はログに出さない\n\n// 任意のシークレット（なければ機能を無効にする）\ntry {\n  await secrets.get('feature-x-token');\n} catch (e) {\n  if (!(e instanceof SecretNotFoundError)) throw e;\n  console.warn('feature-x-token がないので機能 X を無効にします');\n}\n\n// 外部 API が 401 を返した = ローテーションされた可能性 → 捨てて読み直す\nsecrets.invalidate('stripe-api-key');\n",
+      "role": "example"
+    },
+    {
+      "name": "azureKeyVaultSecrets.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { KeyVaultSecretCache, SecretNotFoundError, SecretUnavailableError, createSecretClient, type SecretReader } from './azureKeyVaultSecrets';\n\ntype Props = { enabled?: boolean; expiresOn?: Date; notBefore?: Date };\nconst restError = (statusCode: number, message: string) => Object.assign(new Error(message), { statusCode });\n\nfunction fakeVault(secrets: Record<string, { value?: string; props?: Props } | Error>) {\n  const calls: { name: string; version?: string }[] = [];\n  const reader = {\n    getSecret: async (name: string, o?: { version?: string }) => {\n      calls.push({ name, version: o?.version });\n      await new Promise((r) => setTimeout(r, 5));\n      const s = secrets[name];\n      if (!s) throw restError(404, 'SecretNotFound');\n      if (s instanceof Error) throw s;\n      return { name, value: s.value, properties: { name, vaultUrl: 'https://kv.vault.azure.net', version: o?.version ?? 'v1', ...s.props } };\n    },\n  };\n  return { reader: reader as unknown as SecretReader, calls, secrets };\n}\n\ndescribe('KeyVaultSecretCache', () => {\n  it('TTL の間はキャッシュし、過ぎたら読み直す', async () => {\n    let t = 0;\n    const v = fakeVault({ 'db-password': { value: 'p1' } });\n    const cache = new KeyVaultSecretCache(v.reader, { ttlMs: 1000, now: () => t });\n    expect(await cache.get('db-password')).toBe('p1');\n    t = 999;\n    expect(await cache.get('db-password')).toBe('p1');\n    expect(v.calls).toHaveLength(1);\n    v.secrets['db-password'] = { value: 'p2' };\n    t = 1000;\n    expect(await cache.get('db-password')).toBe('p2');\n    expect(v.calls).toHaveLength(2);\n  });\n\n  it('同時取得は 1 回の要求にまとめる', async () => {\n    const v = fakeVault({ a: { value: 'A' }, b: { value: 'B' } });\n    const cache = new KeyVaultSecretCache(v.reader);\n    const r = await Promise.all([cache.get('a'), cache.get('a'), cache.get('a'), cache.get('b')]);\n    expect(r).toEqual(['A', 'A', 'A', 'B']);\n    expect(v.calls.map((c) => c.name).sort()).toEqual(['a', 'b']);\n    expect(await cache.getMany(['a', 'b'] as const)).toEqual({ a: 'A', b: 'B' });\n  });\n\n  it('見つからない・無効・期限切れ・まだ有効でない・権限なしを区別する', async () => {\n    const now = Date.parse('2026-11-28T00:00:00Z');\n    const v = fakeVault({\n      off: { value: 'x', props: { enabled: false } },\n      old: { value: 'x', props: { expiresOn: new Date(now - 1) } },\n      future: { value: 'x', props: { notBefore: new Date(now + 60_000) } },\n      empty: { value: '' },\n      locked: restError(403, 'Operation get is not allowed on a disabled secret.'),\n      denied: restError(403, 'Caller is not authorized to perform action on resource.'),\n      boom: restError(500, 'server error'),\n    });\n    const cache = new KeyVaultSecretCache(v.reader, { now: () => now });\n    await expect(cache.get('missing')).rejects.toBeInstanceOf(SecretNotFoundError);\n    await expect(cache.get('off')).rejects.toMatchObject({ reason: 'disabled' });\n    await expect(cache.get('old')).rejects.toMatchObject({ reason: 'expired' });\n    await expect(cache.get('future')).rejects.toMatchObject({ reason: 'not-yet-valid' });\n    await expect(cache.get('empty')).rejects.toMatchObject({ reason: 'empty' });\n    await expect(cache.get('locked')).rejects.toMatchObject({ reason: 'disabled' });\n    await expect(cache.get('denied')).rejects.toBeInstanceOf(SecretUnavailableError);\n    await expect(cache.get('denied')).rejects.toMatchObject({ reason: 'forbidden' });\n    await expect(cache.get('boom')).rejects.toThrow('server error');\n    // エラーはキャッシュしない\n    v.secrets.missing = { value: 'now-here' };\n    expect(await cache.get('missing')).toBe('now-here');\n  });\n\n  it('期限が TTL より近いシークレットは期限までしかキャッシュしない。版指定は別にキャッシュ', async () => {\n    let t = 0;\n    const v = fakeVault({ k: { value: 'x', props: { expiresOn: new Date(100) } } });\n    const cache = new KeyVaultSecretCache(v.reader, { ttlMs: 10_000, now: () => t });\n    await cache.get('k');\n    t = 100;\n    await expect(cache.get('k')).rejects.toMatchObject({ reason: 'expired' });\n    v.secrets.v = { value: 'pinned' };\n    await cache.get('v', { version: 'abc' });\n    t = 1e9;\n    await cache.get('v', { version: 'abc' });\n    expect(v.calls.filter((c) => c.version === 'abc')).toHaveLength(1);\n  });\n\n  it('invalidate で読み直す。名前・URL の検査', async () => {\n    const v = fakeVault({ a: { value: 'A' } });\n    const cache = new KeyVaultSecretCache(v.reader);\n    await cache.get('a');\n    cache.invalidate('a');\n    await cache.get('a');\n    expect(v.calls).toHaveLength(2);\n    await expect(cache.get('bad_name')).rejects.toThrow(RangeError);\n    const cred = { getToken: async () => ({ token: 't', expiresOnTimestamp: 0 }) };\n    expect(() => createSecretClient('https://evil.example.com', cred)).toThrow(/URL が不正/);\n    expect(createSecretClient('https://my-vault.vault.azure.net', cred).vaultUrl).toBe('https://my-vault.vault.azure.net');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "SecretClient を資格情報で使い、シークレットを TTL つきでメモリにキャッシュし、同じ名前の同時取得を 1 回の要求にまとめる。404・無効化・期限切れ・まだ有効でない・権限なしを区別したエラーを返し、ローテーション時の invalidate も持つ。",
+    "useCases": [
+      "Azure の Key Vault を TypeScript から公式 SDK で使う案件の実装で。",
+      "SecretClient を資格情報で使い、シークレットを TTL つきでメモリにキャッシュし、同じ名前の同時取得を 1 回の要求にまとめる。404・無効化・期限切れ・まだ有効でない・権限なしを区別したエラーを返し、ローテーション時の invalidate も持つ。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azureKeyVaultSecrets.ts",
+      "Azure",
+      "Key Vault",
+      "Key Vault からシークレットを取得",
+      "Key Vault をキャッシュして読む",
+      "マネージド ID で Key Vault",
+      "key-vault",
+      "secrets",
+      "managed-identity",
+      "cache"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@azure/keyvault-secrets",
+        "range": "^4.12.0",
+        "kind": "runtime",
+        "notes": "公式 SDK（Key Vault のシークレット）。"
+      },
+      {
+        "name": "@azure/identity",
+        "range": "^4.14.1",
+        "kind": "runtime",
+        "notes": "TokenCredential の型（資格情報は呼び出し側で作る）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/keyvault-secrets @azure/identity。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azureKeyVaultSecrets.ts",
+        "name": "SecretNotFoundError",
+        "declaration": "export class SecretNotFoundError"
+      },
+      {
+        "file": "azureKeyVaultSecrets.ts",
+        "name": "SecretUnavailableError",
+        "declaration": "export class SecretUnavailableError"
+      },
+      {
+        "file": "azureKeyVaultSecrets.ts",
+        "name": "createSecretClient",
+        "declaration": "export function createSecretClient(vaultUrl: string, credential: TokenCredential): SecretClient;"
+      },
+      {
+        "file": "azureKeyVaultSecrets.ts",
+        "name": "SecretReader",
+        "declaration": "export type SecretReader = Pick<SecretClient, 'getSecret'>;"
+      },
+      {
+        "file": "azureKeyVaultSecrets.ts",
+        "name": "SecretCacheOptions",
+        "declaration": "export interface SecretCacheOptions {\n  /** キャッシュの有効期間（既定 5 分）。ローテーション後、最長でこの時間は古い値が使われる。 */\n  ttlMs?: number;\n  now?: () => number;\n}"
+      },
+      {
+        "file": "azureKeyVaultSecrets.ts",
+        "name": "KeyVaultSecretCache",
+        "declaration": "export class KeyVaultSecretCache"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azureKeyVaultSecrets.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（azureKeyVaultSecrets.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "RBAC モードの Vault では MI に Key Vault Secrets User が必要。ローテーション後も TTL の間は古い値が使われる。無効化されたシークレットの 403 は例外メッセージ（disabled）で判定しているため、権限不足の 403 と区別できない場合がある。",
+      "同梱テスト（偽の getSecret）で TTL・同時取得の重複排除・期限による短縮・版指定のキャッシュ・各エラーの区別・invalidate を確認。実際の Key Vault への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（azureKeyVaultSecrets.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azureKeyVaultSecrets.ts",
+    "commit": null,
+    "sha256": "ee4065c874d22fbd3ceda6909c53014809d3544c6845a0cb8738720ba73f4c23",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azureKeyVaultSecrets.ts",
+      "path": "scripts/catalog/cloud-library/azure/azureKeyVaultSecrets.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "9db69148bc8cc09fe9ebf50b62c52f6b42ae7c1582e6b8800ae915059a53d302",
+    "checkedAt": "2026-11-28T09:27:02.795Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.283Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.795Z"
+      }
+    ]
+  }
+}

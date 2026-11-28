@@ -1,0 +1,246 @@
+{
+  "schemaVersion": 2,
+  "id": "bfab972f-4703-4c91-aff7-20587b068ec2",
+  "title": "Durable Functions の基本パターン（Python v2・df.Blueprint：関数チェーン・同時実行数の上限つきファンアウト/ファンイン・call_activity_with_retry・サブオーケストレーション・HTTP スターター）",
+  "description": "azure-functions-durable の df.Blueprint で、関数チェーン、最大 N 件ずつ task_all で待つファンアウト/ファンイン、RetryOptions による call_activity_with_retry、決定的な子 ID のサブオーケストレーション、create_check_status_response を返す HTTP スターター（instanceId 指定時は実行中なら 409）を定義する。\n前提・注意: オーケストレーターは再生されるので datetime.now()・uuid・乱数・I/O を使わない。Python の RetryOptions は間隔の係数を指定できない（一定間隔）。task_all は 1 件でも最後まで失敗すると例外になる。ホストのストレージ（AzureWebJobsStorage）も ID ベースにできる。\n動作環境: Python 3.10 以上。pip install azure-functions-durable azure-functions。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テスト（偽の context でオーケストレーターのジェネレーターを動かすドライバー）で手順の順序と RetryOptions・10 件ずつの分割と集計・子インスタンス ID を確認し、HTTP スターターは偽の DurableOrchestrationClient で 202・404・400・409・instanceId の検証を確認。DFApp への登録も確認。Functions ホストでの実行は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "Python",
+    "Durable Functions"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Durable Functions",
+    "azure",
+    "python",
+    "durable-functions",
+    "orchestration",
+    "fan-out-fan-in",
+    "retry",
+    "serverless",
+    "workflow",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azure_durable_orchestrations.py",
+      "language": "python",
+      "code": "\"\"\"Durable Functions（Python v2 / azure-functions-durable）の基本パターンを df.Blueprint で書く。\n\n- 関数チェーン（order_chain）: 検証 → 在庫引当 → 決済。外部に触る手順は call_activity_with_retry で再試行する。\n- ファンアウト/ファンイン（fan_out_fan_in）: 最大 max_parallel 件ずつ並列に実行して集約（一度に大量に投げない）。\n- サブオーケストレーション（process_batches）: バッチごとに子インスタンスを起動（ID を決めておくと追跡しやすい）。\n- HTTP スターター: POST /api/orchestrators/{name} で起動し、create_check_status_response（202 + 状態 URL）を返す。\n  ?instanceId= を付けると、同じ ID が実行中なら 409 にして二重起動を防ぐ（シングルトン）。\n\nオーケストレーターは再生（リプレイ）されるので決定的に書く: datetime.now()・uuid・乱数・I/O・sleep を使わず、\ncontext.current_utc_datetime / context.new_uuid() / アクティビティ を使う。ログは context.is_replaying を見て出す。\nこのファイルでは from __future__ import annotations を使わない（ワーカーがバインドの型注釈を実体で検査する）。\n\"\"\"\nimport json\nimport logging\nfrom collections.abc import Generator\nfrom typing import Any, Optional\n\nimport azure.durable_functions as df\nimport azure.functions as func\n\nlog = logging.getLogger(__name__)\nbp = df.Blueprint()\n\n# 失敗したら 5 秒おきに、初回を含めて最大 3 回。Python の RetryOptions は間隔の係数を指定できない（一定間隔）。\nRETRY = df.RetryOptions(first_retry_interval_in_milliseconds=5_000, max_number_of_attempts=3)\nDEFAULT_MAX_PARALLEL = 10\nSTARTABLE = {\"order_chain\", \"fan_out_fan_in\", \"process_batches\"}  # HTTP から起動してよいもの\n\nOrchestration = Generator[Any, Any, Any]\n\n\n# ---- アクティビティ（ここで I/O をする。再試行されるので冪等に） ----\n\n@bp.activity_trigger(input_name=\"order\")\ndef validate_order(order: dict) -> dict:\n    if not order.get(\"orderId\") or not order.get(\"items\"):\n        raise ValueError(\"orderId と items が必要です\")  # 再試行しても直らないので call_activity（再試行なし）で呼ぶ\n    return {**order, \"validated\": True}\n\n\n@bp.activity_trigger(input_name=\"order\")\ndef reserve_stock(order: dict) -> dict:\n    return {**order, \"reservationId\": f\"rsv-{order['orderId']}\"}  # 実際は在庫 API（orderId を冪等キーに）\n\n\n@bp.activity_trigger(input_name=\"order\")\ndef charge_payment(order: dict) -> dict:\n    return {**order, \"paymentId\": f\"pay-{order['orderId']}\"}  # 実際は決済 API（冪等キーを必ず渡す）\n\n\n@bp.activity_trigger(input_name=\"batch_id\")\ndef list_items(batch_id: str) -> list:\n    return [f\"{batch_id}-{i}\" for i in range(25)]  # 実際は DB や Blob の一覧\n\n\n@bp.activity_trigger(input_name=\"item\")\ndef process_item(item: str) -> dict:\n    return {\"item\": item, \"ok\": True}\n\n\n# ---- オーケストレーター ----\n\ndef order_chain(context: df.DurableOrchestrationContext) -> Orchestration:\n    order = context.get_input()\n    validated = yield context.call_activity(\"validate_order\", order)\n    context.set_custom_status({\"step\": \"reserving\"})\n    reserved = yield context.call_activity_with_retry(\"reserve_stock\", RETRY, validated)\n    context.set_custom_status({\"step\": \"charging\"})\n    charged = yield context.call_activity_with_retry(\"charge_payment\", RETRY, reserved)\n    context.set_custom_status({\"step\": \"done\"})\n    return charged\n\n\ndef fan_out_fan_in(context: df.DurableOrchestrationContext) -> Orchestration:\n    \"\"\"入力: {\"batchId\": \"...\", \"maxParallel\": 10}。max_parallel 件ずつ task_all で待つ。\"\"\"\n    inp = context.get_input() or {}\n    max_parallel = max(1, int(inp.get(\"maxParallel\", DEFAULT_MAX_PARALLEL)))\n    items = yield context.call_activity(\"list_items\", inp[\"batchId\"])\n    results: list = []\n    for start in range(0, len(items), max_parallel):\n        chunk = items[start : start + max_parallel]\n        tasks = [context.call_activity_with_retry(\"process_item\", RETRY, it) for it in chunk]\n        results.extend((yield context.task_all(tasks)))  # 1 件でも最後まで失敗すると例外になる\n        context.set_custom_status({\"processed\": len(results), \"total\": len(items)})\n    if not context.is_replaying:\n        log.info(\"batch %s: %s 件処理\", inp[\"batchId\"], len(results))\n    return {\"batchId\": inp[\"batchId\"], \"total\": len(results), \"failed\": sum(1 for r in results if not r.get(\"ok\"))}\n\n\ndef process_batches(context: df.DurableOrchestrationContext) -> Orchestration:\n    \"\"\"入力: {\"batchIds\": [...]}。バッチごとに子オーケストレーションを起動して結果を集める。\"\"\"\n    inp = context.get_input() or {}\n    tasks = [\n        context.call_sub_orchestrator(\n            \"fan_out_fan_in\", {\"batchId\": b, \"maxParallel\": inp.get(\"maxParallel\", DEFAULT_MAX_PARALLEL)},\n            instance_id=f\"{context.instance_id}-{b}\",  # 決定的な子 ID（再生でも同じになる）\n        )\n        for b in inp.get(\"batchIds\", [])\n    ]\n    results = yield context.task_all(tasks)\n    return {\"batches\": len(results), \"total\": sum(r[\"total\"] for r in results)}\n\n\n# 生成関数はそのまま残し（テストで直接動かす）、Blueprint にはオーケストレーターとして登録する。\nfor _fn in (order_chain, fan_out_fan_in, process_batches):\n    bp.orchestration_trigger(context_name=\"context\", orchestration=_fn.__name__)(_fn)\n\n\n# ---- HTTP スターター ----\n\ndef _problem(status: int, title: str) -> func.HttpResponse:\n    return func.HttpResponse(\n        json.dumps({\"type\": \"about:blank\", \"title\": title, \"status\": status}, ensure_ascii=False),\n        status_code=status, mimetype=\"application/problem+json\", charset=\"utf-8\",\n    )\n\n\nasync def start_orchestration(req: func.HttpRequest, client: df.DurableOrchestrationClient) -> func.HttpResponse:\n    name = req.route_params.get(\"name\", \"\")\n    if name not in STARTABLE:\n        return _problem(404, f\"オーケストレーション {name!r} はありません\")\n    payload: Optional[Any] = None\n    if req.get_body():\n        try:\n            payload = req.get_json()\n        except ValueError:\n            return _problem(400, \"本文が JSON として読めません\")\n    instance_id = req.params.get(\"instanceId\") or None\n    if instance_id:\n        if any(c in instance_id for c in \"/\\\\#?\") or len(instance_id) > 100:\n            return _problem(400, \"instanceId に / \\\\ # ? は使えません（100 文字以内）\")\n        status = await client.get_status(instance_id)\n        running = {df.OrchestrationRuntimeStatus.Pending, df.OrchestrationRuntimeStatus.Running,\n                   df.OrchestrationRuntimeStatus.ContinuedAsNew}\n        if status is not None and status.runtime_status in running:\n            return _problem(409, f\"instanceId={instance_id} は実行中です\")\n    instance_id = await client.start_new(name, instance_id, payload)\n    log.info(\"started %s instance_id=%s\", name, instance_id)\n    return client.create_check_status_response(req, instance_id)\n\n\n@bp.function_name(\"StartOrchestration\")\n@bp.route(route=\"orchestrators/{name}\", methods=[func.HttpMethod.POST], auth_level=func.AuthLevel.FUNCTION)\n@bp.durable_client_input(client_name=\"client\")\nasync def http_start(req: func.HttpRequest, client) -> func.HttpResponse:\n    # client は実行時に DurableOrchestrationClient へ変換される（ワーカーの制約で型注釈は付けない）\n    return await start_orchestration(req, client)\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"function_app.py の例: Durable Functions の Blueprint を登録する。\n\nrequirements.txt: azure-functions / azure-functions-durable\nhost.json: extensionBundle（Microsoft.Azure.Functions.ExtensionBundle, [4.*, 5.0.0)）。\nストレージは ID ベース: AzureWebJobsStorage__accountName=<アカウント名>（関数アプリの ID に\n「ストレージ BLOB データ所有者」「ストレージ キュー データ共同作成者」「ストレージ テーブル データ共同作成者」）。\n\n起動:   curl -X POST \"http://localhost:7071/api/orchestrators/order_chain\" -H \"Content-Type: application/json\" \\\n          -d '{\"orderId\": \"o-1\", \"items\": [{\"sku\": \"A\", \"quantity\": 1}]}'\n        → 202 と statusQueryGetUri（状態の確認 URL。関数キーを含むので共有しない）\n二重起動の防止: .../orchestrators/process_batches?instanceId=nightly-2026-11-28（実行中なら 409）\n\"\"\"\nimport azure.durable_functions as df\nimport azure.functions as func\n\nfrom azure_durable_orchestrations import bp\n\napp = df.DFApp(http_auth_level=func.AuthLevel.FUNCTION)\napp.register_functions(bp)\n\nif __name__ == \"__main__\":\n    for f in app.get_functions():\n        print(f.get_function_name())\n",
+      "role": "example"
+    },
+    {
+      "name": "test_azure_durable_orchestrations.py",
+      "language": "python",
+      "code": "import asyncio\nimport json\nfrom dataclasses import dataclass, field\nfrom datetime import datetime, timezone\nfrom types import SimpleNamespace\nfrom typing import Any, Callable, Optional\n\nimport azure.durable_functions as df\nimport azure.functions as func\nimport pytest\n\nfrom azure_durable_orchestrations import (\n    RETRY,\n    bp,\n    fan_out_fan_in,\n    order_chain,\n    process_batches,\n    start_orchestration,\n    validate_order,\n)\n\n\n# ---- 偽の context と、オーケストレーターのジェネレーターを動かすドライバー ----\n\n@dataclass\nclass Call:\n    kind: str  # activity / activity_retry / sub\n    name: str\n    input: Any\n    retry: Any = None\n    instance_id: Optional[str] = None\n\n\n@dataclass\nclass All:\n    tasks: list\n\n\n@dataclass\nclass FakeContext:\n    input: Any\n    instance_id: str = \"parent-1\"\n    is_replaying: bool = False\n    current_utc_datetime: datetime = datetime(2026, 11, 28, tzinfo=timezone.utc)\n    statuses: list = field(default_factory=list)\n    calls: list = field(default_factory=list)\n\n    def get_input(self):\n        return self.input\n\n    def _rec(self, call):\n        self.calls.append(call)\n        return call\n\n    def call_activity(self, name, input_=None):\n        return self._rec(Call(\"activity\", name, input_))\n\n    def call_activity_with_retry(self, name, retry_options, input_=None):\n        return self._rec(Call(\"activity_retry\", name, input_, retry=retry_options))\n\n    def call_sub_orchestrator(self, name, input_=None, instance_id=None):\n        return self._rec(Call(\"sub\", name, input_, instance_id=instance_id))\n\n    def task_all(self, tasks):\n        return All(list(tasks))\n\n    def set_custom_status(self, status):\n        self.statuses.append(status)\n\n\ndef run(gen, resolve: Callable[[Call], Any]):\n    \"\"\"yield されたタスクを resolve で結果に変えて送り返し、return 値を返す。\"\"\"\n    value: Any = None\n    yielded: list = []\n    try:\n        while True:\n            task = gen.send(value)\n            yielded.append(task)\n            value = [resolve(t) for t in task.tasks] if isinstance(task, All) else resolve(task)\n    except StopIteration as stop:\n        return stop.value, yielded\n\n\ndef activity_results(call: Call):\n    if call.name == \"list_items\":\n        return [f\"{call.input}-{i}\" for i in range(25)]\n    if call.name == \"process_item\":\n        return {\"item\": call.input, \"ok\": not call.input.endswith(\"-7\")}\n    if call.name == \"fan_out_fan_in\":\n        return {\"batchId\": call.input[\"batchId\"], \"total\": 25, \"failed\": 0}\n    return {**call.input, call.name: True}\n\n\ndef test_order_chain_runs_steps_in_order_with_retry():\n    ctx: Any = FakeContext({\"orderId\": \"o1\", \"items\": [1]})\n    result, _ = run(order_chain(ctx), activity_results)\n    assert [(c.kind, c.name) for c in ctx.calls] == [\n        (\"activity\", \"validate_order\"), (\"activity_retry\", \"reserve_stock\"), (\"activity_retry\", \"charge_payment\"),\n    ]\n    assert ctx.calls[1].retry is RETRY and result[\"charge_payment\"] is True\n    assert ctx.statuses[-1] == {\"step\": \"done\"}\n\n\ndef test_fan_out_respects_max_parallel():\n    ctx: Any = FakeContext({\"batchId\": \"b1\", \"maxParallel\": 10})\n    result, yielded = run(fan_out_fan_in(ctx), activity_results)\n    sizes = [len(t.tasks) for t in yielded if isinstance(t, All)]\n    assert sizes == [10, 10, 5]\n    assert result == {\"batchId\": \"b1\", \"total\": 25, \"failed\": 1}\n    assert ctx.statuses[-1] == {\"processed\": 25, \"total\": 25}\n    assert all(c.retry is RETRY for c in ctx.calls if c.name == \"process_item\")\n\n\ndef test_sub_orchestrations_get_deterministic_ids():\n    ctx: Any = FakeContext({\"batchIds\": [\"a\", \"b\"]}, instance_id=\"job-42\")\n    result, _ = run(process_batches(ctx), activity_results)\n    assert [c.instance_id for c in ctx.calls] == [\"job-42-a\", \"job-42-b\"]\n    assert result == {\"batches\": 2, \"total\": 50}\n\n\ndef test_activity_validation():\n    with pytest.raises(ValueError):\n        validate_order({\"orderId\": \"\"})\n\n\ndef test_all_functions_are_registered():\n    app = df.DFApp()\n    app.register_functions(bp)\n    names = {f.get_function_name() for f in app.get_functions()}\n    assert {\"order_chain\", \"fan_out_fan_in\", \"process_batches\", \"process_item\", \"StartOrchestration\"} <= names\n\n\n# ---- HTTP スターター ----\n\nclass FakeClient:\n    def __init__(self, existing=None):\n        self.existing = existing\n        self.started: list = []\n\n    async def get_status(self, instance_id):\n        return SimpleNamespace(runtime_status=self.existing)\n\n    async def start_new(self, name, instance_id=None, client_input=None):\n        self.started.append((name, instance_id, client_input))\n        return instance_id or \"generated-id\"\n\n    def create_check_status_response(self, req, instance_id):\n        return func.HttpResponse(json.dumps({\"id\": instance_id}), status_code=202, mimetype=\"application/json\")\n\n\ndef request(name, body=b\"\", params=None):\n    return func.HttpRequest(\"POST\", f\"http://localhost/api/orchestrators/{name}\", route_params={\"name\": name},\n                            params=params or {}, headers={\"Content-Type\": \"application/json\"}, body=body)\n\n\ndef test_starter_starts_and_returns_202():\n    client = FakeClient()\n    res = asyncio.run(start_orchestration(request(\"order_chain\", b'{\"orderId\": \"o1\"}'), client))  # type: ignore[arg-type]\n    assert res.status_code == 202 and client.started == [(\"order_chain\", None, {\"orderId\": \"o1\"})]\n\n\ndef test_starter_rejects_unknown_bad_json_and_running_singleton():\n    assert asyncio.run(start_orchestration(request(\"nope\"), FakeClient())).status_code == 404  # type: ignore[arg-type]\n    assert asyncio.run(start_orchestration(request(\"order_chain\", b\"{bad\"), FakeClient())).status_code == 400  # type: ignore[arg-type]\n    running = FakeClient(existing=df.OrchestrationRuntimeStatus.Running)\n    res = asyncio.run(start_orchestration(request(\"order_chain\", params={\"instanceId\": \"o1\"}), running))  # type: ignore[arg-type]\n    assert res.status_code == 409 and running.started == []\n    done = FakeClient(existing=df.OrchestrationRuntimeStatus.Completed)\n    res = asyncio.run(start_orchestration(request(\"order_chain\", params={\"instanceId\": \"o1\"}), done))  # type: ignore[arg-type]\n    assert res.status_code == 202 and done.started == [(\"order_chain\", \"o1\", None)]\n    bad_id = asyncio.run(start_orchestration(request(\"order_chain\", params={\"instanceId\": \"a/b\"}), FakeClient()))  # type: ignore[arg-type]\n    assert bad_id.status_code == 400\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "azure-functions-durable の df.Blueprint で、関数チェーン、最大 N 件ずつ task_all で待つファンアウト/ファンイン、RetryOptions による call_activity_with_retry、決定的な子 ID のサブオーケストレーション、create_check_status_response を返す HTTP スターター（instanceId 指定時は実行中なら 409）を定義する。",
+    "useCases": [
+      "Azure の Durable Functions を Python から公式 SDK で使う案件の実装で。",
+      "azure-functions-durable の df.Blueprint で、関数チェーン、最大 N 件ずつ task_all で待つファンアウト/ファンイン、RetryOptions による call_activity_with_retry、決定的な子 ID のサブオーケストレーション、create_check_status_response を返す HTTP スターター（instanceId 指定時は実行中なら 409）を定義する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azure_durable_orchestrations.py",
+      "Azure",
+      "Durable Functions",
+      "Python の Durable Functions でファンアウト",
+      "Durable Functions の関数チェーン（Python）",
+      "Durable Functions の call_activity_with_retry",
+      "Durable Functions のサブオーケストレーション",
+      "Durable Functions の HTTP スターター",
+      "azure",
+      "python",
+      "durable-functions",
+      "orchestration",
+      "fan-out-fan-in",
+      "retry",
+      "serverless",
+      "workflow"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "json",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "logging",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "collections.abc",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "azure.durable_functions",
+        "range": ">=1.2.9",
+        "kind": "runtime",
+        "notes": "pip install azure-functions-durable。pip install azure-functions-durable。df.Blueprint / DFApp。1.7 で検証。"
+      },
+      {
+        "name": "azure.functions",
+        "range": ">=1.21.0",
+        "kind": "runtime",
+        "notes": "pip install azure-functions。pip install azure-functions。Python v2 プログラミングモデル（Blueprint）。2.4 で検証。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install azure-functions-durable azure-functions。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azure_durable_orchestrations.py",
+        "name": "validate_order",
+        "declaration": "def validate_order(...)"
+      },
+      {
+        "file": "azure_durable_orchestrations.py",
+        "name": "reserve_stock",
+        "declaration": "def reserve_stock(...)"
+      },
+      {
+        "file": "azure_durable_orchestrations.py",
+        "name": "charge_payment",
+        "declaration": "def charge_payment(...)"
+      },
+      {
+        "file": "azure_durable_orchestrations.py",
+        "name": "list_items",
+        "declaration": "def list_items(...)"
+      },
+      {
+        "file": "azure_durable_orchestrations.py",
+        "name": "process_item",
+        "declaration": "def process_item(...)"
+      },
+      {
+        "file": "azure_durable_orchestrations.py",
+        "name": "order_chain",
+        "declaration": "def order_chain(...)"
+      },
+      {
+        "file": "azure_durable_orchestrations.py",
+        "name": "fan_out_fan_in",
+        "declaration": "def fan_out_fan_in(...)"
+      },
+      {
+        "file": "azure_durable_orchestrations.py",
+        "name": "process_batches",
+        "declaration": "def process_batches(...)"
+      },
+      {
+        "file": "azure_durable_orchestrations.py",
+        "name": "_problem",
+        "declaration": "def _problem(...)"
+      },
+      {
+        "file": "azure_durable_orchestrations.py",
+        "name": "start_orchestration",
+        "declaration": "def start_orchestration(...)"
+      },
+      {
+        "file": "azure_durable_orchestrations.py",
+        "name": "http_start",
+        "declaration": "def http_start(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azure_durable_orchestrations.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_azure_durable_orchestrations.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "オーケストレーターは再生されるので datetime.now()・uuid・乱数・I/O を使わない。Python の RetryOptions は間隔の係数を指定できない（一定間隔）。task_all は 1 件でも最後まで失敗すると例外になる。ホストのストレージ（AzureWebJobsStorage）も ID ベースにできる。",
+      "同梱テスト（偽の context でオーケストレーターのジェネレーターを動かすドライバー）で手順の順序と RetryOptions・10 件ずつの分割と集計・子インスタンス ID を確認し、HTTP スターターは偽の DurableOrchestrationClient で 202・404・400・409・instanceId の検証を確認。DFApp への登録も確認。Functions ホストでの実行は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_azure_durable_orchestrations.py）を実行する（pip install azure-functions-durable azure-functions pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azure_durable_orchestrations.py",
+    "commit": null,
+    "sha256": "9d935fca8da45bd60f30ba51b9b2dc89b74faf78f455892014d2a23af119b6b0",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azure_durable_orchestrations.py",
+      "path": "scripts/catalog/cloud-library/azure/azure_durable_orchestrations.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "9e5518840860d4f7787387f4646b0e19845566524363c8f8985e1876a9beb57e",
+    "checkedAt": "2026-11-28T09:27:02.860Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（7 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.787Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.860Z"
+      }
+    ]
+  }
+}

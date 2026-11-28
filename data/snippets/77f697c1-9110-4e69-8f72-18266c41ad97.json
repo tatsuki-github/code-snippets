@@ -1,0 +1,225 @@
+{
+  "schemaVersion": 2,
+  "id": "77f697c1-9110-4e69-8f72-18266c41ad97",
+  "title": "Durable Functions のオーケストレーション（durable-functions v3：関数チェーンと補償・同時実行数の上限つきファンアウト・RetryOptions・サブオーケストレーション・HTTP スターター）",
+  "description": "durable-functions v3 のオーケストレーター パターン集。関数チェーン（失敗時の補償処理）、上限ごとに Task.all で待つファンアウト／ファンイン（customStatus で進捗）、RetryOptions によるアクティビティの再試行、決定的な instanceId のサブオーケストレーション、実行中なら 409 を返す HTTP スターター（createCheckStatusResponse）を含み、決定性の注意（currentUtcDateTime・isReplaying）をコメントで示す。\n前提・注意: オーケストレーターは履歴から再生されるので、new Date()・乱数・I/O を使わない（アクティビティで行う）。アクティビティは少なくとも 1 回実行されるので冪等に書く。実行中のインスタンスがあるときにオーケストレーターの呼び出し順を変えない。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install durable-functions @azure/functions。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テストでオーケストレーターのジェネレーターを偽の context で最後まで動かし、呼び出し順・補償・上限ごとの Task.all（10・10・3）・customStatus・子の instanceId・HTTP スターターの 202／409／400／422 を確認。Durable Functions のホスト上での実行は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "TypeScript",
+    "Azure Durable Functions"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Azure Durable Functions",
+    "durable-functions",
+    "azure-functions",
+    "orchestration",
+    "fan-out",
+    "workflow",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azureDurableOrchestrations.ts",
+      "language": "typescript",
+      "code": "/**\n * Durable Functions（durable-functions 3.x・Node.js v4 モデル）のオーケストレーション パターン。\n * - 関数チェーン（順に実行し、前の結果を次へ）\n * - ファンアウト / ファンイン（同時実行数の上限つき。上限ごとのまとまりで Task.all）\n * - アクティビティの再試行（RetryOptions: 初回間隔・回数・バックオフ係数・最大間隔）\n * - サブオーケストレーション（テナントごとに子のインスタンスを決定的な ID で起動）\n * - HTTP スターター（createCheckStatusResponse で 202 + 状態確認 URL。instanceId による重複起動の防止）\n *\n * 決定性の注意（オーケストレーターは履歴から何度も再生される）:\n * - 現在時刻は new Date() ではなく context.df.currentUtcDateTime。乱数・UUID・環境変数・I/O（fetch / DB）はアクティビティで行う。\n * - ログは context.df.isReplaying が false のときだけ出す（再生のたびに重複する）。\n * - コードを変えるとき、実行中のインスタンスの「呼び出し順」が変わらないようにする（変えるなら新しい名前のオーケストレーターを作る）。\n */\nimport * as df from 'durable-functions';\nimport type { OrchestrationContext, DurableClient } from 'durable-functions';\nimport type { HttpRequest, HttpResponse, HttpResponseInit, InvocationContext } from '@azure/functions';\n\ntype Task = df.Task;\n\nexport const ACTIVITIES = {\n  validateOrder: 'validateOrder',\n  reserveStock: 'reserveStock',\n  chargePayment: 'chargePayment',\n  sendReceipt: 'sendReceipt',\n  listItems: 'listItems',\n  processItem: 'processItem',\n  summarize: 'summarize',\n} as const;\n\nexport const ORCHESTRATORS = { orderChain: 'orderChainOrchestrator', fanOut: 'fanOutOrchestrator', tenants: 'tenantsOrchestrator' } as const;\n\n/** 一時的な失敗に備えた再試行: 5 秒 → 10 秒 → 20 秒 …（最大 1 分間隔）で計 5 回まで、全体で 10 分まで。 */\nexport function defaultRetry(): df.RetryOptions {\n  const r = new df.RetryOptions(5_000, 5);\n  r.backoffCoefficient = 2;\n  r.maxRetryIntervalInMilliseconds = 60_000;\n  r.retryTimeoutInMilliseconds = 10 * 60_000;\n  return r;\n}\n\nexport interface OrderInput { orderId: string; amount: number }\nexport interface OrderResult { orderId: string; reservationId: string; paymentId: string; completedAt: string }\n\n/** 1) 関数チェーン。途中のアクティビティが（再試行のあとも）失敗すると例外がここに届くので、補償処理を書ける。 */\nexport function* orderChainOrchestrator(context: OrchestrationContext): Generator<Task, OrderResult, unknown> {\n  const input = context.df.getInput<OrderInput>();\n  const retry = defaultRetry();\n  yield context.df.callActivity(ACTIVITIES.validateOrder, input); // 検証エラーは再試行しても無駄なので再試行なし\n  const reservationId = (yield context.df.callActivityWithRetry(ACTIVITIES.reserveStock, retry, input)) as string;\n  let paymentId: string;\n  try {\n    paymentId = (yield context.df.callActivityWithRetry(ACTIVITIES.chargePayment, retry, { ...input, reservationId })) as string;\n  } catch (e) {\n    // 補償: 在庫の引当を戻す（これも冪等なアクティビティにする）\n    yield context.df.callActivityWithRetry(ACTIVITIES.reserveStock, retry, { ...input, reservationId, release: true });\n    throw e;\n  }\n  yield context.df.callActivityWithRetry(ACTIVITIES.sendReceipt, retry, { orderId: input.orderId, paymentId });\n  if (!context.df.isReplaying) context.log(`注文 ${input.orderId} を完了しました`);\n  return { orderId: input.orderId, reservationId, paymentId, completedAt: context.df.currentUtcDateTime.toISOString() };\n}\n\nexport interface FanOutInput { batchId: string; maxConcurrency?: number }\nexport interface FanOutResult { batchId: string; processed: number; failed: string[]; summary: unknown }\n\n/**\n * 2) ファンアウト / ファンイン。全件を一度に出すと下流（DB・外部 API）を圧迫し、履歴も巨大になるので、\n * maxConcurrency（既定 10）件ずつ Task.all で待つ。1 件の失敗で全体を止めないよう、アクティビティ側で結果に包んで返す。\n * 件数が数千を超えるなら、まとまりごとにサブオーケストレーションへ分ける（1 インスタンスの履歴を小さく保つ）。\n */\nexport function* fanOutOrchestrator(context: OrchestrationContext): Generator<Task, FanOutResult, unknown> {\n  const input = context.df.getInput<FanOutInput>();\n  const limit = Math.max(1, Math.min(input.maxConcurrency ?? 10, 100));\n  const retry = defaultRetry();\n  const ids = (yield context.df.callActivity(ACTIVITIES.listItems, input.batchId)) as string[];\n  const results: { id: string; ok: boolean }[] = [];\n  for (let i = 0; i < ids.length; i += limit) {\n    const chunk = ids.slice(i, i + limit);\n    const done = (yield context.df.Task.all(chunk.map((id) => context.df.callActivityWithRetry(ACTIVITIES.processItem, retry, id)))) as { id: string; ok: boolean }[];\n    results.push(...done);\n    context.df.setCustomStatus({ processed: results.length, total: ids.length }); // 状態確認 URL の customStatus で進捗が見える\n  }\n  const summary = yield context.df.callActivity(ACTIVITIES.summarize, { batchId: input.batchId, results });\n  return { batchId: input.batchId, processed: results.length, failed: results.filter((r) => !r.ok).map((r) => r.id), summary };\n}\n\n/** 3) サブオーケストレーション。子の instanceId を親から決定的に作ると、親の再生で二重に起動されない。 */\nexport function* tenantsOrchestrator(context: OrchestrationContext): Generator<Task, Record<string, FanOutResult>, unknown> {\n  const { tenants, maxConcurrency } = context.df.getInput<{ tenants: string[]; maxConcurrency?: number }>();\n  const tasks = tenants.map((t) =>\n    context.df.callSubOrchestratorWithRetry(ORCHESTRATORS.fanOut, defaultRetry(), { batchId: t, maxConcurrency }, `${context.df.instanceId}:${t}`),\n  );\n  const results = (yield context.df.Task.all(tasks)) as FanOutResult[];\n  return Object.fromEntries(tenants.map((t, i) => [t, results[i]!]));\n}\n\n/**\n * 4) HTTP スターター: POST /api/orders/{orderId}/process\n * instanceId を業務キー（注文 ID）から作り、実行中なら 409 を返す（二重送信で 2 本走らせない）。\n * 応答は 202 + Location / 状態確認・終了・イベント送信の URL（createCheckStatusResponse）。\n */\nexport async function startOrderHandler(request: HttpRequest, client: DurableClient, context: InvocationContext): Promise<HttpResponse | HttpResponseInit> {\n  const orderId = request.params.orderId ?? '';\n  if (!/^[A-Za-z0-9_-]{1,64}$/.test(orderId)) return { status: 400, jsonBody: { title: 'orderId の形式が不正です' } };\n  let body: { amount?: unknown };\n  try { body = (await request.json()) as { amount?: unknown }; } catch { return { status: 400, jsonBody: { title: 'JSON の形式が不正です' } }; }\n  if (typeof body.amount !== 'number' || !(body.amount > 0)) return { status: 422, jsonBody: { title: 'amount は正の数にしてください' } };\n  const instanceId = `order-${orderId}`;\n  const existing = await client.getStatus(instanceId).catch(() => undefined); // 存在しないインスタンスでは undefined / 例外になりうる\n  const running: string[] = [df.OrchestrationRuntimeStatus.Pending, df.OrchestrationRuntimeStatus.Running, df.OrchestrationRuntimeStatus.ContinuedAsNew];\n  if (existing?.runtimeStatus && running.includes(existing.runtimeStatus)) {\n    return { status: 409, jsonBody: { title: 'この注文はすでに処理中です', instanceId } };\n  }\n  await client.startNew(ORCHESTRATORS.orderChain, { instanceId, input: { orderId, amount: body.amount } satisfies OrderInput });\n  context.log(`オーケストレーションを開始しました: ${instanceId}`);\n  return client.createCheckStatusResponse(request, instanceId);\n}\n\nexport type ActivityImpl = (input: unknown, context: InvocationContext) => Promise<unknown>;\n\n/** 登録。アクティビティの実装（I/O をするところ）を注入する。アクティビティは「少なくとも 1 回」実行されるので冪等に書く。 */\nexport function registerDurableFunctions(activities: Record<keyof typeof ACTIVITIES, ActivityImpl>): void {\n  df.app.orchestration(ORCHESTRATORS.orderChain, orderChainOrchestrator);\n  df.app.orchestration(ORCHESTRATORS.fanOut, fanOutOrchestrator);\n  df.app.orchestration(ORCHESTRATORS.tenants, tenantsOrchestrator);\n  for (const [key, name] of Object.entries(ACTIVITIES) as [keyof typeof ACTIVITIES, string][]) {\n    df.app.activity(name, { handler: activities[key] });\n  }\n  df.app.client.http('startOrder', { route: 'orders/{orderId}/process', methods: ['POST'], authLevel: 'function', handler: startOrderHandler });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// src/functions/durable.ts — アクティビティ（I/O をする部分）を実装して登録する例。\n// host.json: { \"version\": \"2.0\", \"extensionBundle\": { \"id\": \"Microsoft.Azure.Functions.ExtensionBundle\", \"version\": \"[4.*, 5.0.0)\" },\n//              \"extensions\": { \"durableTask\": { \"hubName\": \"OrdersHub\" } } }\n// タスク ハブのストレージは AzureWebJobsStorage（ID ベースなら AzureWebJobsStorage__accountName + MI に Storage Blob/Queue/Table Data Contributor）。\nimport { registerDurableFunctions } from './azureDurableOrchestrations';\n\nregisterDurableFunctions({\n  validateOrder: async (input) => {\n    const o = input as { orderId: string; amount: number };\n    if (o.amount > 1_000_000) throw new Error('金額が上限を超えています'); // 再試行しない（チェーン側で再試行なしで呼んでいる）\n    return true;\n  },\n  // 冪等にする: 同じ orderId で 2 回呼ばれても在庫を 2 回引き当てない（引当 ID を orderId から決める等）\n  reserveStock: async (input) => `rsv-${(input as { orderId: string }).orderId}`,\n  chargePayment: async (input) => `pay-${(input as { orderId: string }).orderId}`, // 決済 API の冪等キーに orderId を渡す\n  sendReceipt: async () => null,\n  listItems: async (batchId) => Array.from({ length: 50 }, (_, i) => `${String(batchId)}-${i}`),\n  processItem: async (id) => {\n    try {\n      // …1 件の処理…\n      return { id, ok: true };\n    } catch {\n      return { id, ok: false }; // 1 件の失敗で全体を止めない\n    }\n  },\n  summarize: async (input) => ({ count: (input as { results: unknown[] }).results.length }),\n});\n\n// 起動: curl -X POST \"https://<app>.azurewebsites.net/api/orders/o-1001/process?code=<関数キー>\" -H 'content-type: application/json' -d '{\"amount\":1200}'\n// → 202 と statusQueryGetUri。GET すると runtimeStatus / customStatus / output が見える。\n",
+      "role": "example"
+    },
+    {
+      "name": "azureDurableOrchestrations.test.ts",
+      "language": "typescript",
+      "code": "import { HttpRequest, InvocationContext } from '@azure/functions';\nimport type { DurableClient, OrchestrationContext } from 'durable-functions';\nimport { describe, expect, it } from 'vitest';\nimport { ACTIVITIES, ORCHESTRATORS, fanOutOrchestrator, orderChainOrchestrator, startOrderHandler, tenantsOrchestrator } from './azureDurableOrchestrations';\n\n/** 偽のタスク（何を呼んだかだけを持つ）。 */\ntype FakeTask =\n  | { kind: 'activity'; name: string; input: unknown; retry?: { maxNumberOfAttempts: number } }\n  | { kind: 'sub'; name: string; input: unknown; instanceId?: string }\n  | { kind: 'all'; tasks: FakeTask[] };\n\n/** オーケストレーターのジェネレーターを偽の context で最後まで動かす。resolve が各タスクの結果を返す（throw で失敗）。 */\nfunction runOrchestrator<R>(\n  orchestrator: (ctx: OrchestrationContext) => Generator<unknown, R, unknown>,\n  input: unknown,\n  resolve: (t: Exclude<FakeTask, { kind: 'all' }>) => unknown,\n) {\n  const calls: FakeTask[] = [];\n  const statuses: unknown[] = [];\n  const allSizes: number[] = [];\n  const ctx = {\n    log: () => {},\n    df: {\n      instanceId: 'parent-1',\n      isReplaying: false,\n      currentUtcDateTime: new Date('2026-11-28T00:00:00Z'),\n      getInput: () => input,\n      callActivity: (name: string, i: unknown): FakeTask => ({ kind: 'activity', name, input: i }),\n      callActivityWithRetry: (name: string, retry: { maxNumberOfAttempts: number }, i: unknown): FakeTask => ({ kind: 'activity', name, input: i, retry }),\n      callSubOrchestratorWithRetry: (name: string, _r: unknown, i: unknown, instanceId?: string): FakeTask => ({ kind: 'sub', name, input: i, instanceId }),\n      setCustomStatus: (s: unknown) => statuses.push(s),\n      Task: { all: (tasks: FakeTask[]): FakeTask => ({ kind: 'all', tasks }) },\n    },\n  } as unknown as OrchestrationContext;\n  const gen = orchestrator(ctx);\n  const exec = (t: FakeTask): unknown => {\n    if (t.kind === 'all') { allSizes.push(t.tasks.length); return t.tasks.map(exec); }\n    calls.push(t);\n    return resolve(t);\n  };\n  let step = gen.next();\n  while (!step.done) {\n    let value: unknown, error: unknown, failed = false;\n    try { value = exec(step.value as FakeTask); } catch (e) { error = e; failed = true; }\n    step = failed ? gen.throw(error) : gen.next(value);\n  }\n  return { result: step.value, calls, statuses, allSizes };\n}\n\ndescribe('orderChainOrchestrator', () => {\n  const ok = (t: { name: string }) => ({ reserveStock: 'r-1', chargePayment: 'p-1' } as Record<string, string>)[t.name] ?? null;\n  it('順に呼び、前の結果を次へ渡す。時刻は currentUtcDateTime', () => {\n    const { result, calls } = runOrchestrator(orderChainOrchestrator, { orderId: 'o1', amount: 100 }, ok);\n    expect(calls.map((c) => (c as { name: string }).name)).toEqual([ACTIVITIES.validateOrder, ACTIVITIES.reserveStock, ACTIVITIES.chargePayment, ACTIVITIES.sendReceipt]);\n    expect((calls[2] as { input: unknown }).input).toEqual({ orderId: 'o1', amount: 100, reservationId: 'r-1' });\n    expect((calls[1] as { retry?: { maxNumberOfAttempts: number } }).retry?.maxNumberOfAttempts).toBe(5);\n    expect((calls[0] as { retry?: unknown }).retry).toBeUndefined();\n    expect(result).toEqual({ orderId: 'o1', reservationId: 'r-1', paymentId: 'p-1', completedAt: '2026-11-28T00:00:00.000Z' });\n  });\n  it('決済の失敗で在庫の引当を戻してから失敗する', () => {\n    const calls: { name: string; input: unknown }[] = [];\n    expect(() => runOrchestrator(orderChainOrchestrator, { orderId: 'o1', amount: 100 }, (t) => {\n      calls.push(t as { name: string; input: unknown });\n      if (t.name === ACTIVITIES.chargePayment) throw new Error('カード拒否');\n      return ok(t);\n    })).toThrow('カード拒否');\n    expect(calls.at(-1)).toMatchObject({ name: ACTIVITIES.reserveStock, input: { release: true, reservationId: 'r-1' } });\n  });\n});\n\ndescribe('fanOutOrchestrator', () => {\n  it('同時実行数の上限ごとに Task.all で待ち、進捗を customStatus に出す', () => {\n    const ids = Array.from({ length: 23 }, (_, i) => `i${i}`);\n    const { result, allSizes, statuses } = runOrchestrator(fanOutOrchestrator, { batchId: 'b1', maxConcurrency: 10 }, (t) => {\n      if (t.name === ACTIVITIES.listItems) return ids;\n      if (t.name === ACTIVITIES.processItem) return { id: t.input, ok: t.input !== 'i7' };\n      return 'summary';\n    });\n    expect(allSizes).toEqual([10, 10, 3]);\n    expect(statuses.at(-1)).toEqual({ processed: 23, total: 23 });\n    expect(result).toEqual({ batchId: 'b1', processed: 23, failed: ['i7'], summary: 'summary' });\n  });\n  it('上限は 1〜100 に丸める。0 件でも完了する', () => {\n    const { allSizes } = runOrchestrator(fanOutOrchestrator, { batchId: 'b', maxConcurrency: 1000 }, (t) => (t.name === ACTIVITIES.listItems ? Array.from({ length: 150 }, (_, i) => String(i)) : { id: 'x', ok: true }));\n    expect(allSizes).toEqual([100, 50]);\n    expect(runOrchestrator(fanOutOrchestrator, { batchId: 'b' }, (t) => (t.name === ACTIVITIES.listItems ? [] : 's')).result).toMatchObject({ processed: 0 });\n  });\n});\n\ndescribe('tenantsOrchestrator', () => {\n  it('テナントごとに決定的な instanceId で子を起動する', () => {\n    const { result, calls } = runOrchestrator(tenantsOrchestrator, { tenants: ['a', 'b'] }, (t) => ({ batchId: (t.input as { batchId: string }).batchId, processed: 1, failed: [], summary: null }));\n    expect(calls.map((c) => [c.kind, (c as { name: string }).name, (c as { instanceId?: string }).instanceId])).toEqual([['sub', ORCHESTRATORS.fanOut, 'parent-1:a'], ['sub', ORCHESTRATORS.fanOut, 'parent-1:b']]);\n    expect(Object.keys(result)).toEqual(['a', 'b']);\n  });\n});\n\ndescribe('startOrderHandler', () => {\n  function fakeClient(status?: string) {\n    const started: unknown[] = [];\n    const client = {\n      getStatus: async () => (status ? { runtimeStatus: status } : undefined),\n      startNew: async (name: string, o: unknown) => { started.push({ name, o }); return 'order-o1'; },\n      createCheckStatusResponse: (_req: unknown, id: string) => ({ status: 202, jsonBody: { id, statusQueryGetUri: `https://x/runtime/webhooks/durabletask/instances/${id}` } }),\n    };\n    return { client: client as unknown as DurableClient, started };\n  }\n  const req = (orderId: string, body: unknown) => new HttpRequest({ method: 'POST', url: `http://localhost/api/orders/${orderId}/process`, params: { orderId }, body: { string: JSON.stringify(body) }, headers: { 'content-type': 'application/json' } });\n  const ctx = () => new InvocationContext({ logHandler: () => {} });\n\n  it('注文 ID から instanceId を作って開始し、202 を返す', async () => {\n    const { client, started } = fakeClient();\n    const res = await startOrderHandler(req('o1', { amount: 1200 }), client, ctx());\n    expect(started).toEqual([{ name: ORCHESTRATORS.orderChain, o: { instanceId: 'order-o1', input: { orderId: 'o1', amount: 1200 } } }]);\n    expect((res as { status: number }).status).toBe(202);\n  });\n  it('実行中なら 409、入力が不正なら 400 / 422、完了済みなら再実行できる', async () => {\n    expect(((await startOrderHandler(req('o1', { amount: 1 }), fakeClient('Running').client, ctx())) as { status: number }).status).toBe(409);\n    expect(((await startOrderHandler(req('../x', { amount: 1 }), fakeClient().client, ctx())) as { status: number }).status).toBe(400);\n    expect(((await startOrderHandler(req('o1', { amount: -1 }), fakeClient().client, ctx())) as { status: number }).status).toBe(422);\n    const done = fakeClient('Completed');\n    await startOrderHandler(req('o1', { amount: 1 }), done.client, ctx());\n    expect(done.started).toHaveLength(1);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "durable-functions v3 のオーケストレーター パターン集。関数チェーン（失敗時の補償処理）、上限ごとに Task.all で待つファンアウト／ファンイン（customStatus で進捗）、RetryOptions によるアクティビティの再試行、決定的な instanceId のサブオーケストレーション、実行中なら 409 を返す HTTP スターター（createCheckStatusResponse）を含み、決定性の注意（currentUtcDateTime・isReplaying）をコメントで示す。",
+    "useCases": [
+      "Azure の Azure Durable Functions を TypeScript から公式 SDK で使う案件の実装で。",
+      "durable-functions v3 のオーケストレーター パターン集。関数チェーン（失敗時の補償処理）、上限ごとに Task.all で待つファンアウト／ファンイン（customStatus で進捗）、RetryOptions によるアクティビティの再試行、決定的な instanceId のサブオーケストレーション、実行中なら 409 を返す HTTP スターター（createCheckStatusResponse）を含み、決定性の注意（currentUtcDateTime・isReplaying）をコメントで示す。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azureDurableOrchestrations.ts",
+      "Azure",
+      "Azure Durable Functions",
+      "Durable Functions のファンアウト",
+      "Durable Functions の関数チェーン",
+      "オーケストレーターをテスト",
+      "Durable Functions の再試行",
+      "durable-functions",
+      "azure-functions",
+      "orchestration",
+      "fan-out",
+      "workflow"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "durable-functions",
+        "range": "^3.6.0",
+        "kind": "runtime",
+        "notes": "Durable Functions の Node.js SDK（v4 プログラミングモデル用）。"
+      },
+      {
+        "name": "@azure/functions",
+        "range": "^4.17.1",
+        "kind": "runtime",
+        "notes": "HttpRequest・InvocationContext の型。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install durable-functions @azure/functions。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azureDurableOrchestrations.ts",
+        "name": "ACTIVITIES",
+        "declaration": "export const ACTIVITIES"
+      },
+      {
+        "file": "azureDurableOrchestrations.ts",
+        "name": "ORCHESTRATORS",
+        "declaration": "export const ORCHESTRATORS"
+      },
+      {
+        "file": "azureDurableOrchestrations.ts",
+        "name": "defaultRetry",
+        "declaration": "export function defaultRetry(): df.RetryOptions;"
+      },
+      {
+        "file": "azureDurableOrchestrations.ts",
+        "name": "OrderInput",
+        "declaration": "export interface OrderInput { orderId: string; amount: number }"
+      },
+      {
+        "file": "azureDurableOrchestrations.ts",
+        "name": "OrderResult",
+        "declaration": "export interface OrderResult { orderId: string; reservationId: string; paymentId: string; completedAt: string }"
+      },
+      {
+        "file": "azureDurableOrchestrations.ts",
+        "name": "orderChainOrchestrator",
+        "declaration": "export function* orderChainOrchestrator(context: OrchestrationContext): Generator<Task, OrderResult, unknown>;"
+      },
+      {
+        "file": "azureDurableOrchestrations.ts",
+        "name": "FanOutInput",
+        "declaration": "export interface FanOutInput { batchId: string; maxConcurrency?: number }"
+      },
+      {
+        "file": "azureDurableOrchestrations.ts",
+        "name": "FanOutResult",
+        "declaration": "export interface FanOutResult { batchId: string; processed: number; failed: string[]; summary: unknown }"
+      },
+      {
+        "file": "azureDurableOrchestrations.ts",
+        "name": "fanOutOrchestrator",
+        "declaration": "export function* fanOutOrchestrator(context: OrchestrationContext): Generator<Task, FanOutResult, unknown>;"
+      },
+      {
+        "file": "azureDurableOrchestrations.ts",
+        "name": "tenantsOrchestrator",
+        "declaration": "export function* tenantsOrchestrator(context: OrchestrationContext): Generator<Task, Record<string, FanOutResult>, unknown>;"
+      },
+      {
+        "file": "azureDurableOrchestrations.ts",
+        "name": "startOrderHandler",
+        "declaration": "export async function startOrderHandler(request: HttpRequest, client: DurableClient, context: InvocationContext): Promise<HttpResponse | HttpResponseInit>;"
+      },
+      {
+        "file": "azureDurableOrchestrations.ts",
+        "name": "ActivityImpl",
+        "declaration": "export type ActivityImpl = (input: unknown, context: InvocationContext) => Promise<unknown>;"
+      },
+      {
+        "file": "azureDurableOrchestrations.ts",
+        "name": "registerDurableFunctions",
+        "declaration": "export function registerDurableFunctions(activities: Record<keyof typeof ACTIVITIES, ActivityImpl>): void;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azureDurableOrchestrations.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（azureDurableOrchestrations.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "オーケストレーターは履歴から再生されるので、new Date()・乱数・I/O を使わない（アクティビティで行う）。アクティビティは少なくとも 1 回実行されるので冪等に書く。実行中のインスタンスがあるときにオーケストレーターの呼び出し順を変えない。",
+      "同梱テストでオーケストレーターのジェネレーターを偽の context で最後まで動かし、呼び出し順・補償・上限ごとの Task.all（10・10・3）・customStatus・子の instanceId・HTTP スターターの 202／409／400／422 を確認。Durable Functions のホスト上での実行は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（azureDurableOrchestrations.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azureDurableOrchestrations.ts",
+    "commit": null,
+    "sha256": "cb5b91902576f2cf3c16578100a5769273ec5de3f16aaf1d1d63e1372b59e4e1",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azureDurableOrchestrations.ts",
+      "path": "scripts/catalog/cloud-library/azure/azureDurableOrchestrations.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "95a9c152d32a1b5341b82a0a8dacc96c95d7bbb5f8feee564982d74ce7eae4e0",
+    "checkedAt": "2026-11-28T09:27:02.840Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.298Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.840Z"
+      }
+    ]
+  }
+}

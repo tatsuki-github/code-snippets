@@ -1,0 +1,235 @@
+{
+  "schemaVersion": 2,
+  "id": "18f51e54-7756-4097-bb44-5e2261e0d396",
+  "title": "Cloud Run functions のハンドラー（Functions Framework：JSON の HTTP 関数・Pub/Sub の CloudEvent・Cloud Storage の finalized イベント）",
+  "description": "@google-cloud/functions-framework で、メソッド・Content-Type・本文を検証して統一したエラー JSON を返す HTTP 関数、messagePublished の CloudEvent の base64 を厳密にデコードする Pub/Sub ハンドラー、接頭辞・サイズで絞る Cloud Storage の finalized ハンドラーを作り、functions.http / functions.cloudEvent に登録する。古いイベントと重複イベントを捨てる仕組み付き。\n前提・注意: --retry を付けた関数は失敗すると最長 7 日再試行されるため、形が不正なイベントは例外にせず記録して終える（ここでは InvalidEventError）。同じバケットに書き戻すと自分のイベントで無限に起動するので出力先を分ける。Push サブスクリプションを自前の HTTP で受けるなら biz-library の pubsubPush を使う。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @google-cloud/functions-framework。\n認証: 認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。\n検証: 同梱テスト（偽の Request / Response と CloudEvent）で 405・415・400・HttpError・500 の応答、base64 の厳密なデコード、古い・重複・不正なイベントの除外、接頭辞・フォルダー・サイズの絞り込み、@google-cloud/functions-framework/testing の getFunction での登録を確認。実際のデプロイは未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Google Cloud",
+    "TypeScript",
+    "Cloud Functions"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "gcp",
+    "クラウド",
+    "公式SDK",
+    "Cloud Functions",
+    "cloud-functions",
+    "cloud-run-functions",
+    "cloudevents",
+    "eventarc",
+    "pubsub",
+    "cloud-storage",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "gcpCloudFunctionsHandlers.ts",
+      "language": "typescript",
+      "code": "/**\n * Cloud Run functions（Cloud Functions 第 2 世代）のハンドラー（公式 @google-cloud/functions-framework）。\n * 提供: HTTP 関数（メソッド・Content-Type・JSON の検証と統一したエラー応答）、\n * CloudEvent の Pub/Sub メッセージ（messagePublished。base64 のデコード）、\n * Cloud Storage のオブジェクト作成（finalized）イベント。登録は functions.http / functions.cloudEvent。\n * 認証は実行サービスアカウント（ADC）。関数から他の GCP API を呼ぶときも鍵ファイルは使わない。\n * Pub/Sub の Push を自前の HTTP で受ける（SDK なし）場合は biz-library の pubsubPush を使う。ここは Eventarc 経由の CloudEvent。\n */\nimport * as functions from '@google-cloud/functions-framework';\nimport type { CloudEvent, Request, Response } from '@google-cloud/functions-framework';\n\n// ---------- HTTP ----------\n\n/** 呼び出し側に見せてよいエラー（status と code を応答に出す）。それ以外の例外は 500 で中身を隠す。 */\nexport class HttpError extends Error {\n  constructor(readonly status: number, readonly code: string, message: string) { super(message); this.name = 'HttpError'; }\n}\n\nexport interface JsonHttpOptions<TIn, TOut> {\n  /** 本文を検証して型付きの入力にする。不正なら HttpError(400) か任意の Error を投げる（どちらも 400）。 */\n  parse: (body: unknown) => TIn;\n  handle: (input: TIn, req: Request) => Promise<TOut>;\n  /** 既定 ['POST']。 */\n  methods?: string[];\n  /** 成功時のステータス（既定 200）。 */\n  successStatus?: number;\n  /** 想定外のエラーの記録（既定 console.error。本文や秘密の値は渡さない）。 */\n  logError?: (error: unknown, req: Request) => void;\n}\n\nconst sendError = (res: Response, status: number, code: string, message: string) => { res.status(status).json({ error: { code, message } }); };\n\n/** JSON を受けて JSON を返す HTTP 関数を作る。Functions Framework は application/json を自動で req.body に解析する。 */\nexport function jsonHttpHandler<TIn, TOut>(o: JsonHttpOptions<TIn, TOut>): (req: Request, res: Response) => Promise<void> {\n  const methods = (o.methods ?? ['POST']).map((m) => m.toUpperCase());\n  return async (req, res) => {\n    if (req.method === 'OPTIONS') { res.set('Allow', methods.join(', ')).status(204).send(''); return; }\n    if (!methods.includes(req.method)) { res.set('Allow', methods.join(', ')); sendError(res, 405, 'method_not_allowed', `${req.method} は使えません`); return; }\n    const hasBody = req.method !== 'GET' && req.method !== 'DELETE';\n    if (hasBody && !/^application\\/json\\b/i.test(req.get('content-type') ?? '')) { sendError(res, 415, 'unsupported_media_type', 'Content-Type は application/json にしてください'); return; }\n    let input: TIn;\n    try {\n      input = o.parse(hasBody ? req.body : req.query);\n    } catch (e) {\n      const he = e instanceof HttpError ? e : new HttpError(400, 'invalid_argument', (e as Error).message);\n      sendError(res, he.status, he.code, he.message); return;\n    }\n    try {\n      const out = await o.handle(input, req);\n      res.status(o.successStatus ?? 200).json(out ?? null);\n    } catch (e) {\n      if (e instanceof HttpError) { sendError(res, e.status, e.code, e.message); return; }\n      (o.logError ?? ((err, r) => console.error(JSON.stringify({ severity: 'ERROR', message: `HTTP 関数の処理に失敗しました: ${(err as Error)?.message}`, executionId: r.executionId }))))(e, req);\n      sendError(res, 500, 'internal', '内部エラーが発生しました');\n    }\n  };\n}\n\n// ---------- CloudEvent 共通 ----------\n\nexport interface EventGuards {\n  /** 再試行を有効にした関数では失敗が最長 7 日続くので、古すぎるイベントは処理せず捨てる（既定 1 時間）。 */\n  maxEventAgeMs?: number;\n  /** 初めて見たイベント ID なら true（Firestore の create などで記録する）。少なくとも 1 回配信の重複を除く。 */\n  firstSeen?: (eventId: string) => Promise<boolean>;\n  now?: () => number;\n  log?: (message: string) => void;\n}\nasync function shouldSkip(event: CloudEvent<unknown>, g: EventGuards): Promise<string | undefined> {\n  const t = event.time ? Date.parse(event.time) : NaN;\n  if (Number.isFinite(t) && (g.now?.() ?? Date.now()) - t > (g.maxEventAgeMs ?? 60 * 60 * 1000)) return `古いイベントを捨てました: ${event.id}`;\n  if (g.firstSeen && !(await g.firstSeen(event.id))) return `処理済みのイベントです: ${event.id}`;\n  return undefined;\n}\n/** 形が不正なイベント。再試行しても直らないので、ハンドラーは例外にせず記録して正常終了する。 */\nexport class InvalidEventError extends Error { constructor(m: string) { super(m); this.name = 'InvalidEventError'; } }\n\n// ---------- Pub/Sub（google.cloud.pubsub.topic.v1.messagePublished） ----------\n\nexport const PUBSUB_PUBLISHED = 'google.cloud.pubsub.topic.v1.messagePublished';\nexport interface PubSubEventData { message?: { data?: string; attributes?: Record<string, string>; messageId?: string; publishTime?: string; orderingKey?: string }; subscription?: string }\nexport interface DecodedPubSubMessage { messageId: string; data: Buffer; attributes: Record<string, string>; publishTime?: string; orderingKey?: string; subscription?: string }\n\n/** messagePublished の CloudEvent から本文（base64）を厳密にデコードする。 */\nexport function decodePubSubEvent(event: CloudEvent<PubSubEventData>): DecodedPubSubMessage {\n  if (event.type !== PUBSUB_PUBLISHED) throw new InvalidEventError(`想定外のイベント種別です: ${event.type}`);\n  const m = event.data?.message;\n  if (!m || typeof m.messageId !== 'string' || !m.messageId) throw new InvalidEventError('message.messageId がありません');\n  const b64 = m.data ?? '';\n  if (typeof b64 !== 'string' || b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) throw new InvalidEventError(`message.data が base64 ではありません: ${m.messageId}`);\n  return { messageId: m.messageId, data: Buffer.from(b64, 'base64'), attributes: m.attributes ?? {}, publishTime: m.publishTime, orderingKey: m.orderingKey || undefined, subscription: event.data?.subscription };\n}\n\n/** Pub/Sub トリガーのハンドラーを作る。handle が投げると関数は失敗し、再試行を有効にしていれば再配信される。 */\nexport function pubSubEventHandler(handle: (message: DecodedPubSubMessage, event: CloudEvent<PubSubEventData>) => Promise<void>, g: EventGuards = {}) {\n  const log = g.log ?? ((s: string) => console.warn(s));\n  return async (event: CloudEvent<PubSubEventData>): Promise<void> => {\n    let message: DecodedPubSubMessage;\n    try { message = decodePubSubEvent(event); } catch (e) { if (e instanceof InvalidEventError) { log(e.message); return; } throw e; }\n    const skip = await shouldSkip(event, g);\n    if (skip) { log(skip); return; }\n    await handle(message, event);\n  };\n}\n\n// ---------- Cloud Storage（google.cloud.storage.object.v1.finalized） ----------\n\nexport const STORAGE_FINALIZED = 'google.cloud.storage.object.v1.finalized';\n/** StorageObjectData の主なフィールド（size・generation は文字列で届く）。 */\nexport interface StorageObjectData { bucket?: string; name?: string; contentType?: string; size?: string; generation?: string; metageneration?: string; timeCreated?: string; updated?: string; md5Hash?: string; crc32c?: string }\nexport interface StorageObject { bucket: string; name: string; contentType?: string; size: number; generation: string; timeCreated?: string }\n\nexport function parseStorageObjectEvent(event: CloudEvent<StorageObjectData>): StorageObject {\n  if (event.type !== STORAGE_FINALIZED) throw new InvalidEventError(`想定外のイベント種別です: ${event.type}`);\n  const d = event.data;\n  if (!d?.bucket || !d.name || !d.generation) throw new InvalidEventError('bucket / name / generation がありません');\n  const size = Number(d.size ?? 0);\n  if (!Number.isSafeInteger(size) || size < 0) throw new InvalidEventError(`size が不正です: ${d.size}`);\n  return { bucket: d.bucket, name: d.name, contentType: d.contentType, size, generation: d.generation, timeCreated: d.timeCreated };\n}\n\n/**\n * オブジェクト作成イベントのハンドラーを作る。prefix で対象を絞り、フォルダーの目印（末尾 '/'）は無視する。\n * 同じバケットへ書き戻す処理は、出力先を別の接頭辞にしないと自分のイベントで無限に起動する点に注意。\n */\nexport function storageFinalizedHandler(handle: (object: StorageObject, event: CloudEvent<StorageObjectData>) => Promise<void>, o: EventGuards & { prefix?: string; maxSizeBytes?: number } = {}) {\n  const log = o.log ?? ((s: string) => console.warn(s));\n  return async (event: CloudEvent<StorageObjectData>): Promise<void> => {\n    let obj: StorageObject;\n    try { obj = parseStorageObjectEvent(event); } catch (e) { if (e instanceof InvalidEventError) { log(e.message); return; } throw e; }\n    if (obj.name.endsWith('/') || (o.prefix && !obj.name.startsWith(o.prefix))) return;\n    if (o.maxSizeBytes !== undefined && obj.size > o.maxSizeBytes) { log(`大きすぎるため処理しません: gs://${obj.bucket}/${obj.name}（${obj.size} バイト）`); return; }\n    const skip = await shouldSkip(event, o);\n    if (skip) { log(skip); return; }\n    await handle(obj, event);\n  };\n}\n\n// ---------- 登録 ----------\n\n/** 関数名とハンドラーを Functions Framework に登録する（デプロイ時の --entry-point / FUNCTION_TARGET と名前を合わせる）。 */\nexport function registerFunctions(defs: {\n  http?: Record<string, (req: Request, res: Response) => Promise<void>>;\n  cloudEvent?: Record<string, (event: CloudEvent<never>) => Promise<void>>;\n}): void {\n  for (const [name, h] of Object.entries(defs.http ?? {})) functions.http(name, h);\n  for (const [name, h] of Object.entries(defs.cloudEvent ?? {})) functions.cloudEvent(name, h as (event: CloudEvent<unknown>) => Promise<void>);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// index.ts（デプロイ例: gcloud functions deploy createUser --gen2 --runtime=nodejs22 --trigger-http --entry-point=createUser\n//   --service-account=fn-runtime@PROJECT.iam.gserviceaccount.com --no-allow-unauthenticated）\n// Pub/Sub:  --trigger-topic=orders --entry-point=onOrderPublished --retry\n// Storage:  --trigger-event-filters=\"type=google.cloud.storage.object.v1.finalized\" --trigger-event-filters=\"bucket=my-uploads\" --entry-point=onUpload\nimport {\n  HttpError, jsonHttpHandler, pubSubEventHandler, registerFunctions, storageFinalizedHandler,\n} from './gcpCloudFunctionsHandlers';\n\ntype CreateUser = { email: string; name?: string };\n\nregisterFunctions({\n  http: {\n    createUser: jsonHttpHandler<CreateUser, { id: string }>({\n      parse: (b) => {\n        const v = b as Partial<CreateUser> | undefined;\n        if (typeof v?.email !== 'string' || !/^[^@\\s]+@[^@\\s]+$/.test(v.email)) throw new HttpError(400, 'invalid_argument', 'email が不正です');\n        return { email: v.email, name: typeof v.name === 'string' ? v.name.slice(0, 100) : undefined };\n      },\n      handle: async (input) => ({ id: `u-${Buffer.from(input.email).toString('hex').slice(0, 12)}` }),\n      successStatus: 201,\n    }),\n  },\n  cloudEvent: {\n    onOrderPublished: pubSubEventHandler(async (message) => {\n      const order = JSON.parse(message.data.toString('utf8')) as { orderId: string };\n      console.log(JSON.stringify({ severity: 'INFO', message: '注文を受信', orderId: order.orderId, messageId: message.messageId }));\n    }, { maxEventAgeMs: 30 * 60 * 1000 }),\n    onUpload: storageFinalizedHandler(async (obj) => {\n      console.log(JSON.stringify({ severity: 'INFO', message: 'アップロードを検知', object: `gs://${obj.bucket}/${obj.name}`, size: obj.size }));\n    }, { prefix: 'incoming/', maxSizeBytes: 100 * 1024 * 1024 }),\n  },\n});\n",
+      "role": "example"
+    },
+    {
+      "name": "gcpCloudFunctionsHandlers.test.ts",
+      "language": "typescript",
+      "code": "import type { CloudEvent, Request, Response } from '@google-cloud/functions-framework';\nimport { getFunction } from '@google-cloud/functions-framework/testing';\nimport { describe, expect, it } from 'vitest';\nimport {\n  decodePubSubEvent, HttpError, InvalidEventError, jsonHttpHandler, parseStorageObjectEvent, PUBSUB_PUBLISHED, pubSubEventHandler,\n  registerFunctions, STORAGE_FINALIZED, storageFinalizedHandler, type PubSubEventData, type StorageObjectData,\n} from './gcpCloudFunctionsHandlers';\n\n/** Express の Request / Response のうち、ハンドラーが使う部分だけの偽物。 */\nfunction call(handler: (req: Request, res: Response) => Promise<void>, r: { method?: string; contentType?: string; body?: unknown; query?: Record<string, string> }) {\n  const out = { status: 0, body: undefined as unknown, headers: {} as Record<string, string> };\n  const headers: Record<string, string> = r.contentType ? { 'content-type': r.contentType } : {};\n  const req = { method: r.method ?? 'POST', body: r.body, query: r.query ?? {}, executionId: 'exec-1', get: (n: string) => headers[n.toLowerCase()] };\n  const res = {\n    status(s: number) { out.status = s; return res; },\n    set(k: string, v: string) { out.headers[k] = v; return res; },\n    json(b: unknown) { out.body = b; return res; },\n    send(b: unknown) { out.body = b; return res; },\n  };\n  return handler(req as unknown as Request, res as unknown as Response).then(() => out);\n}\n\ntype CreateUser = { email: string };\nconst parseCreateUser = (b: unknown): CreateUser => {\n  const email = (b as { email?: unknown } | undefined)?.email;\n  if (typeof email !== 'string' || !email.includes('@')) throw new Error('email が不正です');\n  return { email };\n};\n\ndescribe('HTTP 関数', () => {\n  const logged: unknown[] = [];\n  const h = jsonHttpHandler<CreateUser, { id: string }>({\n    parse: parseCreateUser,\n    handle: async ({ email }) => {\n      if (email === 'dup@example.com') throw new HttpError(409, 'already_exists', '登録済みです');\n      if (email === 'boom@example.com') throw new Error('DB の接続文字列 secret=xyz');\n      return { id: `u-${email.split('@')[0]}` };\n    },\n    successStatus: 201,\n    logError: (e) => logged.push(e),\n  });\n  it('正しい JSON は 201 と結果', async () => {\n    expect(await call(h, { contentType: 'application/json; charset=utf-8', body: { email: 'a@example.com' } })).toMatchObject({ status: 201, body: { id: 'u-a' } });\n  });\n  it('405（Allow 付き）・415・400・HttpError の status・想定外は 500 で中身を隠す', async () => {\n    expect(await call(h, { method: 'PUT', contentType: 'application/json', body: {} })).toMatchObject({ status: 405, headers: { Allow: 'POST' } });\n    expect(await call(h, { contentType: 'text/plain', body: 'x' })).toMatchObject({ status: 415, body: { error: { code: 'unsupported_media_type' } } });\n    expect(await call(h, { contentType: 'application/json', body: { email: 'x' } })).toMatchObject({ status: 400, body: { error: { code: 'invalid_argument', message: 'email が不正です' } } });\n    expect(await call(h, { contentType: 'application/json', body: undefined })).toMatchObject({ status: 400 });\n    expect(await call(h, { contentType: 'application/json', body: { email: 'dup@example.com' } })).toMatchObject({ status: 409, body: { error: { code: 'already_exists' } } });\n    const r = await call(h, { contentType: 'application/json', body: { email: 'boom@example.com' } });\n    expect(r).toMatchObject({ status: 500, body: { error: { code: 'internal', message: '内部エラーが発生しました' } } });\n    expect(JSON.stringify(r.body)).not.toContain('secret');\n    expect(logged).toHaveLength(1);\n    expect(await call(h, { method: 'OPTIONS' })).toMatchObject({ status: 204 });\n  });\n  it('GET はクエリを parse に渡す（Content-Type は見ない）', async () => {\n    const g = jsonHttpHandler({ methods: ['GET'], parse: (q) => q as { id: string }, handle: async (q) => ({ echo: q.id }) });\n    expect(await call(g, { method: 'GET', query: { id: '7' } })).toMatchObject({ status: 200, body: { echo: '7' } });\n  });\n});\n\nconst NOW = Date.parse('2026-11-28T00:00:00Z');\nconst pubsubEvent = (data: PubSubEventData, over: Partial<CloudEvent<PubSubEventData>> = {}): CloudEvent<PubSubEventData> => ({\n  id: 'ev-1', source: '//pubsub.googleapis.com/projects/p/topics/t', specversion: '1.0', type: PUBSUB_PUBLISHED, time: '2026-11-27T23:59:00Z', data, ...over,\n});\nconst b64 = (s: string) => Buffer.from(s).toString('base64');\n\ndescribe('Pub/Sub の CloudEvent', () => {\n  it('base64 をデコードし、属性・orderingKey・subscription を取り出す', () => {\n    const m = decodePubSubEvent(pubsubEvent({ message: { data: b64('{\"a\":\"日本\"}'), attributes: { k: 'v' }, messageId: 'm1', orderingKey: 'o' }, subscription: 'projects/p/subscriptions/s' }));\n    expect(JSON.parse(m.data.toString('utf8'))).toEqual({ a: '日本' });\n    expect(m).toMatchObject({ messageId: 'm1', attributes: { k: 'v' }, orderingKey: 'o', subscription: 'projects/p/subscriptions/s' });\n    expect(decodePubSubEvent(pubsubEvent({ message: { messageId: 'm2' } })).data.length).toBe(0);\n    expect(() => decodePubSubEvent(pubsubEvent({ message: { messageId: 'm3', data: '***' } }))).toThrow(InvalidEventError);\n    expect(() => decodePubSubEvent(pubsubEvent({}))).toThrow(InvalidEventError);\n    expect(() => decodePubSubEvent(pubsubEvent({ message: { messageId: 'x' } }, { type: 'other' }))).toThrow(/想定外/);\n  });\n  it('不正なイベント・古いイベント・重複は handle を呼ばずに正常終了、handle の例外はそのまま投げる（再試行）', async () => {\n    const seen = new Set<string>(); const handled: string[] = []; const logs: string[] = [];\n    const h = pubSubEventHandler(async (m) => { if (m.messageId === 'fail') throw new Error('一時的'); handled.push(m.messageId); }, {\n      now: () => NOW, log: (s) => logs.push(s), firstSeen: async (id) => { if (seen.has(id)) return false; seen.add(id); return true; },\n    });\n    await h(pubsubEvent({ message: { messageId: 'm1', data: b64('x') } }));\n    await h(pubsubEvent({ message: { messageId: 'm1', data: b64('x') } })); // 同じイベント ID\n    await h(pubsubEvent({ message: { messageId: 'old' } }, { id: 'ev-2', time: '2026-11-27T00:00:00Z' }));\n    await h(pubsubEvent({ message: { messageId: 'bad', data: '%%' } }, { id: 'ev-3' }));\n    await expect(h(pubsubEvent({ message: { messageId: 'fail' } }, { id: 'ev-4' }))).rejects.toThrow('一時的');\n    expect(handled).toEqual(['m1']);\n    expect(logs.join('\\n')).toMatch(/処理済み[\\s\\S]*古い[\\s\\S]*base64/);\n  });\n});\n\nconst gcsEvent = (data: StorageObjectData): CloudEvent<StorageObjectData> => ({\n  id: 'g-1', source: '//storage.googleapis.com/projects/_/buckets/b', specversion: '1.0', type: STORAGE_FINALIZED, subject: `objects/${data.name}`, time: '2026-11-27T23:59:30Z', data,\n});\n\ndescribe('Cloud Storage の finalized イベント', () => {\n  it('size を数値にし、prefix 外・フォルダーの目印・大きすぎるもの・不正なものは処理しない', async () => {\n    expect(parseStorageObjectEvent(gcsEvent({ bucket: 'b', name: 'in/a.csv', size: '120', generation: '17', contentType: 'text/csv' }))).toEqual({ bucket: 'b', name: 'in/a.csv', size: 120, generation: '17', contentType: 'text/csv', timeCreated: undefined });\n    const got: string[] = []; const logs: string[] = [];\n    const h = storageFinalizedHandler(async (o) => { got.push(o.name); }, { prefix: 'in/', maxSizeBytes: 1000, now: () => NOW, log: (s) => logs.push(s) });\n    await h(gcsEvent({ bucket: 'b', name: 'in/a.csv', size: '10', generation: '1' }));\n    await h(gcsEvent({ bucket: 'b', name: 'out/a.csv', size: '10', generation: '1' }));\n    await h(gcsEvent({ bucket: 'b', name: 'in/folder/', size: '0', generation: '1' }));\n    await h(gcsEvent({ bucket: 'b', name: 'in/big.csv', size: '5000', generation: '1' }));\n    await h(gcsEvent({ bucket: 'b', name: 'in/x.csv' }));\n    expect(got).toEqual(['in/a.csv']);\n    expect(logs).toHaveLength(2);\n    expect(() => parseStorageObjectEvent({ ...gcsEvent({ bucket: 'b', name: 'n', generation: '1' }), type: 'google.cloud.storage.object.v1.deleted' })).toThrow(InvalidEventError);\n  });\n});\n\ndescribe('登録', () => {\n  it('functions.http / functions.cloudEvent に名前で登録される', async () => {\n    const handled: string[] = [];\n    registerFunctions({\n      http: { createUser: jsonHttpHandler({ parse: parseCreateUser, handle: async (u) => u }) },\n      cloudEvent: { onOrder: pubSubEventHandler(async (m) => { handled.push(m.messageId); }, { now: () => NOW }) },\n    });\n    expect(typeof getFunction('createUser')).toBe('function');\n    const onOrder = getFunction('onOrder') as (e: CloudEvent<PubSubEventData>) => Promise<void>;\n    await onOrder(pubsubEvent({ message: { messageId: 'z' } }));\n    expect(handled).toEqual(['z']);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "@google-cloud/functions-framework で、メソッド・Content-Type・本文を検証して統一したエラー JSON を返す HTTP 関数、messagePublished の CloudEvent の base64 を厳密にデコードする Pub/Sub ハンドラー、接頭辞・サイズで絞る Cloud Storage の finalized ハンドラーを作り、functions.http / functions.cloudEvent に登録する。古いイベントと重複イベントを捨てる仕組み付き。",
+    "useCases": [
+      "Google Cloud の Cloud Functions を TypeScript から公式 SDK で使う案件の実装で。",
+      "@google-cloud/functions-framework で、メソッド・Content-Type・本文を検証して統一したエラー JSON を返す HTTP 関数、messagePublished の CloudEvent の base64 を厳密にデコードする Pub/Sub ハンドラー、接頭辞・サイズで絞る Cloud Storage の finalized ハンドラーを作り、functions.http / functions.cloudEvent に登録する。古いイベントと重複イベントを捨てる仕組み付き。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "gcpCloudFunctionsHandlers.ts",
+      "Google Cloud",
+      "Cloud Functions",
+      "Cloud Functions 第 2 世代を TypeScript で書きたい",
+      "CloudEvent の Pub/Sub メッセージをデコードしたい",
+      "GCS のアップロードで関数を動かしたい",
+      "cloud-functions",
+      "cloud-run-functions",
+      "cloudevents",
+      "eventarc",
+      "pubsub",
+      "cloud-storage"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@google-cloud/functions-framework",
+        "range": "^5.0.5",
+        "kind": "runtime",
+        "notes": "公式の Functions Framework。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @google-cloud/functions-framework。",
+      "認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "HttpError",
+        "declaration": "export class HttpError"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "JsonHttpOptions",
+        "declaration": "export interface JsonHttpOptions<TIn, TOut> {\n  /** 本文を検証して型付きの入力にする。不正なら HttpError(400) か任意の Error を投げる（どちらも 400）。 */\n  parse: (body: unknown) => TIn;\n  handle: (input: TIn, req: Request) => Promise<TOut>;\n  /** 既定 ['POST']。 */\n  methods?: string[];\n  /** 成功時のステータス（既定 200）。 */\n  successStatus?: number;\n  /** 想定外のエラーの記録（既定 console.error。本文や秘密の値は渡さない）。 */\n  logError?: (error: unknown, req: Request) => void;\n}"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "jsonHttpHandler",
+        "declaration": "export function jsonHttpHandler<TIn, TOut>(o: JsonHttpOptions<TIn, TOut>): (req: Request, res: Response) => Promise<void>;"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "EventGuards",
+        "declaration": "export interface EventGuards {\n  /** 再試行を有効にした関数では失敗が最長 7 日続くので、古すぎるイベントは処理せず捨てる（既定 1 時間）。 */\n  maxEventAgeMs?: number;\n  /** 初めて見たイベント ID なら true（Firestore の create などで記録する）。少なくとも 1 回配信の重複を除く。 */\n  firstSeen?: (eventId: string) => Promise<boolean>;\n  now?: () => number;\n  log?: (message: string) => void;\n}"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "InvalidEventError",
+        "declaration": "export class InvalidEventError"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "PUBSUB_PUBLISHED",
+        "declaration": "export const PUBSUB_PUBLISHED"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "PubSubEventData",
+        "declaration": "export interface PubSubEventData { message?: { data?: string; attributes?: Record<string, string>; messageId?: string; publishTime?: string; orderingKey?: string }; subscription?: string }"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "DecodedPubSubMessage",
+        "declaration": "export interface DecodedPubSubMessage { messageId: string; data: Buffer; attributes: Record<string, string>; publishTime?: string; orderingKey?: string; subscription?: string }"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "decodePubSubEvent",
+        "declaration": "export function decodePubSubEvent(event: CloudEvent<PubSubEventData>): DecodedPubSubMessage;"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "pubSubEventHandler",
+        "declaration": "export function pubSubEventHandler(handle: (message: DecodedPubSubMessage, event: CloudEvent<PubSubEventData>) => Promise<void>, g: EventGuards = {});"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "STORAGE_FINALIZED",
+        "declaration": "export const STORAGE_FINALIZED"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "StorageObjectData",
+        "declaration": "export interface StorageObjectData { bucket?: string; name?: string; contentType?: string; size?: string; generation?: string; metageneration?: string; timeCreated?: string; updated?: string; md5Hash?: string; crc32c?: string }"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "StorageObject",
+        "declaration": "export interface StorageObject { bucket: string; name: string; contentType?: string; size: number; generation: string; timeCreated?: string }"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "parseStorageObjectEvent",
+        "declaration": "export function parseStorageObjectEvent(event: CloudEvent<StorageObjectData>): StorageObject;"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "storageFinalizedHandler",
+        "declaration": "export function storageFinalizedHandler(handle: (object: StorageObject, event: CloudEvent<StorageObjectData>) => Promise<void>, o: EventGuards & { prefix?: string; maxSizeBytes?: number } = {});"
+      },
+      {
+        "file": "gcpCloudFunctionsHandlers.ts",
+        "name": "registerFunctions",
+        "declaration": "export function registerFunctions(defs: {\n  http?: Record<string, (req: Request, res: Response) => Promise<void>>;\n  cloudEvent?: Record<string, (event: CloudEvent<never>) => Promise<void>>;\n}): void;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル gcpCloudFunctionsHandlers.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（gcpCloudFunctionsHandlers.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "--retry を付けた関数は失敗すると最長 7 日再試行されるため、形が不正なイベントは例外にせず記録して終える（ここでは InvalidEventError）。同じバケットに書き戻すと自分のイベントで無限に起動するので出力先を分ける。Push サブスクリプションを自前の HTTP で受けるなら biz-library の pubsubPush を使う。",
+      "同梱テスト（偽の Request / Response と CloudEvent）で 405・415・400・HttpError・500 の応答、base64 の厳密なデコード、古い・重複・不正なイベントの除外、接頭辞・フォルダー・サイズの絞り込み、@google-cloud/functions-framework/testing の getFunction での登録を確認。実際のデプロイは未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（gcpCloudFunctionsHandlers.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/gcp/gcpCloudFunctionsHandlers.ts",
+    "commit": null,
+    "sha256": "f61f1ccbf6376350a7743f64c48f3d061b3de150a198f3aa7e8104a593e7a366",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "gcpCloudFunctionsHandlers.ts",
+      "path": "scripts/catalog/cloud-library/gcp/gcpCloudFunctionsHandlers.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "3e71e6acfce3cc4d261284f52d0a7b4b09304bad0d9894fcdb755e26bc322934",
+    "checkedAt": "2026-11-28T09:27:02.821Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.289Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.821Z"
+      }
+    ]
+  }
+}

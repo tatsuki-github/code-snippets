@@ -1,0 +1,230 @@
+{
+  "schemaVersion": 2,
+  "id": "2d515b09-e87f-486d-8e7c-90be961ab3c1",
+  "title": "Durable Functions の承認待ちと監視（durable-functions v3：waitForExternalEvent + createTimer + Task.any・タイマーの cancel・raiseEvent の HTTP・continueAsNew）",
+  "description": "外部イベントとタイマーを Task.any で競わせ、承認が先ならタイマーを cancel し、期限切れなら上長へエスカレーションしてもう 1 度待つ承認フロー。インスタンスの状態を確かめてから raiseEvent する HTTP 関数と、タイマーと continueAsNew で履歴を増やさずに外部ジョブを監視するパターンも含む。\n前提・注意: タイマーを cancel しないとインスタンスは期限まで終わらない。raiseEvent は存在しない・終了済みのインスタンスでもエラーにならないので先に状態を確かめる。承認 HTTP では承認者本人かの確認（Entra ID・署名付きリンク）を別途実装する。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install durable-functions @azure/functions。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テストで偽の context によりオーケストレーターを動かし、承認・エスカレーション後の却下・期限切れ・タイマーの cancel と期限時刻、監視の continueAsNew と間隔の丸め・完了・タイムアウト、raiseEvent の 202／404／409／422／400 を確認。Durable Functions のホスト上での実行は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "TypeScript",
+    "Azure Durable Functions"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Azure Durable Functions",
+    "durable-functions",
+    "azure-functions",
+    "human-interaction",
+    "approval",
+    "monitor",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azureDurableHumanInteraction.ts",
+      "language": "typescript",
+      "code": "/**\n * Durable Functions（durable-functions 3.x）の「人の操作を待つ」パターンと「監視」パターン。\n * - 承認待ち: waitForExternalEvent と createTimer を Task.any で競わせ、承認が先ならタイマーを cancel（しないと期限までインスタンスが終わらない）。\n *   期限切れならエスカレーション（上長へ通知）して、もう 1 度だけ待つ。\n * - イベント送信の HTTP: POST /api/approvals/{instanceId}（raiseEvent）。インスタンスが待機中か確かめてから送る。\n * - 監視: 状態を確認 → 未完了ならタイマーで待って continueAsNew（ループをオーケストレーター内で回すと履歴が増え続ける）。\n * 時刻は必ず context.df.currentUtcDateTime から計算する（new Date() は再生のたびに変わり、決定性が壊れる）。\n */\nimport * as df from 'durable-functions';\nimport type { DurableClient, OrchestrationContext } from 'durable-functions';\nimport type { HttpRequest, HttpResponseInit, InvocationContext } from '@azure/functions';\n\ntype Task = df.Task;\n\nexport const APPROVAL_EVENT = 'ApprovalDecision';\nexport const ACTIVITIES = { requestApproval: 'requestApproval', escalate: 'escalateApproval', applyDecision: 'applyDecision', checkJob: 'checkJobStatus', notify: 'notifyJobDone' } as const;\nexport const ORCHESTRATORS = { approval: 'approvalOrchestrator', monitor: 'jobMonitorOrchestrator' } as const;\n\nexport interface ApprovalInput { requestId: string; requester: string; approver: string; manager: string; timeoutHours?: number }\nexport interface ApprovalDecision { approved: boolean; by: string; comment?: string }\nexport type ApprovalOutcome = { status: 'approved' | 'rejected'; decision: ApprovalDecision; escalated: boolean } | { status: 'expired'; escalated: true };\n\nexport function* approvalOrchestrator(context: OrchestrationContext): Generator<Task, ApprovalOutcome, unknown> {\n  const input = context.df.getInput<ApprovalInput>();\n  const hours = input.timeoutHours ?? 24;\n  yield context.df.callActivity(ACTIVITIES.requestApproval, { requestId: input.requestId, to: input.approver, instanceId: context.df.instanceId });\n  context.df.setCustomStatus({ stage: 'waiting', approver: input.approver });\n\n  for (const round of [1, 2] as const) {\n    const deadline = new Date(context.df.currentUtcDateTime.getTime() + hours * 3600_000);\n    const timer = context.df.createTimer(deadline);\n    const decisionTask = context.df.waitForExternalEvent(APPROVAL_EVENT);\n    const winner = yield context.df.Task.any([decisionTask, timer]);\n    if (winner === decisionTask) {\n      timer.cancel(); // 残ったタイマーを止める（止めないとインスタンスが期限まで終わらない）\n      const decision = decisionTask.result as ApprovalDecision;\n      yield context.df.callActivity(ACTIVITIES.applyDecision, { requestId: input.requestId, decision });\n      context.df.setCustomStatus({ stage: 'decided', approved: decision.approved });\n      return { status: decision.approved ? 'approved' : 'rejected', decision, escalated: round === 2 };\n    }\n    if (round === 1) {\n      if (!context.df.isReplaying) context.log(`承認期限切れ。${input.manager} へエスカレーションします: ${input.requestId}`);\n      yield context.df.callActivity(ACTIVITIES.escalate, { requestId: input.requestId, to: input.manager, instanceId: context.df.instanceId });\n      context.df.setCustomStatus({ stage: 'escalated', approver: input.manager });\n    }\n  }\n  context.df.setCustomStatus({ stage: 'expired' });\n  return { status: 'expired', escalated: true };\n}\n\n/** 承認・却下の本文を検証する。 */\nexport function parseDecision(body: unknown): ApprovalDecision | undefined {\n  if (!body || typeof body !== 'object') return undefined;\n  const b = body as Record<string, unknown>;\n  if (typeof b.approved !== 'boolean' || typeof b.by !== 'string' || !b.by.trim()) return undefined;\n  if (b.comment !== undefined && (typeof b.comment !== 'string' || b.comment.length > 1000)) return undefined;\n  return { approved: b.approved, by: b.by.trim(), comment: b.comment as string | undefined };\n}\n\n/**\n * POST /api/approvals/{instanceId} … 承認者が押すボタンの先。\n * raiseEvent は対象が存在しない・終了済みでもエラーにならない（黙って捨てられる）ので、先に状態を確かめて 404 / 409 を返す。\n * 本番では承認者本人か（Entra の ID・署名付きリンク）を必ず確かめる。ここでは by を本文で受けているだけ。\n */\nexport async function raiseApprovalHandler(request: HttpRequest, client: DurableClient, context: InvocationContext): Promise<HttpResponseInit> {\n  const instanceId = request.params.instanceId ?? '';\n  if (!/^[A-Za-z0-9:_-]{1,100}$/.test(instanceId)) return { status: 400, jsonBody: { title: 'instanceId の形式が不正です' } };\n  let decision: ApprovalDecision | undefined;\n  try { decision = parseDecision(await request.json()); } catch { decision = undefined; }\n  if (!decision) return { status: 422, jsonBody: { title: '{ approved: boolean, by: string, comment?: string } を送ってください' } };\n  const status = await client.getStatus(instanceId).catch(() => undefined);\n  if (!status) return { status: 404, jsonBody: { title: '承認依頼が見つかりません' } };\n  if (status.runtimeStatus !== df.OrchestrationRuntimeStatus.Running) return { status: 409, jsonBody: { title: 'この承認依頼はすでに終了しています', runtimeStatus: status.runtimeStatus } };\n  await client.raiseEvent(instanceId, APPROVAL_EVENT, decision);\n  context.log(`承認イベントを送りました: ${instanceId} approved=${decision.approved}`);\n  return { status: 202, jsonBody: { instanceId, accepted: true } };\n}\n\nexport interface MonitorInput { jobId: string; pollSeconds?: number; expiresAt: string; attempt?: number }\nexport interface JobStatus { state: 'running' | 'succeeded' | 'failed'; detail?: string }\n\n/**\n * 監視パターン: 外部ジョブの完了を一定間隔で確認する。1 回ごとに continueAsNew で履歴を捨てて、入力（試行回数など）だけを引き継ぐ。\n * 期限（expiresAt）を過ぎたら諦める。間隔は 1 分〜1 時間（短すぎるとストレージの要求とコストが増える）。\n */\nexport function* jobMonitorOrchestrator(context: OrchestrationContext): Generator<Task, JobStatus | { state: 'timeout' } | undefined, unknown> {\n  const input = context.df.getInput<MonitorInput>();\n  const now = context.df.currentUtcDateTime;\n  if (now.getTime() >= Date.parse(input.expiresAt)) {\n    yield context.df.callActivity(ACTIVITIES.notify, { jobId: input.jobId, state: 'timeout' });\n    return { state: 'timeout' };\n  }\n  const status = (yield context.df.callActivity(ACTIVITIES.checkJob, input.jobId)) as JobStatus;\n  if (status.state !== 'running') {\n    yield context.df.callActivity(ACTIVITIES.notify, { jobId: input.jobId, ...status });\n    return status;\n  }\n  const poll = Math.min(Math.max(input.pollSeconds ?? 300, 60), 3600);\n  context.df.setCustomStatus({ attempt: (input.attempt ?? 0) + 1, lastState: status.state });\n  yield context.df.createTimer(new Date(now.getTime() + poll * 1000));\n  context.df.continueAsNew({ ...input, attempt: (input.attempt ?? 0) + 1 } satisfies MonitorInput);\n  return undefined;\n}\n\nexport type ActivityImpl = (input: unknown, context: InvocationContext) => Promise<unknown>;\n\n/** 登録。開始はアプリ側から client.startNew(ORCHESTRATORS.approval, { instanceId: `approval-${requestId}`, input })。 */\nexport function registerHumanInteractionFunctions(activities: Record<keyof typeof ACTIVITIES, ActivityImpl>): void {\n  df.app.orchestration(ORCHESTRATORS.approval, approvalOrchestrator);\n  df.app.orchestration(ORCHESTRATORS.monitor, jobMonitorOrchestrator);\n  for (const [key, name] of Object.entries(ACTIVITIES) as [keyof typeof ACTIVITIES, string][]) df.app.activity(name, { handler: activities[key] });\n  df.app.client.http('raiseApproval', { route: 'approvals/{instanceId}', methods: ['POST'], authLevel: 'function', handler: raiseApprovalHandler });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// 承認フローと監視の登録・開始の例。\nimport * as df from 'durable-functions';\nimport { app, type HttpRequest, type InvocationContext } from '@azure/functions';\nimport { ORCHESTRATORS, registerHumanInteractionFunctions, type ApprovalInput, type MonitorInput } from './azureDurableHumanInteraction';\n\nregisterHumanInteractionFunctions({\n  // メールや Teams に「承認 / 却下」ボタンを送る。ボタンの先は POST /api/approvals/{instanceId}\n  requestApproval: async (i) => { console.log('承認依頼を送信', i); return null; },\n  escalate: async (i) => { console.log('上長へエスカレーション', i); return null; },\n  applyDecision: async (i) => { console.log('決定を反映', i); return null; },\n  checkJob: async (jobId) => ({ state: Math.random() < 0.2 ? 'succeeded' : 'running', detail: String(jobId) }), // ← アクティビティでは乱数・I/O 可\n  notify: async (i) => { console.log('ジョブ終了', i); return null; },\n});\n\n// 経費申請が作られたら承認フローを開始（instanceId を申請 ID から決めて二重起動を防ぐ）\napp.http('submitExpense', {\n  route: 'expenses/{id}/submit', methods: ['POST'], authLevel: 'function', extraInputs: [df.input.durableClient()],\n  handler: async (req: HttpRequest, ctx: InvocationContext) => {\n    const client = df.getClient(ctx);\n    const input: ApprovalInput = { requestId: req.params.id!, requester: 'alice@example.com', approver: 'bob@example.com', manager: 'carol@example.com', timeoutHours: 48 };\n    const instanceId = await client.startNew(ORCHESTRATORS.approval, { instanceId: `approval-${input.requestId}`, input });\n    return client.createCheckStatusResponse(req, instanceId);\n  },\n});\n\n// バッチ ジョブの監視を開始（6 時間で諦める）\napp.http('watchJob', {\n  route: 'jobs/{jobId}/watch', methods: ['POST'], authLevel: 'function', extraInputs: [df.input.durableClient()],\n  handler: async (req: HttpRequest, ctx: InvocationContext) => {\n    const client = df.getClient(ctx);\n    const input: MonitorInput = { jobId: req.params.jobId!, pollSeconds: 120, expiresAt: new Date(Date.now() + 6 * 3600_000).toISOString() }; // ← ここ（クライアント側）なら new Date() でよい\n    const instanceId = await client.startNew(ORCHESTRATORS.monitor, { instanceId: `monitor-${input.jobId}`, input });\n    return client.createCheckStatusResponse(req, instanceId);\n  },\n});\n",
+      "role": "example"
+    },
+    {
+      "name": "azureDurableHumanInteraction.test.ts",
+      "language": "typescript",
+      "code": "import { HttpRequest, InvocationContext } from '@azure/functions';\nimport type { DurableClient, OrchestrationContext } from 'durable-functions';\nimport { describe, expect, it } from 'vitest';\nimport { ACTIVITIES, APPROVAL_EVENT, approvalOrchestrator, jobMonitorOrchestrator, parseDecision, raiseApprovalHandler } from './azureDurableHumanInteraction';\n\ntype T = { kind: string; name?: string; input?: unknown; fireAt?: Date; isCompleted: boolean; isFaulted: boolean; result?: unknown; isCanceled?: boolean; cancel?: () => void; tasks?: T[] };\n\n/**\n * 偽の context でオーケストレーターを動かす。Task.any は scenario.any() が勝者（'event' | 'timer'）を決める。\n * イベントの結果は scenario.event()、アクティビティの結果は scenario.activity() が返す。\n */\nfunction run<R>(orch: (c: OrchestrationContext) => Generator<unknown, R, unknown>, input: unknown, scenario: { any?: () => 'event' | 'timer'; event?: () => unknown; activity?: (name: string, input: unknown) => unknown }) {\n  const log: T[] = [];\n  const timers: T[] = [];\n  const statuses: unknown[] = [];\n  let continued: unknown;\n  const now = new Date('2026-11-28T00:00:00Z');\n  const mk = (t: Partial<T>): T => ({ isCompleted: false, isFaulted: false, ...t }) as T;\n  const ctx = {\n    log: () => {},\n    df: {\n      instanceId: 'approval-r1', isReplaying: false, currentUtcDateTime: now,\n      getInput: () => input,\n      callActivity: (name: string, i: unknown) => mk({ kind: 'activity', name, input: i }),\n      createTimer: (fireAt: Date) => { const t = mk({ kind: 'timer', fireAt, isCanceled: false }); t.cancel = () => { t.isCanceled = true; }; timers.push(t); return t; },\n      waitForExternalEvent: (name: string) => mk({ kind: 'event', name }),\n      setCustomStatus: (s: unknown) => statuses.push(s),\n      continueAsNew: (i: unknown) => { continued = i; },\n      Task: { any: (tasks: T[]) => mk({ kind: 'any', tasks }) },\n    },\n  } as unknown as OrchestrationContext;\n  const gen = orch(ctx);\n  let step = gen.next();\n  while (!step.done) {\n    const t = step.value as T;\n    log.push(t);\n    let value: unknown;\n    if (t.kind === 'activity') value = scenario.activity?.(t.name!, t.input) ?? null;\n    else if (t.kind === 'timer') value = undefined;\n    else if (t.kind === 'any') {\n      const winnerKind = scenario.any!();\n      const winner = t.tasks!.find((x) => x.kind === winnerKind)!;\n      winner.isCompleted = true;\n      if (winnerKind === 'event') winner.result = scenario.event!();\n      value = winner;\n    }\n    step = gen.next(value);\n  }\n  return { result: step.value, log, timers, statuses, continued };\n}\nconst input = { requestId: 'r1', requester: 'alice@example.com', approver: 'bob@example.com', manager: 'carol@example.com', timeoutHours: 24 };\nconst activityNames = (log: T[]) => log.filter((t) => t.kind === 'activity').map((t) => t.name);\n\ndescribe('approvalOrchestrator', () => {\n  it('期限内に承認されたらタイマーを cancel して反映する', () => {\n    const r = run(approvalOrchestrator, input, { any: () => 'event', event: () => ({ approved: true, by: 'bob@example.com' }) });\n    expect(r.result).toEqual({ status: 'approved', decision: { approved: true, by: 'bob@example.com' }, escalated: false });\n    expect(r.timers).toHaveLength(1);\n    expect(r.timers[0]!.isCanceled).toBe(true);\n    expect(r.timers[0]!.fireAt!.toISOString()).toBe('2026-11-29T00:00:00.000Z'); // currentUtcDateTime + 24h\n    expect(activityNames(r.log)).toEqual([ACTIVITIES.requestApproval, ACTIVITIES.applyDecision]);\n    expect(r.log.find((t) => t.kind === 'any')!.tasks!.map((t) => t.kind === 'event' ? `${t.kind}:${t.name}` : t.kind)).toEqual([`event:${APPROVAL_EVENT}`, 'timer']);\n  });\n  it('期限切れならエスカレーションし、上長の却下を受け付ける', () => {\n    const winners: ('event' | 'timer')[] = ['timer', 'event'];\n    const r = run(approvalOrchestrator, input, { any: () => winners.shift()!, event: () => ({ approved: false, by: 'carol@example.com', comment: '予算超過' }) });\n    expect(r.result).toMatchObject({ status: 'rejected', escalated: true });\n    expect(activityNames(r.log)).toEqual([ACTIVITIES.requestApproval, ACTIVITIES.escalate, ACTIVITIES.applyDecision]);\n    expect(r.timers.map((t) => t.isCanceled)).toEqual([false, true]);\n    expect(r.statuses).toContainEqual({ stage: 'escalated', approver: 'carol@example.com' });\n  });\n  it('2 回とも期限切れなら expired', () => {\n    const r = run(approvalOrchestrator, input, { any: () => 'timer' });\n    expect(r.result).toEqual({ status: 'expired', escalated: true });\n    expect(r.statuses.at(-1)).toEqual({ stage: 'expired' });\n  });\n});\n\ndescribe('jobMonitorOrchestrator', () => {\n  const base = { jobId: 'j1', expiresAt: '2026-11-29T00:00:00Z', pollSeconds: 10 };\n  it('実行中ならタイマー（間隔は 60 秒以上に丸める）で待って continueAsNew', () => {\n    const r = run(jobMonitorOrchestrator, base, { activity: (n) => (n === ACTIVITIES.checkJob ? { state: 'running' } : null) });\n    expect(r.timers[0]!.fireAt!.toISOString()).toBe('2026-11-28T00:01:00.000Z');\n    expect(r.continued).toEqual({ ...base, attempt: 1 });\n    expect(r.result).toBeUndefined();\n  });\n  it('完了したら通知して終わる。期限を過ぎていれば timeout', () => {\n    const done = run(jobMonitorOrchestrator, { ...base, attempt: 4 }, { activity: (n) => (n === ACTIVITIES.checkJob ? { state: 'succeeded' } : null) });\n    expect(done.result).toEqual({ state: 'succeeded' });\n    expect(done.continued).toBeUndefined();\n    expect(activityNames(done.log)).toEqual([ACTIVITIES.checkJob, ACTIVITIES.notify]);\n    const late = run(jobMonitorOrchestrator, { ...base, expiresAt: '2026-11-27T00:00:00Z' }, {});\n    expect(late.result).toEqual({ state: 'timeout' });\n  });\n});\n\ndescribe('raiseApprovalHandler', () => {\n  function client(runtimeStatus?: string) {\n    const raised: unknown[] = [];\n    const c = {\n      getStatus: async () => (runtimeStatus ? { runtimeStatus } : undefined),\n      raiseEvent: async (id: string, name: string, data: unknown) => { raised.push({ id, name, data }); },\n    };\n    return { c: c as unknown as DurableClient, raised };\n  }\n  const req = (id: string, body: unknown) => new HttpRequest({ method: 'POST', url: `http://localhost/api/approvals/${id}`, params: { instanceId: id }, body: { string: JSON.stringify(body) }, headers: { 'content-type': 'application/json' } });\n  const ctx = () => new InvocationContext({ logHandler: () => {} });\n\n  it('待機中のインスタンスにイベントを送る', async () => {\n    const { c, raised } = client('Running');\n    const res = await raiseApprovalHandler(req('approval-r1', { approved: true, by: 'bob@example.com' }), c, ctx());\n    expect(res.status).toBe(202);\n    expect(raised).toEqual([{ id: 'approval-r1', name: APPROVAL_EVENT, data: { approved: true, by: 'bob@example.com', comment: undefined } }]);\n  });\n  it('存在しない → 404、終了済み → 409、本文が不正 → 422', async () => {\n    expect((await raiseApprovalHandler(req('x', { approved: true, by: 'b' }), client().c, ctx())).status).toBe(404);\n    const done = client('Completed');\n    expect((await raiseApprovalHandler(req('x', { approved: true, by: 'b' }), done.c, ctx())).status).toBe(409);\n    expect(done.raised).toHaveLength(0);\n    expect((await raiseApprovalHandler(req('x', { approved: 'yes' }), client('Running').c, ctx())).status).toBe(422);\n    expect((await raiseApprovalHandler(req('a b', { approved: true, by: 'b' }), client('Running').c, ctx())).status).toBe(400);\n  });\n  it('parseDecision', () => {\n    expect(parseDecision({ approved: false, by: ' x ', comment: 'c' })).toEqual({ approved: false, by: 'x', comment: 'c' });\n    expect(parseDecision({ approved: true, by: '' })).toBeUndefined();\n    expect(parseDecision(null)).toBeUndefined();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "外部イベントとタイマーを Task.any で競わせ、承認が先ならタイマーを cancel し、期限切れなら上長へエスカレーションしてもう 1 度待つ承認フロー。インスタンスの状態を確かめてから raiseEvent する HTTP 関数と、タイマーと continueAsNew で履歴を増やさずに外部ジョブを監視するパターンも含む。",
+    "useCases": [
+      "Azure の Azure Durable Functions を TypeScript から公式 SDK で使う案件の実装で。",
+      "外部イベントとタイマーを Task.any で競わせ、承認が先ならタイマーを cancel し、期限切れなら上長へエスカレーションしてもう 1 度待つ承認フロー。インスタンスの状態を確かめてから raiseEvent する HTTP 関数と、タイマーと continueAsNew で履歴を増やさずに外部ジョブを監視するパターンも含む。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azureDurableHumanInteraction.ts",
+      "Azure",
+      "Azure Durable Functions",
+      "Durable Functions で承認フロー",
+      "waitForExternalEvent とタイムアウト",
+      "Durable Functions の監視パターン",
+      "raiseEvent で外部イベントを送る",
+      "durable-functions",
+      "azure-functions",
+      "human-interaction",
+      "approval",
+      "monitor"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "durable-functions",
+        "range": "^3.6.0",
+        "kind": "runtime",
+        "notes": "Durable Functions の Node.js SDK（v4 プログラミングモデル用）。"
+      },
+      {
+        "name": "@azure/functions",
+        "range": "^4.17.1",
+        "kind": "runtime",
+        "notes": "HttpRequest・InvocationContext の型。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install durable-functions @azure/functions。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azureDurableHumanInteraction.ts",
+        "name": "APPROVAL_EVENT",
+        "declaration": "export const APPROVAL_EVENT"
+      },
+      {
+        "file": "azureDurableHumanInteraction.ts",
+        "name": "ACTIVITIES",
+        "declaration": "export const ACTIVITIES"
+      },
+      {
+        "file": "azureDurableHumanInteraction.ts",
+        "name": "ORCHESTRATORS",
+        "declaration": "export const ORCHESTRATORS"
+      },
+      {
+        "file": "azureDurableHumanInteraction.ts",
+        "name": "ApprovalInput",
+        "declaration": "export interface ApprovalInput { requestId: string; requester: string; approver: string; manager: string; timeoutHours?: number }"
+      },
+      {
+        "file": "azureDurableHumanInteraction.ts",
+        "name": "ApprovalDecision",
+        "declaration": "export interface ApprovalDecision { approved: boolean; by: string; comment?: string }"
+      },
+      {
+        "file": "azureDurableHumanInteraction.ts",
+        "name": "ApprovalOutcome",
+        "declaration": "export type ApprovalOutcome = { status: 'approved' | 'rejected'; decision: ApprovalDecision; escalated: boolean } | { status: 'expired'; escalated: true };"
+      },
+      {
+        "file": "azureDurableHumanInteraction.ts",
+        "name": "approvalOrchestrator",
+        "declaration": "export function* approvalOrchestrator(context: OrchestrationContext): Generator<Task, ApprovalOutcome, unknown>;"
+      },
+      {
+        "file": "azureDurableHumanInteraction.ts",
+        "name": "parseDecision",
+        "declaration": "export function parseDecision(body: unknown): ApprovalDecision | undefined;"
+      },
+      {
+        "file": "azureDurableHumanInteraction.ts",
+        "name": "raiseApprovalHandler",
+        "declaration": "export async function raiseApprovalHandler(request: HttpRequest, client: DurableClient, context: InvocationContext): Promise<HttpResponseInit>;"
+      },
+      {
+        "file": "azureDurableHumanInteraction.ts",
+        "name": "MonitorInput",
+        "declaration": "export interface MonitorInput { jobId: string; pollSeconds?: number; expiresAt: string; attempt?: number }"
+      },
+      {
+        "file": "azureDurableHumanInteraction.ts",
+        "name": "JobStatus",
+        "declaration": "export interface JobStatus { state: 'running' | 'succeeded' | 'failed'; detail?: string }"
+      },
+      {
+        "file": "azureDurableHumanInteraction.ts",
+        "name": "jobMonitorOrchestrator",
+        "declaration": "export function* jobMonitorOrchestrator(context: OrchestrationContext): Generator<Task, JobStatus | { state: 'timeout' } | undefined, unknown>;"
+      },
+      {
+        "file": "azureDurableHumanInteraction.ts",
+        "name": "ActivityImpl",
+        "declaration": "export type ActivityImpl = (input: unknown, context: InvocationContext) => Promise<unknown>;"
+      },
+      {
+        "file": "azureDurableHumanInteraction.ts",
+        "name": "registerHumanInteractionFunctions",
+        "declaration": "export function registerHumanInteractionFunctions(activities: Record<keyof typeof ACTIVITIES, ActivityImpl>): void;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azureDurableHumanInteraction.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（azureDurableHumanInteraction.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "タイマーを cancel しないとインスタンスは期限まで終わらない。raiseEvent は存在しない・終了済みのインスタンスでもエラーにならないので先に状態を確かめる。承認 HTTP では承認者本人かの確認（Entra ID・署名付きリンク）を別途実装する。",
+      "同梱テストで偽の context によりオーケストレーターを動かし、承認・エスカレーション後の却下・期限切れ・タイマーの cancel と期限時刻、監視の continueAsNew と間隔の丸め・完了・タイムアウト、raiseEvent の 202／404／409／422／400 を確認。Durable Functions のホスト上での実行は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（azureDurableHumanInteraction.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azureDurableHumanInteraction.ts",
+    "commit": null,
+    "sha256": "9e9aff0c3b2237d4cc8f6e5f98a28d48bf5691dab97278b4b37530ab5aa5a365",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azureDurableHumanInteraction.ts",
+      "path": "scripts/catalog/cloud-library/azure/azureDurableHumanInteraction.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "7a98b2b5a45b532f8673e72cfb7fd36712540ded278a8fbbec564b0e819c0062",
+    "checkedAt": "2026-11-28T09:27:02.824Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.292Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.824Z"
+      }
+    ]
+  }
+}

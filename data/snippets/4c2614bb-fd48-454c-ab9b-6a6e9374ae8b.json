@@ -1,0 +1,197 @@
+{
+  "schemaVersion": 2,
+  "id": "4c2614bb-fd48-454c-ab9b-6a6e9374ae8b",
+  "title": "Amazon S3 のオブジェクト操作（AWS SDK v3 公式 SDK 版・IAM ロール：上書き禁止の put・Buffer で get・head の 404・一覧のページング・署名付き GET / PUT）",
+  "description": "S3Client を受け取り、Content-Type 付きのアップロード（IfNoneMatch '*' で作成のみ）、Buffer での取得、存在確認、paginateListObjectsV2 による一覧、削除、getSignedUrl による署名付き GET / PUT URL の発行を行う。\n前提・注意: 必要な権限は s3:PutObject / GetObject / ListBucket / DeleteObject。署名付き URL の有効期限は最大 7 日だが、IAM ロールの一時資格情報で署名するとセッションの失効時刻で先に切れる。get は全体をメモリに読むので大きいファイルはストリームで扱う。SDK を使わない SigV4 版は biz-library の s3Presign.ts。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @aws-sdk/client-s3 @aws-sdk/s3-request-presigner。\n認証: 認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。\n検証: 同梱テスト（send を差し替えた S3Client）で IfNoneMatch の 412・NoSuchKey / NotFound の 404・ContinuationToken のページングを確認し、署名付き URL は本物の getSignedUrl でオフライン生成して有効期限・SignedHeaders を確認。実際の AWS への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "AWS",
+    "TypeScript",
+    "S3"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "aws",
+    "クラウド",
+    "公式SDK",
+    "S3",
+    "aws",
+    "s3",
+    "object-storage",
+    "presigned-url",
+    "iam-role",
+    "official-sdk",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "awsS3Storage.ts",
+      "language": "typescript",
+      "code": "/**\n * Amazon S3 のオブジェクト操作（AWS SDK for JavaScript v3・公式 SDK 版）。\n * 資格情報は既定のチェーン（Lambda / ECS / EC2 の IAM ロール、ローカルは AWS_PROFILE 等）に任せ、コードにキーを書かない。\n * 提供: put（Content-Type・IfNoneMatch '*' で上書き禁止）・get を Buffer で・head で存在確認（404 → undefined）・\n * paginateListObjectsV2 での一覧・削除・getSignedUrl による署名付き GET / PUT（有効期限は最大 7 日）。\n * 再試行（スロットリング・5xx）は SDK 既定（standard・3 回）に任せ、ここでは重ねない。\n */\nimport {\n  DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client, paginateListObjectsV2,\n  type S3ClientConfig,\n} from '@aws-sdk/client-s3';\nimport { getSignedUrl } from '@aws-sdk/s3-request-presigner';\n\n/** SigV4 の署名付き URL の有効期限の上限（7 日）。IAM ロールの一時資格情報では、セッションの失効時刻で先に切れる。 */\nexport const S3_PRESIGN_MAX_SECONDS = 7 * 24 * 60 * 60;\n\n/** リージョンは引数か AWS_REGION。資格情報は渡さない（既定のチェーン）。 */\nexport function createS3Client(region = process.env.AWS_REGION, extra: Omit<S3ClientConfig, 'region' | 'credentials'> = {}): S3Client {\n  if (!region) throw new Error('リージョンを引数か環境変数 AWS_REGION で指定してください');\n  return new S3Client({ region, ...extra });\n}\n\n/** IfNoneMatch '*' の put で、同じキーが既にある（412 PreconditionFailed）。 */\nexport class S3ObjectExistsError extends Error {\n  constructor(readonly bucket: string, readonly key: string) { super(`s3://${bucket}/${key} は既に存在します（上書き禁止）`); this.name = 'S3ObjectExistsError'; }\n}\n\nexport interface S3ObjectInfo { key: string; size: number; etag?: string; lastModified?: Date; contentType?: string; metadata?: Record<string, string> }\nexport interface S3GetResult extends S3ObjectInfo { body: Buffer }\nexport interface S3PutOptions {\n  contentType?: string;\n  /** false で上書きを禁止する（IfNoneMatch: '*'。既にあれば S3ObjectExistsError）。既定 true。 */\n  overwrite?: boolean;\n  /** x-amz-meta-*。キーは小文字で返ってくる。ASCII 以外はヘッダーに入らないので避ける。 */\n  metadata?: Record<string, string>;\n  cacheControl?: string;\n}\n\nconst statusOf = (e: unknown) => (e as { $metadata?: { httpStatusCode?: number } } | null)?.$metadata?.httpStatusCode;\nconst nameOf = (e: unknown) => (e instanceof Error ? e.name : undefined);\nconst isNotFound = (e: unknown) => statusOf(e) === 404 || nameOf(e) === 'NotFound' || nameOf(e) === 'NoSuchKey';\n\nfunction checkKey(key: string): string {\n  if (!key || key.startsWith('/') || Buffer.byteLength(key, 'utf8') > 1024) throw new RangeError(`オブジェクトキーが不正です（空・先頭の / ・1024 バイト超）: ${key}`);\n  return key;\n}\nfunction checkExpires(seconds: number): number {\n  if (!Number.isInteger(seconds) || seconds < 1 || seconds > S3_PRESIGN_MAX_SECONDS) throw new RangeError(`有効期限は 1〜${S3_PRESIGN_MAX_SECONDS} 秒の整数で指定してください: ${seconds}`);\n  return seconds;\n}\n\nexport class S3Storage {\n  constructor(readonly client: S3Client, readonly bucket: string) {\n    if (!bucket) throw new Error('バケット名が必要です');\n  }\n\n  /** アップロードする。overwrite: false なら作成のみ（同時に 2 つが作ろうとしても片方だけ成功する）。 */\n  async put(key: string, body: Buffer | Uint8Array | string, o: S3PutOptions = {}): Promise<{ etag?: string; versionId?: string }> {\n    try {\n      const res = await this.client.send(new PutObjectCommand({\n        Bucket: this.bucket, Key: checkKey(key), Body: body,\n        ContentType: o.contentType ?? (typeof body === 'string' ? 'text/plain; charset=utf-8' : 'application/octet-stream'),\n        CacheControl: o.cacheControl, Metadata: o.metadata,\n        ...(o.overwrite === false ? { IfNoneMatch: '*' } : {}),\n      }));\n      return { etag: res.ETag, versionId: res.VersionId };\n    } catch (e) {\n      // 412 = 既にある。409 ConditionalRequestConflict（同じキーへの同時書き込み）は再試行してよい失敗なのでそのまま投げる。\n      if (o.overwrite === false && (statusOf(e) === 412 || nameOf(e) === 'PreconditionFailed')) throw new S3ObjectExistsError(this.bucket, key);\n      throw e;\n    }\n  }\n\n  /** 中身を Buffer で読む。無ければ undefined。大きいファイルはストリームのまま扱う（ここは全部メモリに載せる）。 */\n  async get(key: string): Promise<S3GetResult | undefined> {\n    try {\n      const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: checkKey(key) }));\n      const bytes = res.Body ? await res.Body.transformToByteArray() : new Uint8Array();\n      return {\n        key, body: Buffer.from(bytes), size: res.ContentLength ?? bytes.byteLength, etag: res.ETag,\n        lastModified: res.LastModified, contentType: res.ContentType, metadata: res.Metadata,\n      };\n    } catch (e) {\n      if (isNotFound(e)) return undefined;\n      throw e;\n    }\n  }\n\n  /** 存在確認とメタデータ。HEAD は本文が無いので 404 は NotFound（NoSuchKey ではない）で返る。 */\n  async head(key: string): Promise<S3ObjectInfo | undefined> {\n    try {\n      const res = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: checkKey(key) }));\n      return { key, size: res.ContentLength ?? 0, etag: res.ETag, lastModified: res.LastModified, contentType: res.ContentType, metadata: res.Metadata };\n    } catch (e) {\n      if (isNotFound(e)) return undefined;\n      throw e;\n    }\n  }\n\n  async exists(key: string): Promise<boolean> { return (await this.head(key)) !== undefined; }\n\n  /** prefix 配下を順に列挙する（1 ページ最大 1000 件、ContinuationToken は SDK のページネーターが辿る）。 */\n  async *list(prefix = '', o: { pageSize?: number; startAfter?: string } = {}): AsyncGenerator<S3ObjectInfo> {\n    const pages = paginateListObjectsV2({ client: this.client, pageSize: o.pageSize }, { Bucket: this.bucket, Prefix: prefix, StartAfter: o.startAfter });\n    for await (const page of pages) {\n      for (const c of page.Contents ?? []) {\n        if (c.Key) yield { key: c.Key, size: c.Size ?? 0, etag: c.ETag, lastModified: c.LastModified };\n      }\n    }\n  }\n\n  /** 削除する。無いキーでも成功する（S3 の DELETE は冪等）。 */\n  async delete(key: string): Promise<void> {\n    await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: checkKey(key) }));\n  }\n\n  /** ダウンロード用の署名付き GET。downloadName を渡すと Content-Disposition: attachment で保存名を指定する。 */\n  presignGet(key: string, expiresInSeconds = 900, o: { downloadName?: string } = {}): Promise<string> {\n    const disposition = o.downloadName ? `attachment; filename*=UTF-8''${encodeURIComponent(o.downloadName)}` : undefined;\n    return getSignedUrl(this.client, new GetObjectCommand({ Bucket: this.bucket, Key: checkKey(key), ResponseContentDisposition: disposition }), { expiresIn: checkExpires(expiresInSeconds) });\n  }\n\n  /**\n   * ブラウザから直接アップロードさせる署名付き PUT。contentType を署名に含めるので、\n   * 送信側は同じ Content-Type ヘッダーで PUT する必要がある（違えば 403 SignatureDoesNotMatch）。\n   */\n  presignPut(key: string, contentType: string, expiresInSeconds = 900): Promise<string> {\n    return getSignedUrl(this.client, new PutObjectCommand({ Bucket: this.bucket, Key: checkKey(key), ContentType: contentType }), {\n      expiresIn: checkExpires(expiresInSeconds), signableHeaders: new Set(['content-type']),\n    });\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// 使用例: Lambda / ECS などの IAM ロールで動かす（キーは書かない）。必要な権限: s3:PutObject / GetObject / ListBucket / DeleteObject。\nimport { S3ObjectExistsError, S3Storage, createS3Client } from './awsS3Storage';\n\nconst storage = new S3Storage(createS3Client(), process.env.BUCKET_NAME ?? 'my-app-bucket');\n\n// 作成のみ（同じキーがあれば失敗させる）\ntry {\n  await storage.put('reports/2026-11.json', JSON.stringify({ total: 42 }), { contentType: 'application/json', overwrite: false });\n} catch (e) {\n  if (!(e instanceof S3ObjectExistsError)) throw e;\n  console.log('既に作成済みなのでスキップ');\n}\n\nconst report = await storage.get('reports/2026-11.json');\nconsole.log(report ? JSON.parse(report.body.toString('utf8')) : '無し');\n\nfor await (const obj of storage.list('reports/')) console.log(obj.key, obj.size);\n\n// ブラウザへ渡す URL（15 分）。PUT は同じ Content-Type で送ってもらう。\nconst downloadUrl = await storage.presignGet('reports/2026-11.json', 900, { downloadName: '11月レポート.json' });\nconst uploadUrl = await storage.presignPut('uploads/avatar.png', 'image/png', 300);\nconsole.log(downloadUrl, uploadUrl);\n\nawait storage.delete('reports/2026-11.json');\n",
+      "role": "example"
+    },
+    {
+      "name": "awsS3Storage.test.ts",
+      "language": "typescript",
+      "code": "import {\n  DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, NoSuchKey, NotFound, PutObjectCommand, S3Client, S3ServiceException,\n} from '@aws-sdk/client-s3';\nimport { describe, expect, it } from 'vitest';\nimport { S3ObjectExistsError, S3Storage, S3_PRESIGN_MAX_SECONDS, createS3Client } from './awsS3Storage';\n\n// テスト用のダミー資格情報（署名付き URL をオフラインで作るためだけ。実在のキーではない）。\nconst client = () => new S3Client({ region: 'ap-northeast-1', credentials: { accessKeyId: 'AKIDTESTONLY', secretAccessKey: 'test-only-secret' } });\nconst meta = (s: number) => ({ $metadata: { httpStatusCode: s } });\n\n/** client.send を差し替え、コマンドの型で振り分ける疑似 S3（メモリ上のバケット）。 */\nfunction fakeS3() {\n  const c = client();\n  const objects = new Map<string, { body: Uint8Array; contentType?: string; metadata?: Record<string, string> }>();\n  const calls: { input: Record<string, unknown> }[] = [];\n  const listTokens: unknown[] = []; // ページネーターは同じ input を書き換えて使い回すので、呼ばれた時点の値を控える\n  let seq = 0;\n  (c as unknown as { send: (cmd: { input: Record<string, unknown> }) => Promise<unknown> }).send = async (cmd) => {\n    calls.push(cmd);\n    const key = cmd.input.Key as string;\n    if (cmd instanceof PutObjectCommand) {\n      if (cmd.input.IfNoneMatch === '*' && objects.has(key)) throw new S3ServiceException({ name: 'PreconditionFailed', $fault: 'client', message: 'At least one of the pre-conditions you specified did not hold', ...meta(412) });\n      const b = cmd.input.Body;\n      objects.set(key, { body: typeof b === 'string' ? new TextEncoder().encode(b) : (b as Uint8Array), contentType: cmd.input.ContentType, metadata: cmd.input.Metadata });\n      return { ETag: `\"e${++seq}\"`, ...meta(200) };\n    }\n    if (cmd instanceof GetObjectCommand || cmd instanceof HeadObjectCommand) {\n      const o = objects.get(key);\n      if (!o) throw cmd instanceof GetObjectCommand ? new NoSuchKey({ message: 'The specified key does not exist.', ...meta(404) }) : new NotFound({ message: 'NotFound', ...meta(404) });\n      const base = { ContentLength: o.body.byteLength, ContentType: o.contentType, Metadata: o.metadata, ETag: '\"x\"', ...meta(200) };\n      return cmd instanceof GetObjectCommand ? { ...base, Body: { transformToByteArray: async () => o.body } } : base;\n    }\n    if (cmd instanceof ListObjectsV2Command) {\n      listTokens.push(cmd.input.ContinuationToken);\n      const all = [...objects.keys()].filter((k) => k.startsWith((cmd.input.Prefix as string) ?? '')).sort();\n      const start = Number(cmd.input.ContinuationToken ?? 0), size = (cmd.input.MaxKeys as number) ?? 1000;\n      const page = all.slice(start, start + size);\n      return { Contents: page.map((Key) => ({ Key, Size: objects.get(Key)!.body.byteLength })), NextContinuationToken: start + size < all.length ? String(start + size) : undefined, ...meta(200) };\n    }\n    if (cmd instanceof DeleteObjectCommand) { objects.delete(key); return meta(204); }\n    throw new Error('想定外のコマンド');\n  };\n  return { s: new S3Storage(c, 'bkt'), objects, calls, listTokens };\n}\n\ndescribe('put / get / head / delete', () => {\n  it('Content-Type を付けて書き、Buffer で読む', async () => {\n    const { s, calls } = fakeS3();\n    await s.put('a.json', '{\"x\":1}', { contentType: 'application/json', metadata: { owner: 'u1' } });\n    expect(calls[0]!.input).toMatchObject({ Bucket: 'bkt', Key: 'a.json', ContentType: 'application/json' });\n    expect(calls[0]!.input.IfNoneMatch).toBeUndefined();\n    const got = await s.get('a.json');\n    expect(Buffer.isBuffer(got!.body)).toBe(true);\n    expect(got!.body.toString('utf8')).toBe('{\"x\":1}');\n    expect(got!.metadata).toEqual({ owner: 'u1' });\n    expect(await s.put('b.bin', new Uint8Array([1]))).toEqual({ etag: '\"e2\"', versionId: undefined });\n    expect(calls[2]!.input.ContentType).toBe('application/octet-stream');\n  });\n  it('overwrite: false は IfNoneMatch \"*\" を付け、412 を S3ObjectExistsError にする', async () => {\n    const { s, calls } = fakeS3();\n    await s.put('k', 'v1', { overwrite: false });\n    expect(calls[0]!.input.IfNoneMatch).toBe('*');\n    await expect(s.put('k', 'v2', { overwrite: false })).rejects.toBeInstanceOf(S3ObjectExistsError);\n    expect((await s.get('k'))!.body.toString()).toBe('v1');\n  });\n  it('無いキーは get / head とも undefined、他のエラーはそのまま投げる', async () => {\n    const { s } = fakeS3();\n    expect(await s.get('none')).toBeUndefined();\n    expect(await s.head('none')).toBeUndefined();\n    expect(await s.exists('none')).toBe(false);\n    await s.put('k', 'abc');\n    expect(await s.head('k')).toMatchObject({ key: 'k', size: 3 });\n    await s.delete('k');\n    expect(await s.exists('k')).toBe(false);\n    const c = client();\n    (c as unknown as { send: () => Promise<never> }).send = async () => { throw new S3ServiceException({ name: 'AccessDenied', $fault: 'client', message: 'Access Denied', ...meta(403) }); };\n    await expect(new S3Storage(c, 'bkt').head('k')).rejects.toThrow(/Access Denied/);\n  });\n  it('不正なキーは送信前に拒否する', async () => {\n    const { s, calls } = fakeS3();\n    await expect(s.put('', 'x')).rejects.toThrow(RangeError);\n    await expect(s.get('/abs')).rejects.toThrow(RangeError);\n    expect(calls).toHaveLength(0);\n  });\n});\n\ndescribe('list（paginateListObjectsV2）', () => {\n  it('継続トークンを辿って prefix 配下を全件返す', async () => {\n    const { s, listTokens } = fakeS3();\n    for (let i = 0; i < 5; i++) await s.put(`logs/${i}.txt`, 'x');\n    await s.put('other.txt', 'x');\n    const keys: string[] = [];\n    for await (const o of s.list('logs/', { pageSize: 2 })) keys.push(o.key);\n    expect(keys).toEqual(['logs/0.txt', 'logs/1.txt', 'logs/2.txt', 'logs/3.txt', 'logs/4.txt']);\n    expect(listTokens).toEqual([undefined, '2', '4']);\n  });\n});\n\ndescribe('署名付き URL（getSignedUrl・本物の署名）', () => {\n  it('GET は有効期限と保存名を含む', async () => {\n    const url = new URL(await new S3Storage(client(), 'bkt').presignGet('dir/レポート.pdf', 600, { downloadName: '報告書.pdf' }));\n    expect(url.hostname).toBe('bkt.s3.ap-northeast-1.amazonaws.com');\n    expect(decodeURIComponent(url.pathname)).toBe('/dir/レポート.pdf');\n    expect(url.searchParams.get('X-Amz-Expires')).toBe('600');\n    expect(url.searchParams.get('X-Amz-Signature')).toMatch(/^[0-9a-f]{64}$/);\n    expect(url.searchParams.get('response-content-disposition')).toBe(`attachment; filename*=UTF-8''${encodeURIComponent('報告書.pdf')}`);\n  });\n  it('PUT は Content-Type を署名に含める', async () => {\n    const url = new URL(await new S3Storage(client(), 'bkt').presignPut('up/a.png', 'image/png', 300));\n    expect(url.searchParams.get('X-Amz-SignedHeaders')!.split(';')).toContain('content-type');\n    expect(url.searchParams.get('X-Amz-Expires')).toBe('300');\n  });\n  it('有効期限は 1 秒〜7 日', () => {\n    const s = new S3Storage(client(), 'bkt');\n    expect(() => s.presignGet('k', S3_PRESIGN_MAX_SECONDS + 1)).toThrow(RangeError);\n    expect(() => s.presignPut('k', 'text/plain', 0)).toThrow(RangeError);\n  });\n});\n\ndescribe('createS3Client', () => {\n  it('リージョンが無ければ失敗する', () => {\n    const saved = process.env.AWS_REGION;\n    delete process.env.AWS_REGION;\n    try { expect(() => createS3Client()).toThrow(/AWS_REGION/); } finally { if (saved !== undefined) process.env.AWS_REGION = saved; }\n    expect(createS3Client('us-west-2')).toBeInstanceOf(S3Client);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "S3Client を受け取り、Content-Type 付きのアップロード（IfNoneMatch '*' で作成のみ）、Buffer での取得、存在確認、paginateListObjectsV2 による一覧、削除、getSignedUrl による署名付き GET / PUT URL の発行を行う。",
+    "useCases": [
+      "AWS の S3 を TypeScript から公式 SDK で使う案件の実装で。",
+      "S3Client を受け取り、Content-Type 付きのアップロード（IfNoneMatch '*' で作成のみ）、Buffer での取得、存在確認、paginateListObjectsV2 による一覧、削除、getSignedUrl による署名付き GET / PUT URL の発行を行う。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "awsS3Storage.ts",
+      "AWS",
+      "S3",
+      "S3 を公式 SDK で使いたい",
+      "S3 の署名付き URL を SDK で作る",
+      "S3 に上書きせずにアップロード",
+      "S3 のオブジェクトの存在確認",
+      "aws",
+      "s3",
+      "object-storage",
+      "presigned-url",
+      "iam-role",
+      "official-sdk"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@aws-sdk/client-s3",
+        "range": "^3.1179.0",
+        "kind": "runtime",
+        "notes": "公式 SDK（AWS SDK for JavaScript v3）。"
+      },
+      {
+        "name": "@aws-sdk/s3-request-presigner",
+        "range": "^3.1179.0",
+        "kind": "runtime",
+        "notes": "署名付き URL（getSignedUrl）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @aws-sdk/client-s3 @aws-sdk/s3-request-presigner。",
+      "認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "awsS3Storage.ts",
+        "name": "S3_PRESIGN_MAX_SECONDS",
+        "declaration": "export const S3_PRESIGN_MAX_SECONDS"
+      },
+      {
+        "file": "awsS3Storage.ts",
+        "name": "createS3Client",
+        "declaration": "export function createS3Client(region = process.env.AWS_REGION, extra: Omit<S3ClientConfig, 'region' | 'credentials'> = {}): S3Client;"
+      },
+      {
+        "file": "awsS3Storage.ts",
+        "name": "S3ObjectExistsError",
+        "declaration": "export class S3ObjectExistsError"
+      },
+      {
+        "file": "awsS3Storage.ts",
+        "name": "S3ObjectInfo",
+        "declaration": "export interface S3ObjectInfo { key: string; size: number; etag?: string; lastModified?: Date; contentType?: string; metadata?: Record<string, string> }"
+      },
+      {
+        "file": "awsS3Storage.ts",
+        "name": "S3GetResult",
+        "declaration": "export interface S3GetResult extends S3ObjectInfo { body: Buffer }"
+      },
+      {
+        "file": "awsS3Storage.ts",
+        "name": "S3PutOptions",
+        "declaration": "export interface S3PutOptions {\n  contentType?: string;\n  /** false で上書きを禁止する（IfNoneMatch: '*'。既にあれば S3ObjectExistsError）。既定 true。 */\n  overwrite?: boolean;\n  /** x-amz-meta-*。キーは小文字で返ってくる。ASCII 以外はヘッダーに入らないので避ける。 */\n  metadata?: Record<string, string>;\n  cacheControl?: string;\n}"
+      },
+      {
+        "file": "awsS3Storage.ts",
+        "name": "S3Storage",
+        "declaration": "export class S3Storage"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル awsS3Storage.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（awsS3Storage.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "必要な権限は s3:PutObject / GetObject / ListBucket / DeleteObject。署名付き URL の有効期限は最大 7 日だが、IAM ロールの一時資格情報で署名するとセッションの失効時刻で先に切れる。get は全体をメモリに読むので大きいファイルはストリームで扱う。SDK を使わない SigV4 版は biz-library の s3Presign.ts。",
+      "同梱テスト（send を差し替えた S3Client）で IfNoneMatch の 412・NoSuchKey / NotFound の 404・ContinuationToken のページングを確認し、署名付き URL は本物の getSignedUrl でオフライン生成して有効期限・SignedHeaders を確認。実際の AWS への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（awsS3Storage.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/aws/awsS3Storage.ts",
+    "commit": null,
+    "sha256": "16db27b727590721c358ec3ecca39005a9950e4010470f4e910e48fec830a00c",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "awsS3Storage.ts",
+      "path": "scripts/catalog/cloud-library/aws/awsS3Storage.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "7eaa7d125ff1ab8f2318e4c130f66da2fff3f6fb570b1d64ae020a0e19f65bec",
+    "checkedAt": "2026-11-28T09:27:02.827Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.293Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.827Z"
+      }
+    ]
+  }
+}

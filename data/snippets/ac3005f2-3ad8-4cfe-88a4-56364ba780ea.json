@@ -1,0 +1,238 @@
+{
+  "schemaVersion": 2,
+  "id": "ac3005f2-3ad8-4cfe-88a4-56364ba780ea",
+  "title": "Azure OpenAI のチャット補完（Python・openai の AzureOpenAI・Entra ID 認証（get_bearer_token_provider）：補完・文字列のストリーミング・max_retries・コンテンツフィルター）",
+  "description": "openai パッケージの AzureOpenAI に azure_ad_token_provider=get_bearer_token_provider(credential, \"https://cognitiveservices.azure.com/.default\") を渡して API キーなしで呼ぶ。チャット補完（本文・finish_reason・トークン数）と、本文の断片を返すストリーミングのジェネレーターを提供し、入力・出力のコンテンツフィルターを ContentFilteredError にする。\n前提・注意: 実行する ID に「Cognitive Services OpenAI User」を割り当てる。model にはデプロイ名を渡す。api_version は既定 2024-10-21（OPENAI_API_VERSION で上書き）。429 / 5xx は openai クライアントが max_retries 回まで再試行するので重ねない。Azure はストリームの最初に choices が空のチャンクを送る。\n動作環境: Python 3.10 以上。pip install openai azure-identity azure-core。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テスト（httpx2.MockTransport を http_client に渡した本物の AzureOpenAI）で Bearer トークン・api-key なし・デプロイの URL と api-version・本文のパラメーター・SSE のストリーミング・入力（400 content_filter）と出力のフィルターを確認。実際の Azure への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "Python",
+    "Azure OpenAI"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Azure OpenAI",
+    "azure",
+    "python",
+    "azure-openai",
+    "openai",
+    "llm",
+    "streaming",
+    "entra-id",
+    "managed-identity",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azure_openai.py",
+      "language": "python",
+      "code": "\"\"\"Azure OpenAI のチャット補完（openai パッケージの AzureOpenAI + Microsoft Entra ID 認証。API キーなし）。\n\n- ``azure_ad_token_provider=get_bearer_token_provider(credential, \"https://cognitiveservices.azure.com/.default\")``\n  を渡すと、リクエストのたびに資格情報のキャッシュからトークンを取り、期限前に自動で更新する。\n- ``model`` にはモデル名ではなく「デプロイ名」を渡す。\n- 429 / 5xx / タイムアウトは openai クライアントが ``max_retries`` 回まで再試行する（Retry-After に従う）。ここで重ねない。\n- ストリーミングは文字列のジェネレーター。Azure は最初に choices が空のチャンク（プロンプトのフィルター結果）を送るので飛ばす。\n- コンテンツフィルターで止められたら ContentFilteredError（入力側は 400 code=content_filter、出力側は finish_reason）。\n\n必要なロール: 「Cognitive Services OpenAI User」（推論のみ）。\n\"\"\"\nfrom __future__ import annotations\n\nimport os\nfrom collections.abc import Iterable, Iterator, Mapping\nfrom dataclasses import dataclass\nfrom typing import Any, Optional\n\nimport openai\nfrom azure.core.credentials import TokenCredential\nfrom azure.identity import get_bearer_token_provider\nfrom openai import AzureOpenAI\n\nCOGNITIVE_SERVICES_SCOPE = \"https://cognitiveservices.azure.com/.default\"\nDEFAULT_API_VERSION = \"2024-10-21\"  # GA 版。新しい機能を使うときは OPENAI_API_VERSION で上書きする\n\nMessage = Mapping[str, Any]\n\n\nclass ContentFilteredError(Exception):\n    \"\"\"Azure のコンテンツフィルターで入力または出力が止められた。\"\"\"\n\n\n@dataclass(frozen=True)\nclass ChatResult:\n    text: str\n    finish_reason: Optional[str]\n    prompt_tokens: int\n    completion_tokens: int\n\n\ndef create_azure_openai_client(\n    endpoint: str,\n    credential: TokenCredential,\n    *,\n    api_version: Optional[str] = None,\n    max_retries: int = 3,\n    timeout: float = 60.0,\n    **kwargs: Any,\n) -> AzureOpenAI:\n    \"\"\"endpoint は https://<resource>.openai.azure.com/（または *.cognitiveservices.azure.com）。プロセスで 1 つ使い回す。\"\"\"\n    if not endpoint.startswith(\"https://\"):\n        raise ValueError(f\"endpoint は https:// で始めてください: {endpoint}\")\n    return AzureOpenAI(\n        azure_endpoint=endpoint,\n        api_version=api_version or os.environ.get(\"OPENAI_API_VERSION\") or DEFAULT_API_VERSION,\n        azure_ad_token_provider=get_bearer_token_provider(credential, COGNITIVE_SERVICES_SCOPE),\n        max_retries=max_retries,\n        timeout=timeout,\n        **kwargs,\n    )\n\n\ndef _create(client: AzureOpenAI, deployment: str, messages: Iterable[Message], **params: Any) -> Any:\n    try:\n        return client.chat.completions.create(model=deployment, messages=list(messages), **params)  # type: ignore[arg-type]\n    except openai.BadRequestError as e:\n        if e.code == \"content_filter\":\n            raise ContentFilteredError(\"入力がコンテンツフィルターで止められました\") from e\n        raise\n\n\ndef _params(temperature: Optional[float], max_completion_tokens: Optional[int], extra: Mapping[str, Any]) -> dict[str, Any]:\n    p: dict[str, Any] = dict(extra)\n    if temperature is not None:\n        p[\"temperature\"] = temperature\n    if max_completion_tokens is not None:\n        p[\"max_completion_tokens\"] = max_completion_tokens\n    return p\n\n\ndef chat(\n    client: AzureOpenAI,\n    deployment: str,\n    messages: Iterable[Message],\n    *,\n    temperature: Optional[float] = None,\n    max_completion_tokens: Optional[int] = None,\n    **extra: Any,\n) -> ChatResult:\n    \"\"\"1 回の補完。finish_reason が \"length\" なら出力が上限で切れている。\"\"\"\n    res = _create(client, deployment, messages, **_params(temperature, max_completion_tokens, extra))\n    if not res.choices:\n        raise ContentFilteredError(\"応答に choices がありません（フィルターで止められた可能性があります）\")\n    choice = res.choices[0]\n    if choice.finish_reason == \"content_filter\":\n        raise ContentFilteredError(\"出力がコンテンツフィルターで止められました\")\n    usage = res.usage\n    return ChatResult(\n        text=choice.message.content or \"\",\n        finish_reason=choice.finish_reason,\n        prompt_tokens=usage.prompt_tokens if usage else 0,\n        completion_tokens=usage.completion_tokens if usage else 0,\n    )\n\n\ndef stream_chat(\n    client: AzureOpenAI,\n    deployment: str,\n    messages: Iterable[Message],\n    *,\n    temperature: Optional[float] = None,\n    max_completion_tokens: Optional[int] = None,\n    **extra: Any,\n) -> Iterator[str]:\n    \"\"\"本文の断片を順に返す。途中でフィルターに掛かったら ContentFilteredError。\n\n    呼び出し側がループを途中で抜けても、ジェネレーターの終了時に HTTP 接続を閉じる。\n    \"\"\"\n    stream = _create(client, deployment, messages, stream=True, **_params(temperature, max_completion_tokens, extra))\n    try:\n        for chunk in stream:\n            if not chunk.choices:\n                continue\n            choice = chunk.choices[0]\n            if choice.delta is not None and choice.delta.content:\n                yield choice.delta.content\n            if choice.finish_reason == \"content_filter\":\n                raise ContentFilteredError(\"出力がコンテンツフィルターで止められました\")\n    finally:\n        stream.close()\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"Azure OpenAI をマネージド ID / az login で呼ぶ例（API キーなし）。\n\n前提: Azure OpenAI リソースで、実行する ID に「Cognitive Services OpenAI User」を割り当てる。\n      リソースの「ローカル認証（キー）」は無効にしておくとよい。\n環境変数: AZURE_OPENAI_ENDPOINT=https://<resource>.openai.azure.com/、AZURE_OPENAI_DEPLOYMENT（デプロイ名）。\n\"\"\"\nimport os\n\nfrom azure.identity import DefaultAzureCredential\n\nfrom azure_openai import ContentFilteredError, chat, create_azure_openai_client, stream_chat\n\ncredential = DefaultAzureCredential()\nclient = create_azure_openai_client(os.environ[\"AZURE_OPENAI_ENDPOINT\"], credential, max_retries=3)\ndeployment = os.environ[\"AZURE_OPENAI_DEPLOYMENT\"]\n\nmessages = [\n    {\"role\": \"system\", \"content\": \"あなたは簡潔に答えるアシスタントです。\"},\n    {\"role\": \"user\", \"content\": \"Cosmos DB のパーティションキーの選び方を 3 行で。\"},\n]\n\ntry:\n    result = chat(client, deployment, messages, temperature=0.2, max_completion_tokens=300)\n    print(result.text)\n    print(\"tokens:\", result.prompt_tokens, \"+\", result.completion_tokens, \"finish:\", result.finish_reason)\n\n    # ストリーミング（Web なら SSE でそのまま流す）\n    for part in stream_chat(client, deployment, messages, max_completion_tokens=300):\n        print(part, end=\"\", flush=True)\n    print()\nexcept ContentFilteredError as e:\n    print(\"フィルターで止められました:\", e)\nfinally:\n    client.close()\n    credential.close()\n",
+      "role": "example"
+    },
+    {
+      "name": "test_azure_openai.py",
+      "language": "python",
+      "code": "import json\nfrom unittest import mock\n\nimport httpx2\nimport pytest\nfrom azure.core.credentials import AccessTokenInfo\n\nfrom azure_openai import COGNITIVE_SERVICES_SCOPE, ContentFilteredError, chat, create_azure_openai_client, stream_chat\n\n\nclass FakeCredential:\n    def __init__(self) -> None:\n        self.scopes: list = []\n\n    def get_token_info(self, *scopes, options=None):\n        self.scopes.append(scopes)\n        return AccessTokenInfo(\"entra-token\", 4_000_000_000)\n\n    def get_token(self, *scopes, **kwargs):  # TokenCredential 互換のため\n        raise AssertionError(\"get_token_info が使われるはず\")\n\n\ndef completion(content, finish=\"stop\"):\n    return {\n        \"id\": \"c1\", \"object\": \"chat.completion\", \"created\": 0, \"model\": \"gpt-4o\",\n        \"choices\": [{\"index\": 0, \"finish_reason\": finish, \"message\": {\"role\": \"assistant\", \"content\": content}}],\n        \"usage\": {\"prompt_tokens\": 5, \"completion_tokens\": 2, \"total_tokens\": 7},\n    }\n\n\ndef sse(*events):\n    return \"\".join(f\"data: {json.dumps(e)}\\n\\n\" for e in events) + \"data: [DONE]\\n\\n\"\n\n\ndef chunk(content=None, finish=None, choices=True):\n    base = {\"id\": \"c1\", \"object\": \"chat.completion.chunk\", \"created\": 0, \"model\": \"gpt-4o\"}\n    if not choices:\n        return {**base, \"choices\": [], \"prompt_filter_results\": []}\n    return {**base, \"choices\": [{\"index\": 0, \"delta\": {\"content\": content} if content else {}, \"finish_reason\": finish}]}\n\n\ndef make_client(handler, credential=None):\n    http = httpx2.Client(transport=httpx2.MockTransport(handler))\n    cred = credential or FakeCredential()\n    return create_azure_openai_client(\n        \"https://res.openai.azure.com/\", cred, api_version=\"2024-10-21\", max_retries=0, http_client=http\n    ), cred\n\n\ndef test_chat_uses_entra_token_and_deployment_url():\n    seen = {}\n\n    def handler(req: httpx2.Request):\n        seen[\"url\"] = str(req.url)\n        seen[\"auth\"] = req.headers.get(\"authorization\")\n        seen[\"api_key\"] = req.headers.get(\"api-key\")\n        seen[\"body\"] = json.loads(req.content)\n        return httpx2.Response(200, json=completion(\"こんにちは\"))\n\n    client, cred = make_client(handler)\n    res = chat(client, \"my-gpt4o\", [{\"role\": \"user\", \"content\": \"hi\"}], temperature=0.2, max_completion_tokens=50)\n    assert res.text == \"こんにちは\" and res.prompt_tokens == 5 and res.finish_reason == \"stop\"\n    assert seen[\"url\"] == \"https://res.openai.azure.com/openai/deployments/my-gpt4o/chat/completions?api-version=2024-10-21\"\n    assert seen[\"auth\"] == \"Bearer entra-token\" and seen[\"api_key\"] is None\n    assert seen[\"body\"][\"temperature\"] == 0.2 and seen[\"body\"][\"max_completion_tokens\"] == 50\n    assert cred.scopes[0] == (COGNITIVE_SERVICES_SCOPE,)\n\n\ndef test_content_filter_on_input_and_output():\n    def blocked(req):\n        return httpx2.Response(400, json={\"error\": {\"code\": \"content_filter\", \"message\": \"filtered\"}})\n\n    client, _ = make_client(blocked)\n    with pytest.raises(ContentFilteredError, match=\"入力\"):\n        chat(client, \"d\", [{\"role\": \"user\", \"content\": \"x\"}])\n\n    client2, _ = make_client(lambda req: httpx2.Response(200, json=completion(None, finish=\"content_filter\")))\n    with pytest.raises(ContentFilteredError, match=\"出力\"):\n        chat(client2, \"d\", [{\"role\": \"user\", \"content\": \"x\"}])\n\n\ndef test_stream_yields_text_and_skips_empty_choices():\n    body = sse(chunk(choices=False), chunk(\"こん\"), chunk(\"にちは\"), chunk(finish=\"stop\"))\n\n    def handler(req):\n        assert json.loads(req.content)[\"stream\"] is True\n        return httpx2.Response(200, text=body, headers={\"content-type\": \"text/event-stream\"})\n\n    client, _ = make_client(handler)\n    assert \"\".join(stream_chat(client, \"d\", [{\"role\": \"user\", \"content\": \"x\"}])) == \"こんにちは\"\n\n\ndef test_stream_raises_on_filtered_output():\n    body = sse(chunk(\"途中\"), chunk(finish=\"content_filter\"))\n    client, _ = make_client(lambda req: httpx2.Response(200, text=body, headers={\"content-type\": \"text/event-stream\"}))\n    got = []\n    with pytest.raises(ContentFilteredError):\n        for part in stream_chat(client, \"d\", [{\"role\": \"user\", \"content\": \"x\"}]):\n            got.append(part)\n    assert got == [\"途中\"]\n\n\ndef test_retries_are_left_to_the_client():\n    with mock.patch(\"azure_openai.AzureOpenAI\") as ctor:\n        create_azure_openai_client(\"https://res.openai.azure.com/\", FakeCredential(), max_retries=5)  # type: ignore[arg-type]\n    kwargs = ctor.call_args.kwargs\n    assert kwargs[\"max_retries\"] == 5 and callable(kwargs[\"azure_ad_token_provider\"]) and \"api_key\" not in kwargs\n    with pytest.raises(ValueError):\n        create_azure_openai_client(\"http://x\", FakeCredential())  # type: ignore[arg-type]\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "openai パッケージの AzureOpenAI に azure_ad_token_provider=get_bearer_token_provider(credential, \"https://cognitiveservices.azure.com/.default\") を渡して API キーなしで呼ぶ。チャット補完（本文・finish_reason・トークン数）と、本文の断片を返すストリーミングのジェネレーターを提供し、入力・出力のコンテンツフィルターを ContentFilteredError にする。",
+    "useCases": [
+      "Azure の Azure OpenAI を Python から公式 SDK で使う案件の実装で。",
+      "openai パッケージの AzureOpenAI に azure_ad_token_provider=get_bearer_token_provider(credential, \"https://cognitiveservices.azure.com/.default\") を渡して API キーなしで呼ぶ。チャット補完（本文・finish_reason・トークン数）と、本文の断片を返すストリーミングのジェネレーターを提供し、入力・出力のコンテンツフィルターを ContentFilteredError にする。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azure_openai.py",
+      "Azure",
+      "Azure OpenAI",
+      "Python で Azure OpenAI をキーなしで呼ぶ",
+      "AzureOpenAI に azure_ad_token_provider を渡す",
+      "Azure OpenAI のストリーミング（Python）",
+      "マネージド ID で Azure OpenAI",
+      "Azure OpenAI のコンテンツフィルターを扱う",
+      "azure",
+      "python",
+      "azure-openai",
+      "openai",
+      "llm",
+      "streaming",
+      "entra-id",
+      "managed-identity"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "os",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "collections.abc",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "openai",
+        "range": ">=1.45.0",
+        "kind": "runtime",
+        "notes": "pip install openai。pip install openai。AzureOpenAI クライアント（max_completion_tokens は 1.45 以降）。3.60 で検証。"
+      },
+      {
+        "name": "azure.core.credentials",
+        "range": ">=1.31.0",
+        "kind": "runtime",
+        "notes": "pip install azure-core。pip install azure-core（各 Azure SDK の依存として入る）。例外・MatchConditions・資格情報の型。"
+      },
+      {
+        "name": "azure.identity",
+        "range": ">=1.19.0",
+        "kind": "runtime",
+        "notes": "pip install azure-identity。pip install azure-identity。DefaultAzureCredential / ManagedIdentityCredential。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install openai azure-identity azure-core。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azure_openai.py",
+        "name": "ContentFilteredError",
+        "declaration": "class ContentFilteredError"
+      },
+      {
+        "file": "azure_openai.py",
+        "name": "ChatResult",
+        "declaration": "class ChatResult"
+      },
+      {
+        "file": "azure_openai.py",
+        "name": "create_azure_openai_client",
+        "declaration": "def create_azure_openai_client(...)"
+      },
+      {
+        "file": "azure_openai.py",
+        "name": "_create",
+        "declaration": "def _create(...)"
+      },
+      {
+        "file": "azure_openai.py",
+        "name": "_params",
+        "declaration": "def _params(...)"
+      },
+      {
+        "file": "azure_openai.py",
+        "name": "chat",
+        "declaration": "def chat(...)"
+      },
+      {
+        "file": "azure_openai.py",
+        "name": "stream_chat",
+        "declaration": "def stream_chat(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azure_openai.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_azure_openai.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "実行する ID に「Cognitive Services OpenAI User」を割り当てる。model にはデプロイ名を渡す。api_version は既定 2024-10-21（OPENAI_API_VERSION で上書き）。429 / 5xx は openai クライアントが max_retries 回まで再試行するので重ねない。Azure はストリームの最初に choices が空のチャンクを送る。",
+      "同梱テスト（httpx2.MockTransport を http_client に渡した本物の AzureOpenAI）で Bearer トークン・api-key なし・デプロイの URL と api-version・本文のパラメーター・SSE のストリーミング・入力（400 content_filter）と出力のフィルターを確認。実際の Azure への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_azure_openai.py）を実行する（pip install openai azure-identity azure-core pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azure_openai.py",
+    "commit": null,
+    "sha256": "06b07a0c62bcabd342833f1e8e7d65cc312ac63dc72f32b6a5b671f2d707e71b",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azure_openai.py",
+      "path": "scripts/catalog/cloud-library/azure/azure_openai.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "1e33e7c37ed1e0f1e9d0a4f867ff088efc846329a03286518a2b0a890609f476",
+    "checkedAt": "2026-11-28T09:27:02.855Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（5 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.786Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.855Z"
+      }
+    ]
+  }
+}

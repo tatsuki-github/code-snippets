@@ -1,0 +1,199 @@
+{
+  "schemaVersion": 2,
+  "id": "182e86ed-c18f-4741-bd6b-b230de32d72c",
+  "title": "Azure OpenAI をマネージド ID で呼ぶ（openai パッケージの AzureOpenAI + getBearerTokenProvider：チャット補完・ストリーミング・SDK の再試行）",
+  "description": "openai パッケージの AzureOpenAI を getBearerTokenProvider（スコープ https://cognitiveservices.azure.com/.default）で作り、API キーなしでチャット補完を呼ぶ。ストリーミングで差分の文字を順に返す非同期ジェネレーター、コンテンツ フィルターの検出を含み、429 などの再試行は SDK の maxRetries に任せる。\n前提・注意: MI（またはローカルの自分）に Cognitive Services OpenAI User が必要。apiVersion は必須で、使う機能を含む版を指定する。model にはモデル名ではなくデプロイ名を使う。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install openai @azure/identity。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テストで本物の AzureOpenAI クライアントに偽の fetch を渡し、デプロイの URL・api-version・Bearer トークン・429 の再試行回数・フィルター・SSE のストリーミング（choices が空の chunk・usage）を確認。実際の Azure OpenAI への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "TypeScript",
+    "Azure OpenAI"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Azure OpenAI",
+    "azure-openai",
+    "openai",
+    "llm",
+    "managed-identity",
+    "streaming",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azureOpenAI.ts",
+      "language": "typescript",
+      "code": "/**\n * Azure OpenAI（Azure AI Foundry のモデル デプロイ）を openai パッケージの AzureOpenAI + Microsoft Entra ID で呼ぶ（API キーなし）。\n * - 認証: getBearerTokenProvider(credential, 'https://cognitiveservices.azure.com/.default')。要求ごとに有効なトークンを返す（期限前の更新は identity が行う）。\n * - チャット補完（1 回で返す）と、ストリーミングで文字（差分）を順に返す非同期ジェネレーター。\n * - 429 / 5xx / 接続エラーの再試行は SDK の maxRetries（retry-after を尊重）に任せる。ここで重ねて再試行しない。\n * 必要なロール: Cognitive Services OpenAI User（推論のみ）。\n */\nimport { AzureOpenAI } from 'openai';\nimport type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';\nimport { getBearerTokenProvider, type TokenCredential } from '@azure/identity';\n\nexport const COGNITIVE_SERVICES_SCOPE = 'https://cognitiveservices.azure.com/.default';\n\nexport interface AzureOpenAIConfig {\n  /** https://<resource>.openai.azure.com または https://<resource>.cognitiveservices.azure.com */\n  endpoint: string;\n  /** デプロイ名（モデル名ではない。ポータルでデプロイ時に付けた名前）。 */\n  deployment: string;\n  /** API のバージョン（例: '2024-10-21'）。使う機能が入っている GA 版を指定する。 */\n  apiVersion: string;\n  credential: TokenCredential;\n  /** 既定 3。指数バックオフ + retry-after。長い同期処理なら増やす、ユーザー待ちの画面なら減らす。 */\n  maxRetries?: number;\n  /** 1 要求のタイムアウト（ミリ秒、既定 60 秒）。SDK の既定（10 分）は Web の要求には長すぎる。 */\n  timeoutMs?: number;\n  /** テスト用。 */\n  fetch?: typeof fetch;\n}\n\n/** クライアントを作る。トークン プロバイダーと HTTP 接続を共有するため、アプリで 1 つを使い回す。 */\nexport function createAzureOpenAIClient(c: AzureOpenAIConfig): AzureOpenAI {\n  if (!/^https:\\/\\/[a-z0-9-]+\\.(openai\\.azure\\.com|cognitiveservices\\.azure\\.com|services\\.ai\\.azure\\.com)\\/?$/i.test(c.endpoint)) {\n    throw new Error(`Azure OpenAI のエンドポイントの形式が不正です: ${c.endpoint}`);\n  }\n  if (!c.deployment) throw new Error('deployment（デプロイ名）を指定してください');\n  return new AzureOpenAI({\n    endpoint: c.endpoint,\n    deployment: c.deployment,\n    apiVersion: c.apiVersion,\n    azureADTokenProvider: getBearerTokenProvider(c.credential, COGNITIVE_SERVICES_SCOPE),\n    maxRetries: c.maxRetries ?? 3,\n    timeout: c.timeoutMs ?? 60_000,\n    fetch: c.fetch,\n  });\n}\n\nexport interface ChatOptions {\n  /** 出力トークンの上限（推論モデルは max_completion_tokens。思考分も含む）。 */\n  maxTokens?: number;\n  temperature?: number;\n  /** ユーザーが画面を離れたときなどに中断する。 */\n  signal?: AbortSignal;\n}\n\nexport interface ChatResult {\n  text: string;\n  finishReason: string | null;\n  usage?: { promptTokens: number; completionTokens: number; totalTokens: number };\n}\n\nexport class ContentFilteredError extends Error {\n  constructor(readonly where: 'prompt' | 'completion') {\n    super(where === 'prompt' ? '入力がコンテンツ フィルターでブロックされました' : '出力がコンテンツ フィルターで止められました');\n    this.name = 'ContentFilteredError';\n  }\n}\n\n/** チャット補完を 1 回呼んで本文を返す。 */\nexport async function chat(client: AzureOpenAI, messages: ChatCompletionMessageParam[], o: ChatOptions = {}): Promise<ChatResult> {\n  let res;\n  try {\n    res = await client.chat.completions.create(\n      // Azure では model はデプロイ名（クライアントの deployment が URL に入る）\n      { model: client.deploymentName ?? '', messages, max_completion_tokens: o.maxTokens, temperature: o.temperature },\n      { signal: o.signal },\n    );\n  } catch (e) {\n    throw mapFilterError(e);\n  }\n  const choice = res.choices[0];\n  if (choice?.finish_reason === 'content_filter') throw new ContentFilteredError('completion');\n  return {\n    text: choice?.message.content ?? '',\n    finishReason: choice?.finish_reason ?? null,\n    usage: res.usage ? { promptTokens: res.usage.prompt_tokens, completionTokens: res.usage.completion_tokens, totalTokens: res.usage.total_tokens } : undefined,\n  };\n}\n\n/**\n * ストリーミングで差分の文字列を順に返す（SSE をそのまま画面へ流すとき用）。\n * Azure は最初にプロンプトのフィルター結果だけの chunk（choices が空）を送ることがあるので読み飛ばす。\n * ループを途中で抜ける（break / return）と、SDK が接続を閉じる。\n */\nexport async function* streamChatText(client: AzureOpenAI, messages: ChatCompletionMessageParam[], o: ChatOptions = {}): AsyncGenerator<string, ChatResult['usage'] | undefined> {\n  let stream;\n  try {\n    stream = await client.chat.completions.create(\n      { model: client.deploymentName ?? '', messages, max_completion_tokens: o.maxTokens, temperature: o.temperature, stream: true, stream_options: { include_usage: true } },\n      { signal: o.signal },\n    );\n  } catch (e) {\n    throw mapFilterError(e);\n  }\n  let usage: ChatResult['usage'];\n  for await (const chunk of stream) {\n    if (chunk.usage) usage = { promptTokens: chunk.usage.prompt_tokens, completionTokens: chunk.usage.completion_tokens, totalTokens: chunk.usage.total_tokens };\n    const choice = chunk.choices[0];\n    if (!choice) continue;\n    if (choice.delta?.content) yield choice.delta.content;\n    if (choice.finish_reason === 'content_filter') throw new ContentFilteredError('completion');\n  }\n  return usage;\n}\n\n/** 入力がフィルターに掛かると 400（code: content_filter）。ほかのエラーはそのまま（APIError の status で分岐できる）。 */\nfunction mapFilterError(e: unknown): unknown {\n  const err = e as { status?: number; code?: string | null };\n  if (err?.status === 400 && err.code === 'content_filter') return new ContentFilteredError('prompt');\n  return e;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// マネージド ID で Azure OpenAI を呼ぶ例（Cognitive Services OpenAI User ロールを付与しておく）。\nimport { createServer } from 'node:http';\nimport { DefaultAzureCredential } from '@azure/identity';\nimport { chat, ContentFilteredError, createAzureOpenAIClient, streamChatText } from './azureOpenAI';\n\nconst client = createAzureOpenAIClient({\n  endpoint: process.env.AZURE_OPENAI_ENDPOINT!, // https://<resource>.openai.azure.com\n  deployment: process.env.AZURE_OPENAI_DEPLOYMENT!, // 例: gpt-4o-mini\n  apiVersion: process.env.AZURE_OPENAI_API_VERSION ?? '2024-10-21',\n  credential: new DefaultAzureCredential(),\n  maxRetries: 3,\n  timeoutMs: 60_000,\n});\n\n// 1) 1 回で返す\nconst { text, usage } = await chat(client, [\n  { role: 'system', content: 'あなたは社内ヘルプデスクです。簡潔に答えます。' },\n  { role: 'user', content: 'VPN に接続できません。' },\n], { maxTokens: 400 });\nconsole.log(text, usage);\n\n// 2) ストリーミング（SSE で画面へ流す）。クライアントが切断したら中断する\ncreateServer(async (req, res) => {\n  const ac = new AbortController();\n  req.on('close', () => ac.abort());\n  res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' });\n  try {\n    for await (const delta of streamChatText(client, [{ role: 'user', content: '自己紹介して' }], { signal: ac.signal })) {\n      res.write(`data: ${JSON.stringify({ delta })}\\n\\n`);\n    }\n    res.end('data: [DONE]\\n\\n');\n  } catch (e) {\n    res.end(`data: ${JSON.stringify({ error: e instanceof ContentFilteredError ? e.message : '生成に失敗しました' })}\\n\\n`);\n  }\n}).listen(3000);\n",
+      "role": "example"
+    },
+    {
+      "name": "azureOpenAI.test.ts",
+      "language": "typescript",
+      "code": "import type { TokenCredential } from '@azure/identity';\nimport { describe, expect, it } from 'vitest';\nimport { ContentFilteredError, chat, createAzureOpenAIClient, streamChatText } from './azureOpenAI';\n\nconst credential = (): TokenCredential & { scopes: string[] } => {\n  const scopes: string[] = [];\n  return { scopes, getToken: async (s) => { scopes.push(...(Array.isArray(s) ? s : [s])); return { token: 'entra-token', expiresOnTimestamp: Date.now() + 3600_000 }; } };\n};\n\n/** 要求を記録し、用意した応答を順に返す偽の fetch（本物の AzureOpenAI クライアントに渡す）。 */\nfunction fakeFetch(responses: (() => Response)[]) {\n  const requests: { url: string; headers: Headers; body: Record<string, unknown> }[] = [];\n  const f = (async (input: RequestInfo | URL, init?: RequestInit) => {\n    requests.push({ url: String(input), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body ?? '{}')) });\n    const next = responses.shift();\n    if (!next) throw new Error('想定外の要求');\n    return next();\n  }) as typeof fetch;\n  return { f, requests };\n}\nconst json = (body: unknown, status = 200, headers: Record<string, string> = {}) => () => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });\nconst completion = (content: string, finish = 'stop') => ({\n  id: 'c1', object: 'chat.completion', created: 0, model: 'gpt-4o',\n  choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: finish }],\n  usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },\n});\nconst sse = (events: unknown[]) => () => new Response(events.map((e) => `data: ${JSON.stringify(e)}\\n\\n`).join('') + 'data: [DONE]\\n\\n', { status: 200, headers: { 'content-type': 'text/event-stream' } });\nconst config = (f: typeof fetch, cred = credential()) => ({ endpoint: 'https://my-aoai.openai.azure.com', deployment: 'chat-4o', apiVersion: '2024-10-21', credential: cred, fetch: f, maxRetries: 1 });\n\ndescribe('chat', () => {\n  it('Entra のトークンで、デプロイの URL と api-version に送る', async () => {\n    const cred = credential();\n    const { f, requests } = fakeFetch([json(completion('こんにちは'))]);\n    const client = createAzureOpenAIClient(config(f, cred));\n    const r = await chat(client, [{ role: 'user', content: 'hi' }], { maxTokens: 50 });\n    expect(r).toEqual({ text: 'こんにちは', finishReason: 'stop', usage: { promptTokens: 10, completionTokens: 3, totalTokens: 13 } });\n    const u = new URL(requests[0]!.url);\n    expect(u.origin + u.pathname).toBe('https://my-aoai.openai.azure.com/openai/deployments/chat-4o/chat/completions');\n    expect(u.searchParams.get('api-version')).toBe('2024-10-21');\n    expect(requests[0]!.headers.get('authorization')).toBe('Bearer entra-token');\n    expect(requests[0]!.headers.get('api-key')).toBeNull();\n    expect(requests[0]!.body).toMatchObject({ messages: [{ role: 'user', content: 'hi' }], max_completion_tokens: 50 });\n    expect(cred.scopes).toContain('https://cognitiveservices.azure.com/.default');\n  });\n\n  it('429 は SDK の maxRetries で再試行する（二重に再試行しない）', async () => {\n    const { f, requests } = fakeFetch([json({ error: { message: 'Rate limit', code: '429' } }, 429, { 'retry-after-ms': '1' }), json(completion('ok'))]);\n    expect((await chat(createAzureOpenAIClient(config(f)), [{ role: 'user', content: 'x' }])).text).toBe('ok');\n    expect(requests).toHaveLength(2);\n    const { f: f2, requests: r2 } = fakeFetch([0, 1, 2].map(() => json({ error: { message: 'Rate limit' } }, 429, { 'retry-after-ms': '1' })));\n    await expect(chat(createAzureOpenAIClient(config(f2)), [{ role: 'user', content: 'x' }])).rejects.toMatchObject({ status: 429 });\n    expect(r2).toHaveLength(2); // 最初 + 再試行 1 回\n  });\n\n  it('コンテンツ フィルター（入力 400・出力 finish_reason）を区別する', async () => {\n    const { f } = fakeFetch([json({ error: { message: 'filtered', code: 'content_filter' } }, 400), json(completion('', 'content_filter'))]);\n    const client = createAzureOpenAIClient(config(f));\n    await expect(chat(client, [{ role: 'user', content: 'x' }])).rejects.toMatchObject({ where: 'prompt' });\n    await expect(chat(client, [{ role: 'user', content: 'x' }])).rejects.toBeInstanceOf(ContentFilteredError);\n  });\n\n  it('エンドポイント・デプロイ名を検査する', () => {\n    const { f } = fakeFetch([]);\n    expect(() => createAzureOpenAIClient({ ...config(f), endpoint: 'https://api.openai.com' })).toThrow(/形式が不正/);\n    expect(() => createAzureOpenAIClient({ ...config(f), deployment: '' })).toThrow(/deployment/);\n  });\n});\n\ndescribe('streamChatText', () => {\n  it('差分を順に返し、choices が空の chunk を読み飛ばし、最後に usage を返す', async () => {\n    const chunk = (content: string | null, finish: string | null = null) => ({ id: 's', object: 'chat.completion.chunk', created: 0, model: 'gpt-4o', choices: [{ index: 0, delta: content === null ? {} : { content }, finish_reason: finish }] });\n    const { f, requests } = fakeFetch([sse([\n      { id: '', object: '', created: 0, model: '', choices: [], prompt_filter_results: [{ prompt_index: 0 }] },\n      chunk('こん'), chunk('にち'), chunk('は'), chunk(null, 'stop'),\n      { id: 's', object: 'chat.completion.chunk', created: 0, model: 'gpt-4o', choices: [], usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } },\n    ])]);\n    const gen = streamChatText(createAzureOpenAIClient(config(f)), [{ role: 'user', content: 'hi' }]);\n    const parts: string[] = [];\n    let r = await gen.next();\n    while (!r.done) { parts.push(r.value); r = await gen.next(); }\n    expect(parts).toEqual(['こん', 'にち', 'は']);\n    expect(r.value).toEqual({ promptTokens: 5, completionTokens: 3, totalTokens: 8 });\n    expect(requests[0]!.body).toMatchObject({ stream: true, stream_options: { include_usage: true } });\n  });\n\n  it('出力のフィルターで止まったら例外', async () => {\n    const { f } = fakeFetch([sse([{ id: 's', object: 'chat.completion.chunk', created: 0, model: 'm', choices: [{ index: 0, delta: { content: 'a' }, finish_reason: 'content_filter' }] }])]);\n    const parts: string[] = [];\n    await expect((async () => { for await (const p of streamChatText(createAzureOpenAIClient(config(f)), [{ role: 'user', content: 'x' }])) parts.push(p); })()).rejects.toBeInstanceOf(ContentFilteredError);\n    expect(parts).toEqual(['a']);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "openai パッケージの AzureOpenAI を getBearerTokenProvider（スコープ https://cognitiveservices.azure.com/.default）で作り、API キーなしでチャット補完を呼ぶ。ストリーミングで差分の文字を順に返す非同期ジェネレーター、コンテンツ フィルターの検出を含み、429 などの再試行は SDK の maxRetries に任せる。",
+    "useCases": [
+      "Azure の Azure OpenAI を TypeScript から公式 SDK で使う案件の実装で。",
+      "openai パッケージの AzureOpenAI を getBearerTokenProvider（スコープ https://cognitiveservices.azure.com/.default）で作り、API キーなしでチャット補完を呼ぶ。ストリーミングで差分の文字を順に返す非同期ジェネレーター、コンテンツ フィルターの検出を含み、429 などの再試行は SDK の maxRetries に任せる。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azureOpenAI.ts",
+      "Azure",
+      "Azure OpenAI",
+      "Azure OpenAI を API キーなしで呼ぶ",
+      "AzureOpenAI でストリーミング",
+      "Entra ID で Azure OpenAI に認証",
+      "azure-openai",
+      "openai",
+      "llm",
+      "managed-identity",
+      "streaming"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "openai",
+        "range": "^7.65.0",
+        "kind": "runtime",
+        "notes": "OpenAI 公式 SDK（AzureOpenAI クラスを含む）。"
+      },
+      {
+        "name": "@azure/identity",
+        "range": "^4.14.1",
+        "kind": "runtime",
+        "notes": "getBearerTokenProvider と TokenCredential。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install openai @azure/identity。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azureOpenAI.ts",
+        "name": "COGNITIVE_SERVICES_SCOPE",
+        "declaration": "export const COGNITIVE_SERVICES_SCOPE"
+      },
+      {
+        "file": "azureOpenAI.ts",
+        "name": "AzureOpenAIConfig",
+        "declaration": "export interface AzureOpenAIConfig {\n  /** https://<resource>.openai.azure.com または https://<resource>.cognitiveservices.azure.com */\n  endpoint: string;\n  /** デプロイ名（モデル名ではない。ポータルでデプロイ時に付けた名前）。 */\n  deployment: string;\n  /** API のバージョン（例: '2024-10-21'）。使う機能が入っている GA 版を指定する。 */\n  apiVersion: string;\n  credential: TokenCredential;\n  /** 既定 3。指数バックオフ + retry-after。長い同期処理なら増やす、ユーザー待ちの画面なら減らす。 */\n  maxRetries?: number;\n  /** 1 要求のタイムアウト（ミリ秒、既定 60 秒）。SDK の既定（10 分）は Web の要求には長すぎる。 */\n  timeoutMs?: number;\n  /** テスト用。 */\n  fetch?: typeof fetch;\n}"
+      },
+      {
+        "file": "azureOpenAI.ts",
+        "name": "createAzureOpenAIClient",
+        "declaration": "export function createAzureOpenAIClient(c: AzureOpenAIConfig): AzureOpenAI;"
+      },
+      {
+        "file": "azureOpenAI.ts",
+        "name": "ChatOptions",
+        "declaration": "export interface ChatOptions {\n  /** 出力トークンの上限（推論モデルは max_completion_tokens。思考分も含む）。 */\n  maxTokens?: number;\n  temperature?: number;\n  /** ユーザーが画面を離れたときなどに中断する。 */\n  signal?: AbortSignal;\n}"
+      },
+      {
+        "file": "azureOpenAI.ts",
+        "name": "ChatResult",
+        "declaration": "export interface ChatResult {\n  text: string;\n  finishReason: string | null;\n  usage?: { promptTokens: number; completionTokens: number; totalTokens: number };\n}"
+      },
+      {
+        "file": "azureOpenAI.ts",
+        "name": "ContentFilteredError",
+        "declaration": "export class ContentFilteredError"
+      },
+      {
+        "file": "azureOpenAI.ts",
+        "name": "chat",
+        "declaration": "export async function chat(client: AzureOpenAI, messages: ChatCompletionMessageParam[], o: ChatOptions = {}): Promise<ChatResult>;"
+      },
+      {
+        "file": "azureOpenAI.ts",
+        "name": "streamChatText",
+        "declaration": "export async function* streamChatText(client: AzureOpenAI, messages: ChatCompletionMessageParam[], o: ChatOptions = {}): AsyncGenerator<string, ChatResult['usage'] | undefined>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azureOpenAI.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（azureOpenAI.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "MI（またはローカルの自分）に Cognitive Services OpenAI User が必要。apiVersion は必須で、使う機能を含む版を指定する。model にはモデル名ではなくデプロイ名を使う。",
+      "同梱テストで本物の AzureOpenAI クライアントに偽の fetch を渡し、デプロイの URL・api-version・Bearer トークン・429 の再試行回数・フィルター・SSE のストリーミング（choices が空の chunk・usage）を確認。実際の Azure OpenAI への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（azureOpenAI.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azureOpenAI.ts",
+    "commit": null,
+    "sha256": "36d6371ba50f8124c926e8721b2ee84da8edd3251a7ded4efe71ff9f05c903ed",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azureOpenAI.ts",
+      "path": "scripts/catalog/cloud-library/azure/azureOpenAI.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "91f7c6fbd0ffc71eda28935202247b695653884bad3a33c6f3c09441042a81ce",
+    "checkedAt": "2026-11-28T09:27:02.796Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.286Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.796Z"
+      }
+    ]
+  }
+}

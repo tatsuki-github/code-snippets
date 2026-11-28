@@ -1,0 +1,281 @@
+{
+  "schemaVersion": 2,
+  "id": "51fee4fb-e25b-4974-8237-5e12457821a0",
+  "title": "Cloud Pub/Sub の公開と受信（Python 公式 SDK・ADC：batch_settings・enable_message_ordering と resume_publish・future.result・FlowControl・streaming_pull_future のキャンセル）",
+  "description": "google-cloud-pubsub で、バッチ設定付きの PublisherClient を作り JSON を公開する JsonPublisher（future.result で完了待ち、順序指定キーの失敗時は resume_publish）と、FlowControl 付きで受信して ack / nack し、停止イベントで streaming_pull_future をキャンセルして処理中を待つ部品をまとめた。\n前提・注意: 公開には roles/pubsub.publisher、受信には roles/pubsub.subscriber が要る。順序指定キーを使うときはサブスクリプションの enable_message_ordering も有効にし、リージョンのエンドポイントに揃える。配信は少なくとも 1 回なので handler は冪等にする。\n動作環境: Python 3.10 以上。pip install google-cloud-pubsub。\n認証: 認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。\n検証: 同梱テスト（unittest.mock と偽の StreamingPullFuture）で BatchSettings / PublisherOptions の受け渡し、属性・サイズの検証、失敗時の resume_publish、全件送ってから待つこと、ack / nack / ポイズンメッセージの扱い、停止とストリームの致命的なエラーを確認。実際の Pub/Sub への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Google Cloud",
+    "Python",
+    "Pub/Sub"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "gcp",
+    "クラウド",
+    "公式SDK",
+    "Pub/Sub",
+    "pubsub",
+    "messaging",
+    "ordering-key",
+    "graceful-shutdown",
+    "python",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "gcp_pubsub_messaging.py",
+      "language": "python",
+      "code": "\"\"\"Cloud Pub/Sub の公開と受信（公式 SDK google-cloud-pubsub・ADC）。鍵ファイルは使わない。\n\n認証は ADC: Cloud Run / GKE ではアタッチしたサービスアカウント（公開は roles/pubsub.publisher、\n受信は roles/pubsub.subscriber）、ローカルでは ``gcloud auth application-default login``。\nプロジェクト ID・トピック名・サブスクリプション名は引数か環境変数で渡す。\n\n提供: PublisherClient の batch_settings / publisher_options（enable_message_ordering）、JSON の公開と\nfuture.result による完了待ち、順序指定キーの失敗時の resume_publish、\nSubscriberClient.subscribe と FlowControl、成功で ack / 失敗で nack、streaming_pull_future のキャンセルによる正常停止。\n公開の再試行は SDK 既定に任せ、ここでは二重に再試行しない。\n\"\"\"\nfrom __future__ import annotations\n\nimport json\nimport logging\nimport threading\nfrom concurrent import futures\nfrom typing import Any, Callable, Optional\n\nfrom google.cloud.pubsub_v1 import PublisherClient, SubscriberClient, types\nfrom google.cloud.pubsub_v1.subscriber.futures import StreamingPullFuture\nfrom google.cloud.pubsub_v1.subscriber.message import Message\n\nlogger = logging.getLogger(__name__)\n\n#: Pub/Sub の制限（メッセージ 10 MB・属性 100 個・キー 256 バイト・値 1024 バイト）。\nMAX_MESSAGE_BYTES = 10_000_000\nMAX_ATTRIBUTES = 100\n\n\nclass PubSubPublishError(Exception):\n    \"\"\"公開に失敗した。ordering_key 付きなら resume_publish 済み。\"\"\"\n\n    def __init__(self, message: str, ordering_key: str = \"\") -> None:\n        super().__init__(message)\n        self.ordering_key = ordering_key\n\n\nclass PoisonMessageError(Exception):\n    \"\"\"再配信しても直らないメッセージ（形が不正など）。ack して捨てる。\"\"\"\n\n\ndef make_publisher(\n    *,\n    max_messages: int = 100,\n    max_bytes: int = 1_000_000,\n    max_latency: float = 0.01,\n    enable_message_ordering: bool = False,\n    api_endpoint: Optional[str] = None,\n) -> PublisherClient:\n    \"\"\"バッチ設定付きの PublisherClient を作る（1 プロセスで 1 つを使い回す）。\n\n    順序指定キーを使うなら enable_message_ordering=True にし、api_endpoint をリージョンのエンドポイント\n    （例 \"asia-northeast1-pubsub.googleapis.com:443\"）に揃えると順序が保たれやすい。\n    \"\"\"\n    kwargs: dict[str, Any] = {\n        \"batch_settings\": types.BatchSettings(max_messages=max_messages, max_bytes=max_bytes, max_latency=max_latency),\n        \"publisher_options\": types.PublisherOptions(enable_message_ordering=enable_message_ordering),\n    }\n    if api_endpoint:\n        kwargs[\"client_options\"] = {\"api_endpoint\": api_endpoint}\n    return PublisherClient(**kwargs)\n\n\ndef _check_attributes(attributes: dict[str, str]) -> None:\n    if len(attributes) > MAX_ATTRIBUTES:\n        raise ValueError(f\"属性は {MAX_ATTRIBUTES} 個までです\")\n    for k, v in attributes.items():\n        if not isinstance(v, str):\n            raise TypeError(f\"属性 {k} の値は文字列にしてください\")\n        if not k or len(k.encode()) > 256 or k.startswith(\"goog\"):\n            raise ValueError(f\"属性キーが不正です（空・256 バイト超・goog で始まる）: {k}\")\n        if len(v.encode()) > 1024:\n            raise ValueError(f\"属性 {k} の値が 1024 バイトを超えています\")\n\n\nclass JsonPublisher:\n    \"\"\"JSON を 1 つのトピックへ公開する。\"\"\"\n\n    def __init__(self, publisher: PublisherClient, topic_path: str) -> None:\n        self._publisher = publisher\n        self.topic_path = topic_path\n\n    def publish_async(self, payload: Any, *, ordering_key: str = \"\", attributes: Optional[dict[str, str]] = None) -> futures.Future:\n        \"\"\"公開して Future を返す（まとめて送るときは先に全部呼び、あとで result を待つ）。\"\"\"\n        data = json.dumps(payload, ensure_ascii=False, separators=(\",\", \":\")).encode(\"utf-8\")\n        if len(data) > MAX_MESSAGE_BYTES:\n            raise ValueError(f\"メッセージが {MAX_MESSAGE_BYTES} バイトを超えています。本体は Cloud Storage に置き、パスを送ってください\")\n        attrs = {\"content-type\": \"application/json\", **(attributes or {})}\n        _check_attributes(attrs)\n        return self._publisher.publish(self.topic_path, data, ordering_key=ordering_key, **attrs)\n\n    def _wait(self, future: futures.Future, ordering_key: str, timeout: float) -> str:\n        try:\n            return str(future.result(timeout=timeout))\n        except Exception as e:  # noqa: BLE001 - SDK の例外を包み直す\n            if ordering_key:\n                # 順序指定キーの公開が失敗すると、SDK はそのキーを止める。再開してから知らせる。\n                self._publisher.resume_publish(self.topic_path, ordering_key)\n            raise PubSubPublishError(f\"{self.topic_path} への公開に失敗しました: {e}\", ordering_key) from e\n\n    def publish(self, payload: Any, *, ordering_key: str = \"\", attributes: Optional[dict[str, str]] = None, timeout: float = 60.0) -> str:\n        \"\"\"公開してメッセージ ID を返す（完了まで待つ）。\"\"\"\n        return self._wait(self.publish_async(payload, ordering_key=ordering_key, attributes=attributes), ordering_key, timeout)\n\n    def publish_many(self, payloads: list[Any], *, ordering_key: str = \"\", timeout: float = 60.0) -> list[str]:\n        \"\"\"まとめて公開する（バッチが効く）。1 件でも失敗したら PubSubPublishError。\"\"\"\n        pending = [self.publish_async(p, ordering_key=ordering_key) for p in payloads]\n        return [self._wait(f, ordering_key, timeout) for f in pending]\n\n    def close(self) -> None:\n        \"\"\"未送信のバッチを送り切ってから止める（終了前に必ず呼ぶ）。\"\"\"\n        self._publisher.stop()\n\n\ndef decode_json(message: Message) -> Any:\n    \"\"\"メッセージの本文を JSON として解析する。解析できなければ PoisonMessageError。\"\"\"\n    try:\n        return json.loads(bytes(message.data).decode(\"utf-8\"))\n    except (UnicodeDecodeError, json.JSONDecodeError) as e:\n        raise PoisonMessageError(f\"メッセージ {message.message_id} は JSON ではありません\") from e\n\n\ndef subscribe(\n    subscriber: SubscriberClient,\n    subscription_path: str,\n    handler: Callable[[Message], None],\n    *,\n    max_messages: int = 10,\n    max_bytes: int = 50 * 1024 * 1024,\n    on_handler_error: Optional[Callable[[BaseException, Message], None]] = None,\n) -> StreamingPullFuture:\n    \"\"\"受信を始めて StreamingPullFuture を返す。\n\n    handler が正常に戻れば ack、例外なら nack（サブスクリプションの再試行ポリシーとデッドレターに任せる）、\n    PoisonMessageError なら ack して捨てる。FlowControl の max_messages が並列に処理する件数の上限になる。\n    少なくとも 1 回配信なので、handler は同じメッセージを二度処理しても安全にする。\n    \"\"\"\n\n    def callback(message: Message) -> None:\n        try:\n            handler(message)\n        except PoisonMessageError as e:\n            logger.warning(\"捨てたメッセージ %s: %s\", message.message_id, e)\n            if on_handler_error:\n                on_handler_error(e, message)\n            message.ack()\n        except Exception as e:  # noqa: BLE001 - どの例外でも nack して再配信させる\n            logger.warning(\"処理に失敗したメッセージ %s: %s\", message.message_id, type(e).__name__)\n            if on_handler_error:\n                on_handler_error(e, message)\n            message.nack()\n        else:\n            message.ack()\n\n    flow = types.FlowControl(max_messages=max_messages, max_bytes=max_bytes)\n    # await_callbacks_on_shutdown=True で、cancel 後の result() が処理中のコールバックの終了を待つ。\n    return subscriber.subscribe(subscription_path, callback=callback, flow_control=flow, await_callbacks_on_shutdown=True)\n\n\ndef run_until_stopped(streaming_pull_future: StreamingPullFuture, stop: threading.Event, *, poll_seconds: float = 1.0) -> None:\n    \"\"\"stop が立つまで受信を続け、立ったら cancel して処理中のものを待ってから戻る。\n\n    ストリームが回復できないエラー（権限なし・サブスクリプションなし等）で止まったら、その例外をそのまま投げる。\n    \"\"\"\n    while not stop.is_set():\n        try:\n            streaming_pull_future.result(timeout=poll_seconds)\n            return  # 外から cancel された\n        except futures.TimeoutError:\n            continue\n    streaming_pull_future.cancel()\n    try:\n        streaming_pull_future.result()  # シャットダウンの完了を待つ\n    except futures.CancelledError:\n        pass\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"gcp_pubsub_messaging の使用例（ADC）。\"\"\"\nimport os\nimport signal\nimport threading\n\nfrom google.cloud import pubsub_v1\n\nfrom gcp_pubsub_messaging import JsonPublisher, PoisonMessageError, decode_json, make_publisher, run_until_stopped, subscribe\n\nproject = os.environ[\"GOOGLE_CLOUD_PROJECT\"]\n\n# --- 公開 ---\npublisher_client = make_publisher(enable_message_ordering=True, max_latency=0.05, api_endpoint=\"asia-northeast1-pubsub.googleapis.com:443\")\npublisher = JsonPublisher(publisher_client, publisher_client.topic_path(project, os.environ.get(\"PUBSUB_TOPIC\", \"orders\")))\nmessage_id = publisher.publish({\"orderId\": \"o-1001\", \"status\": \"paid\"}, ordering_key=\"customer-c-1\", attributes={\"eventType\": \"order.paid\"})\nprint(\"公開しました\", message_id)\npublisher.close()\n\n# --- 受信（Cloud Run のワーカーなど常駐プロセス） ---\ndef handle(message) -> None:\n    event = decode_json(message)\n    if not isinstance(event, dict) or \"orderId\" not in event:\n        raise PoisonMessageError(f\"メッセージ {message.message_id} に orderId がありません\")\n    print(\"処理\", event[\"orderId\"], message.delivery_attempt)\n\n\nstop = threading.Event()\nsignal.signal(signal.SIGTERM, lambda *_: stop.set())  # Cloud Run は SIGTERM から 10 秒で強制終了する\n\nwith pubsub_v1.SubscriberClient() as subscriber:\n    path = subscriber.subscription_path(project, os.environ.get(\"PUBSUB_SUBSCRIPTION\", \"orders-worker\"))\n    future = subscribe(subscriber, path, handle, max_messages=20)\n    run_until_stopped(future, stop)\n",
+      "role": "example"
+    },
+    {
+      "name": "test_gcp_pubsub_messaging.py",
+      "language": "python",
+      "code": "\"\"\"gcp_pubsub_messaging のテスト（ネットワークなし。クライアントは unittest.mock と偽物）。\"\"\"\nfrom __future__ import annotations\n\nimport json\nimport threading\nfrom concurrent import futures\nfrom typing import Any\nfrom unittest import mock\n\nimport pytest\nfrom google.api_core import exceptions as gexc\nfrom google.cloud.pubsub_v1 import types\n\nimport gcp_pubsub_messaging as m\nfrom gcp_pubsub_messaging import JsonPublisher, PoisonMessageError, PubSubPublishError, decode_json, make_publisher, run_until_stopped, subscribe\n\nTOPIC = \"projects/p/topics/t\"\n\n\ndef done_future(value: Any = None, exc: BaseException | None = None) -> futures.Future:\n    f: futures.Future = futures.Future()\n    if exc is not None:\n        f.set_exception(exc)\n    else:\n        f.set_result(value)\n    return f\n\n\nclass FakeMessage:\n    def __init__(self, data: bytes, message_id: str = \"1\") -> None:\n        self.data, self.message_id, self.attributes = data, message_id, {}\n        self.acked = self.nacked = 0\n\n    def ack(self) -> None:\n        self.acked += 1\n\n    def nack(self) -> None:\n        self.nacked += 1\n\n\ndef test_make_publisher_passes_batch_and_ordering() -> None:\n    with mock.patch.object(m, \"PublisherClient\") as cls:\n        make_publisher(max_messages=50, max_latency=0.05, enable_message_ordering=True, api_endpoint=\"asia-northeast1-pubsub.googleapis.com:443\")\n    kw = cls.call_args.kwargs\n    assert kw[\"batch_settings\"] == types.BatchSettings(max_messages=50, max_bytes=1_000_000, max_latency=0.05)\n    assert kw[\"publisher_options\"].enable_message_ordering is True\n    assert kw[\"client_options\"] == {\"api_endpoint\": \"asia-northeast1-pubsub.googleapis.com:443\"}\n\n\ndef test_publish_json_with_attributes() -> None:\n    pub = mock.Mock()\n    pub.publish.return_value = done_future(\"m-1\")\n    p = JsonPublisher(pub, TOPIC)\n    assert p.publish({\"a\": \"日本\"}, attributes={\"eventType\": \"x\"}) == \"m-1\"\n    args, kwargs = pub.publish.call_args\n    assert args[0] == TOPIC and json.loads(args[1].decode()) == {\"a\": \"日本\"}\n    assert kwargs == {\"ordering_key\": \"\", \"content-type\": \"application/json\", \"eventType\": \"x\"}\n    p.close()\n    pub.stop.assert_called_once()\n\n\ndef test_publish_failure_with_ordering_key_resumes() -> None:\n    pub = mock.Mock()\n    pub.publish.return_value = done_future(exc=gexc.DeadlineExceeded(\"timeout\"))\n    p = JsonPublisher(pub, TOPIC)\n    with pytest.raises(PubSubPublishError) as ei:\n        p.publish({\"n\": 1}, ordering_key=\"k1\")\n    assert ei.value.ordering_key == \"k1\"\n    pub.resume_publish.assert_called_once_with(TOPIC, \"k1\")\n    pub.resume_publish.reset_mock()\n    with pytest.raises(PubSubPublishError):\n        p.publish({\"n\": 2})\n    pub.resume_publish.assert_not_called()\n\n\ndef test_publish_many_waits_after_sending_all() -> None:\n    order: list[str] = []\n\n    class RecordingFuture(futures.Future):\n        def result(self, timeout: float | None = None) -> Any:\n            order.append(\"wait\")\n            return super().result(timeout)\n\n    def publish(topic: str, data: bytes, **kw: Any) -> futures.Future:\n        order.append(\"publish\")\n        f = RecordingFuture()\n        f.set_result(f\"id{json.loads(data)['i']}\")\n        return f\n\n    pub = mock.Mock()\n    pub.publish.side_effect = publish\n    assert JsonPublisher(pub, TOPIC).publish_many([{\"i\": 0}, {\"i\": 1}, {\"i\": 2}]) == [\"id0\", \"id1\", \"id2\"]\n    assert order == [\"publish\"] * 3 + [\"wait\"] * 3  # 全部送ってから待つのでバッチが効く\n\n\ndef test_publish_validates_limits() -> None:\n    p = JsonPublisher(mock.Mock(), TOPIC)\n    with pytest.raises(ValueError):\n        p.publish({}, attributes={\"googx\": \"v\"})\n    with pytest.raises(ValueError):\n        p.publish({}, attributes={\"k\": \"x\" * 1025})\n    with pytest.raises(ValueError):\n        p.publish({}, attributes={f\"k{i}\": \"v\" for i in range(100)})\n    with pytest.raises(ValueError, match=\"Cloud Storage\"):\n        p.publish(\"x\" * m.MAX_MESSAGE_BYTES)\n\n\ndef test_subscribe_acks_nacks_and_drops_poison() -> None:\n    sub = mock.Mock()\n    errors: list[str] = []\n\n    def handler(msg: Any) -> None:\n        body = decode_json(msg)\n        if not body.get(\"ok\"):\n            raise RuntimeError(\"一時的な失敗\")\n\n    subscribe(sub, \"projects/p/subscriptions/s\", handler, max_messages=5, on_handler_error=lambda e, msg: errors.append(f\"{msg.message_id}:{type(e).__name__}\"))\n    kw = sub.subscribe.call_args.kwargs\n    assert kw[\"flow_control\"].max_messages == 5 and kw[\"await_callbacks_on_shutdown\"] is True\n    callback = kw[\"callback\"]\n    ok, ng, bad = FakeMessage(b'{\"ok\":true}', \"1\"), FakeMessage(b'{\"ok\":false}', \"2\"), FakeMessage(b\"\\xff\", \"3\")\n    for msg in (ok, ng, bad):\n        callback(msg)\n    assert (ok.acked, ok.nacked, ng.acked, ng.nacked, bad.acked, bad.nacked) == (1, 0, 0, 1, 1, 0)\n    assert errors == [\"2:RuntimeError\", \"3:PoisonMessageError\"]\n\n\ndef test_decode_json() -> None:\n    assert decode_json(FakeMessage(b\"[1]\")) == [1]\n    with pytest.raises(PoisonMessageError):\n        decode_json(FakeMessage(b\"{\"))\n\n\nclass FakeStreamingPullFuture:\n    \"\"\"StreamingPullFuture と同じく、cancel で停止を始め、result で完了を待つ。\"\"\"\n\n    def __init__(self) -> None:\n        self._f: futures.Future = futures.Future()\n        self.cancel_calls = 0\n\n    def result(self, timeout: float | None = None) -> Any:\n        return self._f.result(timeout=timeout)\n\n    def cancel(self) -> bool:\n        self.cancel_calls += 1\n        if not self._f.done():\n            self._f.set_result(True)\n        return True\n\n    def fail(self, e: BaseException) -> None:\n        self._f.set_exception(e)\n\n\ndef test_run_until_stopped_cancels_on_stop() -> None:\n    f, stop = FakeStreamingPullFuture(), threading.Event()\n    threading.Timer(0.05, stop.set).start()\n    run_until_stopped(f, stop, poll_seconds=0.01)\n    assert f.cancel_calls == 1\n\n\ndef test_run_until_stopped_raises_fatal_stream_error() -> None:\n    f, stop = FakeStreamingPullFuture(), threading.Event()\n    f.fail(gexc.PermissionDenied(\"denied\"))\n    with pytest.raises(gexc.PermissionDenied):\n        run_until_stopped(f, stop, poll_seconds=0.01)\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "google-cloud-pubsub で、バッチ設定付きの PublisherClient を作り JSON を公開する JsonPublisher（future.result で完了待ち、順序指定キーの失敗時は resume_publish）と、FlowControl 付きで受信して ack / nack し、停止イベントで streaming_pull_future をキャンセルして処理中を待つ部品をまとめた。",
+    "useCases": [
+      "Google Cloud の Pub/Sub を Python から公式 SDK で使う案件の実装で。",
+      "google-cloud-pubsub で、バッチ設定付きの PublisherClient を作り JSON を公開する JsonPublisher（future.result で完了待ち、順序指定キーの失敗時は resume_publish）と、FlowControl 付きで受信して ack / nack し、停止イベントで streaming_pull_future をキャンセルして処理中を待つ部品をまとめた。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "gcp_pubsub_messaging.py",
+      "Google Cloud",
+      "Pub/Sub",
+      "Pub/Sub に Python で公開したい",
+      "Pub/Sub のサブスクライバーを Python で正常終了したい",
+      "Pub/Sub の FlowControl",
+      "pubsub",
+      "messaging",
+      "ordering-key",
+      "graceful-shutdown",
+      "python"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "json",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "logging",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "threading",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "concurrent",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "google.cloud.pubsub_v1",
+        "range": ">=2.44.0",
+        "kind": "runtime",
+        "notes": "pip install google-cloud-pubsub。pip install google-cloud-pubsub。公式 SDK。"
+      },
+      {
+        "name": "google.cloud.pubsub_v1.subscriber.futures",
+        "range": ">=2.44.0",
+        "kind": "runtime",
+        "notes": "pip install google-cloud-pubsub。pip install google-cloud-pubsub。公式 SDK。"
+      },
+      {
+        "name": "google.cloud.pubsub_v1.subscriber.message",
+        "range": ">=2.44.0",
+        "kind": "runtime",
+        "notes": "pip install google-cloud-pubsub。pip install google-cloud-pubsub。公式 SDK。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install google-cloud-pubsub。",
+      "認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "PubSubPublishError",
+        "declaration": "class PubSubPublishError"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "PoisonMessageError",
+        "declaration": "class PoisonMessageError"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "make_publisher",
+        "declaration": "def make_publisher(...)"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "_check_attributes",
+        "declaration": "def _check_attributes(...)"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "JsonPublisher",
+        "declaration": "class JsonPublisher"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "publish_async",
+        "declaration": "def publish_async(...)"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "_wait",
+        "declaration": "def _wait(...)"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "publish",
+        "declaration": "def publish(...)"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "publish_many",
+        "declaration": "def publish_many(...)"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "close",
+        "declaration": "def close(...)"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "decode_json",
+        "declaration": "def decode_json(...)"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "subscribe",
+        "declaration": "def subscribe(...)"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "callback",
+        "declaration": "def callback(...)"
+      },
+      {
+        "file": "gcp_pubsub_messaging.py",
+        "name": "run_until_stopped",
+        "declaration": "def run_until_stopped(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル gcp_pubsub_messaging.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_gcp_pubsub_messaging.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "公開には roles/pubsub.publisher、受信には roles/pubsub.subscriber が要る。順序指定キーを使うときはサブスクリプションの enable_message_ordering も有効にし、リージョンのエンドポイントに揃える。配信は少なくとも 1 回なので handler は冪等にする。",
+      "同梱テスト（unittest.mock と偽の StreamingPullFuture）で BatchSettings / PublisherOptions の受け渡し、属性・サイズの検証、失敗時の resume_publish、全件送ってから待つこと、ack / nack / ポイズンメッセージの扱い、停止とストリームの致命的なエラーを確認。実際の Pub/Sub への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_gcp_pubsub_messaging.py）を実行する（pip install google-cloud-pubsub pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/gcp/gcp_pubsub_messaging.py",
+    "commit": null,
+    "sha256": "054f55936403f01244332aadeff81b7969790792ac67c8f27489abf189aa7cb1",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "gcp_pubsub_messaging.py",
+      "path": "scripts/catalog/cloud-library/gcp/gcp_pubsub_messaging.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "a2e2f9a8a21db569d7326095809b9edd249ee2f22e5b5a2be8363d60e8f9b753",
+    "checkedAt": "2026-11-28T09:27:02.829Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（9 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.773Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.829Z"
+      }
+    ]
+  }
+}

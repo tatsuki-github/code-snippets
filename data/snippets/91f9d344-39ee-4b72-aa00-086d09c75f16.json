@@ -1,0 +1,241 @@
+{
+  "schemaVersion": 2,
+  "id": "91f9d344-39ee-4b72-aa00-086d09c75f16",
+  "title": "Google Cloud Storage の操作（公式 SDK・ADC：上書き禁止のアップロード・404 → undefined・pageToken の一覧・冪等な削除・V4 署名付き URL）",
+  "description": "@google-cloud/storage でオブジェクトのアップロード（ifGenerationMatch: 0 で上書き禁止、世代での楽観ロック）・Buffer へのダウンロード・exists・接頭辞での一覧（autoPaginate: false と pageToken）・ignoreNotFound の削除・V4 署名付き URL の作成をまとめた部品。storage.bucket(name) をそのまま渡して使う。\n前提・注意: 読み書きには roles/storage.objectUser などのロールが要る。Cloud Run / Functions には秘密鍵がないため、署名付き URL は SDK が IAM の signBlob で署名し、実行サービスアカウントに自分自身への「サービス アカウント トークン作成者」（roles/iam.serviceAccountTokenCreator）が必要。V4 の有効期限は最長 7 日。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @google-cloud/storage。\n認証: 認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。\n検証: 同梱テスト（偽の Bucket / File）で ifGenerationMatch の 412・404 → undefined・ignoreNotFound・pageToken のページング・署名付き URL の引数と 7 日の上限を確認し、本物の Bucket が受け口の型に合うことを tsc で確認。実際の GCP への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Google Cloud",
+    "TypeScript",
+    "Cloud Storage"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "gcp",
+    "クラウド",
+    "公式SDK",
+    "Cloud Storage",
+    "cloud-storage",
+    "gcs",
+    "signed-url",
+    "adc",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "gcpCloudStorage.ts",
+      "language": "typescript",
+      "code": "/**\n * Google Cloud Storage の操作（公式 SDK @google-cloud/storage・ADC）。鍵ファイル（JSON キー）は使わない。\n * 認証は ADC: Cloud Run / Cloud Functions ではアタッチしたサービスアカウント、ローカルでは\n * `gcloud auth application-default login`。バケット名・プロジェクト ID は引数か環境変数で渡す。\n * 提供: アップロード（contentType・ifGenerationMatch: 0 で上書き禁止）・Buffer へのダウンロード（404 → undefined）・\n * exists・接頭辞での一覧（autoPaginate: false と pageToken）・削除（ignoreNotFound）・V4 署名付き URL（最長 7 日）。\n * 再試行は SDK 既定（指数バックオフ）に任せる。アップロードは前提条件（ifGenerationMatch）付きのときだけ SDK が再試行する。\n */\nimport type { DownloadOptions, GetFilesOptions, GetSignedUrlConfig, SaveOptions } from '@google-cloud/storage';\n\n/** File.delete の選択肢（SDK の DeleteOptions は index から公開されていないため、使う分だけ書く）。 */\nexport interface GcsDeleteOptions { ignoreNotFound?: boolean; ifGenerationMatch?: number | string }\n\n/** SDK の File のうち、ここで使う部分（本物の File がそのまま当てはまる。テストでは偽物を渡す）。 */\nexport interface GcsFileLike {\n  readonly name: string;\n  metadata: { generation?: string | number; size?: string | number; contentType?: string; updated?: string; md5Hash?: string };\n  save(data: Buffer | string, options?: SaveOptions): Promise<void>;\n  download(options?: DownloadOptions): Promise<[Buffer]>;\n  exists(): Promise<[boolean]>;\n  delete(options?: GcsDeleteOptions): Promise<unknown>;\n  getSignedUrl(config: GetSignedUrlConfig): Promise<[string]>;\n}\n/** SDK の Bucket のうち、ここで使う部分（`storage.bucket(name)` をそのまま渡せる）。 */\nexport interface GcsBucketLike {\n  readonly name: string;\n  file(name: string): GcsFileLike;\n  getFiles(query: GetFilesOptions): Promise<[GcsFileLike[], { pageToken?: string } | null | undefined, unknown]>;\n}\n\nexport class GcsError extends Error {\n  constructor(message: string, readonly status?: number, options?: { cause?: unknown }) { super(message, options); this.name = 'GcsError'; }\n}\n/** ifGenerationMatch の前提条件が満たされなかった（412）。上書き禁止で既に存在する、または世代が変わった。 */\nexport class GcsPreconditionError extends GcsError { constructor(m: string, o?: { cause?: unknown }) { super(m, 412, o); this.name = 'GcsPreconditionError'; } }\n\n/** SDK のエラー（GaxiosError 由来）から HTTP ステータスを取り出す。code と status のどちらかに入る。 */\nexport function gcsStatusOf(e: unknown): number | undefined {\n  if (!e || typeof e !== 'object') return undefined;\n  const { code, status } = e as { code?: unknown; status?: unknown };\n  const n = typeof code === 'number' ? code : typeof status === 'number' ? status : Number(code);\n  return Number.isInteger(n) && n >= 100 && n < 600 ? n : undefined;\n}\n\nconst objectName = (name: string) => {\n  // オブジェクト名は UTF-8 で 1〜1024 バイト。改行や先頭の \".well-known/acme-challenge/\" などは別途制限があるが、ここでは最低限だけ確かめる。\n  if (!name || Buffer.byteLength(name) > 1024 || /[\\r\\n]/.test(name) || name === '.' || name === '..') throw new RangeError(`オブジェクト名が不正です: ${JSON.stringify(name)}`);\n  return name;\n};\n\nexport interface UploadOptions {\n  contentType: string;\n  /** 既定 false: ifGenerationMatch: 0（存在しないときだけ作る）。true で上書きを許す。 */\n  overwrite?: boolean;\n  /** 既知の世代と一致するときだけ上書きする（楽観ロック）。overwrite より優先。 */\n  ifGenerationMatch?: number | string;\n  cacheControl?: string;\n  /** 任意のメタデータ（x-goog-meta-*）。値は文字列。 */\n  metadata?: Record<string, string>;\n  /** 小さいデータ（目安 10 MB 未満）は false のほうが速い。既定は SDK に任せる。 */\n  resumable?: boolean;\n}\n\n/** アップロードして世代（generation）を返す。前提条件が外れたら GcsPreconditionError。 */\nexport async function uploadObject(bucket: GcsBucketLike, name: string, data: Buffer | string, o: UploadOptions): Promise<{ generation?: string }> {\n  const file = bucket.file(objectName(name));\n  const ifGenerationMatch = o.ifGenerationMatch ?? (o.overwrite ? undefined : 0);\n  try {\n    await file.save(data, {\n      contentType: o.contentType,\n      resumable: o.resumable,\n      metadata: { contentType: o.contentType, cacheControl: o.cacheControl, metadata: o.metadata },\n      ...(ifGenerationMatch !== undefined ? { preconditionOpts: { ifGenerationMatch } } : {}),\n    });\n  } catch (e) {\n    if (gcsStatusOf(e) === 412) throw new GcsPreconditionError(`gs://${bucket.name}/${name} の前提条件（ifGenerationMatch=${ifGenerationMatch}）が満たされません（既に存在するか、世代が変わりました）`, { cause: e });\n    throw new GcsError(`gs://${bucket.name}/${name} のアップロードに失敗しました: ${(e as Error).message}`, gcsStatusOf(e), { cause: e });\n  }\n  const g = file.metadata.generation;\n  return { generation: g === undefined ? undefined : String(g) };\n}\n\n/** Buffer にダウンロードする。存在しなければ undefined。大きいファイルは createReadStream を使う。 */\nexport async function downloadObject(bucket: GcsBucketLike, name: string): Promise<Buffer | undefined> {\n  try {\n    const [buf] = await bucket.file(objectName(name)).download();\n    return buf;\n  } catch (e) {\n    if (gcsStatusOf(e) === 404) return undefined;\n    throw new GcsError(`gs://${bucket.name}/${name} のダウンロードに失敗しました: ${(e as Error).message}`, gcsStatusOf(e), { cause: e });\n  }\n}\n\nexport async function objectExists(bucket: GcsBucketLike, name: string): Promise<boolean> {\n  const [exists] = await bucket.file(objectName(name)).exists();\n  return exists;\n}\n\nexport interface ObjectSummary { name: string; size: number; contentType?: string; generation?: string; updated?: string }\nexport interface ListPage { items: ObjectSummary[]; nextPageToken?: string }\n\n/** 接頭辞で 1 ページ分を一覧する（autoPaginate: false）。nextPageToken を次の呼び出しの pageToken に渡す。 */\nexport async function listObjects(bucket: GcsBucketLike, o: { prefix?: string; pageSize?: number; pageToken?: string; delimiter?: string } = {}): Promise<ListPage> {\n  const pageSize = o.pageSize ?? 100;\n  if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 1000) throw new RangeError('pageSize は 1〜1000 の整数にしてください');\n  const [files, next] = await bucket.getFiles({ prefix: o.prefix, delimiter: o.delimiter, maxResults: pageSize, pageToken: o.pageToken, autoPaginate: false });\n  return {\n    items: files.map((f) => ({\n      name: f.name,\n      size: Number(f.metadata.size ?? 0),\n      contentType: f.metadata.contentType,\n      generation: f.metadata.generation === undefined ? undefined : String(f.metadata.generation),\n      updated: f.metadata.updated,\n    })),\n    nextPageToken: next?.pageToken || undefined,\n  };\n}\n\n/** 接頭辞に一致するものを全件たどる（上限付き。暴走防止）。 */\nexport async function* iterateObjects(bucket: GcsBucketLike, prefix: string, o: { pageSize?: number; maxItems?: number } = {}): AsyncGenerator<ObjectSummary> {\n  let token: string | undefined, n = 0;\n  const max = o.maxItems ?? 100_000;\n  do {\n    const page = await listObjects(bucket, { prefix, pageSize: o.pageSize, pageToken: token });\n    for (const item of page.items) { if (n++ >= max) return; yield item; }\n    token = page.nextPageToken;\n  } while (token);\n}\n\n/** 削除する。存在しなくても成功（冪等）。ifGenerationMatch を渡すとその世代のときだけ消す。 */\nexport async function deleteObject(bucket: GcsBucketLike, name: string, o: { ifGenerationMatch?: number | string } = {}): Promise<void> {\n  try {\n    await bucket.file(objectName(name)).delete({ ignoreNotFound: true, ...(o.ifGenerationMatch !== undefined ? { ifGenerationMatch: o.ifGenerationMatch } : {}) });\n  } catch (e) {\n    if (gcsStatusOf(e) === 412) throw new GcsPreconditionError(`gs://${bucket.name}/${name} の世代が一致しないため削除しませんでした`, { cause: e });\n    throw new GcsError(`gs://${bucket.name}/${name} の削除に失敗しました: ${(e as Error).message}`, gcsStatusOf(e), { cause: e });\n  }\n}\n\n/** V4 署名付き URL の最長有効期間（7 日 = 604,800 秒）。 */\nexport const MAX_V4_EXPIRES_SECONDS = 7 * 24 * 60 * 60;\n\nexport interface SignedUrlOptions {\n  action: 'read' | 'write';\n  /** 有効期間（秒）。1〜604800。既定 900（15 分）。 */\n  expiresInSeconds?: number;\n  /** write のとき、クライアントが送る Content-Type を固定する（一致しないと 403）。 */\n  contentType?: string;\n  /** read のとき、ダウンロード時のファイル名（Content-Disposition: attachment）。 */\n  downloadFileName?: string;\n  now?: () => number;\n}\n\n/**\n * V4 署名付き URL を作る。Cloud Run / Functions では鍵がないため、SDK が IAM Credentials API の signBlob で署名する。\n * そのためサービスアカウントに自分自身への「サービス アカウント トークン作成者」（roles/iam.serviceAccountTokenCreator）が要る。\n */\nexport async function createSignedUrl(bucket: GcsBucketLike, name: string, o: SignedUrlOptions): Promise<{ url: string; expiresAt: Date }> {\n  const sec = o.expiresInSeconds ?? 900;\n  if (!Number.isInteger(sec) || sec < 1 || sec > MAX_V4_EXPIRES_SECONDS) throw new RangeError(`expiresInSeconds は 1〜${MAX_V4_EXPIRES_SECONDS}（7 日）の整数にしてください`);\n  const expiresAt = new Date((o.now?.() ?? Date.now()) + sec * 1000);\n  const [url] = await bucket.file(objectName(name)).getSignedUrl({\n    version: 'v4',\n    action: o.action,\n    expires: expiresAt,\n    ...(o.action === 'write' && o.contentType ? { contentType: o.contentType } : {}),\n    ...(o.action === 'read' && o.downloadFileName ? { promptSaveAs: o.downloadFileName } : {}),\n  });\n  return { url, expiresAt };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { Storage } from '@google-cloud/storage';\nimport { createSignedUrl, deleteObject, downloadObject, GcsPreconditionError, iterateObjects, listObjects, uploadObject } from './gcpCloudStorage';\n\n// ADC で認証する（Cloud Run はアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）。\nconst storage = new Storage({ projectId: process.env.GOOGLE_CLOUD_PROJECT });\nconst bucket = storage.bucket(process.env.GCS_BUCKET ?? 'my-app-uploads');\n\n// 上書き禁止で作成（同名があれば GcsPreconditionError）\ntry {\n  const { generation } = await uploadObject(bucket, 'reports/2026-11.json', JSON.stringify({ ok: true }), { contentType: 'application/json', resumable: false });\n  console.log('作成しました', generation);\n} catch (e) {\n  if (e instanceof GcsPreconditionError) console.log('既に存在します');\n  else throw e;\n}\n\nconst body = await downloadObject(bucket, 'reports/2026-11.json');\nconsole.log(body ? body.toString('utf8') : '見つかりません');\n\n// 1 ページずつ（API の応答に nextPageToken を返す場合）\nconst page = await listObjects(bucket, { prefix: 'reports/', pageSize: 50 });\nconsole.log(page.items.map((x) => x.name), page.nextPageToken);\n\n// 全件たどる\nfor await (const obj of iterateObjects(bucket, 'reports/')) console.log(obj.name, obj.size);\n\n// ブラウザから直接 PUT させる署名付き URL（Content-Type を固定。15 分）\nconst { url } = await createSignedUrl(bucket, 'uploads/avatar.png', { action: 'write', contentType: 'image/png', expiresInSeconds: 900 });\nconsole.log('PUT 先', url.split('?')[0]); // 署名部分はログに出さない\n\nawait deleteObject(bucket, 'reports/2026-11.json');\n",
+      "role": "example"
+    },
+    {
+      "name": "gcpCloudStorage.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport type { GetFilesOptions, GetSignedUrlConfig, SaveOptions } from '@google-cloud/storage';\nimport {\n  createSignedUrl, deleteObject, downloadObject, GcsError, GcsPreconditionError, gcsStatusOf, iterateObjects, listObjects,\n  MAX_V4_EXPIRES_SECONDS, objectExists, uploadObject, type GcsBucketLike, type GcsDeleteOptions, type GcsFileLike,\n} from './gcpCloudStorage';\n\nconst httpError = (code: number) => Object.assign(new Error(`HTTP ${code}`), { code, status: code });\n\n/** メモリ上の疑似バケット。ifGenerationMatch・ページング・署名の設定を記録する。 */\nfunction fakeBucket() {\n  const objects = new Map<string, { data: Buffer; generation: number; contentType?: string }>();\n  const calls = { save: [] as SaveOptions[], getFiles: [] as GetFilesOptions[], signed: [] as GetSignedUrlConfig[], del: [] as GcsDeleteOptions[] };\n  let gen = 1000;\n  const file = (name: string): GcsFileLike => {\n    const f: GcsFileLike = {\n      name,\n      metadata: {},\n      async save(data, options = {}) {\n        calls.save.push(options);\n        const want = options.preconditionOpts?.ifGenerationMatch;\n        const cur = objects.get(name);\n        if (want !== undefined && Number(want) !== (cur?.generation ?? 0)) throw httpError(412);\n        const o = { data: Buffer.from(data), generation: ++gen, contentType: options.contentType };\n        objects.set(name, o);\n        f.metadata = { generation: String(o.generation), contentType: o.contentType, size: String(o.data.length) };\n      },\n      async download() { const o = objects.get(name); if (!o) throw httpError(404); return [o.data]; },\n      async exists() { return [objects.has(name)]; },\n      async delete(options = {}) {\n        calls.del.push(options);\n        const o = objects.get(name);\n        if (!o) { if (options.ignoreNotFound) return [{}]; throw httpError(404); }\n        if (options.ifGenerationMatch !== undefined && Number(options.ifGenerationMatch) !== o.generation) throw httpError(412);\n        objects.delete(name); return [{}];\n      },\n      async getSignedUrl(cfg) { calls.signed.push(cfg); return [`https://storage.googleapis.com/b/${encodeURIComponent(name)}?X-Goog-Signature=x`]; },\n    };\n    return f;\n  };\n  const bucket: GcsBucketLike = {\n    name: 'b',\n    file,\n    async getFiles(q) {\n      calls.getFiles.push(q);\n      const names = [...objects.keys()].filter((n) => n.startsWith(q.prefix ?? '')).sort();\n      const start = q.pageToken ? Number(q.pageToken) : 0, size = q.maxResults ?? 1000;\n      const page = names.slice(start, start + size).map((n) => {\n        const o = objects.get(n)!; const f = file(n);\n        f.metadata = { generation: o.generation, size: String(o.data.length), contentType: o.contentType, updated: '2026-11-28T00:00:00Z' };\n        return f;\n      });\n      return [page, start + size < names.length ? { ...q, pageToken: String(start + size) } : null, {}];\n    },\n  };\n  return { bucket, objects, calls };\n}\n\ndescribe('アップロード', () => {\n  it('既定は ifGenerationMatch: 0 で上書き禁止。2 回目は GcsPreconditionError', async () => {\n    const s = fakeBucket();\n    const r = await uploadObject(s.bucket, 'a/1.json', '{\"x\":1}', { contentType: 'application/json' });\n    expect(r.generation).toBe('1001');\n    expect(s.calls.save[0]).toMatchObject({ contentType: 'application/json', preconditionOpts: { ifGenerationMatch: 0 } });\n    await expect(uploadObject(s.bucket, 'a/1.json', '{}', { contentType: 'application/json' })).rejects.toBeInstanceOf(GcsPreconditionError);\n  });\n  it('overwrite: true なら前提条件なし。ifGenerationMatch で楽観ロック', async () => {\n    const s = fakeBucket();\n    const { generation } = await uploadObject(s.bucket, 'k', 'v1', { contentType: 'text/plain' });\n    await uploadObject(s.bucket, 'k', 'v2', { contentType: 'text/plain', overwrite: true });\n    expect(s.calls.save[1]!.preconditionOpts).toBeUndefined();\n    await expect(uploadObject(s.bucket, 'k', 'v3', { contentType: 'text/plain', ifGenerationMatch: generation! })).rejects.toMatchObject({ status: 412 });\n    expect(s.objects.get('k')!.data.toString()).toBe('v2');\n  });\n  it('412 以外の失敗は GcsError（status 付き）。不正な名前は RangeError', async () => {\n    const s = fakeBucket();\n    s.bucket.file = () => ({ ...fakeBucket().bucket.file('x'), save: async () => { throw httpError(403); } });\n    await expect(uploadObject(s.bucket, 'x', 'v', { contentType: 'text/plain' })).rejects.toMatchObject({ name: 'GcsError', status: 403 });\n    await expect(uploadObject(fakeBucket().bucket, '', 'v', { contentType: 'text/plain' })).rejects.toBeInstanceOf(RangeError);\n    await expect(uploadObject(fakeBucket().bucket, 'a\\nb', 'v', { contentType: 'text/plain' })).rejects.toBeInstanceOf(RangeError);\n  });\n});\n\ndescribe('ダウンロード・存在確認・削除', () => {\n  it('404 は undefined、exists は boolean', async () => {\n    const s = fakeBucket();\n    expect(await downloadObject(s.bucket, 'none')).toBeUndefined();\n    expect(await objectExists(s.bucket, 'none')).toBe(false);\n    await uploadObject(s.bucket, 'f', Buffer.from([1, 2, 3]), { contentType: 'application/octet-stream' });\n    expect([...(await downloadObject(s.bucket, 'f'))!]).toEqual([1, 2, 3]);\n    expect(await objectExists(s.bucket, 'f')).toBe(true);\n  });\n  it('削除は ignoreNotFound で冪等。世代違いは GcsPreconditionError', async () => {\n    const s = fakeBucket();\n    await deleteObject(s.bucket, 'none');\n    expect(s.calls.del[0]).toEqual({ ignoreNotFound: true });\n    await uploadObject(s.bucket, 'f', 'x', { contentType: 'text/plain' });\n    await expect(deleteObject(s.bucket, 'f', { ifGenerationMatch: 1 })).rejects.toBeInstanceOf(GcsPreconditionError);\n    await deleteObject(s.bucket, 'f', { ifGenerationMatch: s.objects.get('f')!.generation });\n    expect(s.objects.has('f')).toBe(false);\n  });\n});\n\ndescribe('一覧', () => {\n  it('autoPaginate: false と pageToken で 1 ページずつ、iterateObjects で全件', async () => {\n    const s = fakeBucket();\n    for (const n of ['r/1', 'r/2', 'r/3', 'r/4', 'r/5', 'x/1']) await uploadObject(s.bucket, n, n, { contentType: 'text/plain' });\n    const p1 = await listObjects(s.bucket, { prefix: 'r/', pageSize: 2 });\n    expect(s.calls.getFiles[0]).toMatchObject({ prefix: 'r/', maxResults: 2, autoPaginate: false });\n    expect(p1.items.map((i) => i.name)).toEqual(['r/1', 'r/2']);\n    expect(p1.items[0]).toMatchObject({ size: 3, contentType: 'text/plain', generation: expect.any(String) });\n    const p2 = await listObjects(s.bucket, { prefix: 'r/', pageSize: 2, pageToken: p1.nextPageToken });\n    expect(p2.items.map((i) => i.name)).toEqual(['r/3', 'r/4']);\n    const all: string[] = [];\n    for await (const o of iterateObjects(s.bucket, 'r/', { pageSize: 2 })) all.push(o.name);\n    expect(all).toEqual(['r/1', 'r/2', 'r/3', 'r/4', 'r/5']);\n    const capped: string[] = [];\n    for await (const o of iterateObjects(s.bucket, 'r/', { pageSize: 2, maxItems: 3 })) capped.push(o.name);\n    expect(capped).toHaveLength(3);\n    await expect(listObjects(s.bucket, { pageSize: 0 })).rejects.toBeInstanceOf(RangeError);\n  });\n});\n\ndescribe('署名付き URL', () => {\n  it('V4・有効期限・write の Content-Type を渡す。7 日を超えると RangeError', async () => {\n    const s = fakeBucket(); const now = Date.UTC(2026, 10, 28);\n    const r = await createSignedUrl(s.bucket, 'u/a.png', { action: 'write', contentType: 'image/png', expiresInSeconds: 600, now: () => now });\n    expect(r.expiresAt.toISOString()).toBe('2026-11-28T00:10:00.000Z');\n    expect(s.calls.signed[0]).toEqual({ version: 'v4', action: 'write', expires: r.expiresAt, contentType: 'image/png' });\n    await createSignedUrl(s.bucket, 'u/a.png', { action: 'read', downloadFileName: 'a.png', now: () => now });\n    expect(s.calls.signed[1]).toMatchObject({ action: 'read', promptSaveAs: 'a.png' });\n    expect(s.calls.signed[1]!.contentType).toBeUndefined();\n    await expect(createSignedUrl(s.bucket, 'x', { action: 'read', expiresInSeconds: MAX_V4_EXPIRES_SECONDS + 1 })).rejects.toBeInstanceOf(RangeError);\n    await expect(createSignedUrl(s.bucket, 'x', { action: 'read', expiresInSeconds: MAX_V4_EXPIRES_SECONDS })).resolves.toBeTruthy();\n  });\n});\n\ndescribe('gcsStatusOf', () => {\n  it('code / status のどちらからでも読む', () => {\n    expect(gcsStatusOf({ code: 404 })).toBe(404);\n    expect(gcsStatusOf({ status: 412 })).toBe(412);\n    expect(gcsStatusOf({ code: 'ECONNRESET' })).toBeUndefined();\n    expect(gcsStatusOf(null)).toBeUndefined();\n    expect(new GcsError('x', 500).status).toBe(500);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "@google-cloud/storage でオブジェクトのアップロード（ifGenerationMatch: 0 で上書き禁止、世代での楽観ロック）・Buffer へのダウンロード・exists・接頭辞での一覧（autoPaginate: false と pageToken）・ignoreNotFound の削除・V4 署名付き URL の作成をまとめた部品。storage.bucket(name) をそのまま渡して使う。",
+    "useCases": [
+      "Google Cloud の Cloud Storage を TypeScript から公式 SDK で使う案件の実装で。",
+      "@google-cloud/storage でオブジェクトのアップロード（ifGenerationMatch: 0 で上書き禁止、世代での楽観ロック）・Buffer へのダウンロード・exists・接頭辞での一覧（autoPaginate: false と pageToken）・ignoreNotFound の削除・V4 署名付き URL の作成をまとめた部品。storage.bucket(name) をそのまま渡して使う。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "gcpCloudStorage.ts",
+      "Google Cloud",
+      "Cloud Storage",
+      "GCS に Node.js でアップロードしたい",
+      "Cloud Storage の署名付き URL を作りたい",
+      "GCS のファイル一覧をページングしたい",
+      "cloud-storage",
+      "gcs",
+      "signed-url",
+      "adc"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@google-cloud/storage",
+        "range": "^9.0.0",
+        "kind": "runtime",
+        "notes": "公式 SDK（型のみ import。呼び出し側で new Storage() を作る）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @google-cloud/storage。",
+      "認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "GcsDeleteOptions",
+        "declaration": "export interface GcsDeleteOptions { ignoreNotFound?: boolean; ifGenerationMatch?: number | string }"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "GcsFileLike",
+        "declaration": "export interface GcsFileLike {\n  readonly name: string;\n  metadata: { generation?: string | number; size?: string | number; contentType?: string; updated?: string; md5Hash?: string };\n  save(data: Buffer | string, options?: SaveOptions): Promise<void>;\n  download(options?: DownloadOptions): Promise<[Buffer]>;\n  exists(): Promise<[boolean]>;\n  delete(options?: GcsDeleteOptions): Promise<unknown>;\n  getSignedUrl(config: GetSignedUrlConfig): Promise<[string]>;\n}"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "GcsBucketLike",
+        "declaration": "export interface GcsBucketLike {\n  readonly name: string;\n  file(name: string): GcsFileLike;\n  getFiles(query: GetFilesOptions): Promise<[GcsFileLike[], { pageToken?: string } | null | undefined, unknown]>;\n}"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "GcsError",
+        "declaration": "export class GcsError"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "GcsPreconditionError",
+        "declaration": "export class GcsPreconditionError"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "gcsStatusOf",
+        "declaration": "export function gcsStatusOf(e: unknown): number | undefined;"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "UploadOptions",
+        "declaration": "export interface UploadOptions {\n  contentType: string;\n  /** 既定 false: ifGenerationMatch: 0（存在しないときだけ作る）。true で上書きを許す。 */\n  overwrite?: boolean;\n  /** 既知の世代と一致するときだけ上書きする（楽観ロック）。overwrite より優先。 */\n  ifGenerationMatch?: number | string;\n  cacheControl?: string;\n  /** 任意のメタデータ（x-goog-meta-*）。値は文字列。 */\n  metadata?: Record<string, string>;\n  /** 小さいデータ（目安 10 MB 未満）は false のほうが速い。既定は SDK に任せる。 */\n  resumable?: boolean;\n}"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "uploadObject",
+        "declaration": "export async function uploadObject(bucket: GcsBucketLike, name: string, data: Buffer | string, o: UploadOptions): Promise<{ generation?: string }>;"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "downloadObject",
+        "declaration": "export async function downloadObject(bucket: GcsBucketLike, name: string): Promise<Buffer | undefined>;"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "objectExists",
+        "declaration": "export async function objectExists(bucket: GcsBucketLike, name: string): Promise<boolean>;"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "ObjectSummary",
+        "declaration": "export interface ObjectSummary { name: string; size: number; contentType?: string; generation?: string; updated?: string }"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "ListPage",
+        "declaration": "export interface ListPage { items: ObjectSummary[]; nextPageToken?: string }"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "listObjects",
+        "declaration": "export async function listObjects(bucket: GcsBucketLike, o: { prefix?: string; pageSize?: number; pageToken?: string; delimiter?: string } = {}): Promise<ListPage>;"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "iterateObjects",
+        "declaration": "export async function* iterateObjects(bucket: GcsBucketLike, prefix: string, o: { pageSize?: number; maxItems?: number } = {}): AsyncGenerator<ObjectSummary>;"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "deleteObject",
+        "declaration": "export async function deleteObject(bucket: GcsBucketLike, name: string, o: { ifGenerationMatch?: number | string } = {}): Promise<void>;"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "MAX_V4_EXPIRES_SECONDS",
+        "declaration": "export const MAX_V4_EXPIRES_SECONDS"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "SignedUrlOptions",
+        "declaration": "export interface SignedUrlOptions {\n  action: 'read' | 'write';\n  /** 有効期間（秒）。1〜604800。既定 900（15 分）。 */\n  expiresInSeconds?: number;\n  /** write のとき、クライアントが送る Content-Type を固定する（一致しないと 403）。 */\n  contentType?: string;\n  /** read のとき、ダウンロード時のファイル名（Content-Disposition: attachment）。 */\n  downloadFileName?: string;\n  now?: () => number;\n}"
+      },
+      {
+        "file": "gcpCloudStorage.ts",
+        "name": "createSignedUrl",
+        "declaration": "export async function createSignedUrl(bucket: GcsBucketLike, name: string, o: SignedUrlOptions): Promise<{ url: string; expiresAt: Date }>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル gcpCloudStorage.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（gcpCloudStorage.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "読み書きには roles/storage.objectUser などのロールが要る。Cloud Run / Functions には秘密鍵がないため、署名付き URL は SDK が IAM の signBlob で署名し、実行サービスアカウントに自分自身への「サービス アカウント トークン作成者」（roles/iam.serviceAccountTokenCreator）が必要。V4 の有効期限は最長 7 日。",
+      "同梱テスト（偽の Bucket / File）で ifGenerationMatch の 412・404 → undefined・ignoreNotFound・pageToken のページング・署名付き URL の引数と 7 日の上限を確認し、本物の Bucket が受け口の型に合うことを tsc で確認。実際の GCP への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（gcpCloudStorage.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/gcp/gcpCloudStorage.ts",
+    "commit": null,
+    "sha256": "6eb99deb904aae9a65ea113f9c22f47e0f8e040d2e514c6e39706c55e5909641",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "gcpCloudStorage.ts",
+      "path": "scripts/catalog/cloud-library/gcp/gcpCloudStorage.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "24b0e90011bd569fcb82389bb506739c19510f7c7bc66690457fda1bcae9bca0",
+    "checkedAt": "2026-11-28T09:27:02.844Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.302Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.844Z"
+      }
+    ]
+  }
+}

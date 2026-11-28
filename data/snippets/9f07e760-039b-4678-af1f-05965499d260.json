@@ -1,0 +1,202 @@
+{
+  "schemaVersion": 2,
+  "id": "9f07e760-039b-4678-af1f-05965499d260",
+  "title": "Azure Blob Storage（公式 SDK・マネージド ID：上書き禁止のアップロード・Buffer へのダウンロード・接頭辞の一覧・ユーザー委任 SAS）",
+  "description": "@azure/storage-blob を資格情報（アカウントキーなし）で使う。Buffer／stream のアップロード（Content-Type・If-None-Match: * で上書き禁止）、ETag を固定した Buffer へのダウンロード（404 → undefined・サイズ上限）、exists、接頭辞と継続トークンでの一覧、冪等な削除、getUserDelegationKey + generateBlobSASQueryParameters による読み取り／書き込みのユーザー委任 SAS を提供する（共有キーで動く pc-library の azureBlobClient.ts とは別の、公式 SDK 版）。\n前提・注意: MI に Storage Blob Data Contributor が必要（ユーザー委任キーの取得もこのロールに含まれる）。ユーザー委任キー・SAS の有効期間は最長 7 日で、ここでは maxSasMinutes（既定 1 日）で上限を設ける。SAS の URL は持っている人なら誰でも使えるのでログに出さない。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/storage-blob @azure/identity。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テスト（偽の BlobServiceClient）で上書き禁止（409・412）、404、ダウンロード中の更新（412）の読み直し、サイズ上限、ページング、名前の検査を確認。SAS は SDK の本物の generateBlobSASQueryParameters で sp・sr・spr・st（5 分前）・se・skoid を確認。実際の Azure への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "TypeScript",
+    "Blob Storage"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Blob Storage",
+    "blob-storage",
+    "managed-identity",
+    "sas",
+    "user-delegation-sas",
+    "storage",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azureBlobStorage.ts",
+      "language": "typescript",
+      "code": "/**\n * Azure Blob Storage を公式 SDK（@azure/storage-blob）+ Microsoft Entra ID（マネージド ID）で使う。アカウントキーは使わない。\n * ※ 接続文字列・共有キーで REST を直接呼ぶ版（pc-library の azureBlobClient.ts）とは別物。ストレージの「共有キー アクセス」を無効にしても動く。\n * 提供: アップロード（Buffer / stream・Content-Type・上書き禁止 If-None-Match: *）・Buffer へのダウンロード（404 → undefined・サイズ上限）・\n *       exists・接頭辞での一覧（継続トークン）・冪等な削除・ユーザー委任 SAS（読み取り / 書き込み。開始時刻は時計ずれ分さかのぼる・期限の上限）。\n * 必要なロール: Storage Blob Data Contributor（読み書き。SAS 用のユーザー委任キーの取得も含む）。SAS だけを発行する ID なら Storage Blob Delegator。\n */\nimport type { Readable } from 'node:stream';\nimport {\n  BlobSASPermissions,\n  BlobServiceClient,\n  SASProtocol,\n  generateBlobSASQueryParameters,\n  type ContainerClient,\n  type UserDelegationKey,\n} from '@azure/storage-blob';\nimport type { TokenCredential } from '@azure/identity';\n\n/** アカウント名（3〜24 文字の英小文字・数字）から BlobServiceClient を作る。アプリ全体で使い回す。 */\nexport function createBlobServiceClient(accountName: string, credential: TokenCredential): BlobServiceClient {\n  if (!/^[a-z0-9]{3,24}$/.test(accountName)) throw new Error(`ストレージ アカウント名が不正です: ${accountName}`);\n  // 一時的な失敗（408 / 429 / 5xx）の再試行は SDK の既定（指数バックオフ・既定 4 回）に任せる。\n  return new BlobServiceClient(`https://${accountName}.blob.core.windows.net`, credential);\n}\n\nexport class BlobAlreadyExistsError extends Error {\n  constructor(readonly blobName: string) { super(`Blob がすでにあります（上書き禁止）: ${blobName}`); this.name = 'BlobAlreadyExistsError'; }\n}\nexport class BlobTooLargeError extends Error {\n  constructor(readonly blobName: string, readonly size: number, readonly maxBytes: number) {\n    super(`Blob が大きすぎます（${size} > ${maxBytes} バイト）: ${blobName}`); this.name = 'BlobTooLargeError';\n  }\n}\n\nconst statusOf = (e: unknown) => (e && typeof e === 'object' ? (e as { statusCode?: number }).statusCode : undefined);\nconst codeOf = (e: unknown) => (e && typeof e === 'object' ? (e as { code?: string }).code : undefined);\n\nexport interface UploadOptions {\n  contentType?: string;\n  /** false（既定）なら同名があると BlobAlreadyExistsError。true で上書き。 */\n  overwrite?: boolean;\n  metadata?: Record<string, string>;\n  cacheControl?: string;\n}\nexport interface BlobSummary { name: string; size: number; contentType?: string; lastModified: Date; etag: string }\nexport interface SasOptions {\n  /** read: 読み取りのみ / write: 作成と書き込み（ブラウザーから直接 PUT させる）。 */\n  access: 'read' | 'write';\n  /** 有効期間（分）。既定は read 15 分・write 10 分。maxSasMinutes を超えると例外。 */\n  expiresInMinutes?: number;\n  /** ダウンロード時のファイル名を付ける（Content-Disposition）。 */\n  downloadFileName?: string;\n}\n\nconst SKEW_MS = 5 * 60_000; // 時計ずれ対策: 開始時刻を 5 分さかのぼる\nconst MAX_DELEGATION_MS = 7 * 24 * 60 * 60_000; // ユーザー委任キーの最長有効期間（7 日）\n\nexport class AzureBlobStore {\n  private readonly container: ContainerClient;\n  private delegationKey?: UserDelegationKey;\n\n  constructor(\n    private readonly service: BlobServiceClient,\n    readonly containerName: string,\n    private readonly o: { now?: () => Date; maxSasMinutes?: number; maxDownloadBytes?: number } = {},\n  ) {\n    this.container = service.getContainerClient(containerName);\n  }\n\n  private now() { return this.o.now?.() ?? new Date(); }\n\n  /** Buffer / 文字列をアップロードする。大きいデータは SDK が自動でブロックに分けて並列に送る。 */\n  async upload(blobName: string, data: Buffer | string, o: UploadOptions = {}): Promise<{ etag: string }> {\n    const body = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;\n    return this.put(blobName, o, (client, opts) => client.uploadData(body, opts));\n  }\n\n  /** stream をアップロードする（ファイル全体をメモリに載せない）。bufferSize × maxConcurrency がメモリ使用量の目安。 */\n  async uploadStream(blobName: string, stream: Readable, o: UploadOptions & { bufferSize?: number; maxConcurrency?: number } = {}): Promise<{ etag: string }> {\n    return this.put(blobName, o, (client, opts) => client.uploadStream(stream, o.bufferSize ?? 4 * 1024 * 1024, o.maxConcurrency ?? 4, opts));\n  }\n\n  private async put(\n    blobName: string,\n    o: UploadOptions,\n    send: (\n      client: ReturnType<ContainerClient['getBlockBlobClient']>,\n      opts: { blobHTTPHeaders: { blobContentType?: string; blobCacheControl?: string }; metadata?: Record<string, string>; conditions?: { ifNoneMatch: string } },\n    ) => Promise<{ etag?: string }>,\n  ): Promise<{ etag: string }> {\n    const client = this.container.getBlockBlobClient(checkName(blobName));\n    try {\n      const res = await send(client, {\n        blobHTTPHeaders: { blobContentType: o.contentType ?? 'application/octet-stream', blobCacheControl: o.cacheControl },\n        metadata: o.metadata,\n        // If-None-Match: * … 同名の Blob があれば失敗させる（競合する 2 つの書き込みの片方だけが成功する）\n        conditions: o.overwrite ? undefined : { ifNoneMatch: '*' },\n      });\n      return { etag: res.etag ?? '' };\n    } catch (e) {\n      const s = statusOf(e), c = codeOf(e);\n      // 単発の PUT は 409 BlobAlreadyExists、ブロック分割時の確定（Put Block List）は 412 ConditionNotMet になる\n      if (!o.overwrite && ((s === 409 && (!c || c === 'BlobAlreadyExists')) || (s === 412 && (!c || c === 'ConditionNotMet')))) throw new BlobAlreadyExistsError(blobName);\n      throw e;\n    }\n  }\n\n  /** Buffer に読み込む。なければ undefined。maxDownloadBytes（既定 100 MiB）を超える Blob は stream で扱う前提で例外。 */\n  async download(blobName: string): Promise<{ data: Buffer; contentType?: string; etag: string } | undefined> {\n    const client = this.container.getBlobClient(checkName(blobName));\n    const max = this.o.maxDownloadBytes ?? 100 * 1024 * 1024;\n    for (let attempt = 1; ; attempt++) {\n      let props;\n      try {\n        props = await client.getProperties();\n      } catch (e) {\n        if (statusOf(e) === 404) return undefined;\n        throw e;\n      }\n      const size = props.contentLength ?? 0;\n      if (size > max) throw new BlobTooLargeError(blobName, size, max);\n      try {\n        // 読んでいる途中で書き換わった Blob を混ぜないよう、プロパティを取った版（ETag）に固定して読む\n        const data = await client.downloadToBuffer(0, undefined, { conditions: { ifMatch: props.etag } });\n        return { data, contentType: props.contentType, etag: props.etag ?? '' };\n      } catch (e) {\n        if (statusOf(e) === 404) return undefined;\n        if (statusOf(e) === 412 && attempt < 3) continue; // 直前に更新された。最新を読み直す\n        throw e;\n      }\n    }\n  }\n\n  async exists(blobName: string): Promise<boolean> {\n    return this.container.getBlobClient(checkName(blobName)).exists();\n  }\n\n  /** 接頭辞で 1 ページ分を一覧する。continuationToken を次の呼び出しに渡す。'/' は区切りではなく名前の一部として扱う（フラット一覧）。 */\n  async listPage(prefix: string, o: { continuationToken?: string; pageSize?: number } = {}): Promise<{ items: BlobSummary[]; continuationToken?: string }> {\n    const pager = this.container.listBlobsFlat({ prefix }).byPage({ continuationToken: o.continuationToken, maxPageSize: o.pageSize ?? 1000 });\n    const { value, done } = await pager.next();\n    if (done || !value) return { items: [] };\n    return {\n      items: value.segment.blobItems.map((b) => ({\n        name: b.name,\n        size: b.properties.contentLength ?? 0,\n        contentType: b.properties.contentType,\n        lastModified: b.properties.lastModified,\n        etag: b.properties.etag,\n      })),\n      continuationToken: value.continuationToken || undefined,\n    };\n  }\n\n  /** 削除（スナップショットごと）。なかった場合は false（冪等）。 */\n  async delete(blobName: string): Promise<boolean> {\n    const res = await this.container.getBlobClient(checkName(blobName)).deleteIfExists({ deleteSnapshots: 'include' });\n    return res.succeeded;\n  }\n\n  /**\n   * ユーザー委任 SAS の URL を発行する（アカウントキー不要。資格情報の ID で署名され、ロールを外せば無効にできる）。\n   * キーは有効期限の近くまでキャッシュして使い回す（getUserDelegationKey は都度呼ぶと遅い）。\n   */\n  async createSasUrl(blobName: string, o: SasOptions): Promise<{ url: string; expiresOn: Date }> {\n    const minutes = o.expiresInMinutes ?? (o.access === 'read' ? 15 : 10);\n    const maxMinutes = Math.min(this.o.maxSasMinutes ?? 24 * 60, MAX_DELEGATION_MS / 60_000 - 10);\n    if (!(minutes > 0) || minutes > maxMinutes) throw new RangeError(`SAS の有効期間は 1〜${maxMinutes} 分にしてください: ${minutes}`);\n    const now = this.now();\n    const startsOn = new Date(now.getTime() - SKEW_MS);\n    const expiresOn = new Date(now.getTime() + minutes * 60_000);\n    const key = await this.getDelegationKey(startsOn, expiresOn);\n    const sas = generateBlobSASQueryParameters(\n      {\n        containerName: this.containerName,\n        blobName: checkName(blobName),\n        permissions: BlobSASPermissions.parse(o.access === 'read' ? 'r' : 'cw'),\n        startsOn,\n        expiresOn,\n        protocol: SASProtocol.Https,\n        contentDisposition: o.downloadFileName ? `attachment; filename*=UTF-8''${encodeURIComponent(o.downloadFileName)}` : undefined,\n      },\n      key,\n      this.service.accountName,\n    ).toString();\n    return { url: `${this.container.getBlobClient(blobName).url}?${sas}`, expiresOn };\n  }\n\n  private async getDelegationKey(startsOn: Date, expiresOn: Date): Promise<UserDelegationKey> {\n    const cached = this.delegationKey;\n    if (cached && cached.signedStartsOn <= startsOn && cached.signedExpiresOn >= expiresOn) return cached;\n    // 余裕を持って 1 日（最長 7 日まで）有効なキーを取る\n    const keyExpires = new Date(Math.min(startsOn.getTime() + MAX_DELEGATION_MS, Math.max(expiresOn.getTime(), startsOn.getTime() + 24 * 60 * 60_000)));\n    this.delegationKey = await this.service.getUserDelegationKey(startsOn, keyExpires);\n    return this.delegationKey;\n  }\n}\n\n/** Blob 名の検査（空・1024 文字超・末尾の '.' や '/'・制御文字を拒否）。 */\nfunction checkName(name: string): string {\n  // eslint-disable-next-line no-control-regex\n  if (!name || name.length > 1024 || /[\\u0000-\\u001f\\u007f\\\\]/.test(name) || /[./]$/.test(name) || name.startsWith('/')) {\n    throw new RangeError(`Blob 名が不正です: ${JSON.stringify(name)}`);\n  }\n  return name;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// マネージド ID で Blob を読み書きし、ブラウザーへはユーザー委任 SAS の URL を渡す例（アカウントキーなし）。\n// 事前に: az role assignment create --role \"Storage Blob Data Contributor\" --assignee <MI の principalId> \\\n//   --scope /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Storage/storageAccounts/<acct>\nimport { createReadStream } from 'node:fs';\nimport { DefaultAzureCredential } from '@azure/identity';\nimport { AzureBlobStore, BlobAlreadyExistsError, createBlobServiceClient } from './azureBlobStorage';\n\nconst service = createBlobServiceClient(process.env.STORAGE_ACCOUNT_NAME!, new DefaultAzureCredential());\nconst store = new AzureBlobStore(service, 'reports', { maxSasMinutes: 60 });\n\n// 1) 同じ名前の二重アップロードを防ぐ（冪等キーを名前に含めると再試行しても安全）\ntry {\n  await store.upload('2026/11/summary.json', JSON.stringify({ total: 42 }), { contentType: 'application/json' });\n} catch (e) {\n  if (!(e instanceof BlobAlreadyExistsError)) throw e;\n}\n\n// 2) 大きなファイルは stream で\nawait store.uploadStream('2026/11/raw.csv', createReadStream('./raw.csv'), { contentType: 'text/csv', overwrite: true });\n\n// 3) 読み込み（なければ undefined）\nconst summary = await store.download('2026/11/summary.json');\nif (summary) console.log(JSON.parse(summary.data.toString('utf8')));\n\n// 4) 一覧（API のページングにそのまま使える）\nlet token: string | undefined;\ndo {\n  const page = await store.listPage('2026/11/', { pageSize: 500, continuationToken: token });\n  for (const b of page.items) console.log(b.name, b.size);\n  token = page.continuationToken;\n} while (token);\n\n// 5) ダウンロード用・アップロード用の一時 URL（ログに出さない。SAS は URL を知る人なら誰でも使える）\nconst { url: downloadUrl } = await store.createSasUrl('2026/11/raw.csv', { access: 'read', expiresInMinutes: 15, downloadFileName: '11月の生データ.csv' });\nconst { url: uploadUrl } = await store.createSasUrl('incoming/upload-123.png', { access: 'write', expiresInMinutes: 5 });\n// ブラウザーでは: fetch(uploadUrl, { method: 'PUT', headers: { 'x-ms-blob-type': 'BlockBlob', 'content-type': 'image/png' }, body: file })\nvoid downloadUrl; void uploadUrl;\n",
+      "role": "example"
+    },
+    {
+      "name": "azureBlobStorage.test.ts",
+      "language": "typescript",
+      "code": "import { Readable } from 'node:stream';\nimport type { BlobServiceClient } from '@azure/storage-blob';\nimport { describe, expect, it } from 'vitest';\nimport { AzureBlobStore, BlobAlreadyExistsError, BlobTooLargeError, createBlobServiceClient } from './azureBlobStorage';\n\ntype Stored = { data: Buffer; contentType?: string; etag: string };\nconst restError = (statusCode: number, code?: string) => Object.assign(new Error(`${statusCode} ${code}`), { statusCode, code });\n\n/** BlobServiceClient と同じ形の偽物（メモリ上）。SAS 生成（generateBlobSASQueryParameters）は本物を使う。 */\nfunction fakeService(o: { changeDuringDownload?: number } = {}) {\n  const blobs = new Map<string, Stored>();\n  let seq = 0, changes = o.changeDuringDownload ?? 0;\n  const log: { op: string; args?: unknown }[] = [];\n  const url = (n: string) => `https://acct.blob.core.windows.net/docs/${encodeURIComponent(n)}`;\n  const blob = (name: string) => ({\n    url: url(name),\n    uploadData: async (data: Buffer, opts: { blobHTTPHeaders: { blobContentType?: string }; conditions?: { ifNoneMatch?: string } }) => {\n      log.push({ op: 'uploadData', args: opts });\n      if (opts.conditions?.ifNoneMatch === '*' && blobs.has(name)) throw restError(409, 'BlobAlreadyExists');\n      const etag = `\"0x${++seq}\"`; blobs.set(name, { data, contentType: opts.blobHTTPHeaders.blobContentType, etag }); return { etag };\n    },\n    uploadStream: async (stream: Readable, bufferSize: number, maxConcurrency: number, opts: { blobHTTPHeaders: { blobContentType?: string }; conditions?: { ifNoneMatch?: string } }) => {\n      log.push({ op: 'uploadStream', args: { bufferSize, maxConcurrency } });\n      const chunks: Buffer[] = []; for await (const c of stream) chunks.push(Buffer.from(c));\n      if (opts.conditions?.ifNoneMatch === '*' && blobs.has(name)) throw restError(412, 'ConditionNotMet');\n      const etag = `\"0x${++seq}\"`; blobs.set(name, { data: Buffer.concat(chunks), contentType: opts.blobHTTPHeaders.blobContentType, etag }); return { etag };\n    },\n    getProperties: async () => {\n      const b = blobs.get(name); if (!b) throw restError(404);\n      return { contentLength: b.data.length, contentType: b.contentType, etag: b.etag };\n    },\n    downloadToBuffer: async (_off: number, _count: undefined, opts: { conditions: { ifMatch?: string } }) => {\n      const b = blobs.get(name); if (!b) throw restError(404, 'BlobNotFound');\n      if (changes > 0) { changes--; b.etag = `\"0x${++seq}\"`; }\n      if (opts.conditions.ifMatch !== b.etag) throw restError(412, 'ConditionNotMet');\n      return b.data;\n    },\n    exists: async () => blobs.has(name),\n    deleteIfExists: async (opts: unknown) => { log.push({ op: 'delete', args: opts }); return { succeeded: blobs.delete(name) }; },\n  });\n  const container = {\n    getBlockBlobClient: blob,\n    getBlobClient: blob,\n    listBlobsFlat: ({ prefix }: { prefix: string }) => ({\n      byPage: ({ continuationToken, maxPageSize }: { continuationToken?: string; maxPageSize: number }) => {\n        const names = [...blobs.keys()].filter((n) => n.startsWith(prefix)).sort();\n        const start = Number(continuationToken ?? 0);\n        const page = names.slice(start, start + maxPageSize);\n        const next = start + maxPageSize < names.length ? String(start + maxPageSize) : '';\n        return { next: async () => ({ done: false, value: { segment: { blobItems: page.map((n) => ({ name: n, properties: { contentLength: blobs.get(n)!.data.length, contentType: blobs.get(n)!.contentType, lastModified: new Date(0), etag: blobs.get(n)!.etag } })) }, continuationToken: next } }) };\n      },\n    }),\n  };\n  const service = {\n    accountName: 'acct',\n    getContainerClient: (n: string) => { expect(n).toBe('docs'); return container; },\n    getUserDelegationKey: async (startsOn: Date, expiresOn: Date) => {\n      log.push({ op: 'udk', args: { startsOn, expiresOn } });\n      return { signedObjectId: 'oid-1', signedTenantId: 'tid-1', signedStartsOn: startsOn, signedExpiresOn: expiresOn, signedService: 'b', signedVersion: '2025-11-05', value: Buffer.from('k'.repeat(32)).toString('base64') };\n    },\n  };\n  return { service: service as unknown as BlobServiceClient, blobs, log };\n}\n\nconst NOW = new Date('2026-11-28T00:00:00Z');\nconst storeOf = (f = fakeService(), o = {}) => ({ ...f, store: new AzureBlobStore(f.service, 'docs', { now: () => NOW, ...o }) });\n\ndescribe('AzureBlobStore', () => {\n  it('upload: 既定は上書き禁止（If-None-Match: *）、overwrite で上書き', async () => {\n    const { store, log } = storeOf();\n    await store.upload('a/report.json', '{\"x\":1}', { contentType: 'application/json' });\n    expect(log[0]!.args).toMatchObject({ blobHTTPHeaders: { blobContentType: 'application/json' }, conditions: { ifNoneMatch: '*' } });\n    await expect(store.upload('a/report.json', 'again')).rejects.toBeInstanceOf(BlobAlreadyExistsError);\n    await store.upload('a/report.json', 'again', { overwrite: true });\n    expect((await store.download('a/report.json'))!.data.toString()).toBe('again');\n  });\n\n  it('uploadStream: stream を送り、確定時の 412 も上書き禁止として扱う', async () => {\n    const { store } = storeOf();\n    await store.uploadStream('big.bin', Readable.from([Buffer.from('ab'), Buffer.from('cd')]), { contentType: 'application/octet-stream' });\n    expect((await store.download('big.bin'))!.data.toString()).toBe('abcd');\n    await expect(store.uploadStream('big.bin', Readable.from([Buffer.from('x')]))).rejects.toBeInstanceOf(BlobAlreadyExistsError);\n  });\n\n  it('download: 404 は undefined、途中の更新（412）は読み直す、サイズ上限', async () => {\n    const f = storeOf(fakeService({ changeDuringDownload: 1 }), { maxDownloadBytes: 10 });\n    expect(await f.store.download('none')).toBeUndefined();\n    await f.store.upload('x.txt', 'hello', { contentType: 'text/plain' });\n    expect(await f.store.download('x.txt')).toMatchObject({ contentType: 'text/plain' });\n    await f.store.upload('huge.txt', 'x'.repeat(11));\n    await expect(f.store.download('huge.txt')).rejects.toBeInstanceOf(BlobTooLargeError);\n  });\n\n  it('exists / delete は冪等', async () => {\n    const { store, log } = storeOf();\n    await store.upload('d.txt', 'x');\n    expect(await store.exists('d.txt')).toBe(true);\n    expect(await store.delete('d.txt')).toBe(true);\n    expect(await store.delete('d.txt')).toBe(false);\n    expect(log.find((l) => l.op === 'delete')!.args).toEqual({ deleteSnapshots: 'include' });\n  });\n\n  it('listPage: 接頭辞と継続トークンでページングする', async () => {\n    const { store } = storeOf();\n    for (const n of ['in/1', 'in/2', 'in/3', 'out/1']) await store.upload(n, n);\n    const p1 = await store.listPage('in/', { pageSize: 2 });\n    expect(p1.items.map((b) => b.name)).toEqual(['in/1', 'in/2']);\n    expect(p1.continuationToken).toBe('2');\n    const p2 = await store.listPage('in/', { pageSize: 2, continuationToken: p1.continuationToken });\n    expect(p2.items.map((b) => b.name)).toEqual(['in/3']);\n    expect(p2.continuationToken).toBeUndefined();\n  });\n\n  it('Blob 名の検査', async () => {\n    const { store } = storeOf();\n    for (const bad of ['', '/abs', 'dir/', 'a\\u0000b', 'x'.repeat(1025)]) await expect(store.upload(bad, 'x')).rejects.toThrow(RangeError);\n  });\n});\n\ndescribe('ユーザー委任 SAS', () => {\n  it('読み取り SAS: https のみ・開始は 5 分前・権限 r・委任キーの ID が入る', async () => {\n    const { store, log } = storeOf();\n    const { url, expiresOn } = await store.createSasUrl('a b/レポート.pdf', { access: 'read', downloadFileName: '月次レポート.pdf' });\n    const u = new URL(url);\n    expect(u.origin + u.pathname).toBe('https://acct.blob.core.windows.net/docs/a%20b%2F%E3%83%AC%E3%83%9D%E3%83%BC%E3%83%88.pdf');\n    const q = u.searchParams;\n    expect(q.get('sp')).toBe('r');\n    expect(q.get('sr')).toBe('b');\n    expect(q.get('spr')).toBe('https');\n    expect(q.get('st')).toBe('2026-11-27T23:55:00Z');\n    expect(q.get('se')).toBe('2026-11-28T00:15:00Z');\n    expect(expiresOn.toISOString()).toBe('2026-11-28T00:15:00.000Z');\n    expect(q.get('skoid')).toBe('oid-1');\n    expect(q.get('sig')).toMatch(/^[A-Za-z0-9+/=]{40,}$/);\n    expect(q.get('rscd')).toContain(\"filename*=UTF-8''\");\n    expect(log.filter((l) => l.op === 'udk')).toHaveLength(1);\n  });\n\n  it('書き込み SAS は cw。委任キーはキャッシュし、期限の上限を検査する', async () => {\n    const { store, log } = storeOf(fakeService(), { maxSasMinutes: 60 });\n    const w = new URL((await store.createSasUrl('up.bin', { access: 'write' })).url);\n    expect(w.searchParams.get('sp')).toBe('cw');\n    await store.createSasUrl('up2.bin', { access: 'read', expiresInMinutes: 60 });\n    expect(log.filter((l) => l.op === 'udk')).toHaveLength(1);\n    await expect(store.createSasUrl('x', { access: 'read', expiresInMinutes: 61 })).rejects.toThrow(RangeError);\n    await expect(store.createSasUrl('x', { access: 'read', expiresInMinutes: 0 })).rejects.toThrow(RangeError);\n  });\n\n  it('createBlobServiceClient: アカウント名を検査する', () => {\n    const cred = { getToken: async () => ({ token: 't', expiresOnTimestamp: 0 }) };\n    expect(() => createBlobServiceClient('Bad_Name', cred)).toThrow(/アカウント名/);\n    expect(createBlobServiceClient('myacct01', cred).url).toBe('https://myacct01.blob.core.windows.net/');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "@azure/storage-blob を資格情報（アカウントキーなし）で使う。Buffer／stream のアップロード（Content-Type・If-None-Match: * で上書き禁止）、ETag を固定した Buffer へのダウンロード（404 → undefined・サイズ上限）、exists、接頭辞と継続トークンでの一覧、冪等な削除、getUserDelegationKey + generateBlobSASQueryParameters による読み取り／書き込みのユーザー委任 SAS を提供する（共有キーで動く pc-library の azureBlobClient.ts とは別の、公式 SDK 版）。",
+    "useCases": [
+      "Azure の Blob Storage を TypeScript から公式 SDK で使う案件の実装で。",
+      "@azure/storage-blob を資格情報（アカウントキーなし）で使う。Buffer／stream のアップロード（Content-Type・If-None-Match: * で上書き禁止）、ETag を固定した Buffer へのダウンロード（404 → undefined・サイズ上限）、exists、接頭辞と継続トークンでの一覧、冪等な削除、getUserDelegationKey + generateBlobSASQueryParameters による読み取り／書き込みのユーザー委任 SAS を提供する（共有キーで動く pc-library の azureBlobClient.ts とは別の、公式 SDK 版）。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azureBlobStorage.ts",
+      "Azure",
+      "Blob Storage",
+      "Blob Storage を SDK で使いたい",
+      "ユーザー委任 SAS を発行",
+      "アカウントキーなしで SAS",
+      "Blob に上書き禁止でアップロード",
+      "マネージド ID で Blob に接続",
+      "blob-storage",
+      "managed-identity",
+      "sas",
+      "user-delegation-sas",
+      "storage"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "stream",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Node.js の標準モジュール。"
+      },
+      {
+        "name": "@azure/storage-blob",
+        "range": "^12.34.0",
+        "kind": "runtime",
+        "notes": "公式 SDK（Blob Storage）。SAS の生成も含む。"
+      },
+      {
+        "name": "@azure/identity",
+        "range": "^4.14.1",
+        "kind": "runtime",
+        "notes": "TokenCredential の型（資格情報は呼び出し側で作る）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/storage-blob @azure/identity。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azureBlobStorage.ts",
+        "name": "createBlobServiceClient",
+        "declaration": "export function createBlobServiceClient(accountName: string, credential: TokenCredential): BlobServiceClient;"
+      },
+      {
+        "file": "azureBlobStorage.ts",
+        "name": "BlobAlreadyExistsError",
+        "declaration": "export class BlobAlreadyExistsError"
+      },
+      {
+        "file": "azureBlobStorage.ts",
+        "name": "BlobTooLargeError",
+        "declaration": "export class BlobTooLargeError"
+      },
+      {
+        "file": "azureBlobStorage.ts",
+        "name": "UploadOptions",
+        "declaration": "export interface UploadOptions {\n  contentType?: string;\n  /** false（既定）なら同名があると BlobAlreadyExistsError。true で上書き。 */\n  overwrite?: boolean;\n  metadata?: Record<string, string>;\n  cacheControl?: string;\n}"
+      },
+      {
+        "file": "azureBlobStorage.ts",
+        "name": "BlobSummary",
+        "declaration": "export interface BlobSummary { name: string; size: number; contentType?: string; lastModified: Date; etag: string }"
+      },
+      {
+        "file": "azureBlobStorage.ts",
+        "name": "SasOptions",
+        "declaration": "export interface SasOptions {\n  /** read: 読み取りのみ / write: 作成と書き込み（ブラウザーから直接 PUT させる）。 */\n  access: 'read' | 'write';\n  /** 有効期間（分）。既定は read 15 分・write 10 分。maxSasMinutes を超えると例外。 */\n  expiresInMinutes?: number;\n  /** ダウンロード時のファイル名を付ける（Content-Disposition）。 */\n  downloadFileName?: string;\n}"
+      },
+      {
+        "file": "azureBlobStorage.ts",
+        "name": "AzureBlobStore",
+        "declaration": "export class AzureBlobStore"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azureBlobStorage.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（azureBlobStorage.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "MI に Storage Blob Data Contributor が必要（ユーザー委任キーの取得もこのロールに含まれる）。ユーザー委任キー・SAS の有効期間は最長 7 日で、ここでは maxSasMinutes（既定 1 日）で上限を設ける。SAS の URL は持っている人なら誰でも使えるのでログに出さない。",
+      "同梱テスト（偽の BlobServiceClient）で上書き禁止（409・412）、404、ダウンロード中の更新（412）の読み直し、サイズ上限、ページング、名前の検査を確認。SAS は SDK の本物の generateBlobSASQueryParameters で sp・sr・spr・st（5 分前）・se・skoid を確認。実際の Azure への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（azureBlobStorage.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azureBlobStorage.ts",
+    "commit": null,
+    "sha256": "b764e2c3b4d3b4ccbbeb4f6fe3122c2534e5a89df853ddf366cb5ab351ca6e44",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azureBlobStorage.ts",
+      "path": "scripts/catalog/cloud-library/azure/azureBlobStorage.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "b2193535905979bcfcdca636edfaae388fb6a1354e5ce74e106b74a2164566fb",
+    "checkedAt": "2026-11-28T09:27:02.847Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.313Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.847Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,204 @@
+{
+  "schemaVersion": 2,
+  "id": "ebd4b889-4f1f-4d2a-94e1-1b6ffc4ed102",
+  "title": "Amazon DynamoDB のリポジトリ（AWS SDK v3 公式 SDK 版・lib-dynamodb：作成のみの put・バージョンでの楽観ロック・query のページングトークン・TransactWrite・BatchWrite の再送）",
+  "description": "DynamoDBDocumentClient を受け取り、get、attribute_not_exists による作成、バージョン属性での楽観ロック更新、query の LastEvaluatedKey を base64url のトークンにしたページング、TransactWrite、25 件ずつの BatchWrite（UnprocessedItems の再送）を行う。\n前提・注意: 必要な権限は dynamodb:GetItem / PutItem / UpdateItem / DeleteItem / Query / BatchWriteItem（トランザクションは対象テーブルの各権限）。ページトークンは署名していないため、同じパーティションのものかだけを確かめている。BatchWrite は条件を付けられず上書きになる。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @aws-sdk/client-dynamodb @aws-sdk/lib-dynamodb。\n認証: 認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。\n検証: 同梱テスト（send を差し替えた DynamoDBDocumentClient の疑似テーブル）で ConditionalCheckFailedException・TransactionCanceledException の変換、ページトークンの往復と別パーティションの拒否、25 件分割と UnprocessedItems の再送を確認。実際の AWS への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "AWS",
+    "TypeScript",
+    "DynamoDB"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "aws",
+    "クラウド",
+    "公式SDK",
+    "DynamoDB",
+    "aws",
+    "dynamodb",
+    "nosql",
+    "optimistic-locking",
+    "pagination",
+    "iam-role",
+    "official-sdk",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "awsDynamoRepository.ts",
+      "language": "typescript",
+      "code": "/**\n * Amazon DynamoDB のリポジトリ（AWS SDK for JavaScript v3・lib-dynamodb の DynamoDBDocumentClient・公式 SDK 版）。\n * 資格情報は既定のチェーン（IAM ロール）。提供: get・作成のみの put（attribute_not_exists）・\n * バージョン属性での楽観ロック更新（ConditionalCheckFailedException → DynamoConflictError）・削除・\n * query のページング（LastEvaluatedKey を base64url のトークンに）・TransactWrite・BatchWrite（25 件ずつ・UnprocessedItems の再試行）。\n * スロットリングの再試行は SDK 既定に任せる（UnprocessedItems だけは SDK が再送しないのでここで再送する）。\n */\nimport { ConditionalCheckFailedException, DynamoDBClient, TransactionCanceledException } from '@aws-sdk/client-dynamodb';\nimport {\n  BatchWriteCommand, DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand,\n  type TransactWriteCommandInput,\n} from '@aws-sdk/lib-dynamodb';\n\nexport type DynamoKey = Record<string, string | number>;\nexport type DynamoItem = Record<string, unknown>;\n\n/** リージョンは引数か AWS_REGION。undefined の属性は捨てる（そのままだと送信時にエラーになる）。 */\nexport function createDocumentClient(region = process.env.AWS_REGION): DynamoDBDocumentClient {\n  if (!region) throw new Error('リージョンを引数か環境変数 AWS_REGION で指定してください');\n  return DynamoDBDocumentClient.from(new DynamoDBClient({ region }), { marshallOptions: { removeUndefinedValues: true } });\n}\n\n/** 条件付き書き込みの失敗（作成済み・バージョン不一致・トランザクション内の条件不成立）。取り直して再実行する。 */\nexport class DynamoConflictError extends Error {\n  constructor(message: string, readonly current?: DynamoItem) { super(message); this.name = 'DynamoConflictError'; }\n}\n\nconst b64url = (o: unknown) => Buffer.from(JSON.stringify(o), 'utf8').toString('base64url');\n/** LastEvaluatedKey → 不透明なトークン。署名はしないので、query 側でパーティションキーの一致を必ず確かめる。 */\nexport const encodePageToken = (key: DynamoItem | undefined) => (key ? b64url(key) : undefined);\nexport function decodePageToken(token: string): DynamoItem {\n  try {\n    const v: unknown = JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));\n    if (v && typeof v === 'object' && !Array.isArray(v)) return v as DynamoItem;\n  } catch { /* 下で投げる */ }\n  throw new RangeError('ページトークンが不正です');\n}\n\nexport interface DynamoRepositoryOptions {\n  /** パーティションキー名と（あれば）ソートキー名。 */\n  partitionKey: string;\n  sortKey?: string;\n  /** 楽観ロックに使う数値属性（既定 'version'）。 */\n  versionAttribute?: string;\n  /** UnprocessedItems の再送回数（既定 5）と待ち時間。 */\n  maxBatchAttempts?: number;\n  sleep?: (ms: number) => Promise<void>;\n}\n\nexport class DynamoRepository<T extends DynamoItem = DynamoItem> {\n  private readonly v: string;\n  constructor(readonly doc: DynamoDBDocumentClient, readonly tableName: string, private readonly o: DynamoRepositoryOptions) {\n    this.v = o.versionAttribute ?? 'version';\n  }\n\n  private keyOf(item: DynamoItem): DynamoKey {\n    const k: DynamoKey = {};\n    for (const n of [this.o.partitionKey, this.o.sortKey]) {\n      if (!n) continue;\n      const val = item[n];\n      if (typeof val !== 'string' && typeof val !== 'number') throw new TypeError(`キー属性 ${n} がありません`);\n      k[n] = val;\n    }\n    return k;\n  }\n\n  /** 1 件取得。無ければ undefined。直後の読み取りで最新が必要なら consistent: true（読み込み容量 2 倍）。 */\n  async get(key: DynamoKey, o: { consistent?: boolean } = {}): Promise<T | undefined> {\n    const res = await this.doc.send(new GetCommand({ TableName: this.tableName, Key: this.keyOf(key), ConsistentRead: o.consistent }));\n    return res.Item as T | undefined;\n  }\n\n  /** 作成のみ。同じキーがあれば DynamoConflictError。バージョンは 1 から始める。 */\n  async create(item: T): Promise<T> {\n    const row = { ...item, [this.v]: 1 } as T;\n    try {\n      await this.doc.send(new PutCommand({\n        TableName: this.tableName, Item: row,\n        ConditionExpression: 'attribute_not_exists(#pk)', ExpressionAttributeNames: { '#pk': this.o.partitionKey },\n      }));\n      return row;\n    } catch (e) {\n      if (e instanceof ConditionalCheckFailedException) throw new DynamoConflictError('同じキーの項目が既にあります');\n      throw e;\n    }\n  }\n\n  /**\n   * expectedVersion と一致するときだけ changes を SET し、バージョンを +1 する（楽観ロック）。\n   * 不一致・項目なしは DynamoConflictError（current に今の値。ReturnValuesOnConditionCheckFailure で追加の読み取りなし）。\n   */\n  async update(key: DynamoKey, changes: Partial<T>, expectedVersion: number): Promise<T> {\n    const names: Record<string, string> = { '#ver': this.v };\n    const values: Record<string, unknown> = { ':expected': expectedVersion, ':one': 1 };\n    const sets: string[] = [];\n    Object.entries(changes).forEach(([name, value], i) => {\n      if (name === this.o.partitionKey || name === this.o.sortKey || name === this.v) throw new TypeError(`${name} は更新できません`);\n      if (value === undefined) return;\n      names[`#f${i}`] = name; values[`:f${i}`] = value; sets.push(`#f${i} = :f${i}`);\n    });\n    try {\n      const res = await this.doc.send(new UpdateCommand({\n        TableName: this.tableName, Key: this.keyOf(key),\n        UpdateExpression: `SET ${[...sets, '#ver = #ver + :one'].join(', ')}`,\n        ConditionExpression: '#ver = :expected',\n        ExpressionAttributeNames: names, ExpressionAttributeValues: values,\n        ReturnValues: 'ALL_NEW', ReturnValuesOnConditionCheckFailure: 'ALL_OLD',\n      }));\n      return res.Attributes as T;\n    } catch (e) {\n      if (e instanceof ConditionalCheckFailedException) {\n        // lib-dynamodb は例外の Item を素の AttributeValue のまま返すので、バージョンだけ取り出して渡す\n        const raw = e.Item?.[this.v];\n        const current = raw?.N !== undefined ? { [this.v]: Number(raw.N) } : undefined;\n        throw new DynamoConflictError(current ? `バージョンが一致しません（期待 ${expectedVersion}・現在 ${current[this.v]}）` : '項目がありません', current);\n      }\n      throw e;\n    }\n  }\n\n  /** 削除。expectedVersion を渡すとそのバージョンのときだけ消す。無いキーの削除は（条件なしなら）成功する。 */\n  async delete(key: DynamoKey, expectedVersion?: number): Promise<void> {\n    try {\n      await this.doc.send(new DeleteCommand({\n        TableName: this.tableName, Key: this.keyOf(key),\n        ...(expectedVersion === undefined ? {} : { ConditionExpression: '#ver = :expected', ExpressionAttributeNames: { '#ver': this.v }, ExpressionAttributeValues: { ':expected': expectedVersion } }),\n      }));\n    } catch (e) {\n      if (e instanceof ConditionalCheckFailedException) throw new DynamoConflictError('バージョンが一致しないため削除しませんでした');\n      throw e;\n    }\n  }\n\n  /**\n   * パーティション内を 1 ページ取得する。nextToken をそのまま次の呼び出しへ渡す（API の応答に載せてよい形）。\n   * Limit は「評価する件数」なので、FilterExpression を足すと 1 ページが Limit 未満になることがある。\n   */\n  async queryPage(partitionValue: string | number, o: { limit?: number; nextToken?: string; sortKeyBeginsWith?: string; newestFirst?: boolean; indexName?: string } = {}): Promise<{ items: T[]; nextToken?: string }> {\n    const start = o.nextToken ? decodePageToken(o.nextToken) : undefined;\n    if (start && start[this.o.partitionKey] !== partitionValue) throw new RangeError('ページトークンが別のパーティションのものです');\n    const names: Record<string, string> = { '#pk': this.o.partitionKey };\n    const values: Record<string, unknown> = { ':pk': partitionValue };\n    let cond = '#pk = :pk';\n    if (o.sortKeyBeginsWith !== undefined) {\n      if (!this.o.sortKey) throw new TypeError('ソートキーの無いテーブルです');\n      names['#sk'] = this.o.sortKey; values[':skp'] = o.sortKeyBeginsWith; cond += ' AND begins_with(#sk, :skp)';\n    }\n    const res = await this.doc.send(new QueryCommand({\n      TableName: this.tableName, IndexName: o.indexName, KeyConditionExpression: cond,\n      ExpressionAttributeNames: names, ExpressionAttributeValues: values,\n      Limit: Math.min(Math.max(o.limit ?? 50, 1), 1000), ScanIndexForward: !o.newestFirst, ExclusiveStartKey: start,\n    }));\n    return { items: (res.Items ?? []) as T[], nextToken: encodePageToken(res.LastEvaluatedKey) };\n  }\n\n  /** 最大 100 操作をまとめて全部成功か全部失敗に。条件不成立は DynamoConflictError（どの操作かを message に）。 */\n  async transactWrite(items: NonNullable<TransactWriteCommandInput['TransactItems']>, clientRequestToken?: string): Promise<void> {\n    if (items.length === 0 || items.length > 100) throw new RangeError('TransactWrite は 1〜100 操作です');\n    try {\n      // ClientRequestToken を渡すと 10 分間は同じ要求の再送が冪等になる\n      await this.doc.send(new TransactWriteCommand({ TransactItems: items, ClientRequestToken: clientRequestToken }));\n    } catch (e) {\n      if (e instanceof TransactionCanceledException && e.CancellationReasons?.some((r) => r.Code === 'ConditionalCheckFailed')) {\n        const idx = e.CancellationReasons.flatMap((r, i) => (r.Code === 'ConditionalCheckFailed' ? [i] : []));\n        throw new DynamoConflictError(`トランザクションの条件が成り立ちませんでした（操作 ${idx.join(', ')} 番目）`);\n      }\n      throw e;\n    }\n  }\n\n  /** まとめて書き込む（条件は付けられない・上書き）。25 件ずつ送り、UnprocessedItems を指数バックオフで再送する。 */\n  async batchPut(items: T[]): Promise<void> { await this.batch(items.map((Item) => ({ PutRequest: { Item } }))); }\n  async batchDelete(keys: DynamoKey[]): Promise<void> { await this.batch(keys.map((k) => ({ DeleteRequest: { Key: this.keyOf(k) } }))); }\n\n  private async batch(requests: ({ PutRequest: { Item: DynamoItem } } | { DeleteRequest: { Key: DynamoKey } })[]): Promise<void> {\n    const max = this.o.maxBatchAttempts ?? 5;\n    const sleep = this.o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));\n    for (let i = 0; i < requests.length; i += 25) {\n      let pending: typeof requests | undefined = requests.slice(i, i + 25);\n      for (let attempt = 0; pending && pending.length > 0; attempt++) {\n        if (attempt >= max) throw new Error(`BatchWrite: ${pending.length} 件が ${max} 回の試行後も未処理です（容量不足の可能性）`);\n        if (attempt > 0) await sleep(Math.min(2 ** attempt * 50 + Math.random() * 50, 5_000));\n        const res = await this.doc.send(new BatchWriteCommand({ RequestItems: { [this.tableName]: pending } }));\n        pending = res.UnprocessedItems?.[this.tableName] as typeof requests | undefined;\n      }\n    }\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// 使用例: テーブル orders（PK: tenantId / SK: orderId）。IAM ロールに dynamodb:GetItem / PutItem / UpdateItem / Query / BatchWriteItem 等を付ける。\nimport { DynamoConflictError, DynamoRepository, createDocumentClient } from './awsDynamoRepository';\n\ntype Order = { tenantId: string; orderId: string; status: string; total: number; version?: number };\n\nconst doc = createDocumentClient();\nconst orders = new DynamoRepository<Order>(doc, process.env.TABLE_NAME ?? 'orders', { partitionKey: 'tenantId', sortKey: 'orderId' });\n\nawait orders.create({ tenantId: 't1', orderId: '2026-11-28#0001', status: 'new', total: 1200 });\n\n// 取り直し → 更新を、競合したら数回やり直す\nfor (let attempt = 0; attempt < 3; attempt++) {\n  const cur = await orders.get({ tenantId: 't1', orderId: '2026-11-28#0001' }, { consistent: true });\n  if (!cur) break;\n  try {\n    await orders.update({ tenantId: 't1', orderId: cur.orderId }, { status: 'paid' }, cur.version ?? 0);\n    break;\n  } catch (e) {\n    if (!(e instanceof DynamoConflictError)) throw e;\n  }\n}\n\n// API の ?cursor= にそのまま使えるトークンでページング\nlet cursor: string | undefined;\ndo {\n  const page = await orders.queryPage('t1', { limit: 50, sortKeyBeginsWith: '2026-11', newestFirst: true, nextToken: cursor });\n  console.log(page.items.length);\n  cursor = page.nextToken;\n} while (cursor);\n\n// 在庫を減らしつつ注文を作る（全部成功か全部失敗）\nawait orders.transactWrite([\n  { Put: { TableName: 'orders', Item: { tenantId: 't1', orderId: '2026-11-28#0002', status: 'new', total: 500, version: 1 }, ConditionExpression: 'attribute_not_exists(tenantId)' } },\n  { Update: { TableName: 'stock', Key: { sku: 'A-1' }, UpdateExpression: 'SET qty = qty - :n', ConditionExpression: 'qty >= :n', ExpressionAttributeValues: { ':n': 1 } } },\n], 'order-2026-11-28-0002');\n\ndoc.destroy();\n",
+      "role": "example"
+    },
+    {
+      "name": "awsDynamoRepository.test.ts",
+      "language": "typescript",
+      "code": "import { ConditionalCheckFailedException, DynamoDBClient, TransactionCanceledException } from '@aws-sdk/client-dynamodb';\nimport {\n  BatchWriteCommand, DeleteCommand, DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand, UpdateCommand,\n} from '@aws-sdk/lib-dynamodb';\nimport { describe, expect, it } from 'vitest';\nimport { DynamoConflictError, DynamoRepository, decodePageToken, encodePageToken } from './awsDynamoRepository';\n\ntype Row = { tenant: string; id: string; name?: string; version?: number };\ntype In = Record<string, any>;\nconst md = { $metadata: {} };\n\n/** DocumentClient の send を差し替えた疑似テーブル（pk: tenant, sk: id）。このリポジトリが組む式だけを解釈する。 */\nfunction fakeTable(o: { unprocessedOnce?: number } = {}) {\n  const base = new DynamoDBClient({ region: 'ap-northeast-1', credentials: { accessKeyId: 'AKIDTESTONLY', secretAccessKey: 'test-only-secret' } });\n  const doc = DynamoDBDocumentClient.from(base);\n  const rows = new Map<string, In>();\n  const calls: In[] = [];\n  let unprocessed = o.unprocessedOnce ?? 0;\n  const k = (key: In) => `${key.tenant}|${key.id}`;\n  (doc as unknown as { send: (c: { input: In }) => Promise<unknown> }).send = async (cmd) => {\n    const i = cmd.input; calls.push(cmd);\n    if (cmd instanceof GetCommand) return { Item: rows.get(k(i.Key)), ...md };\n    if (cmd instanceof PutCommand) {\n      if (i.ConditionExpression === 'attribute_not_exists(#pk)' && rows.has(k(i.Item))) throw new ConditionalCheckFailedException({ message: 'The conditional request failed', $metadata: {} });\n      rows.set(k(i.Item), i.Item); return md;\n    }\n    if (cmd instanceof UpdateCommand) {\n      const cur = rows.get(k(i.Key));\n      if (!cur || cur.version !== i.ExpressionAttributeValues[':expected']) {\n        throw new ConditionalCheckFailedException({ message: 'The conditional request failed', $metadata: {}, Item: cur ? { version: { N: String(cur.version) } } : undefined });\n      }\n      const next = { ...cur };\n      for (const [nk, name] of Object.entries<string>(i.ExpressionAttributeNames)) if (nk.startsWith('#f')) next[name] = i.ExpressionAttributeValues[`:f${nk.slice(2)}`];\n      next.version = cur.version + 1; rows.set(k(i.Key), next);\n      return { Attributes: next, ...md };\n    }\n    if (cmd instanceof DeleteCommand) {\n      const cur = rows.get(k(i.Key));\n      if (i.ConditionExpression && cur?.version !== i.ExpressionAttributeValues[':expected']) throw new ConditionalCheckFailedException({ message: 'failed', $metadata: {} });\n      rows.delete(k(i.Key)); return md;\n    }\n    if (cmd instanceof QueryCommand) {\n      const pk = i.ExpressionAttributeValues[':pk'], prefix = i.ExpressionAttributeValues[':skp'] ?? '';\n      let all = [...rows.values()].filter((r) => r.tenant === pk && r.id.startsWith(prefix)).sort((a, b) => a.id.localeCompare(b.id));\n      if (i.ScanIndexForward === false) all = all.reverse();\n      const from = i.ExclusiveStartKey ? all.findIndex((r) => r.id === i.ExclusiveStartKey.id) + 1 : 0;\n      const page = all.slice(from, from + i.Limit);\n      const last = page.at(-1);\n      return { Items: page, LastEvaluatedKey: from + i.Limit < all.length && last ? { tenant: last.tenant, id: last.id } : undefined, ...md };\n    }\n    if (cmd instanceof BatchWriteCommand) {\n      const reqs: In[] = Object.values<In[]>(i.RequestItems)[0]!;\n      const take = unprocessed > 0 ? reqs.slice(0, -1) : reqs, rest = unprocessed > 0 ? reqs.slice(-1) : [];\n      if (unprocessed > 0) unprocessed--;\n      for (const r of take) r.PutRequest ? rows.set(k(r.PutRequest.Item), r.PutRequest.Item) : rows.delete(k(r.DeleteRequest.Key));\n      return { UnprocessedItems: rest.length ? { [Object.keys(i.RequestItems)[0]!]: rest } : {}, ...md };\n    }\n    if (cmd instanceof TransactWriteCommand) {\n      throw new TransactionCanceledException({ message: 'Transaction cancelled', $metadata: {}, CancellationReasons: [{ Code: 'None' }, { Code: 'ConditionalCheckFailed' }] });\n    }\n    throw new Error('想定外のコマンド');\n  };\n  const sleeps: number[] = [];\n  const repo = new DynamoRepository<Row>(doc, 'items', { partitionKey: 'tenant', sortKey: 'id', sleep: async (ms) => { sleeps.push(ms); } });\n  return { repo, rows, calls, sleeps };\n}\n\ndescribe('get / create', () => {\n  it('作成はバージョン 1、同じキーの 2 回目は DynamoConflictError', async () => {\n    const { repo, calls } = fakeTable();\n    expect(await repo.create({ tenant: 't1', id: 'a', name: 'A' })).toEqual({ tenant: 't1', id: 'a', name: 'A', version: 1 });\n    expect(calls[0]!.input).toMatchObject({ ConditionExpression: 'attribute_not_exists(#pk)', ExpressionAttributeNames: { '#pk': 'tenant' } });\n    await expect(repo.create({ tenant: 't1', id: 'a' })).rejects.toBeInstanceOf(DynamoConflictError);\n    expect(await repo.get({ tenant: 't1', id: 'a' })).toMatchObject({ name: 'A' });\n    expect(await repo.get({ tenant: 't1', id: 'zz' })).toBeUndefined();\n  });\n  it('キー属性が欠けていれば送信前に失敗する', async () => {\n    const { repo, calls } = fakeTable();\n    await expect(repo.get({ tenant: 't1' })).rejects.toThrow(/id/);\n    expect(calls).toHaveLength(0);\n  });\n});\n\ndescribe('楽観ロック付きの更新・削除', () => {\n  it('期待バージョンが合えば SET して +1、古ければ現在のバージョン付きで失敗する', async () => {\n    const { repo, calls } = fakeTable();\n    await repo.create({ tenant: 't1', id: 'a', name: 'A' });\n    const u = await repo.update({ tenant: 't1', id: 'a' }, { name: 'B' }, 1);\n    expect(u).toMatchObject({ name: 'B', version: 2 });\n    expect(calls[1]!.input).toMatchObject({ UpdateExpression: 'SET #f0 = :f0, #ver = #ver + :one', ConditionExpression: '#ver = :expected', ReturnValuesOnConditionCheckFailure: 'ALL_OLD' });\n    const err = await repo.update({ tenant: 't1', id: 'a' }, { name: 'C' }, 1).catch((e: unknown) => e);\n    expect(err).toBeInstanceOf(DynamoConflictError);\n    expect((err as DynamoConflictError).current).toEqual({ version: 2 });\n    await expect(repo.update({ tenant: 't1', id: 'none' }, { name: 'x' }, 1)).rejects.toThrow(/項目がありません/);\n  });\n  it('キーとバージョン属性は更新させない', async () => {\n    const { repo } = fakeTable();\n    await expect(repo.update({ tenant: 't1', id: 'a' }, { version: 9 }, 1)).rejects.toThrow(TypeError);\n    await expect(repo.update({ tenant: 't1', id: 'a' }, { tenant: 't2' }, 1)).rejects.toThrow(TypeError);\n  });\n  it('削除は expectedVersion が違えば DynamoConflictError', async () => {\n    const { repo, rows } = fakeTable();\n    await repo.create({ tenant: 't1', id: 'a' });\n    await expect(repo.delete({ tenant: 't1', id: 'a' }, 5)).rejects.toBeInstanceOf(DynamoConflictError);\n    await repo.delete({ tenant: 't1', id: 'a' }, 1);\n    expect(rows.size).toBe(0);\n  });\n});\n\ndescribe('query のページング', () => {\n  it('nextToken（base64url）で続きを取り、別パーティションのトークンは拒否する', async () => {\n    const { repo } = fakeTable();\n    for (const id of ['o#1', 'o#2', 'o#3', 'o#4', 'x#1']) await repo.create({ tenant: 't1', id });\n    const p1 = await repo.queryPage('t1', { limit: 3, sortKeyBeginsWith: 'o#' });\n    expect(p1.items.map((r) => r.id)).toEqual(['o#1', 'o#2', 'o#3']);\n    expect(p1.nextToken).toMatch(/^[A-Za-z0-9_-]+$/);\n    const p2 = await repo.queryPage('t1', { limit: 3, sortKeyBeginsWith: 'o#', nextToken: p1.nextToken });\n    expect(p2.items.map((r) => r.id)).toEqual(['o#4']);\n    expect(p2.nextToken).toBeUndefined();\n    await expect(repo.queryPage('t2', { nextToken: p1.nextToken })).rejects.toThrow(/別のパーティション/);\n    expect((await repo.queryPage('t1', { newestFirst: true, limit: 1 })).items[0]!.id).toBe('x#1');\n  });\n  it('トークンの往復と不正なトークン', () => {\n    expect(decodePageToken(encodePageToken({ tenant: 't', id: 'a' })!)).toEqual({ tenant: 't', id: 'a' });\n    expect(() => decodePageToken('!!!')).toThrow(RangeError);\n    expect(() => decodePageToken(Buffer.from('[1]').toString('base64url'))).toThrow(RangeError);\n  });\n});\n\ndescribe('TransactWrite / BatchWrite', () => {\n  it('条件不成立のキャンセルを DynamoConflictError にし、何番目の操作かを示す', async () => {\n    const { repo } = fakeTable();\n    await expect(repo.transactWrite([\n      { Put: { TableName: 'items', Item: { tenant: 't1', id: 'a' } } },\n      { ConditionCheck: { TableName: 'items', Key: { tenant: 't1', id: 'b' }, ConditionExpression: 'attribute_exists(id)' } },\n    ], 'req-1')).rejects.toThrow(/操作 1 番目/);\n    await expect(repo.transactWrite([])).rejects.toThrow(RangeError);\n  });\n  it('25 件ずつ送り、UnprocessedItems をバックオフして再送する', async () => {\n    const { repo, rows, calls, sleeps } = fakeTable({ unprocessedOnce: 1 });\n    await repo.batchPut(Array.from({ length: 30 }, (_, n) => ({ tenant: 't1', id: `i${n}` })));\n    expect(rows.size).toBe(30);\n    const sizes = calls.map((c) => Object.values<unknown[]>(c.input.RequestItems)[0]!.length);\n    expect(sizes).toEqual([25, 1, 5]);\n    expect(sleeps).toHaveLength(1);\n    await repo.batchDelete([{ tenant: 't1', id: 'i0' }]);\n    expect(rows.has('t1|i0')).toBe(false);\n  });\n  it('再送しても残れば失敗する', async () => {\n    const { repo } = fakeTable({ unprocessedOnce: 99 });\n    await expect(repo.batchPut([{ tenant: 't1', id: 'a' }, { tenant: 't1', id: 'b' }])).rejects.toThrow(/未処理/);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "DynamoDBDocumentClient を受け取り、get、attribute_not_exists による作成、バージョン属性での楽観ロック更新、query の LastEvaluatedKey を base64url のトークンにしたページング、TransactWrite、25 件ずつの BatchWrite（UnprocessedItems の再送）を行う。",
+    "useCases": [
+      "AWS の DynamoDB を TypeScript から公式 SDK で使う案件の実装で。",
+      "DynamoDBDocumentClient を受け取り、get、attribute_not_exists による作成、バージョン属性での楽観ロック更新、query の LastEvaluatedKey を base64url のトークンにしたページング、TransactWrite、25 件ずつの BatchWrite（UnprocessedItems の再送）を行う。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "awsDynamoRepository.ts",
+      "AWS",
+      "DynamoDB",
+      "DynamoDB を公式 SDK で使いたい",
+      "DynamoDB で楽観ロック",
+      "DynamoDB の LastEvaluatedKey をページトークンに",
+      "DynamoDB の BatchWrite で UnprocessedItems を再送",
+      "aws",
+      "dynamodb",
+      "nosql",
+      "optimistic-locking",
+      "pagination",
+      "iam-role",
+      "official-sdk"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@aws-sdk/client-dynamodb",
+        "range": "^3.1179.0",
+        "kind": "runtime",
+        "notes": "公式 SDK。DynamoDBClient と例外クラス。"
+      },
+      {
+        "name": "@aws-sdk/lib-dynamodb",
+        "range": "^3.1179.0",
+        "kind": "runtime",
+        "notes": "DynamoDBDocumentClient（JavaScript の型のまま読み書き）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @aws-sdk/client-dynamodb @aws-sdk/lib-dynamodb。",
+      "認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "awsDynamoRepository.ts",
+        "name": "DynamoKey",
+        "declaration": "export type DynamoKey = Record<string, string | number>;"
+      },
+      {
+        "file": "awsDynamoRepository.ts",
+        "name": "DynamoItem",
+        "declaration": "export type DynamoItem = Record<string, unknown>;"
+      },
+      {
+        "file": "awsDynamoRepository.ts",
+        "name": "createDocumentClient",
+        "declaration": "export function createDocumentClient(region = process.env.AWS_REGION): DynamoDBDocumentClient;"
+      },
+      {
+        "file": "awsDynamoRepository.ts",
+        "name": "DynamoConflictError",
+        "declaration": "export class DynamoConflictError"
+      },
+      {
+        "file": "awsDynamoRepository.ts",
+        "name": "encodePageToken",
+        "declaration": "export const encodePageToken"
+      },
+      {
+        "file": "awsDynamoRepository.ts",
+        "name": "decodePageToken",
+        "declaration": "export function decodePageToken(token: string): DynamoItem;"
+      },
+      {
+        "file": "awsDynamoRepository.ts",
+        "name": "DynamoRepositoryOptions",
+        "declaration": "export interface DynamoRepositoryOptions {\n  /** パーティションキー名と（あれば）ソートキー名。 */\n  partitionKey: string;\n  sortKey?: string;\n  /** 楽観ロックに使う数値属性（既定 'version'）。 */\n  versionAttribute?: string;\n  /** UnprocessedItems の再送回数（既定 5）と待ち時間。 */\n  maxBatchAttempts?: number;\n  sleep?: (ms: number) => Promise<void>;\n}"
+      },
+      {
+        "file": "awsDynamoRepository.ts",
+        "name": "DynamoRepository",
+        "declaration": "export class DynamoRepository"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル awsDynamoRepository.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（awsDynamoRepository.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "必要な権限は dynamodb:GetItem / PutItem / UpdateItem / DeleteItem / Query / BatchWriteItem（トランザクションは対象テーブルの各権限）。ページトークンは署名していないため、同じパーティションのものかだけを確かめている。BatchWrite は条件を付けられず上書きになる。",
+      "同梱テスト（send を差し替えた DynamoDBDocumentClient の疑似テーブル）で ConditionalCheckFailedException・TransactionCanceledException の変換、ページトークンの往復と別パーティションの拒否、25 件分割と UnprocessedItems の再送を確認。実際の AWS への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（awsDynamoRepository.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/aws/awsDynamoRepository.ts",
+    "commit": null,
+    "sha256": "26a27053fd8b843205b58afc7eb5010ae21b2bd6ff4fc95da9ea05eb9bc343b9",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "awsDynamoRepository.ts",
+      "path": "scripts/catalog/cloud-library/aws/awsDynamoRepository.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "68ed5284390df8539d43022095ad2cc8dcd4e5cb863a1d0e1f0901cbfae75be5",
+    "checkedAt": "2026-11-28T09:27:02.869Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.322Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.869Z"
+      }
+    ]
+  }
+}

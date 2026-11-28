@@ -1,0 +1,207 @@
+{
+  "schemaVersion": 2,
+  "id": "e4fabbdf-fe6d-4baa-a2b2-3251861a40ef",
+  "title": "Azure の資格情報を 1 か所で作る（公式 SDK：ローカルは DefaultAzureCredential・Azure 上はマネージド ID・ChainedTokenCredential・スコープ指定のトークン取得）",
+  "description": "環境変数から資格情報の種類（マネージド ID／ユーザー割り当て／AKS のワークロード ID／ローカル開発）を選び、アプリ全体で 1 つのインスタンスを使い回す。生の REST や DB のトークン認証用に、スコープを指定してアクセストークンを取る関数とよく使うスコープ一覧も付く。\n前提・注意: 本番（Azure 上）では DefaultAzureCredential ではなく ManagedIdentityCredential を使う設計。ユーザー割り当て ID を複数付けたリソースでは AZURE_CLIENT_ID が必須。AZURE_CREDENTIAL_KIND で種類を明示できる。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/identity。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テストで環境変数ごとの資格情報の選択（instanceof）、共有インスタンス、スコープの検査、トークン取得のタイムアウトを確認。実際の Entra ID / IMDS からのトークン取得は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "TypeScript",
+    "Microsoft Entra ID（@azure/identity）"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Microsoft Entra ID（@azure/identity）",
+    "managed-identity",
+    "entra-id",
+    "credential",
+    "default-azure-credential",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azureCredential.ts",
+      "language": "typescript",
+      "code": "/**\n * Azure の資格情報（@azure/identity）を 1 か所で作り、アプリ全体で使い回す。キー・接続文字列は使わない。\n * - Azure 上（App Service / Functions / Container Apps / VM）: ManagedIdentityCredential。AZURE_CLIENT_ID があればユーザー割り当て。\n * - AKS のワークロード ID（AZURE_FEDERATED_TOKEN_FILE あり）: WorkloadIdentityCredential。\n * - ローカル: DefaultAzureCredential（az login / azd auth login / VS Code など）。\n * - 明示指定: AZURE_CREDENTIAL_KIND=managed-identity | workload-identity | developer | cli\n *   （cli は ChainedTokenCredential(AzureCli → AzureDeveloperCli)。DefaultAzureCredential の探索を省いて速く・何を使うか明確にする）。\n * 本番で DefaultAzureCredential を使わない理由: 環境変数のサービスプリンシパルなど想定外の資格情報を拾う・失敗時の探索が遅い。\n */\nimport {\n  AzureCliCredential,\n  AzureDeveloperCliCredential,\n  ChainedTokenCredential,\n  DefaultAzureCredential,\n  ManagedIdentityCredential,\n  WorkloadIdentityCredential,\n  type AccessToken,\n  type TokenCredential,\n} from '@azure/identity';\n\nexport type AzureCredentialKind = 'managed-identity' | 'workload-identity' | 'developer' | 'cli';\n\nexport interface AzureCredentialInfo {\n  credential: TokenCredential;\n  kind: AzureCredentialKind;\n  /** ユーザー割り当てマネージド ID / ワークロード ID のクライアント ID（システム割り当て・ローカルは undefined）。 */\n  clientId?: string;\n  /** なぜその種類を選んだか（起動ログ用。秘密は含まない）。 */\n  reason: string;\n}\n\n/** よく使うトークンのスコープ（リソース + '/.default'）。SDK クライアントは自分でスコープを決めるので、生の REST や DB のトークン認証で使う。 */\nexport const AZURE_SCOPES = {\n  management: 'https://management.azure.com/.default',\n  storage: 'https://storage.azure.com/.default',\n  keyVault: 'https://vault.azure.net/.default',\n  serviceBus: 'https://servicebus.azure.net/.default',\n  cognitiveServices: 'https://cognitiveservices.azure.com/.default',\n  /** Azure SQL Database（tedious / mssql の azure-active-directory-access-token）。 */\n  sqlDatabase: 'https://database.windows.net/.default',\n  /** Azure Database for PostgreSQL / MySQL フレキシブル サーバー（パスワードの代わりにトークンを渡す）。 */\n  ossRdbms: 'https://ossrdbms-aad.database.windows.net/.default',\n  graph: 'https://graph.microsoft.com/.default',\n} as const;\n\n/** Azure のホスティング環境で必ず入る環境変数（どれかがあれば Azure 上とみなす）。 */\nconst AZURE_HOST_MARKERS = ['IDENTITY_ENDPOINT', 'MSI_ENDPOINT', 'WEBSITE_INSTANCE_ID', 'CONTAINER_APP_NAME'] as const;\n\n/** 環境変数から資格情報の種類を選ぶ（純粋関数。テストしやすいよう資格情報の生成とは分ける）。 */\nexport function selectAzureCredentialKind(env: NodeJS.ProcessEnv = process.env): { kind: AzureCredentialKind; clientId?: string; reason: string } {\n  const clientId = env.AZURE_CLIENT_ID?.trim() || undefined;\n  const forced = env.AZURE_CREDENTIAL_KIND?.trim();\n  if (forced) {\n    if (!['managed-identity', 'workload-identity', 'developer', 'cli'].includes(forced)) {\n      throw new Error(`AZURE_CREDENTIAL_KIND が不正です: ${forced}（managed-identity / workload-identity / developer / cli）`);\n    }\n    const kind = forced as AzureCredentialKind;\n    return { kind, clientId: kind === 'managed-identity' || kind === 'workload-identity' ? clientId : undefined, reason: 'AZURE_CREDENTIAL_KIND で指定' };\n  }\n  if (env.AZURE_FEDERATED_TOKEN_FILE) return { kind: 'workload-identity', clientId, reason: 'AZURE_FEDERATED_TOKEN_FILE あり（AKS ワークロード ID）' };\n  const marker = AZURE_HOST_MARKERS.find((k) => env[k]);\n  if (marker) return { kind: 'managed-identity', clientId, reason: `${marker} あり（Azure 上）` };\n  return { kind: 'developer', reason: 'Azure のホスティング環境変数なし（ローカル開発）' };\n}\n\n/** 種類に応じて資格情報を作る。ネットワークにはまだ出ない（最初の getToken で取得する）。 */\nexport function createAzureCredential(env: NodeJS.ProcessEnv = process.env): AzureCredentialInfo {\n  const { kind, clientId, reason } = selectAzureCredentialKind(env);\n  switch (kind) {\n    case 'managed-identity':\n      // clientId なし = システム割り当て。ユーザー割り当てを複数付けたリソースでは clientId が必須（どれを使うか決まらないため）。\n      return { kind, clientId, reason, credential: clientId ? new ManagedIdentityCredential({ clientId }) : new ManagedIdentityCredential() };\n    case 'workload-identity':\n      // AKS の Webhook が入れる AZURE_TENANT_ID / AZURE_CLIENT_ID / AZURE_FEDERATED_TOKEN_FILE を渡す（env 引数を尊重するため明示）。\n      return {\n        kind, clientId, reason,\n        credential: new WorkloadIdentityCredential({ tenantId: env.AZURE_TENANT_ID, clientId, tokenFilePath: env.AZURE_FEDERATED_TOKEN_FILE }),\n      };\n    case 'cli':\n      return { kind, reason, credential: new ChainedTokenCredential(new AzureCliCredential(), new AzureDeveloperCliCredential()) };\n    case 'developer':\n      return { kind, reason, credential: new DefaultAzureCredential() };\n  }\n}\n\nlet shared: AzureCredentialInfo | undefined;\n\n/**\n * アプリ全体で 1 つの資格情報を使い回す。資格情報ごとにトークンキャッシュがあるので、\n * クライアントを作るたびに new すると IMDS / Entra への要求が増え、スロットリング（429）の原因になる。\n */\nexport function getAzureCredential(env: NodeJS.ProcessEnv = process.env): TokenCredential {\n  shared ??= createAzureCredential(env);\n  return shared.credential;\n}\n\n/** 起動ログ用に、使っている資格情報の種類と理由を返す（初回呼び出しで作る）。 */\nexport function describeAzureCredential(env: NodeJS.ProcessEnv = process.env): Omit<AzureCredentialInfo, 'credential'> {\n  shared ??= createAzureCredential(env);\n  const { credential: _omit, ...rest } = shared;\n  return rest;\n}\n\n/** テスト用: 共有インスタンスを捨てる。 */\nexport function resetAzureCredentialForTests(): void {\n  shared = undefined;\n}\n\nexport interface GetAccessTokenOptions {\n  /** 既定 15 秒。IMDS が応答しない環境（ローカルで managed-identity を強制した等）で固まらないようにする。 */\n  timeoutMs?: number;\n  abortSignal?: AbortSignal;\n  /** マルチテナントのアプリで別テナントのトークンが要るとき。 */\n  tenantId?: string;\n}\n\n/**\n * スコープを指定してアクセストークンを取る（生の REST / DB 接続用）。トークンの値はログに出さないこと。\n * 期限前の再取得は資格情報側のキャッシュが行うので、呼び出し側でトークンを保存しない（毎回これを呼ぶ）。\n */\nexport async function getAccessToken(credential: TokenCredential, scopes: string | string[], o: GetAccessTokenOptions = {}): Promise<AccessToken> {\n  const list = Array.isArray(scopes) ? scopes : [scopes];\n  if (list.length === 0) throw new Error('スコープを 1 つ以上指定してください');\n  for (const s of list) {\n    if (!/^(https?:\\/\\/|api:\\/\\/)[^\\s]+\\/\\.default$/.test(s) && !/^[a-z0-9-]+:\\/\\/[^\\s]+\\/[\\w.]+$/i.test(s)) {\n      throw new Error(`スコープの形式が不正です（例: https://storage.azure.com/.default）: ${s}`);\n    }\n  }\n  const timeout = AbortSignal.timeout(o.timeoutMs ?? 15_000);\n  const abortSignal = o.abortSignal ? AbortSignal.any([o.abortSignal, timeout]) : timeout;\n  const token = await credential.getToken(list, { abortSignal, tenantId: o.tenantId });\n  if (!token) throw new Error(`アクセストークンを取得できませんでした（スコープ: ${list.join(' ')}）`);\n  return token;\n}\n\n/** 'Bearer …' ヘッダー値を返す（fetch で Azure の REST API を呼ぶとき用）。 */\nexport async function bearerHeader(credential: TokenCredential, scope: string, o?: GetAccessTokenOptions): Promise<string> {\n  return `Bearer ${(await getAccessToken(credential, scope, o)).token}`;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// 起動時に 1 回だけ資格情報を作り、各 SDK クライアントへ同じインスタンスを渡す。\nimport { AZURE_SCOPES, bearerHeader, describeAzureCredential, getAzureCredential } from './azureCredential';\n\nconst credential = getAzureCredential();\n// 例: { kind: 'managed-identity', clientId: '…', reason: 'WEBSITE_INSTANCE_ID あり（Azure 上）' }（トークンは出さない）\nconsole.info('Azure 資格情報', describeAzureCredential());\n\n// SDK には credential をそのまま渡す（スコープは SDK が決める）:\n//   new CosmosClient({ endpoint, aadCredentials: credential })\n//   new BlobServiceClient(`https://${account}.blob.core.windows.net`, credential)\n\n// 生の REST（Azure Resource Manager）を呼ぶ例\nconst subscriptionId = process.env.AZURE_SUBSCRIPTION_ID!;\nconst res = await fetch(`https://management.azure.com/subscriptions/${subscriptionId}/resourcegroups?api-version=2021-04-01`, {\n  headers: { authorization: await bearerHeader(credential, AZURE_SCOPES.management) },\n});\nconsole.log(res.status, ((await res.json()) as { value: { name: string }[] }).value.map((g) => g.name));\n",
+      "role": "example"
+    },
+    {
+      "name": "azureCredential.test.ts",
+      "language": "typescript",
+      "code": "import { ChainedTokenCredential, DefaultAzureCredential, ManagedIdentityCredential, WorkloadIdentityCredential, type TokenCredential } from '@azure/identity';\nimport { afterEach, describe, expect, it } from 'vitest';\nimport { AZURE_SCOPES, bearerHeader, createAzureCredential, getAccessToken, getAzureCredential, resetAzureCredentialForTests, selectAzureCredentialKind } from './azureCredential';\n\nafterEach(() => resetAzureCredentialForTests());\n\ndescribe('selectAzureCredentialKind', () => {\n  it('Azure のホスト環境変数がなければローカル（DefaultAzureCredential）', () => {\n    expect(selectAzureCredentialKind({}).kind).toBe('developer');\n    expect(createAzureCredential({}).credential).toBeInstanceOf(DefaultAzureCredential);\n  });\n  it('App Service / Functions ではシステム割り当てマネージド ID', () => {\n    const info = createAzureCredential({ WEBSITE_INSTANCE_ID: 'abc', IDENTITY_ENDPOINT: 'http://localhost:8081/msi/token' });\n    expect(info.kind).toBe('managed-identity');\n    expect(info.clientId).toBeUndefined();\n    expect(info.credential).toBeInstanceOf(ManagedIdentityCredential);\n  });\n  it('AZURE_CLIENT_ID があればユーザー割り当て', () => {\n    const info = createAzureCredential({ CONTAINER_APP_NAME: 'api', AZURE_CLIENT_ID: '00000000-0000-0000-0000-000000000001' });\n    expect(info).toMatchObject({ kind: 'managed-identity', clientId: '00000000-0000-0000-0000-000000000001' });\n  });\n  it('AKS のワークロード ID を優先する', () => {\n    const info = createAzureCredential({ AZURE_FEDERATED_TOKEN_FILE: '/var/run/secrets/token', AZURE_CLIENT_ID: 'c', AZURE_TENANT_ID: 't', IDENTITY_ENDPOINT: 'x' });\n    expect(info.kind).toBe('workload-identity');\n    expect(info.credential).toBeInstanceOf(WorkloadIdentityCredential);\n  });\n  it('AZURE_CREDENTIAL_KIND で明示でき、不正値は例外', () => {\n    expect(createAzureCredential({ AZURE_CREDENTIAL_KIND: 'cli' }).credential).toBeInstanceOf(ChainedTokenCredential);\n    expect(selectAzureCredentialKind({ AZURE_CREDENTIAL_KIND: 'developer', AZURE_CLIENT_ID: 'x' }).clientId).toBeUndefined();\n    expect(() => selectAzureCredentialKind({ AZURE_CREDENTIAL_KIND: 'magic' })).toThrow(/AZURE_CREDENTIAL_KIND/);\n  });\n});\n\ndescribe('共有インスタンスとトークン取得', () => {\n  it('getAzureCredential は同じインスタンスを返す', () => {\n    expect(getAzureCredential({})).toBe(getAzureCredential({ WEBSITE_INSTANCE_ID: 'ignored' }));\n  });\n\n  const fake = (token: string | null): TokenCredential & { calls: { scopes: string | string[]; tenantId?: string }[] } => {\n    const calls: { scopes: string | string[]; tenantId?: string }[] = [];\n    return { calls, getToken: async (scopes, o) => { calls.push({ scopes, tenantId: o?.tenantId }); return token === null ? null : { token, expiresOnTimestamp: Date.now() + 3600_000 }; } };\n  };\n\n  it('スコープを渡してトークンを取り、Bearer ヘッダーにする', async () => {\n    const c = fake('tkn');\n    expect(await bearerHeader(c, AZURE_SCOPES.storage)).toBe('Bearer tkn');\n    expect(c.calls[0]).toEqual({ scopes: ['https://storage.azure.com/.default'], tenantId: undefined });\n    await getAccessToken(c, AZURE_SCOPES.management, { tenantId: 'other' });\n    expect(c.calls[1]!.tenantId).toBe('other');\n  });\n  it('スコープの形式違い・空・null トークンは例外', async () => {\n    await expect(getAccessToken(fake('x'), 'storage')).rejects.toThrow(/スコープの形式/);\n    await expect(getAccessToken(fake('x'), [])).rejects.toThrow(/1 つ以上/);\n    await expect(getAccessToken(fake(null), AZURE_SCOPES.keyVault)).rejects.toThrow(/取得できませんでした/);\n  });\n  it('タイムアウトで中断する', async () => {\n    const hang: TokenCredential = { getToken: (_s, o) => new Promise((_r, rej) => o?.abortSignal?.addEventListener('abort', () => rej(new Error('aborted')))) };\n    await expect(getAccessToken(hang, AZURE_SCOPES.storage, { timeoutMs: 20 })).rejects.toThrow('aborted');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "環境変数から資格情報の種類（マネージド ID／ユーザー割り当て／AKS のワークロード ID／ローカル開発）を選び、アプリ全体で 1 つのインスタンスを使い回す。生の REST や DB のトークン認証用に、スコープを指定してアクセストークンを取る関数とよく使うスコープ一覧も付く。",
+    "useCases": [
+      "Azure の Microsoft Entra ID（@azure/identity） を TypeScript から公式 SDK で使う案件の実装で。",
+      "環境変数から資格情報の種類（マネージド ID／ユーザー割り当て／AKS のワークロード ID／ローカル開発）を選び、アプリ全体で 1 つのインスタンスを使い回す。生の REST や DB のトークン認証用に、スコープを指定してアクセストークンを取る関数とよく使うスコープ一覧も付く。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azureCredential.ts",
+      "Azure",
+      "Microsoft Entra ID（@azure/identity）",
+      "マネージド ID で認証したい",
+      "DefaultAzureCredential の使い分け",
+      "ユーザー割り当てマネージド ID を使う",
+      "Azure のアクセストークンを取得",
+      "managed-identity",
+      "entra-id",
+      "credential",
+      "default-azure-credential"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@azure/identity",
+        "range": "^4.14.1",
+        "kind": "runtime",
+        "notes": "公式 SDK（Microsoft Entra ID の資格情報）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/identity。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azureCredential.ts",
+        "name": "AzureCredentialKind",
+        "declaration": "export type AzureCredentialKind = 'managed-identity' | 'workload-identity' | 'developer' | 'cli';"
+      },
+      {
+        "file": "azureCredential.ts",
+        "name": "AzureCredentialInfo",
+        "declaration": "export interface AzureCredentialInfo {\n  credential: TokenCredential;\n  kind: AzureCredentialKind;\n  /** ユーザー割り当てマネージド ID / ワークロード ID のクライアント ID（システム割り当て・ローカルは undefined）。 */\n  clientId?: string;\n  /** なぜその種類を選んだか（起動ログ用。秘密は含まない）。 */\n  reason: string;\n}"
+      },
+      {
+        "file": "azureCredential.ts",
+        "name": "AZURE_SCOPES",
+        "declaration": "export const AZURE_SCOPES"
+      },
+      {
+        "file": "azureCredential.ts",
+        "name": "selectAzureCredentialKind",
+        "declaration": "export function selectAzureCredentialKind(env: NodeJS.ProcessEnv = process.env): { kind: AzureCredentialKind; clientId?: string; reason: string };"
+      },
+      {
+        "file": "azureCredential.ts",
+        "name": "createAzureCredential",
+        "declaration": "export function createAzureCredential(env: NodeJS.ProcessEnv = process.env): AzureCredentialInfo;"
+      },
+      {
+        "file": "azureCredential.ts",
+        "name": "getAzureCredential",
+        "declaration": "export function getAzureCredential(env: NodeJS.ProcessEnv = process.env): TokenCredential;"
+      },
+      {
+        "file": "azureCredential.ts",
+        "name": "describeAzureCredential",
+        "declaration": "export function describeAzureCredential(env: NodeJS.ProcessEnv = process.env): Omit<AzureCredentialInfo, 'credential'>;"
+      },
+      {
+        "file": "azureCredential.ts",
+        "name": "resetAzureCredentialForTests",
+        "declaration": "export function resetAzureCredentialForTests(): void;"
+      },
+      {
+        "file": "azureCredential.ts",
+        "name": "GetAccessTokenOptions",
+        "declaration": "export interface GetAccessTokenOptions {\n  /** 既定 15 秒。IMDS が応答しない環境（ローカルで managed-identity を強制した等）で固まらないようにする。 */\n  timeoutMs?: number;\n  abortSignal?: AbortSignal;\n  /** マルチテナントのアプリで別テナントのトークンが要るとき。 */\n  tenantId?: string;\n}"
+      },
+      {
+        "file": "azureCredential.ts",
+        "name": "getAccessToken",
+        "declaration": "export async function getAccessToken(credential: TokenCredential, scopes: string | string[], o: GetAccessTokenOptions = {}): Promise<AccessToken>;"
+      },
+      {
+        "file": "azureCredential.ts",
+        "name": "bearerHeader",
+        "declaration": "export async function bearerHeader(credential: TokenCredential, scope: string, o?: GetAccessTokenOptions): Promise<string>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azureCredential.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（azureCredential.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "本番（Azure 上）では DefaultAzureCredential ではなく ManagedIdentityCredential を使う設計。ユーザー割り当て ID を複数付けたリソースでは AZURE_CLIENT_ID が必須。AZURE_CREDENTIAL_KIND で種類を明示できる。",
+      "同梱テストで環境変数ごとの資格情報の選択（instanceof）、共有インスタンス、スコープの検査、トークン取得のタイムアウトを確認。実際の Entra ID / IMDS からのトークン取得は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（azureCredential.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azureCredential.ts",
+    "commit": null,
+    "sha256": "c846153d35be51a858e5c40f2cd504dde43c6c9750be436ddb3748a4ec4e6c47",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azureCredential.ts",
+      "path": "scripts/catalog/cloud-library/azure/azureCredential.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "31d099376c1efb434577d245289b441be8aecc4e099b33519a0ad7308c051408",
+    "checkedAt": "2026-11-28T09:27:02.867Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.321Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.867Z"
+      }
+    ]
+  }
+}

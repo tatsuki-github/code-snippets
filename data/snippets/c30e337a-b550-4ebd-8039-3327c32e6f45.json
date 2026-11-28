@@ -1,0 +1,292 @@
+{
+  "schemaVersion": 2,
+  "id": "c30e337a-b550-4ebd-8039-3327c32e6f45",
+  "title": "Firestore のリポジトリ（Python 公式 SDK・ADC：create の AlreadyExists・write_option(last_update_time) の楽観ロック・start_after のページング・@transactional・500 件ずつのバッチ）",
+  "description": "google-cloud-firestore で 1 コレクションを from_dict / to_dict で型付きに扱うリポジトリ。get（なければ None）・create（既存なら DocumentAlreadyExistsError）・last_update_time 前提条件での更新・カーソルでのページング・トランザクションでの読み取り→変更→書き込み・WriteBatch の分割コミットを提供する。\n前提・注意: 実行サービスアカウントに roles/datastore.user が要る。where と order_by の組み合わせには複合インデックスが必要。トランザクションの関数は Aborted のとき SDK が再実行するので副作用を持たせない。バッチ間は原子的ではない。\n動作環境: Python 3.10 以上。pip install google-cloud-firestore google-api-core。\n認証: 認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。\n検証: 同梱テスト（メモリ上の偽の Firestore。トランザクションは本物の @transactional を通す）で AlreadyExists・FailedPrecondition・NotFound の変換、文書 ID 順とフィールド順のページング、Aborted での再実行とロールバック、500 件ずつのバッチを確認。実際の Firestore への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Google Cloud",
+    "Python",
+    "Firestore"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "gcp",
+    "クラウド",
+    "公式SDK",
+    "Firestore",
+    "firestore",
+    "nosql",
+    "optimistic-locking",
+    "pagination",
+    "transaction",
+    "python",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "gcp_firestore_repository.py",
+      "language": "python",
+      "code": "\"\"\"Firestore（ネイティブ モード）のリポジトリ（公式 SDK google-cloud-firestore・ADC）。鍵ファイルは使わない。\n\n認証は ADC: Cloud Run / Functions ではアタッチしたサービスアカウント（roles/datastore.user）、\nローカルでは ``gcloud auth application-default login``。プロジェクト ID・データベース ID は引数か環境変数で渡す。\n\n提供: 型付きの読み書き（from_dict / to_dict）・get（なければ None）・create（既存なら DocumentAlreadyExistsError）・\nupdate の前提条件（``option=client.write_option(last_update_time=...)``）による楽観ロック・\nstart_after のカーソルでのページング・``@transactional``（google.cloud.firestore.transactional） のトランザクション・バッチ書き込み（500 件ずつ）。\n再試行は SDK 既定に任せる（トランザクションは ABORTED のとき SDK が関数ごと再実行する）。\n\"\"\"\nfrom __future__ import annotations\n\nimport base64\nimport datetime as dt\nimport json\nfrom dataclasses import dataclass, field\nfrom typing import Any, Callable, Generic, Optional, TypeVar\n\nfrom google.api_core import exceptions as gexc\nfrom google.cloud.firestore import Client, Query, transactional\n\nT = TypeVar(\"T\")\n\n\nclass FirestoreRepositoryError(Exception):\n    \"\"\"リポジトリの操作に失敗した。\"\"\"\n\n\nclass DocumentAlreadyExistsError(FirestoreRepositoryError):\n    \"\"\"同じ ID の文書が既にある（create の AlreadyExists）。\"\"\"\n\n\nclass DocumentNotFoundError(FirestoreRepositoryError):\n    \"\"\"更新しようとした文書がない（NotFound）。\"\"\"\n\n\nclass StaleDocumentError(FirestoreRepositoryError):\n    \"\"\"last_update_time が一致しない（読み取り後に他で更新された）。読み直して再実行する。\"\"\"\n\n\n@dataclass(frozen=True)\nclass StoredDocument(Generic[T]):\n    id: str\n    data: T\n    update_time: dt.datetime\n    create_time: Optional[dt.datetime] = None\n\n\n@dataclass(frozen=True)\nclass Page(Generic[T]):\n    items: list[StoredDocument[T]] = field(default_factory=list)\n    next_cursor: Optional[str] = None\n\n\ndef _encode_cursor(value: Any, doc_id: str) -> str:\n    # 並べ替えフィールドの値と文書 ID を base64url の JSON にする（API の応答にそのまま返せる）。\n    if isinstance(value, dt.datetime):\n        value = {\"$ts\": value.isoformat()}\n    elif value is not None and not isinstance(value, (str, int, float, bool)):\n        raise TypeError(\"並べ替えフィールドは文字列・数値・真偽値・None・datetime にしてください\")\n    return base64.urlsafe_b64encode(json.dumps([value, doc_id]).encode()).decode().rstrip(\"=\")\n\n\ndef _decode_cursor(cursor: str) -> tuple[Any, str]:\n    try:\n        raw = json.loads(base64.urlsafe_b64decode(cursor + \"=\" * (-len(cursor) % 4)))\n    except (ValueError, TypeError) as e:\n        raise ValueError(\"カーソルが不正です\") from e\n    if not isinstance(raw, list) or len(raw) != 2 or not isinstance(raw[1], str):\n        raise ValueError(\"カーソルが不正です\")\n    value, doc_id = raw\n    if isinstance(value, dict) and \"$ts\" in value:\n        value = dt.datetime.fromisoformat(value[\"$ts\"])\n    elif isinstance(value, (dict, list)):\n        raise ValueError(\"カーソルが不正です\")\n    return value, doc_id\n\n\nclass FirestoreRepository(Generic[T]):\n    \"\"\"1 つのコレクションを型付きで扱う。from_dict で読み取り時に形を確かめる（Firestore はスキーマを強制しない）。\"\"\"\n\n    def __init__(\n        self,\n        client: Client,\n        collection_path: str,\n        *,\n        from_dict: Callable[[dict[str, Any], str], T],\n        to_dict: Callable[[T], dict[str, Any]],\n    ) -> None:\n        self._client = client\n        self.collection_path = collection_path\n        self._collection = client.collection(collection_path)\n        self._from_dict = from_dict\n        self._to_dict = to_dict\n\n    def ref(self, doc_id: str) -> Any:\n        # 文書 ID は 1〜1500 バイト。'/' を含むとサブコレクションのパスになるので拒否する。'.' '..' と __.*__ は予約。\n        if (\n            not doc_id\n            or \"/\" in doc_id\n            or doc_id in (\".\", \"..\")\n            or (doc_id.startswith(\"__\") and doc_id.endswith(\"__\"))\n            or len(doc_id.encode()) > 1500\n        ):\n            raise ValueError(f\"文書 ID が不正です: {doc_id!r}\")\n        return self._collection.document(doc_id)\n\n    def _stored(self, snap: Any) -> StoredDocument[T]:\n        return StoredDocument(id=snap.id, data=self._from_dict(snap.to_dict() or {}, snap.id), update_time=snap.update_time, create_time=snap.create_time)\n\n    def get(self, doc_id: str) -> Optional[StoredDocument[T]]:\n        \"\"\"取得する。存在しなければ None。\"\"\"\n        snap = self.ref(doc_id).get()\n        return self._stored(snap) if snap.exists else None\n\n    def create(self, doc_id: str, data: T) -> dt.datetime:\n        \"\"\"作成して update_time を返す。既に同じ ID があれば DocumentAlreadyExistsError（冪等な登録に向く）。\"\"\"\n        try:\n            return self.ref(doc_id).create(self._to_dict(data)).update_time\n        except gexc.AlreadyExists as e:\n            raise DocumentAlreadyExistsError(f\"{self.collection_path}/{doc_id} は既に存在します\") from e\n\n    def update(self, doc_id: str, patch: dict[str, Any], expected_update_time: dt.datetime) -> dt.datetime:\n        \"\"\"読んだ時点の update_time を前提条件にして部分更新する。新しい update_time を返す。\n\n        patch のキーはフィールドパス（\"profile.name\" など）で、to_dict は通らない。\n        \"\"\"\n        option = self._client.write_option(last_update_time=expected_update_time)\n        try:\n            return self.ref(doc_id).update(patch, option=option).update_time\n        except gexc.FailedPrecondition as e:\n            raise StaleDocumentError(f\"{self.collection_path}/{doc_id} は読み取り後に更新されています\") from e\n        except gexc.NotFound as e:\n            raise DocumentNotFoundError(f\"{self.collection_path}/{doc_id} が見つかりません\") from e\n\n    def list_page(\n        self,\n        *,\n        page_size: int = 50,\n        cursor: Optional[str] = None,\n        order_by: Optional[str] = None,\n        descending: bool = False,\n    ) -> Page[T]:\n        \"\"\"1 ページ分を返す。並べ替えは指定フィールド＋文書 ID（同値でも安定）。next_cursor を次の呼び出しに渡す。\n\n        where と order_by を組み合わせるときは複合インデックスが要る。\n        \"\"\"\n        if not 1 <= page_size <= 500:\n            raise ValueError(\"page_size は 1〜500 にしてください\")\n        direction = Query.DESCENDING if descending else Query.ASCENDING\n        name = \"__name__\"  # FieldPath.document_id()\n        q = self._collection.order_by(order_by, direction=direction).order_by(name, direction=direction) if order_by else self._collection.order_by(name, direction=direction)\n        if cursor:\n            value, doc_id = _decode_cursor(cursor)\n            q = q.start_after({order_by: value, name: doc_id} if order_by else {name: doc_id})\n        # 1 件多く読んで「次があるか」を判定する（最後のページで空のページを返さないため）。\n        snaps = list(q.limit(page_size + 1).stream())\n        page = snaps[:page_size]\n        next_cursor = None\n        if len(snaps) > page_size and page:\n            last = page[-1]\n            next_cursor = _encode_cursor(last.get(order_by) if order_by else None, last.id)\n        return Page(items=[self._stored(s) for s in page], next_cursor=next_cursor)\n\n    def mutate(self, doc_id: str, fn: Callable[[Optional[T]], Optional[T]], *, max_attempts: int = 5) -> Optional[T]:\n        \"\"\"トランザクションで読み取り→変更→書き込みする。fn は競合時に再実行されるので副作用を持たせない。\n\n        fn が None を返したら書き込まない。戻り値は書き込んだ値（書かなければ現在の値）。\n        \"\"\"\n        ref = self.ref(doc_id)\n\n        @transactional\n        def run(transaction: Any) -> Optional[T]:\n            snap = ref.get(transaction=transaction)\n            current = self._from_dict(snap.to_dict() or {}, doc_id) if snap.exists else None\n            nxt = fn(current)\n            if nxt is None:\n                return current\n            transaction.set(ref, self._to_dict(nxt))\n            return nxt\n\n        return run(self._client.transaction(max_attempts=max_attempts))\n\n    def set_many(self, items: list[tuple[str, T]], *, chunk_size: int = 500, merge: bool = False) -> int:\n        \"\"\"chunk_size 件（既定 500）ずつの WriteBatch に分けて順にコミットする。\n\n        各バッチの中は原子的だが、バッチ間は原子的ではない。1 リクエストは 10 MiB 以下という制限もあるので、\n        大きな文書は chunk_size を下げる。原子性が要らない大量書き込みは client.bulk_writer() も使える。\n        \"\"\"\n        if not 1 <= chunk_size <= 500:\n            raise ValueError(\"chunk_size は 1〜500 にしてください\")\n        written = 0\n        for i in range(0, len(items), chunk_size):\n            batch = self._client.batch()\n            chunk = items[i : i + chunk_size]\n            for doc_id, data in chunk:\n                batch.set(self.ref(doc_id), self._to_dict(data), merge=merge)\n            batch.commit()\n            written += len(chunk)\n        return written\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"gcp_firestore_repository の使用例（ADC。データベースが (default) 以外なら database を渡す）。\"\"\"\nimport os\nfrom dataclasses import dataclass\nfrom typing import Any\n\nfrom google.cloud import firestore\n\nfrom gcp_firestore_repository import DocumentAlreadyExistsError, FirestoreRepository, StaleDocumentError\n\nclient = firestore.Client(project=os.environ.get(\"GOOGLE_CLOUD_PROJECT\"), database=os.environ.get(\"FIRESTORE_DATABASE\", \"(default)\"))\n\n\n@dataclass(frozen=True)\nclass Order:\n    customer_id: str\n    total: int\n    status: str = \"new\"\n\n\ndef order_from_dict(d: dict[str, Any], doc_id: str) -> Order:\n    if not isinstance(d.get(\"customerId\"), str) or not isinstance(d.get(\"total\"), int):\n        raise ValueError(f\"orders/{doc_id} の形が不正です\")\n    return Order(customer_id=d[\"customerId\"], total=d[\"total\"], status=str(d.get(\"status\", \"new\")))\n\n\norders = FirestoreRepository(client, \"orders\", from_dict=order_from_dict, to_dict=lambda o: {\"customerId\": o.customer_id, \"total\": o.total, \"status\": o.status})\n\ntry:\n    orders.create(\"o-1001\", Order(\"c-1\", 3200))\nexcept DocumentAlreadyExistsError:\n    pass  # 二重登録を防ぐ\n\ncur = orders.get(\"o-1001\")\nif cur is not None:\n    try:\n        orders.update(\"o-1001\", {\"status\": \"paid\"}, cur.update_time)\n    except StaleDocumentError:\n        print(\"他で更新されたので読み直してください\")\n\n# トランザクション（fn は再実行され得るので純粋に）\norders.mutate(\"o-1001\", lambda o: Order(o.customer_id, o.total, \"shipped\") if o and o.status == \"paid\" else None)\n\npage = orders.list_page(order_by=\"total\", descending=True, page_size=20)\nprint([d.id for d in page.items], page.next_cursor)\norders.set_many([(\"o-2001\", Order(\"c-2\", 500))])\nclient.close()\n",
+      "role": "example"
+    },
+    {
+      "name": "test_gcp_firestore_repository.py",
+      "language": "python",
+      "code": "\"\"\"gcp_firestore_repository のテスト（ネットワークなし。Firestore はメモリ上の偽物）。\n\n偽物は SDK のうちリポジトリが使う部分だけを持ち、トランザクションは本物の @firestore.transactional が\n呼ぶ _begin / _commit / _rollback を再現する（競合時に Aborted を投げて再実行させる）。\n\"\"\"\nfrom __future__ import annotations\n\nimport datetime as dt\nimport functools\nfrom dataclasses import dataclass\nfrom types import SimpleNamespace\nfrom typing import Any, Optional\n\nimport pytest\nfrom google.api_core import exceptions as gexc\nfrom google.cloud import firestore\n\nfrom gcp_firestore_repository import (\n    DocumentAlreadyExistsError,\n    DocumentNotFoundError,\n    FirestoreRepository,\n    StaleDocumentError,\n    _decode_cursor,\n    _encode_cursor,\n)\n\nBASE = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)\n\n\nclass FakeDB:\n    def __init__(self) -> None:\n        self.rows: dict[str, dict[str, Any]] = {}\n        self.clock = 0\n        self.batch_sizes: list[int] = []\n        self.conflict_once = False\n        self.tx_attempts = 0\n\n    def tick(self) -> dt.datetime:\n        self.clock += 1\n        return BASE + dt.timedelta(microseconds=self.clock)\n\n    def write(self, path: str, data: dict[str, Any]) -> SimpleNamespace:\n        t = self.tick()\n        cur = self.rows.get(path)\n        self.rows[path] = {\"data\": dict(data), \"create_time\": cur[\"create_time\"] if cur else t, \"update_time\": t}\n        return SimpleNamespace(update_time=t)\n\n    def snap(self, doc_id: str, path: str) -> SimpleNamespace:\n        row = self.rows.get(path)\n        if row is None:\n            return SimpleNamespace(id=doc_id, exists=False, to_dict=lambda: None, update_time=None, create_time=None, get=lambda f: None)\n        data = dict(row[\"data\"])\n        return SimpleNamespace(id=doc_id, exists=True, to_dict=lambda: dict(data), update_time=row[\"update_time\"], create_time=row[\"create_time\"], get=lambda f: data.get(f))\n\n\nclass FakeRef:\n    def __init__(self, db: FakeDB, col: str, doc_id: str) -> None:\n        self.db, self.id, self.path = db, doc_id, f\"{col}/{doc_id}\"\n\n    def get(self, transaction: Any = None) -> SimpleNamespace:\n        if transaction is not None:\n            transaction.reads[self.path] = self.db.rows.get(self.path, {}).get(\"update_time\")\n        return self.db.snap(self.id, self.path)\n\n    def create(self, data: dict[str, Any]) -> SimpleNamespace:\n        if self.path in self.db.rows:\n            raise gexc.AlreadyExists(\"Document already exists\")\n        return self.db.write(self.path, data)\n\n    def update(self, patch: dict[str, Any], option: Any = None) -> SimpleNamespace:\n        row = self.db.rows.get(self.path)\n        if row is None:\n            raise gexc.NotFound(\"No document to update\")\n        want = getattr(option, \"_last_update_time\", None)\n        if want is not None and want != row[\"update_time\"]:\n            raise gexc.FailedPrecondition(\"the stored version does not match the required base version\")\n        return self.db.write(self.path, {**row[\"data\"], **patch})\n\n\nclass FakeQuery:\n    def __init__(self, db: FakeDB, col: str, orders: list[tuple[str, str]], after: Optional[dict[str, Any]] = None, lim: Optional[int] = None) -> None:\n        self.db, self.col, self.orders, self.after, self.lim = db, col, orders, after, lim\n\n    def order_by(self, f: str, direction: str = \"ASCENDING\") -> \"FakeQuery\":\n        return FakeQuery(self.db, self.col, [*self.orders, (f, direction)], self.after, self.lim)\n\n    def start_after(self, values: dict[str, Any]) -> \"FakeQuery\":\n        return FakeQuery(self.db, self.col, self.orders, values, self.lim)\n\n    def limit(self, n: int) -> \"FakeQuery\":\n        return FakeQuery(self.db, self.col, self.orders, self.after, n)\n\n    def stream(self) -> list[SimpleNamespace]:\n        prefix = f\"{self.col}/\"\n        ids = [p[len(prefix):] for p in self.db.rows if p.startswith(prefix)]\n\n        def key(doc_id: str) -> list[Any]:\n            data = self.db.rows[prefix + doc_id][\"data\"]\n            return [doc_id if f == \"__name__\" else data.get(f) for f, _ in self.orders]\n\n        def cmp(a: list[Any], b: list[Any]) -> int:\n            for (x, y, (_, d)) in zip(a, b, self.orders):\n                s = 1 if d == \"ASCENDING\" else -1\n                if x < y:\n                    return -s\n                if x > y:\n                    return s\n            return 0\n\n        ids.sort(key=functools.cmp_to_key(lambda a, b: cmp(key(a), key(b))))\n        if self.after is not None:\n            bound = [self.after[f] for f, _ in self.orders]\n            ids = [i for i in ids if cmp(key(i), bound) > 0]\n        if self.lim is not None:\n            ids = ids[: self.lim]\n        return [self.db.snap(i, prefix + i) for i in ids]\n\n\nclass FakeCollection(FakeQuery):\n    def __init__(self, db: FakeDB, col: str) -> None:\n        super().__init__(db, col, [])\n\n    def document(self, doc_id: str) -> FakeRef:\n        return FakeRef(self.db, self.col, doc_id)\n\n\nclass FakeTransaction:\n    \"\"\"@firestore.transactional が使う内部メソッドを再現する。\"\"\"\n\n    def __init__(self, db: FakeDB, max_attempts: int) -> None:\n        self.db, self._max_attempts, self._read_only = db, max_attempts, False\n        self._id: Optional[bytes] = None\n        self.reads: dict[str, Any] = {}\n        self.writes: list[tuple[FakeRef, dict[str, Any]]] = []\n        self.rolled_back = 0\n\n    def _clean_up(self) -> None:\n        self.reads, self.writes, self._id = {}, [], None\n\n    def _begin(self, retry_id: Optional[bytes] = None) -> None:\n        self.db.tx_attempts += 1\n        self._id = b\"tx%d\" % self.db.tx_attempts\n\n    def set(self, ref: FakeRef, data: dict[str, Any], merge: bool = False) -> None:\n        self.writes.append((ref, data))\n\n    def _commit(self) -> list[Any]:\n        if self.db.conflict_once:  # コミット直前に他のクライアントが書き込んだことにする\n            self.db.conflict_once = False\n            for p in self.reads:\n                row = self.db.rows.get(p)\n                self.db.write(p, {**(row[\"data\"] if row else {}), \"age\": 100})\n        if any(self.db.rows.get(p, {}).get(\"update_time\") != t for p, t in self.reads.items()):\n            raise gexc.Aborted(\"Transaction lock timeout\")\n        for ref, data in self.writes:\n            self.db.write(ref.path, data)\n        return []\n\n    def _rollback(self) -> None:\n        self.rolled_back += 1\n\n\nclass FakeBatch:\n    def __init__(self, db: FakeDB) -> None:\n        self.db, self.ops = db, []\n\n    def set(self, ref: FakeRef, data: dict[str, Any], merge: bool = False) -> None:\n        self.ops.append((ref, data))\n\n    def commit(self) -> list[Any]:\n        if len(self.ops) > 500:\n            raise gexc.InvalidArgument(\"too many writes\")\n        self.db.batch_sizes.append(len(self.ops))\n        return [self.db.write(r.path, d) for r, d in self.ops]\n\n\nclass FakeClient:\n    write_option = staticmethod(firestore.Client.write_option)  # 本物の LastUpdateOption を作る\n\n    def __init__(self) -> None:\n        self.db = FakeDB()\n        self.last_tx: Optional[FakeTransaction] = None\n\n    def collection(self, path: str) -> FakeCollection:\n        return FakeCollection(self.db, path)\n\n    def transaction(self, max_attempts: int = 5) -> FakeTransaction:\n        self.last_tx = FakeTransaction(self.db, max_attempts)\n        return self.last_tx\n\n    def batch(self) -> FakeBatch:\n        return FakeBatch(self.db)\n\n\n@dataclass(frozen=True)\nclass User:\n    name: str\n    age: int\n\n\ndef user_from_dict(d: dict[str, Any], doc_id: str) -> User:\n    if not isinstance(d.get(\"name\"), str) or not isinstance(d.get(\"age\"), int):\n        raise ValueError(f\"users/{doc_id} の形が不正です\")\n    return User(name=d[\"name\"], age=d[\"age\"])\n\n\ndef make() -> tuple[FakeClient, FirestoreRepository[User]]:\n    c = FakeClient()\n    return c, FirestoreRepository(c, \"users\", from_dict=user_from_dict, to_dict=lambda u: {\"name\": u.name, \"age\": u.age})\n\n\ndef test_get_create() -> None:\n    _, repo = make()\n    assert repo.get(\"u1\") is None\n    t = repo.create(\"u1\", User(\"A\", 20))\n    got = repo.get(\"u1\")\n    assert got is not None and got.data == User(\"A\", 20) and got.update_time == t\n    with pytest.raises(DocumentAlreadyExistsError):\n        repo.create(\"u1\", User(\"B\", 1))\n    for bad in [\"\", \"a/b\", \"__x__\", \"..\"]:\n        with pytest.raises(ValueError):\n            repo.ref(bad)\n\n\ndef test_from_dict_rejects_malformed() -> None:\n    c, repo = make()\n    c.db.write(\"users/bad\", {\"name\": 1})\n    with pytest.raises(ValueError, match=\"形が不正\"):\n        repo.get(\"bad\")\n\n\ndef test_update_with_last_update_time() -> None:\n    _, repo = make()\n    repo.create(\"u1\", User(\"A\", 20))\n    first = repo.get(\"u1\")\n    assert first is not None\n    t2 = repo.update(\"u1\", {\"age\": 21}, first.update_time)\n    assert repo.get(\"u1\").data.age == 21  # type: ignore[union-attr]\n    with pytest.raises(StaleDocumentError):\n        repo.update(\"u1\", {\"age\": 99}, first.update_time)\n    repo.update(\"u1\", {\"age\": 22}, t2)\n    with pytest.raises(DocumentNotFoundError):\n        repo.update(\"none\", {\"age\": 1}, t2)\n\n\ndef test_paging_by_document_id() -> None:\n    _, repo = make()\n    for i in [\"e\", \"a\", \"d\", \"b\", \"c\"]:\n        repo.create(i, User(i, 1))\n    p1 = repo.list_page(page_size=2)\n    assert [x.id for x in p1.items] == [\"a\", \"b\"]\n    p2 = repo.list_page(page_size=2, cursor=p1.next_cursor)\n    assert [x.id for x in p2.items] == [\"c\", \"d\"]\n    p3 = repo.list_page(page_size=2, cursor=p2.next_cursor)\n    assert [x.id for x in p3.items] == [\"e\"] and p3.next_cursor is None\n    assert repo.list_page(page_size=5).next_cursor is None\n\n\ndef test_paging_by_field_and_descending() -> None:\n    _, repo = make()\n    for i, age in [(\"a\", 30), (\"b\", 20), (\"c\", 20), (\"d\", 10)]:\n        repo.create(i, User(i, age))\n    p1 = repo.list_page(order_by=\"age\", page_size=2)\n    assert [x.id for x in p1.items] == [\"d\", \"b\"]\n    assert _decode_cursor(p1.next_cursor or \"\") == (20, \"b\")\n    p2 = repo.list_page(order_by=\"age\", page_size=2, cursor=p1.next_cursor)\n    assert [x.id for x in p2.items] == [\"c\", \"a\"]\n    assert [x.id for x in repo.list_page(order_by=\"age\", descending=True, page_size=3).items] == [\"a\", \"c\", \"b\"]\n    with pytest.raises(ValueError):\n        repo.list_page(cursor=\"!!!\")\n    with pytest.raises(ValueError):\n        repo.list_page(page_size=0)\n\n\ndef test_cursor_roundtrip_with_datetime() -> None:\n    assert _decode_cursor(_encode_cursor(BASE, \"x\")) == (BASE, \"x\")\n    with pytest.raises(TypeError):\n        _encode_cursor({\"a\": 1}, \"x\")\n\n\ndef test_transaction_retries_on_conflict() -> None:\n    c, repo = make()\n    assert repo.mutate(\"c\", lambda cur: User(\"counter\", (cur.age if cur else 0) + 1)) == User(\"counter\", 1)\n    c.db.conflict_once = True\n    seen: list[Optional[int]] = []\n\n    def inc(cur: Optional[User]) -> User:\n        seen.append(cur.age if cur else None)\n        return User(\"counter\", (cur.age if cur else 0) + 1)\n\n    before = c.db.tx_attempts\n    assert repo.mutate(\"c\", inc) == User(\"counter\", 101)\n    assert seen == [1, 100]  # 1 回目は Aborted で捨てられ、最新値で再実行\n    assert c.db.tx_attempts - before == 2\n    assert repo.get(\"c\").data.age == 101  # type: ignore[union-attr]\n    assert repo.mutate(\"c\", lambda cur: None) == User(\"counter\", 101)\n\n\ndef test_transaction_rolls_back_on_error() -> None:\n    c, repo = make()\n\n    def boom(cur: Optional[User]) -> User:\n        raise RuntimeError(\"業務エラー\")\n\n    with pytest.raises(RuntimeError):\n        repo.mutate(\"x\", boom)\n    assert c.last_tx is not None and c.last_tx.rolled_back == 1\n    assert repo.get(\"x\") is None\n\n\ndef test_set_many_in_chunks_of_500() -> None:\n    c, repo = make()\n    items = [(f\"u{i}\", User(f\"n{i}\", i)) for i in range(1201)]\n    assert repo.set_many(items) == 1201\n    assert c.db.batch_sizes == [500, 500, 201]\n    assert len(c.db.rows) == 1201\n    with pytest.raises(ValueError):\n        repo.set_many(items, chunk_size=501)\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "google-cloud-firestore で 1 コレクションを from_dict / to_dict で型付きに扱うリポジトリ。get（なければ None）・create（既存なら DocumentAlreadyExistsError）・last_update_time 前提条件での更新・カーソルでのページング・トランザクションでの読み取り→変更→書き込み・WriteBatch の分割コミットを提供する。",
+    "useCases": [
+      "Google Cloud の Firestore を Python から公式 SDK で使う案件の実装で。",
+      "google-cloud-firestore で 1 コレクションを from_dict / to_dict で型付きに扱うリポジトリ。get（なければ None）・create（既存なら DocumentAlreadyExistsError）・last_update_time 前提条件での更新・カーソルでのページング・トランザクションでの読み取り→変更→書き込み・WriteBatch の分割コミットを提供する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "gcp_firestore_repository.py",
+      "Google Cloud",
+      "Firestore",
+      "Firestore を Python で使いたい",
+      "Firestore の update に前提条件を付けたい",
+      "Firestore のトランザクションを Python で",
+      "firestore",
+      "nosql",
+      "optimistic-locking",
+      "pagination",
+      "transaction",
+      "python"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "base64",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "datetime",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "json",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "google.api_core",
+        "range": ">=2.44.0",
+        "kind": "runtime",
+        "notes": "pip install google-api-core。google-cloud-firestore の依存。AlreadyExists / FailedPrecondition / NotFound の例外に使う。"
+      },
+      {
+        "name": "google.cloud.firestore",
+        "range": ">=2.34.1",
+        "kind": "runtime",
+        "notes": "pip install google-cloud-firestore。pip install google-cloud-firestore。公式 SDK。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install google-cloud-firestore google-api-core。",
+      "認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "FirestoreRepositoryError",
+        "declaration": "class FirestoreRepositoryError"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "DocumentAlreadyExistsError",
+        "declaration": "class DocumentAlreadyExistsError"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "DocumentNotFoundError",
+        "declaration": "class DocumentNotFoundError"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "StaleDocumentError",
+        "declaration": "class StaleDocumentError"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "StoredDocument",
+        "declaration": "class StoredDocument"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "Page",
+        "declaration": "class Page"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "_encode_cursor",
+        "declaration": "def _encode_cursor(...)"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "_decode_cursor",
+        "declaration": "def _decode_cursor(...)"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "FirestoreRepository",
+        "declaration": "class FirestoreRepository"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "ref",
+        "declaration": "def ref(...)"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "_stored",
+        "declaration": "def _stored(...)"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "get",
+        "declaration": "def get(...)"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "create",
+        "declaration": "def create(...)"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "update",
+        "declaration": "def update(...)"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "list_page",
+        "declaration": "def list_page(...)"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "mutate",
+        "declaration": "def mutate(...)"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "run",
+        "declaration": "def run(...)"
+      },
+      {
+        "file": "gcp_firestore_repository.py",
+        "name": "set_many",
+        "declaration": "def set_many(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル gcp_firestore_repository.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_gcp_firestore_repository.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "実行サービスアカウントに roles/datastore.user が要る。where と order_by の組み合わせには複合インデックスが必要。トランザクションの関数は Aborted のとき SDK が再実行するので副作用を持たせない。バッチ間は原子的ではない。",
+      "同梱テスト（メモリ上の偽の Firestore。トランザクションは本物の @transactional を通す）で AlreadyExists・FailedPrecondition・NotFound の変換、文書 ID 順とフィールド順のページング、Aborted での再実行とロールバック、500 件ずつのバッチを確認。実際の Firestore への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_gcp_firestore_repository.py）を実行する（pip install google-cloud-firestore google-api-core pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/gcp/gcp_firestore_repository.py",
+    "commit": null,
+    "sha256": "f6e90bcd4cec4f78cfa260c2a420da4947c7570198adf2cbfa5649b40f600674",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "gcp_firestore_repository.py",
+      "path": "scripts/catalog/cloud-library/gcp/gcp_firestore_repository.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "4ab7922f78a35fe2bb25fc8c4bf0181ab73297174ff51efcebe2f12255d42f37",
+    "checkedAt": "2026-11-28T09:27:02.862Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（9 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.792Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.862Z"
+      }
+    ]
+  }
+}

@@ -134,6 +134,22 @@ npm run catalog:test-databricks -- --no-record                            # 部�
 
 テストはローカルの PySpark + Delta Lake で実行します。実際の Databricks ワークスペースでは実行していないため、Unity Catalog・Auto Loader・パイプラインの実行・`databricks bundle validate` は利用先で確認してください。検証した範囲は [AI向け利用手順](docs/ai/README.md) の表にまとめています。
 
+## クラウドの公式 SDK を使う部品
+
+Azure・AWS・Google Cloud の公式 SDK を使う TypeScript と Python の部品を収録しています（`scripts/catalog/cloud-library`、タグ `公式SDK`）。どれもキーや接続文字列をコードに書かず、Azure は DefaultAzureCredential / マネージド ID、AWS は既定の資格情報チェーン（IAM ロール）、Google Cloud は ADC で認証します。
+
+- **Azure（TypeScript 11 件・Python 10 件・IaC 2 件）:** 資格情報の選択、Cosmos DB（ETag 楽観ロック・継続トークン）、Blob Storage（上書き禁止・ユーザー委任 SAS）、Key Vault、Service Bus、Azure OpenAI（Entra ID 認証）、Functions の HTTP とトリガー（v4 / Python v2 モデル・ID ベース接続）、Durable Functions（チェーン・ファンアウト・承認待ち・監視）、App Service（Node 22 の起動処理と Bicep / Terraform）
+- **AWS（TypeScript 5 件・Python 5 件）:** S3、DynamoDB、SQS、Lambda のハンドラー、Secrets Manager
+- **Google Cloud（TypeScript 5 件・Python 5 件）:** Cloud Storage、Firestore、Pub/Sub、Cloud Run functions のハンドラー、Secret Manager
+
+```bash
+npm run catalog:test-snippets -- --no-record                               # TypeScript の同梱テスト（vitest）
+pip install -r scripts/catalog/cloud-library/requirements-test.txt
+npm run catalog:test-cloud-python -- --no-record                           # Python の同梱テスト（pytest）
+```
+
+テストは偽のクライアントで動き、実際のクラウドへは接続しません。ロールの割り当て・実環境での読み書き・`az bicep build` / `terraform validate` は利用先で確認してください。型検査のために公式 SDK を devDependencies に入れています（アプリ本体は使いません）。
+
 ## 案件向けの定型機能
 
 認証（JWT・パスワード・2FA・OAuth・RBAC・Webhook 署名）、金額・消費税・インボイス、日本向け（祝日・和暦・かな・郵便番号・電話番号）、CSV・ページネーション・ファイル検証、メール・ジョブ・署名付き URL、Slack／LINE／GAS／スクレイピング、生成 AI（Claude クライアント・ストリーミング・ツール利用・構造化出力・RAG・コスト管理・個人情報マスキング）を、外部ライブラリなしの TypeScript で収録しています（`scripts/catalog/biz-library`、タグ `authored`）。

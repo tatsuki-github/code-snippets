@@ -1,0 +1,213 @@
+{
+  "schemaVersion": 2,
+  "id": "826eed4a-5b52-41e2-bc59-51726a2ae098",
+  "title": "Cloud Pub/Sub の公開と受信（公式 SDK・ADC：バッチ設定・順序指定キーと resumePublishing・属性・flowControl・ack / nack・正常停止）",
+  "description": "@google-cloud/pubsub で JSON を公開する JsonPublisher（属性・順序指定キー・失敗時の resumePublishing・flush）と、flowControl 付きで受信して成功で ack・失敗で nack・不正なメッセージは ack して捨て、停止時は処理中を待ってから close する startSubscriber をまとめた部品。\n前提・注意: 公開には roles/pubsub.publisher、受信には roles/pubsub.subscriber が要る。順序指定キーはトピック側の messageOrdering とサブスクリプションの enableMessageOrdering の両方が必要。配信は少なくとも 1 回なので、ハンドラーは同じメッセージを二度処理しても安全にする。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @google-cloud/pubsub。\n認証: 認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。\n検証: 同梱テスト（偽の Topic と EventEmitter の Subscription）で属性・サイズの検証、順序指定キーの失敗時の resumePublishing、ack / nack / ポイズンメッセージの ack、停止中の nack、処理中を待つ停止とタイムアウト、error イベントでの停止を確認し、本物の Topic / Subscription が受け口の型に合うことを tsc で確認。実際の Pub/Sub への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Google Cloud",
+    "TypeScript",
+    "Pub/Sub"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "gcp",
+    "クラウド",
+    "公式SDK",
+    "Pub/Sub",
+    "pubsub",
+    "messaging",
+    "ordering-key",
+    "graceful-shutdown",
+    "adc",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "gcpPubSub.ts",
+      "language": "typescript",
+      "code": "/**\n * Cloud Pub/Sub の公開と受信（公式 SDK @google-cloud/pubsub・ADC）。鍵ファイルは使わない。\n * 認証は ADC: Cloud Run / GKE ではアタッチしたサービスアカウント（公開は roles/pubsub.publisher、受信は roles/pubsub.subscriber）、\n * ローカルでは `gcloud auth application-default login`。プロジェクト ID・トピック名・サブスクリプション名は引数か環境変数で渡す。\n * 提供: 公開（バッチ設定・JSON・属性・順序指定キーと失敗時の resumePublishing・flush）、\n * 受信（flowControl・成功で ack / 失敗で nack・致命的なエラーで停止・処理中を待ってから close）。\n * 公開の再試行は SDK 既定（gax の指数バックオフ）に任せ、ここでは二重に再試行しない。\n */\nimport type { Attributes, BatchPublishOptions, PublishOptions, SubscriberOptions } from '@google-cloud/pubsub';\n\n/** SDK の Topic のうち、ここで使う部分（`pubsub.topic(name, options)` をそのまま渡せる）。 */\nexport interface TopicLike {\n  readonly name: string;\n  publishMessage(message: { data: Buffer; attributes?: Attributes; orderingKey?: string }): Promise<string>;\n  resumePublishing(orderingKey: string): void;\n  flush(): Promise<void>;\n}\n\n/** Pub/Sub の制限（メッセージ 10 MB・属性 100 個・キー 256 バイト・値 1024 バイト・順序指定キー 1024 バイト）。 */\nexport const PUBSUB_LIMITS = { maxMessageBytes: 10_000_000, maxAttributes: 100, maxAttributeKeyBytes: 256, maxAttributeValueBytes: 1024, maxOrderingKeyBytes: 1024 } as const;\n\n/**\n * pubsub.topic(name, options) に渡す設定。順序指定キーを使うときは messageOrdering: true が要る\n * （サブスクリプション側でも enableMessageOrdering を有効にし、同じリージョンのエンドポイントに公開すると順序が保たれやすい）。\n */\nexport function publisherOptions(o: { batching?: BatchPublishOptions; messageOrdering?: boolean } = {}): PublishOptions {\n  return {\n    // 既定は 100 件 / 1 MB / 10 ms。遅延を許せるなら maxMilliseconds を上げるとまとめて送れる。\n    batching: { maxMessages: 100, maxBytes: 1024 * 1024, maxMilliseconds: 10, ...o.batching },\n    messageOrdering: o.messageOrdering ?? false,\n  };\n}\n\nexport class PubSubPublishError extends Error {\n  constructor(message: string, readonly orderingKey?: string, options?: { cause?: unknown }) { super(message, options); this.name = 'PubSubPublishError'; }\n}\n\nconst bytes = (s: string) => Buffer.byteLength(s, 'utf8');\nfunction validateAttributes(attributes: Record<string, string> = {}): Attributes {\n  const entries = Object.entries(attributes);\n  if (entries.length > PUBSUB_LIMITS.maxAttributes) throw new RangeError(`属性は ${PUBSUB_LIMITS.maxAttributes} 個までです`);\n  for (const [k, v] of entries) {\n    if (typeof v !== 'string') throw new TypeError(`属性 ${k} の値は文字列にしてください`);\n    if (!k || bytes(k) > PUBSUB_LIMITS.maxAttributeKeyBytes || k.startsWith('goog')) throw new RangeError(`属性キーが不正です（空・256 バイト超・goog で始まる）: ${k}`);\n    if (bytes(v) > PUBSUB_LIMITS.maxAttributeValueBytes) throw new RangeError(`属性 ${k} の値が 1024 バイトを超えています`);\n  }\n  return attributes;\n}\n\n/** JSON を公開するラッパー。1 プロセスで 1 つ作って使い回す（バッチが効く）。 */\nexport class JsonPublisher {\n  constructor(private readonly topic: TopicLike) {}\n\n  /**\n   * 公開してメッセージ ID を返す。orderingKey 付きで失敗すると SDK はそのキーの公開を止めるので、\n   * resumePublishing で再開してから PubSubPublishError を投げる（呼び出し側で同じキーの後続を再送するか判断する）。\n   */\n  async publish(payload: unknown, o: { orderingKey?: string; attributes?: Record<string, string> } = {}): Promise<string> {\n    const data = Buffer.from(JSON.stringify(payload) ?? 'null', 'utf8');\n    if (data.length > PUBSUB_LIMITS.maxMessageBytes) throw new RangeError(`メッセージが ${PUBSUB_LIMITS.maxMessageBytes} バイトを超えています（${data.length}）。本体は Cloud Storage に置き、パスを送ってください`);\n    if (o.orderingKey !== undefined && (!o.orderingKey || bytes(o.orderingKey) > PUBSUB_LIMITS.maxOrderingKeyBytes)) throw new RangeError('orderingKey は 1〜1024 バイトにしてください');\n    const attributes = validateAttributes({ 'content-type': 'application/json', ...o.attributes });\n    try {\n      return await this.topic.publishMessage({ data, attributes, ...(o.orderingKey ? { orderingKey: o.orderingKey } : {}) });\n    } catch (e) {\n      if (o.orderingKey) this.topic.resumePublishing(o.orderingKey);\n      throw new PubSubPublishError(`${this.topic.name} への公開に失敗しました: ${(e as Error).message}`, o.orderingKey, { cause: e });\n    }\n  }\n\n  /** バッファーに残っているメッセージを送り切る（終了前に呼ぶ）。 */\n  flush(): Promise<void> { return this.topic.flush(); }\n}\n\n/** 受信したメッセージ（SDK の Message のうち、ここで使う部分）。 */\nexport interface ReceivedMessage {\n  readonly id: string;\n  readonly data: Buffer;\n  readonly attributes: Record<string, string>;\n  readonly orderingKey?: string;\n  /** デッドレターを設定したサブスクリプションでだけ 1 以上になる（それ以外は 0）。 */\n  readonly deliveryAttempt: number;\n  ack(): void;\n  nack(): void;\n}\n/** SDK の Subscription のうち、ここで使う部分（`pubsub.subscription(name, options)` をそのまま渡せる）。 */\nexport interface SubscriptionLike {\n  readonly name: string;\n  on(event: 'message', listener: (message: ReceivedMessage) => void): unknown;\n  on(event: 'error', listener: (error: Error) => void): unknown;\n  close(): Promise<void>;\n}\n\n/**\n * pubsub.subscription(name, options) に渡す設定。maxMessages は「受け取って未 ack の件数」の上限で、\n * 並列に処理する件数の上限にもなる。allowExcessMessages: false で上限を厳密に守る。\n */\nexport function subscriberOptions(o: { maxMessages?: number; maxBytes?: number } = {}): SubscriberOptions {\n  return { flowControl: { maxMessages: o.maxMessages ?? 10, maxBytes: o.maxBytes ?? 50 * 1024 * 1024, allowExcessMessages: false } };\n}\n\n/** ハンドラーがこれを投げたら再配信しても無駄（形が不正など）なので ack して捨てる。 */\nexport class PoisonMessageError extends Error { constructor(m: string, o?: { cause?: unknown }) { super(m, o); this.name = 'PoisonMessageError'; } }\n\n/** JSON のメッセージを解析する。解析できなければ PoisonMessageError。 */\nexport function decodeJsonMessage<T = unknown>(message: Pick<ReceivedMessage, 'id' | 'data'>): T {\n  try { return JSON.parse(message.data.toString('utf8')) as T; } catch (e) { throw new PoisonMessageError(`メッセージ ${message.id} は JSON ではありません`, { cause: e }); }\n}\n\nexport interface RunningSubscriber {\n  /** 新しいメッセージの受け付けをやめ、処理中のものを待ってから（最大 drainTimeoutMs）close する。 */\n  stop(): Promise<void>;\n  /** stop で正常に終わると resolve、致命的なエラー（権限・サブスクリプションなし等）で止まると reject。 */\n  readonly done: Promise<void>;\n}\n\nexport function startSubscriber(\n  subscription: SubscriptionLike,\n  handler: (message: ReceivedMessage) => Promise<void>,\n  o: { drainTimeoutMs?: number; onHandlerError?: (error: unknown, message: ReceivedMessage) => void } = {},\n): RunningSubscriber {\n  const inFlight = new Set<Promise<void>>();\n  let stopping: Promise<void> | undefined;\n  let settle!: { resolve: () => void; reject: (e: unknown) => void };\n  const done = new Promise<void>((resolve, reject) => { settle = { resolve, reject }; });\n  void done.catch(() => undefined); // done を待たない呼び出し側でも未処理の reject にしない\n\n  subscription.on('message', (message) => {\n    // 停止中に届いたものはすぐ nack して、他のインスタンスへ再配信させる。\n    if (stopping) { message.nack(); return; }\n    const p = (async () => {\n      try {\n        await handler(message);\n        message.ack();\n      } catch (e) {\n        o.onHandlerError?.(e, message);\n        if (e instanceof PoisonMessageError) message.ack();\n        else message.nack(); // サブスクリプションの再試行ポリシー（指数バックオフ）とデッドレターに任せる\n      }\n    })();\n    inFlight.add(p);\n    void p.finally(() => inFlight.delete(p));\n  });\n\n  const drainAndClose = async () => {\n    const timeout = o.drainTimeoutMs ?? 8_000; // Cloud Run は SIGTERM から 10 秒で強制終了する\n    let timer: NodeJS.Timeout | undefined;\n    await Promise.race([Promise.allSettled([...inFlight]), new Promise((r) => { timer = setTimeout(r, timeout); })]);\n    clearTimeout(timer);\n    await subscription.close();\n  };\n\n  subscription.on('error', (error) => {\n    // 'error' はストリームが回復できない状態（PERMISSION_DENIED・NOT_FOUND など）。SDK は一時的な切断を自分で再接続する。\n    if (stopping) return;\n    stopping = drainAndClose().then(() => settle.reject(error), (closeErr) => settle.reject(new AggregateError([error, closeErr], `${subscription.name} の受信が停止しました`)));\n  });\n\n  return {\n    done,\n    stop() {\n      if (!stopping) stopping = drainAndClose().then(() => settle.resolve(), (e) => settle.reject(e));\n      return stopping;\n    },\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { PubSub } from '@google-cloud/pubsub';\nimport { decodeJsonMessage, JsonPublisher, PoisonMessageError, publisherOptions, startSubscriber, subscriberOptions } from './gcpPubSub';\n\n// ADC で認証する。順序指定キーを使うならリージョンのエンドポイント（例: asia-northeast1-pubsub.googleapis.com）に揃えるとよい。\nconst pubsub = new PubSub({ projectId: process.env.GOOGLE_CLOUD_PROJECT });\n\n// --- 公開 ---\nconst topic = pubsub.topic(process.env.PUBSUB_TOPIC ?? 'orders', publisherOptions({ messageOrdering: true, batching: { maxMilliseconds: 50 } }));\nconst publisher = new JsonPublisher(topic);\nconst id = await publisher.publish({ orderId: 'o-1001', status: 'paid' }, { orderingKey: 'customer-c-1', attributes: { eventType: 'order.paid' } });\nconsole.log('公開しました', id);\nawait publisher.flush();\n\n// --- 受信（Cloud Run のワーカーなど常駐プロセス） ---\ntype OrderEvent = { orderId: string; status: string };\nconst subscription = pubsub.subscription(process.env.PUBSUB_SUBSCRIPTION ?? 'orders-worker', subscriberOptions({ maxMessages: 20 }));\nconst running = startSubscriber(subscription, async (message) => {\n  const event = decodeJsonMessage<OrderEvent>(message);\n  if (typeof event.orderId !== 'string') throw new PoisonMessageError(`メッセージ ${message.id} に orderId がありません`);\n  // 少なくとも 1 回配信なので、同じ message.id / orderId を二度処理しても安全にしておく（Firestore の create で記録する等）。\n  console.log('処理', event.orderId, message.deliveryAttempt);\n}, { onHandlerError: (e, m) => console.error('処理に失敗', m.id, (e as Error).message) });\n\nprocess.once('SIGTERM', () => { void running.stop().then(() => pubsub.close()); });\nrunning.done.catch((e: unknown) => { console.error('受信が停止しました', (e as Error).message); process.exitCode = 1; });\n",
+      "role": "example"
+    },
+    {
+      "name": "gcpPubSub.test.ts",
+      "language": "typescript",
+      "code": "import { EventEmitter } from 'node:events';\nimport { describe, expect, it } from 'vitest';\nimport {\n  decodeJsonMessage, JsonPublisher, PoisonMessageError, PubSubPublishError, PUBSUB_LIMITS, publisherOptions, startSubscriber,\n  subscriberOptions, type ReceivedMessage, type SubscriptionLike, type TopicLike,\n} from './gcpPubSub';\n\nfunction fakeTopic(fail?: (m: { orderingKey?: string }) => boolean) {\n  const sent: { data: Buffer; attributes?: Record<string, string>; orderingKey?: string }[] = [];\n  const resumed: string[] = []; let flushed = 0, seq = 0;\n  const topic: TopicLike = {\n    name: 'projects/p/topics/t',\n    async publishMessage(m) { if (fail?.(m)) throw new Error('DEADLINE_EXCEEDED'); sent.push(m); return `m${++seq}`; },\n    resumePublishing(k) { resumed.push(k); },\n    async flush() { flushed++; },\n  };\n  return { topic, sent, resumed, flushed: () => flushed };\n}\n\nclass FakeSubscription extends EventEmitter implements SubscriptionLike {\n  readonly name = 'projects/p/subscriptions/s';\n  closed = 0;\n  async close() { this.closed++; }\n}\nfunction message(id: string, data: string | Buffer) {\n  const m = { id, data: Buffer.from(data), attributes: {}, deliveryAttempt: 0, acked: 0, nacked: 0, ack() { m.acked++; }, nack() { m.nacked++; } };\n  return m satisfies ReceivedMessage;\n}\nconst tick = () => new Promise((r) => setImmediate(r));\n\ndescribe('公開', () => {\n  it('JSON と属性（content-type 付き）を送り、メッセージ ID を返す', async () => {\n    const f = fakeTopic(); const p = new JsonPublisher(f.topic);\n    expect(await p.publish({ a: 1 }, { attributes: { eventType: 'x' } })).toBe('m1');\n    expect(JSON.parse(f.sent[0]!.data.toString())).toEqual({ a: 1 });\n    expect(f.sent[0]!.attributes).toEqual({ 'content-type': 'application/json', eventType: 'x' });\n    expect(f.sent[0]!.orderingKey).toBeUndefined();\n    await p.flush(); expect(f.flushed()).toBe(1);\n  });\n  it('順序指定キー付きで失敗したら resumePublishing してから PubSubPublishError', async () => {\n    const f = fakeTopic((m) => m.orderingKey === 'k1'); const p = new JsonPublisher(f.topic);\n    const err = await p.publish({ n: 1 }, { orderingKey: 'k1' }).catch((e: unknown) => e);\n    expect(err).toBeInstanceOf(PubSubPublishError);\n    expect((err as PubSubPublishError).orderingKey).toBe('k1');\n    expect(f.resumed).toEqual(['k1']);\n    await p.publish({ n: 2 }, { orderingKey: 'k2' });\n    expect(f.sent[0]!.orderingKey).toBe('k2');\n    const noKey = new JsonPublisher(fakeTopic(() => true).topic);\n    await expect(noKey.publish({})).rejects.toBeInstanceOf(PubSubPublishError);\n  });\n  it('制限を超える属性・サイズ・キーは送る前に弾く', async () => {\n    const f = fakeTopic(); const p = new JsonPublisher(f.topic);\n    await expect(p.publish({}, { attributes: { googx: 'v' } })).rejects.toBeInstanceOf(RangeError);\n    await expect(p.publish({}, { attributes: { k: 'x'.repeat(1025) } })).rejects.toBeInstanceOf(RangeError);\n    await expect(p.publish({}, { attributes: Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`k${i}`, 'v'])) })).rejects.toBeInstanceOf(RangeError);\n    await expect(p.publish('x'.repeat(PUBSUB_LIMITS.maxMessageBytes))).rejects.toThrow(/Cloud Storage/);\n    await expect(p.publish({}, { orderingKey: '' })).rejects.toBeInstanceOf(RangeError);\n    expect(f.sent).toHaveLength(0);\n  });\n  it('publisherOptions / subscriberOptions の既定と上書き', () => {\n    expect(publisherOptions({ messageOrdering: true, batching: { maxMilliseconds: 50 } })).toEqual({ batching: { maxMessages: 100, maxBytes: 1048576, maxMilliseconds: 50 }, messageOrdering: true });\n    expect(subscriberOptions({ maxMessages: 5 }).flowControl).toEqual({ maxMessages: 5, maxBytes: 52428800, allowExcessMessages: false });\n  });\n});\n\ndescribe('受信', () => {\n  it('成功で ack、例外で nack、PoisonMessageError（JSON でない等）は ack して捨てる', async () => {\n    const sub = new FakeSubscription(); const errors: string[] = [];\n    startSubscriber(sub, async (m) => {\n      const body = decodeJsonMessage<{ ok: boolean }>(m);\n      if (!body.ok) throw new Error('一時的な失敗');\n    }, { onHandlerError: (e, m) => errors.push(`${m.id}:${(e as Error).name}`) });\n    const ok = message('1', '{\"ok\":true}'), ng = message('2', '{\"ok\":false}'), bad = message('3', 'not json');\n    sub.emit('message', ok); sub.emit('message', ng); sub.emit('message', bad);\n    await tick();\n    expect([ok.acked, ok.nacked, ng.acked, ng.nacked, bad.acked, bad.nacked]).toEqual([1, 0, 0, 1, 1, 0]);\n    expect(errors).toEqual(['2:Error', '3:PoisonMessageError']);\n  });\n  it('stop は処理中を待ってから close し、停止中に届いたものは nack する', async () => {\n    const sub = new FakeSubscription(); let release!: () => void;\n    const r = startSubscriber(sub, () => new Promise<void>((res) => { release = res; }));\n    const slow = message('1', '{}'); sub.emit('message', slow);\n    const stopped = r.stop();\n    const late = message('2', '{}'); sub.emit('message', late);\n    await tick();\n    expect(late.nacked).toBe(1);\n    expect(sub.closed).toBe(0);\n    release(); await stopped;\n    expect(slow.acked).toBe(1); expect(sub.closed).toBe(1);\n    await expect(r.done).resolves.toBeUndefined();\n    await r.stop(); expect(sub.closed).toBe(1); // 2 回目は同じ Promise\n  });\n  it('処理が終わらなくても drainTimeoutMs で close する', async () => {\n    const sub = new FakeSubscription();\n    const r = startSubscriber(sub, () => new Promise<void>(() => {}), { drainTimeoutMs: 5 });\n    sub.emit('message', message('1', '{}'));\n    await r.stop();\n    expect(sub.closed).toBe(1);\n  });\n  it(\"'error' イベントで停止し、done が reject される\", async () => {\n    const sub = new FakeSubscription();\n    const r = startSubscriber(sub, async () => {});\n    sub.emit('error', Object.assign(new Error('7 PERMISSION_DENIED'), { code: 7 }));\n    await expect(r.done).rejects.toThrow(/PERMISSION_DENIED/);\n    expect(sub.closed).toBe(1);\n  });\n  it('decodeJsonMessage は不正な JSON で PoisonMessageError', () => {\n    expect(decodeJsonMessage({ id: 'a', data: Buffer.from('[1]') })).toEqual([1]);\n    expect(() => decodeJsonMessage({ id: 'a', data: Buffer.from('{') })).toThrow(PoisonMessageError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "@google-cloud/pubsub で JSON を公開する JsonPublisher（属性・順序指定キー・失敗時の resumePublishing・flush）と、flowControl 付きで受信して成功で ack・失敗で nack・不正なメッセージは ack して捨て、停止時は処理中を待ってから close する startSubscriber をまとめた部品。",
+    "useCases": [
+      "Google Cloud の Pub/Sub を TypeScript から公式 SDK で使う案件の実装で。",
+      "@google-cloud/pubsub で JSON を公開する JsonPublisher（属性・順序指定キー・失敗時の resumePublishing・flush）と、flowControl 付きで受信して成功で ack・失敗で nack・不正なメッセージは ack して捨て、停止時は処理中を待ってから close する startSubscriber をまとめた部品。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "gcpPubSub.ts",
+      "Google Cloud",
+      "Pub/Sub",
+      "Pub/Sub に Node.js で公開したい",
+      "Pub/Sub の順序指定キーで失敗したら",
+      "Pub/Sub のサブスクライバーを正常終了したい",
+      "pubsub",
+      "messaging",
+      "ordering-key",
+      "graceful-shutdown",
+      "adc"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@google-cloud/pubsub",
+        "range": "^6.4.1",
+        "kind": "runtime",
+        "notes": "公式 SDK（型のみ import。呼び出し側で new PubSub() を作る）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @google-cloud/pubsub。",
+      "認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "gcpPubSub.ts",
+        "name": "TopicLike",
+        "declaration": "export interface TopicLike {\n  readonly name: string;\n  publishMessage(message: { data: Buffer; attributes?: Attributes; orderingKey?: string }): Promise<string>;\n  resumePublishing(orderingKey: string): void;\n  flush(): Promise<void>;\n}"
+      },
+      {
+        "file": "gcpPubSub.ts",
+        "name": "PUBSUB_LIMITS",
+        "declaration": "export const PUBSUB_LIMITS"
+      },
+      {
+        "file": "gcpPubSub.ts",
+        "name": "publisherOptions",
+        "declaration": "export function publisherOptions(o: { batching?: BatchPublishOptions; messageOrdering?: boolean } = {}): PublishOptions;"
+      },
+      {
+        "file": "gcpPubSub.ts",
+        "name": "PubSubPublishError",
+        "declaration": "export class PubSubPublishError"
+      },
+      {
+        "file": "gcpPubSub.ts",
+        "name": "JsonPublisher",
+        "declaration": "export class JsonPublisher"
+      },
+      {
+        "file": "gcpPubSub.ts",
+        "name": "ReceivedMessage",
+        "declaration": "export interface ReceivedMessage {\n  readonly id: string;\n  readonly data: Buffer;\n  readonly attributes: Record<string, string>;\n  readonly orderingKey?: string;\n  /** デッドレターを設定したサブスクリプションでだけ 1 以上になる（それ以外は 0）。 */\n  readonly deliveryAttempt: number;\n  ack(): void;\n  nack(): void;\n}"
+      },
+      {
+        "file": "gcpPubSub.ts",
+        "name": "SubscriptionLike",
+        "declaration": "export interface SubscriptionLike {\n  readonly name: string;\n  on(event: 'message', listener: (message: ReceivedMessage) => void): unknown;\n  on(event: 'error', listener: (error: Error) => void): unknown;\n  close(): Promise<void>;\n}"
+      },
+      {
+        "file": "gcpPubSub.ts",
+        "name": "subscriberOptions",
+        "declaration": "export function subscriberOptions(o: { maxMessages?: number; maxBytes?: number } = {}): SubscriberOptions;"
+      },
+      {
+        "file": "gcpPubSub.ts",
+        "name": "PoisonMessageError",
+        "declaration": "export class PoisonMessageError"
+      },
+      {
+        "file": "gcpPubSub.ts",
+        "name": "decodeJsonMessage",
+        "declaration": "export function decodeJsonMessage<T = unknown>(message: Pick<ReceivedMessage, 'id' | 'data'>): T;"
+      },
+      {
+        "file": "gcpPubSub.ts",
+        "name": "RunningSubscriber",
+        "declaration": "export interface RunningSubscriber {\n  /** 新しいメッセージの受け付けをやめ、処理中のものを待ってから（最大 drainTimeoutMs）close する。 */\n  stop(): Promise<void>;\n  /** stop で正常に終わると resolve、致命的なエラー（権限・サブスクリプションなし等）で止まると reject。 */\n  readonly done: Promise<void>;\n}"
+      },
+      {
+        "file": "gcpPubSub.ts",
+        "name": "startSubscriber",
+        "declaration": "export function startSubscriber(\n  subscription: SubscriptionLike,\n  handler: (message: ReceivedMessage) => Promise<void>,\n  o: { drainTimeoutMs?: number; onHandlerError?: (error: unknown, message: ReceivedMessage) => void } = {},\n): RunningSubscriber;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル gcpPubSub.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（gcpPubSub.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "公開には roles/pubsub.publisher、受信には roles/pubsub.subscriber が要る。順序指定キーはトピック側の messageOrdering とサブスクリプションの enableMessageOrdering の両方が必要。配信は少なくとも 1 回なので、ハンドラーは同じメッセージを二度処理しても安全にする。",
+      "同梱テスト（偽の Topic と EventEmitter の Subscription）で属性・サイズの検証、順序指定キーの失敗時の resumePublishing、ack / nack / ポイズンメッセージの ack、停止中の nack、処理中を待つ停止とタイムアウト、error イベントでの停止を確認し、本物の Topic / Subscription が受け口の型に合うことを tsc で確認。実際の Pub/Sub への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（gcpPubSub.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/gcp/gcpPubSub.ts",
+    "commit": null,
+    "sha256": "80d26ad1c40e30a363c49d7f8b02cbafa63891d032372d01b4b516c50e566489",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "gcpPubSub.ts",
+      "path": "scripts/catalog/cloud-library/gcp/gcpPubSub.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "c56fa6500dbf1902716c00249e8b1fb6d3ed1aa829171432ffc8dba2a0568903",
+    "checkedAt": "2026-11-28T09:27:02.843Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.300Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.843Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,232 @@
+{
+  "schemaVersion": 2,
+  "id": "43c0bf53-90b3-49e5-bcc2-2569d5db2c63",
+  "title": "Azure Functions のトリガーとバインド（Python v2・Blueprint・ID ベース接続：タイマー（past_due）・キュー（dequeue_count と -poison）・Blob（EventGrid）・Service Bus・Cosmos DB 変更フィード・queue_output）",
+  "description": "タイマーから queue_output で作業を投入し、Storage キューで dequeue_count を見て恒久的な失敗を -poison キューへ退避、Blob トリガー（source=func.BlobSource.EVENT_GRID）、Service Bus キュー、Cosmos DB トリガー（v4 拡張の connection / container_name / lease_container_name）を Blueprint にまとめる。ID ベース接続のアプリ設定名と必要なロールをコメントで示す。\n前提・注意: from __future__ import annotations を使わず、複数メッセージの出力は typing.List[str] で書く（list[str] はワーカーの型検査を通らない）。Cosmos DB トリガーのリース用コンテナーは RBAC では自動作成できないので先に作る。Blob トリガー（EventGrid）は Event Grid のサブスクリプションを別途作る。配信は少なくとも 1 回なのでハンドラーは冪等にする。\n動作環境: Python 3.10 以上。pip install azure-functions。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テスト（本物の func.TimerRequest・QueueMessage・InputStream・ServiceBusMessage・DocumentList と偽の Out）で各ハンドラーの分岐と、FunctionApp に登録したバインドの JSON（containerName / leaseContainerName / source=EventGrid / -poison の出力）・出力の型注釈がワーカーの検査を通ることを確認。Functions ホストでの実行は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "Python",
+    "Azure Functions"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Azure Functions",
+    "azure",
+    "python",
+    "azure-functions",
+    "timer",
+    "queue",
+    "blob-trigger",
+    "service-bus",
+    "cosmos-db",
+    "identity-based-connection",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azure_function_triggers.py",
+      "language": "python",
+      "code": "\"\"\"Azure Functions（Python v2）のトリガーとバインドを Blueprint でまとめた例。接続は ID ベース（キー・接続文字列なし）。\n\n関数:\n  EnqueueDailyWork  タイマー → キュー出力（queue_output）で作業を投入。past_due（停止中に予定時刻を過ぎた）を記録。\n  ProcessWorkItem   Storage キュー → 処理。dequeue_count を見て、恒久的な失敗は自分で -poison キューへ送る。\n  OnUpload          Blob トリガー（source=EventGrid。ポーリングより速く、Flex Consumption ではこれが必須）。\n  OnOrderMessage    Service Bus キュー。例外を投げると abandon → MaxDeliveryCount 超でデッドレター。\n  OnOrderChanged    Cosmos DB 変更フィード（拡張 v4 の引数名: connection / container_name / lease_container_name）。\n\nID ベース接続のアプリ設定（connection=\"WorkQueue\" なら接頭辞は WorkQueue__）:\n  AzureWebJobsStorage__accountName      = <ホスト用ストレージアカウント名>\n  WorkQueue__queueServiceUri            = https://<account>.queue.core.windows.net\n  UploadStorage__blobServiceUri         = https://<account>.blob.core.windows.net\n  UploadStorage__queueServiceUri        = https://<account>.queue.core.windows.net   （Blob トリガーは受領記録にキューも使う）\n  ServiceBusConnection__fullyQualifiedNamespace = <namespace>.servicebus.windows.net\n  CosmosDbConnection__accountEndpoint   = https://<account>.documents.azure.com:443/\n  ユーザー割り当て ID なら各接頭辞に __credential=managedidentity と __clientId=<クライアント ID> を足す。\n必要なロール（関数アプリの ID に）:\n  キュー: 「ストレージ キュー データ メッセージ プロセッサ」+「… メッセージ送信者」（出力・-poison 送信）\n  Blob トリガー: 「ストレージ BLOB データ所有者」+「ストレージ キュー データ共同作成者」\n  Service Bus: 「Azure Service Bus データ受信者」、Cosmos DB: データプレーンの「組み込みデータ共同作成者」\n  （リース用コンテナーは RBAC では自動作成できないので、先に作っておく）。\n処理は少なくとも 1 回（重複あり）で届くので、どのハンドラーも冪等に作る。\n\n注意: このファイルでは from __future__ import annotations を使わない（ワーカーがバインドの型注釈を実体で検査する）。\n出力の複数メッセージは typing.List[str] で書く（組み込みの list[str] は検査を通らない）。\n\"\"\"\nimport json\nimport logging\nfrom datetime import datetime, timezone\nfrom typing import Any, List, Optional\n\nimport azure.functions as func\n\nlog = logging.getLogger(__name__)\nbp = func.Blueprint()\n\nWORK_QUEUE = \"work-items\"\nPOISON_QUEUE = f\"{WORK_QUEUE}-poison\"  # ランタイムが maxDequeueCount 超で移す先と同じ名前\nMAX_DEQUEUE_COUNT = 5  # host.json の extensions.queues.maxDequeueCount（既定 5）と合わせる\nMAX_BLOB_BYTES = 50 * 1024 * 1024\n\n\nclass PermanentError(Exception):\n    \"\"\"何度やっても失敗する入力（形式不正など）。再試行させずに退避する。\"\"\"\n\n\n# ---- 業務ロジック（トリガーから切り離してテストしやすくする） ----\n\ndef plan_work_items(now: datetime, tenants: list[str]) -> list[str]:\n    \"\"\"テナントごとの作業メッセージ（JSON 文字列）。id に日付を入れて、二重投入しても処理側で弾けるようにする。\"\"\"\n    day = now.strftime(\"%Y-%m-%d\")\n    return [json.dumps({\"id\": f\"{t}:{day}\", \"tenant\": t, \"date\": day}) for t in tenants]\n\n\ndef handle_work_item(body: str) -> dict[str, Any]:\n    try:\n        item = json.loads(body)\n    except ValueError as e:\n        raise PermanentError(f\"JSON として読めません: {e}\") from e\n    if not isinstance(item, dict) or not item.get(\"tenant\"):\n        raise PermanentError(\"tenant がありません\")\n    # ここで集計・外部 API 呼び出しなど（一時的な失敗は例外を投げれば再試行される）\n    return {\"id\": item.get(\"id\"), \"status\": \"done\"}\n\n\n# ---- トリガー ----\n\n@bp.function_name(\"EnqueueDailyWork\")\n@bp.timer_trigger(arg_name=\"timer\", schedule=\"0 0 18 * * *\", run_on_startup=False, use_monitor=True)  # UTC 18:00 = JST 3:00\n@bp.queue_output(arg_name=\"out\", queue_name=WORK_QUEUE, connection=\"WorkQueue\")\ndef enqueue_daily_work(timer: func.TimerRequest, out: func.Out[List[str]]) -> None:\n    if timer.past_due:\n        # 停止・デプロイ中に予定時刻を過ぎた。use_monitor=True なら起動後に 1 回だけ追いつき実行される。\n        log.warning(\"予定時刻を過ぎてから実行されています（past_due）\")\n    tenants = [\"tenant-a\", \"tenant-b\"]  # 実際は設定や DB から読む\n    out.set(plan_work_items(datetime.now(timezone.utc), tenants))  # リストを渡すと 1 件ずつのメッセージになる\n\n\n@bp.function_name(\"ProcessWorkItem\")\n@bp.queue_trigger(arg_name=\"msg\", queue_name=WORK_QUEUE, connection=\"WorkQueue\")\n@bp.queue_output(arg_name=\"poison\", queue_name=POISON_QUEUE, connection=\"WorkQueue\")\ndef process_work_item(msg: func.QueueMessage, poison: func.Out[str]) -> None:\n    body = msg.get_body().decode(\"utf-8\", errors=\"replace\")\n    attempt = msg.dequeue_count or 1\n    try:\n        result = handle_work_item(body)\n        log.info(\"処理しました: id=%s attempt=%s\", result[\"id\"], attempt)\n    except PermanentError as e:\n        # 再試行しても無駄なので、5 回待たずに -poison へ退避して正常終了する（例外を投げると再試行される）。\n        poison.set(json.dumps({\"reason\": str(e), \"messageId\": msg.id, \"body\": body}, ensure_ascii=False))\n        log.error(\"恒久的な失敗のため退避しました: messageId=%s reason=%s\", msg.id, e)\n    except Exception:\n        if attempt >= MAX_DEQUEUE_COUNT:\n            log.error(\"最後の試行も失敗しました（ランタイムが %s へ移します）: messageId=%s\", POISON_QUEUE, msg.id)\n        raise  # 可視性タイムアウト後に再配信される\n\n\n@bp.function_name(\"OnUpload\")\n@bp.blob_trigger(arg_name=\"blob\", path=\"uploads/{name}\", connection=\"UploadStorage\", source=func.BlobSource.EVENT_GRID)\ndef on_upload(blob: func.InputStream) -> None:\n    \"\"\"Event Grid のサブスクリプション（エンドポイントは blobs_extension の Webhook）を別途作成する。\"\"\"\n    size = blob.length or 0\n    if size > MAX_BLOB_BYTES:\n        log.warning(\"大きすぎるので処理しません: name=%s size=%s\", blob.name, size)\n        return\n    data = blob.read()\n    log.info(\"アップロードを処理しました: name=%s bytes=%s\", blob.name, len(data))\n\n\n@bp.function_name(\"OnOrderMessage\")\n@bp.service_bus_queue_trigger(arg_name=\"msg\", queue_name=\"orders\", connection=\"ServiceBusConnection\")\ndef on_order_message(msg: func.ServiceBusMessage) -> None:\n    \"\"\"正常終了で complete、例外で abandon（自動）。delivery_count が MaxDeliveryCount を超えるとデッドレター。\"\"\"\n    order = parse_json_or_none(msg.get_body())\n    if order is None:\n        # 形式不正は再試行しても直らない。例外を投げずにログを残して捨てる（または別キューへ）。\n        log.error(\"JSON ではないメッセージを破棄: message_id=%s\", msg.message_id)\n        return\n    log.info(\"注文を処理: message_id=%s delivery_count=%s\", msg.message_id, msg.delivery_count)\n\n\n@bp.function_name(\"OnOrderChanged\")\n@bp.cosmos_db_trigger(\n    arg_name=\"docs\",\n    connection=\"CosmosDbConnection\",\n    database_name=\"app\",\n    container_name=\"orders\",\n    lease_container_name=\"leases\",\n    create_lease_container_if_not_exists=False,  # RBAC（データプレーン）ではコンテナーを作れない\n)\ndef on_order_changed(docs: func.DocumentList) -> None:\n    \"\"\"変更フィード（最新版モード）。削除は流れてこないので、論理削除フラグで表す。\"\"\"\n    for doc in docs:\n        item = dict(doc)\n        log.info(\"変更を検知: id=%s status=%s\", item.get(\"id\"), item.get(\"status\"))\n\n\ndef parse_json_or_none(body: bytes) -> Optional[Any]:\n    try:\n        return json.loads(body)\n    except (ValueError, UnicodeDecodeError):\n        return None\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"function_app.py の例: トリガーの Blueprint を登録する。ID ベース接続のアプリ設定は下のとおり。\n\nlocal.settings.json（ローカル。az login の資格情報で接続される。値に秘密は入らない）:\n{\n  \"IsEncrypted\": false,\n  \"Values\": {\n    \"FUNCTIONS_WORKER_RUNTIME\": \"python\",\n    \"AzureWebJobsStorage__accountName\": \"<host-storage>\",\n    \"WorkQueue__queueServiceUri\": \"https://<account>.queue.core.windows.net\",\n    \"UploadStorage__blobServiceUri\": \"https://<account>.blob.core.windows.net\",\n    \"UploadStorage__queueServiceUri\": \"https://<account>.queue.core.windows.net\",\n    \"ServiceBusConnection__fullyQualifiedNamespace\": \"<namespace>.servicebus.windows.net\",\n    \"CosmosDbConnection__accountEndpoint\": \"https://<account>.documents.azure.com:443/\"\n  }\n}\nAzure 上ではアプリ設定に同じ名前で入れる。ユーザー割り当て ID なら\n  WorkQueue__credential=managedidentity / WorkQueue__clientId=<クライアント ID>（接頭辞ごとに）。\n\nhost.json（キューの再試行回数。-poison へ移るまでの回数をコードの MAX_DEQUEUE_COUNT と合わせる）:\n{ \"version\": \"2.0\",\n  \"extensionBundle\": { \"id\": \"Microsoft.Azure.Functions.ExtensionBundle\", \"version\": \"[4.*, 5.0.0)\" },\n  \"extensions\": { \"queues\": { \"maxDequeueCount\": 5, \"visibilityTimeout\": \"00:00:30\" } } }\n\"\"\"\nimport azure.functions as func\n\nfrom azure_function_triggers import bp as triggers_bp\n\napp = func.FunctionApp()\napp.register_functions(triggers_bp)\n\nif __name__ == \"__main__\":\n    for f in app.get_functions():\n        print(f.get_function_name(), f.get_function_json())\n",
+      "role": "example"
+    },
+    {
+      "name": "test_azure_function_triggers.py",
+      "language": "python",
+      "code": "import json\nimport logging\nimport typing\nfrom typing import Any\nfrom datetime import datetime, timezone\n\nimport azure.functions as func\nimport pytest\nfrom azure.functions.blob import InputStream\nfrom azure.functions.queue import QueueMessage as WorkerQueueMessage\nfrom azure.functions.queue import QueueMessageOutConverter\nfrom azure.functions.servicebus import ServiceBusMessage as WorkerServiceBusMessage\n\nfrom azure_function_triggers import (\n    POISON_QUEUE,\n    bp,\n    enqueue_daily_work,\n    on_order_changed,\n    on_order_message,\n    on_upload,\n    plan_work_items,\n    process_work_item,\n)\n\n\nclass FakeOut:\n    def __init__(self):\n        self.value: Any = None\n\n    def set(self, val):\n        self.value = val\n\n    def get(self):\n        return self.value\n\n\ndef bindings():\n    app = func.FunctionApp()\n    app.register_functions(bp)\n    return {f.get_function_name(): json.loads(f.get_function_json())[\"bindings\"] for f in app.get_functions()}\n\n\ndef test_bindings_use_identity_connection_names_and_v4_cosmos_args():\n    b = bindings()\n    cosmos = b[\"OnOrderChanged\"][0]\n    assert cosmos[\"type\"] == \"cosmosDBTrigger\" and cosmos[\"connection\"] == \"CosmosDbConnection\"\n    assert cosmos[\"containerName\"] == \"orders\" and cosmos[\"leaseContainerName\"] == \"leases\"\n    assert cosmos[\"createLeaseContainerIfNotExists\"] is False\n    assert b[\"OnUpload\"][0][\"source\"] == \"EventGrid\"\n    assert b[\"OnOrderMessage\"][0][\"connection\"] == \"ServiceBusConnection\"\n    outs = {x[\"name\"]: x for x in b[\"ProcessWorkItem\"] if x[\"direction\"] == \"OUT\"}\n    assert outs[\"poison\"][\"queueName\"] == POISON_QUEUE\n    timer = next(x for x in b[\"EnqueueDailyWork\"] if x[\"type\"] == \"timerTrigger\")\n    assert timer[\"useMonitor\"] is True and timer[\"runOnStartup\"] is False\n\n\ndef test_queue_output_annotation_passes_worker_check():\n    app = func.FunctionApp()\n    app.register_functions(bp)\n    fn = next(f for f in app.get_functions() if f.get_function_name() == \"EnqueueDailyWork\")\n    hints = typing.get_type_hints(fn.get_user_function())\n    inner = typing.get_args(hints[\"out\"])[0]\n    assert QueueMessageOutConverter.check_output_type_annotation(inner)\n\n\ndef test_timer_enqueues_one_message_per_tenant_and_logs_past_due(caplog):\n    out = FakeOut()\n    with caplog.at_level(logging.WARNING):\n        enqueue_daily_work(timer=func.TimerRequest(past_due=True), out=out)\n    assert \"past_due\" in caplog.text\n    assert [json.loads(m)[\"tenant\"] for m in out.get()] == [\"tenant-a\", \"tenant-b\"]\n\n\ndef test_plan_ids_are_stable_per_day():\n    now = datetime(2026, 11, 28, 18, tzinfo=timezone.utc)\n    assert plan_work_items(now, [\"t\"]) == plan_work_items(now, [\"t\"])\n    assert json.loads(plan_work_items(now, [\"t\"])[0])[\"id\"] == \"t:2026-11-28\"\n\n\ndef qmsg(body: str, dequeue_count=1):\n    return WorkerQueueMessage(id=\"m1\", body=body.encode(), dequeue_count=dequeue_count)\n\n\ndef test_queue_success_and_permanent_failure_goes_to_poison():\n    poison = FakeOut()\n    process_work_item(msg=qmsg('{\"id\": \"a\", \"tenant\": \"t\"}'), poison=poison)\n    assert poison.get() is None\n    process_work_item(msg=qmsg(\"not json\"), poison=poison)\n    assert json.loads(poison.get())[\"messageId\"] == \"m1\"\n\n\ndef test_queue_transient_failure_is_raised_and_logged_on_last_attempt(monkeypatch, caplog):\n    import azure_function_triggers as t\n\n    def boom(body):\n        raise RuntimeError(\"一時的\")\n\n    monkeypatch.setattr(t, \"handle_work_item\", boom)\n    with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError):\n        process_work_item(msg=qmsg(\"{}\", dequeue_count=5), poison=FakeOut())\n    assert \"最後の試行\" in caplog.text\n\n\ndef test_blob_skips_large_and_reads_small(caplog):\n    with caplog.at_level(logging.INFO):\n        on_upload(blob=InputStream(data=b\"hello\", name=\"uploads/a.txt\", length=5))\n        on_upload(blob=InputStream(data=b\"\", name=\"uploads/big.bin\", length=10**9))\n    assert \"bytes=5\" in caplog.text and \"大きすぎる\" in caplog.text\n\n\ndef sbmsg(body, message_id, delivery_count):\n    return WorkerServiceBusMessage(\n        body=body, message_id=message_id, delivery_count=delivery_count, application_properties={}, user_properties={}\n    )\n\n\ndef test_service_bus_invalid_json_is_dropped_not_retried(caplog):\n    with caplog.at_level(logging.INFO):\n        on_order_message(msg=sbmsg(b\"{bad\", \"x\", 1))\n        on_order_message(msg=sbmsg(b'{\"id\": 1}', \"y\", 2))\n    assert \"破棄\" in caplog.text and \"delivery_count=2\" in caplog.text\n\n\ndef test_cosmos_change_feed_iterates_documents(caplog):\n    docs = func.DocumentList([func.Document.from_dict({\"id\": \"o1\", \"status\": \"paid\"})])\n    with caplog.at_level(logging.INFO):\n        on_order_changed(docs=docs)\n    assert \"id=o1 status=paid\" in caplog.text\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "タイマーから queue_output で作業を投入し、Storage キューで dequeue_count を見て恒久的な失敗を -poison キューへ退避、Blob トリガー（source=func.BlobSource.EVENT_GRID）、Service Bus キュー、Cosmos DB トリガー（v4 拡張の connection / container_name / lease_container_name）を Blueprint にまとめる。ID ベース接続のアプリ設定名と必要なロールをコメントで示す。",
+    "useCases": [
+      "Azure の Azure Functions を Python から公式 SDK で使う案件の実装で。",
+      "タイマーから queue_output で作業を投入し、Storage キューで dequeue_count を見て恒久的な失敗を -poison キューへ退避、Blob トリガー（source=func.BlobSource.EVENT_GRID）、Service Bus キュー、Cosmos DB トリガー（v4 拡張の connection / container_name / lease_container_name）を Blueprint にまとめる。ID ベース接続のアプリ設定名と必要なロールをコメントで示す。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azure_function_triggers.py",
+      "Azure",
+      "Azure Functions",
+      "Python の Azure Functions でタイマー・キュー・Blob トリガー",
+      "Azure Functions の ID ベース接続の設定名",
+      "Azure Functions の Cosmos DB トリガー（v4）",
+      "キュートリガーの有害メッセージ（poison）",
+      "Blob トリガーを Event Grid で",
+      "azure",
+      "python",
+      "azure-functions",
+      "timer",
+      "queue",
+      "blob-trigger",
+      "service-bus",
+      "cosmos-db",
+      "identity-based-connection"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "json",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "logging",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "datetime",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "azure.functions",
+        "range": ">=1.21.0",
+        "kind": "runtime",
+        "notes": "pip install azure-functions。pip install azure-functions。Python v2 プログラミングモデル（Blueprint）。2.4 で検証。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install azure-functions。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azure_function_triggers.py",
+        "name": "PermanentError",
+        "declaration": "class PermanentError"
+      },
+      {
+        "file": "azure_function_triggers.py",
+        "name": "plan_work_items",
+        "declaration": "def plan_work_items(...)"
+      },
+      {
+        "file": "azure_function_triggers.py",
+        "name": "handle_work_item",
+        "declaration": "def handle_work_item(...)"
+      },
+      {
+        "file": "azure_function_triggers.py",
+        "name": "enqueue_daily_work",
+        "declaration": "def enqueue_daily_work(...)"
+      },
+      {
+        "file": "azure_function_triggers.py",
+        "name": "process_work_item",
+        "declaration": "def process_work_item(...)"
+      },
+      {
+        "file": "azure_function_triggers.py",
+        "name": "on_upload",
+        "declaration": "def on_upload(...)"
+      },
+      {
+        "file": "azure_function_triggers.py",
+        "name": "on_order_message",
+        "declaration": "def on_order_message(...)"
+      },
+      {
+        "file": "azure_function_triggers.py",
+        "name": "on_order_changed",
+        "declaration": "def on_order_changed(...)"
+      },
+      {
+        "file": "azure_function_triggers.py",
+        "name": "parse_json_or_none",
+        "declaration": "def parse_json_or_none(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azure_function_triggers.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_azure_function_triggers.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "from __future__ import annotations を使わず、複数メッセージの出力は typing.List[str] で書く（list[str] はワーカーの型検査を通らない）。Cosmos DB トリガーのリース用コンテナーは RBAC では自動作成できないので先に作る。Blob トリガー（EventGrid）は Event Grid のサブスクリプションを別途作る。配信は少なくとも 1 回なのでハンドラーは冪等にする。",
+      "同梱テスト（本物の func.TimerRequest・QueueMessage・InputStream・ServiceBusMessage・DocumentList と偽の Out）で各ハンドラーの分岐と、FunctionApp に登録したバインドの JSON（containerName / leaseContainerName / source=EventGrid / -poison の出力）・出力の型注釈がワーカーの検査を通ることを確認。Functions ホストでの実行は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_azure_function_triggers.py）を実行する（pip install azure-functions pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azure_function_triggers.py",
+    "commit": null,
+    "sha256": "fb02c344a60d8b1373e8aad0f359fa32c21e8d4b6e5ff4fb529e1705ae32d67e",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azure_function_triggers.py",
+      "path": "scripts/catalog/cloud-library/azure/azure_function_triggers.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "ac927a9fe9ca99fe1ef2615686391f0ab51f49386aa79265e4705fa2d79bbbb6",
+    "checkedAt": "2026-11-28T09:27:02.826Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（9 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.770Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.826Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,204 @@
+{
+  "schemaVersion": 2,
+  "id": "a1718751-84ec-4468-ada8-970912fda92e",
+  "title": "Azure Functions の HTTP 関数（Node.js v4 モデル：JSON の検証・problem+json のエラー・ルートパラメーター・authLevel・ヘルスチェック）",
+  "description": "@azure/functions v4 の HTTP 関数の雛形。Content-Type・サイズ上限・構文・項目ごとの JSON 検証、RFC 9457 の application/problem+json でのエラー応答、ルートパラメーター、authLevel、依存先を確認するヘルスチェックを持ち、ハンドラーを export して登録（registerHttpFunctions）と分けているので HttpRequest と InvocationContext を作って直接テストできる。\n前提・注意: ルートの前に host.json の routePrefix（既定 api）が付く。authLevel 'function' は関数キーが必要。@azure/functions は CommonJS なので、ESM のまま Node で直接 import すると一部の名前付き import が解決できない（TypeScript を CommonJS に出力するか、バンドルする）。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/functions。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テストで HttpRequest と InvocationContext を作ってハンドラーを直接呼び、201・Location・422（項目ごと）・415・400・413・500（内部メッセージを返さない）・404・ヘルスチェックの 503 を確認。Functions ホスト上での実行は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "TypeScript",
+    "Azure Functions"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Azure Functions",
+    "azure-functions",
+    "http",
+    "serverless",
+    "problem-json",
+    "validation",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azureFunctionsHttp.ts",
+      "language": "typescript",
+      "code": "/**\n * Azure Functions（Node.js・v4 プログラミングモデル、@azure/functions 4.x）の HTTP 関数。\n * - JSON 本文の検証（Content-Type・サイズ上限・構文・項目ごとのエラー）、エラーは RFC 9457 の application/problem+json。\n * - ルートパラメーター（todos/{id}）、authLevel（anonymous / function）、依存先を確認するヘルスチェック。\n * - ハンドラーは export し、登録は registerHttpFunctions() に分ける（テストでは HttpRequest と InvocationContext を作って直接呼ぶ）。\n * ルートの前には host.json の extensions.http.routePrefix（既定 'api'）が付く: /api/todos/{id}。\n */\nimport { app, type HttpRequest, type HttpResponseInit, type InvocationContext } from '@azure/functions';\n\nexport interface Todo { id: string; title: string; dueDate?: string; done: boolean; createdAt: string }\nexport interface CreateTodoInput { title: string; dueDate?: string }\n\n/** 保存先（Cosmos のリポジトリなど）。テストでは偽物を渡す。 */\nexport interface TodoStore {\n  get(id: string): Promise<Todo | undefined>;\n  create(input: CreateTodoInput): Promise<Todo>;\n  /** ヘルスチェック用（軽い読み取り）。 */\n  ping(): Promise<void>;\n}\n\nexport interface FieldError { field: string; message: string }\n\n/** problem+json の応答を作る（ステータスと人が読む説明。内部の例外メッセージやスタックは入れない）。 */\nexport function problem(status: number, title: string, extra: { detail?: string; errors?: FieldError[]; instance?: string } = {}): HttpResponseInit {\n  return {\n    status,\n    headers: { 'content-type': 'application/problem+json; charset=utf-8', 'cache-control': 'no-store' },\n    jsonBody: { type: 'about:blank', title, status, ...extra },\n  };\n}\n\n/** 検証エラーなどを投げると problem+json に変換される。 */\nexport class HttpProblem extends Error {\n  constructor(readonly status: number, readonly title: string, readonly extra: { detail?: string; errors?: FieldError[] } = {}) { super(title); this.name = 'HttpProblem'; }\n}\n\n/** JSON 本文を読む。Content-Type が JSON でない → 415、大きすぎる → 413、構文エラー → 400。 */\nexport async function readJsonBody(request: HttpRequest, maxBytes = 64 * 1024): Promise<unknown> {\n  const type = request.headers.get('content-type') ?? '';\n  if (!/^application\\/(.+\\+)?json\\b/i.test(type)) throw new HttpProblem(415, 'Content-Type は application/json にしてください');\n  const declared = Number(request.headers.get('content-length') ?? 0);\n  if (declared > maxBytes) throw new HttpProblem(413, `本文が大きすぎます（上限 ${maxBytes} バイト）`);\n  const text = await request.text();\n  if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new HttpProblem(413, `本文が大きすぎます（上限 ${maxBytes} バイト）`);\n  try {\n    return JSON.parse(text);\n  } catch {\n    throw new HttpProblem(400, 'JSON の形式が不正です');\n  }\n}\n\n/** 入力の検証（ライブラリを使わない最小の例。項目が多いなら zod 等に置き換える）。未知の項目は拒否する。 */\nexport function validateCreateTodo(body: unknown): CreateTodoInput {\n  const errors: FieldError[] = [];\n  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpProblem(422, '入力が不正です', { errors: [{ field: '', message: 'オブジェクトを送ってください' }] });\n  const b = body as Record<string, unknown>;\n  for (const k of Object.keys(b)) if (!['title', 'dueDate'].includes(k)) errors.push({ field: k, message: '未知の項目です' });\n  if (typeof b.title !== 'string' || b.title.trim().length === 0) errors.push({ field: 'title', message: '必須です（文字列）' });\n  else if (b.title.length > 200) errors.push({ field: 'title', message: '200 文字以内にしてください' });\n  if (b.dueDate !== undefined && (typeof b.dueDate !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}$/.test(b.dueDate) || Number.isNaN(Date.parse(b.dueDate)))) {\n    errors.push({ field: 'dueDate', message: 'YYYY-MM-DD 形式の日付にしてください' });\n  }\n  if (errors.length) throw new HttpProblem(422, '入力が不正です', { errors });\n  return { title: (b.title as string).trim(), dueDate: b.dueDate as string | undefined };\n}\n\nconst ID = /^[A-Za-z0-9_-]{1,64}$/;\n\n/** 例外を problem+json に変える共通の包み。想定外の例外は 500（中身は返さず、invocationId でログと突き合わせる）。 */\nfunction withProblems(handler: (req: HttpRequest, ctx: InvocationContext) => Promise<HttpResponseInit>) {\n  return async (req: HttpRequest, ctx: InvocationContext): Promise<HttpResponseInit> => {\n    try {\n      return await handler(req, ctx);\n    } catch (e) {\n      if (e instanceof HttpProblem) return problem(e.status, e.title, { ...e.extra, instance: ctx.invocationId });\n      ctx.error('想定外のエラー', e);\n      return problem(500, 'サーバーでエラーが発生しました', { instance: ctx.invocationId });\n    }\n  };\n}\n\n/** ハンドラー一式を作る（依存を注入）。 */\nexport function createHttpHandlers(store: TodoStore) {\n  return {\n    /** GET /api/healthz（anonymous）。App Service / Front Door のヘルスチェックから呼ぶ。依存先が落ちていれば 503。 */\n    health: async (_req: HttpRequest, ctx: InvocationContext): Promise<HttpResponseInit> => {\n      try {\n        await Promise.race([store.ping(), new Promise((_r, rej) => setTimeout(() => rej(new Error('timeout')), 3000).unref())]);\n        return { status: 200, headers: { 'cache-control': 'no-store' }, jsonBody: { status: 'ok' } };\n      } catch (e) {\n        ctx.warn('ヘルスチェック失敗', e);\n        return problem(503, '依存先に接続できません');\n      }\n    },\n\n    /** GET /api/todos/{id} */\n    getTodo: withProblems(async (req) => {\n      const id = req.params.id ?? '';\n      if (!ID.test(id)) throw new HttpProblem(400, 'id の形式が不正です');\n      const todo = await store.get(id);\n      if (!todo) throw new HttpProblem(404, 'Todo が見つかりません', { detail: `id=${id}` });\n      return { status: 200, jsonBody: todo };\n    }),\n\n    /** POST /api/todos */\n    createTodo: withProblems(async (req, ctx) => {\n      const input = validateCreateTodo(await readJsonBody(req));\n      const todo = await store.create(input);\n      ctx.log(`Todo を作成しました: ${todo.id}`);\n      return { status: 201, headers: { location: `/api/todos/${encodeURIComponent(todo.id)}` }, jsonBody: todo };\n    }),\n  };\n}\n\n/**\n * 関数を登録する（エントリーポイント、package.json の \"main\" が指すファイルから 1 回呼ぶ）。\n * authLevel 'function' は関数キー（x-functions-key ヘッダー）が必要。Entra 認証（App Service 認証 / API Management）を前段に置くなら 'anonymous' でもよい。\n */\nexport function registerHttpFunctions(store: TodoStore): void {\n  const h = createHttpHandlers(store);\n  app.http('health', { methods: ['GET'], authLevel: 'anonymous', route: 'healthz', handler: h.health });\n  app.http('getTodo', { methods: ['GET'], authLevel: 'function', route: 'todos/{id}', handler: h.getTodo });\n  app.http('createTodo', { methods: ['POST'], authLevel: 'function', route: 'todos', handler: h.createTodo });\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// src/functions/index.ts（package.json の \"main\": \"dist/src/functions/*.js\" から読まれる）\n// Cosmos DB を保存先にして HTTP 関数を登録する例。\nimport { randomUUID } from 'node:crypto';\nimport { CosmosClient } from '@azure/cosmos';\nimport { DefaultAzureCredential } from '@azure/identity';\nimport { registerHttpFunctions, type Todo, type TodoStore } from './azureFunctionsHttp';\n\nconst cosmos = new CosmosClient({ endpoint: process.env.COSMOS_ENDPOINT!, aadCredentials: new DefaultAzureCredential() });\nconst container = cosmos.database('app').container('todos'); // パーティションキー /id\n\nconst store: TodoStore = {\n  get: async (id) => (await container.item(id, id).read<Todo>()).resource,\n  create: async (input) => {\n    const todo: Todo = { id: randomUUID(), ...input, done: false, createdAt: new Date().toISOString() };\n    await container.items.create(todo);\n    return todo;\n  },\n  ping: async () => { await container.read(); },\n};\n\nregisterHttpFunctions(store);\n\n// ローカル: func start → curl -X POST localhost:7071/api/todos -H 'content-type: application/json' -d '{\"title\":\"牛乳\"}'\n// Azure 上: authLevel 'function' の関数は ?code=<関数キー> か x-functions-key ヘッダーが必要\n",
+      "role": "example"
+    },
+    {
+      "name": "azureFunctionsHttp.test.ts",
+      "language": "typescript",
+      "code": "import { HttpRequest, InvocationContext } from '@azure/functions';\nimport { describe, expect, it } from 'vitest';\nimport { createHttpHandlers, type Todo, type TodoStore } from './azureFunctionsHttp';\n\nfunction memoryStore(o: { pingFails?: boolean; createFails?: boolean } = {}): TodoStore & { todos: Map<string, Todo> } {\n  const todos = new Map<string, Todo>();\n  let seq = 0;\n  return {\n    todos,\n    get: async (id) => todos.get(id),\n    create: async (input) => {\n      if (o.createFails) throw new Error('DB 接続エラー: secret-host:1234');\n      const t: Todo = { id: `t${++seq}`, title: input.title, dueDate: input.dueDate, done: false, createdAt: '2026-11-28T00:00:00Z' };\n      todos.set(t.id, t);\n      return t;\n    },\n    ping: async () => { if (o.pingFails) throw new Error('down'); },\n  };\n}\nconst ctx = () => new InvocationContext({ invocationId: 'inv-1', functionName: 'test', logHandler: () => {} });\nconst post = (body: string, headers: Record<string, string> = { 'content-type': 'application/json' }) =>\n  new HttpRequest({ method: 'POST', url: 'http://localhost:7071/api/todos', body: { string: body }, headers });\n\ndescribe('createTodo', () => {\n  it('201 と Location を返す', async () => {\n    const store = memoryStore();\n    const res = await createHttpHandlers(store).createTodo(post(JSON.stringify({ title: '  牛乳を買う ', dueDate: '2026-12-01' })), ctx());\n    expect(res.status).toBe(201);\n    expect(res.headers).toEqual({ location: '/api/todos/t1' });\n    expect(res.jsonBody).toMatchObject({ id: 't1', title: '牛乳を買う', dueDate: '2026-12-01' });\n  });\n\n  it('検証エラーは 422 の problem+json（項目ごと）', async () => {\n    const res = await createHttpHandlers(memoryStore()).createTodo(post(JSON.stringify({ title: '', dueDate: '12/01', extra: 1 })), ctx());\n    expect(res.status).toBe(422);\n    expect((res.headers as Record<string, string>)['content-type']).toMatch(/^application\\/problem\\+json/);\n    expect(res.jsonBody).toMatchObject({ type: 'about:blank', status: 422, instance: 'inv-1' });\n    expect((res.jsonBody as { errors: { field: string }[] }).errors.map((e) => e.field).sort()).toEqual(['dueDate', 'extra', 'title']);\n  });\n\n  it('Content-Type 違いは 415、JSON 構文エラーは 400、大きすぎる本文は 413', async () => {\n    const h = createHttpHandlers(memoryStore());\n    expect((await h.createTodo(post('{\"title\":\"a\"}', { 'content-type': 'text/plain' }), ctx())).status).toBe(415);\n    expect((await h.createTodo(post('{\"title\":'), ctx())).status).toBe(400);\n    expect((await h.createTodo(post(JSON.stringify({ title: 'x'.repeat(70_000) })), ctx())).status).toBe(413);\n    expect((await h.createTodo(post('[1]'), ctx())).status).toBe(422);\n  });\n\n  it('想定外の例外は 500 で、内部のメッセージを返さない', async () => {\n    const logs: unknown[][] = [];\n    const c = new InvocationContext({ invocationId: 'inv-9', logHandler: (_l, ...a) => logs.push(a) });\n    const res = await createHttpHandlers(memoryStore({ createFails: true })).createTodo(post('{\"title\":\"a\"}'), c);\n    expect(res.status).toBe(500);\n    expect(JSON.stringify(res.jsonBody)).not.toContain('secret-host');\n    expect(res.jsonBody).toMatchObject({ instance: 'inv-9' });\n    expect(logs.length).toBeGreaterThan(0);\n  });\n});\n\ndescribe('getTodo と health', () => {\n  it('ルートパラメーターで取得、なければ 404、形式違いは 400', async () => {\n    const store = memoryStore();\n    const h = createHttpHandlers(store);\n    await store.create({ title: 'a' });\n    const get = (id: string) => new HttpRequest({ method: 'GET', url: `http://localhost/api/todos/${id}`, params: { id } });\n    expect((await h.getTodo(get('t1'), ctx())).jsonBody).toMatchObject({ id: 't1' });\n    expect((await h.getTodo(get('t404'), ctx())).status).toBe(404);\n    expect((await h.getTodo(get('../etc'), ctx())).status).toBe(400);\n  });\n\n  it('health: 依存先が落ちていれば 503', async () => {\n    const req = new HttpRequest({ method: 'GET', url: 'http://localhost/api/healthz' });\n    expect((await createHttpHandlers(memoryStore()).health(req, ctx())).status).toBe(200);\n    expect((await createHttpHandlers(memoryStore({ pingFails: true })).health(req, ctx())).status).toBe(503);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "@azure/functions v4 の HTTP 関数の雛形。Content-Type・サイズ上限・構文・項目ごとの JSON 検証、RFC 9457 の application/problem+json でのエラー応答、ルートパラメーター、authLevel、依存先を確認するヘルスチェックを持ち、ハンドラーを export して登録（registerHttpFunctions）と分けているので HttpRequest と InvocationContext を作って直接テストできる。",
+    "useCases": [
+      "Azure の Azure Functions を TypeScript から公式 SDK で使う案件の実装で。",
+      "@azure/functions v4 の HTTP 関数の雛形。Content-Type・サイズ上限・構文・項目ごとの JSON 検証、RFC 9457 の application/problem+json でのエラー応答、ルートパラメーター、authLevel、依存先を確認するヘルスチェックを持ち、ハンドラーを export して登録（registerHttpFunctions）と分けているので HttpRequest と InvocationContext を作って直接テストできる。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azureFunctionsHttp.ts",
+      "Azure",
+      "Azure Functions",
+      "Azure Functions で HTTP API",
+      "Functions v4 の HTTP トリガー",
+      "Azure Functions のハンドラーをテスト",
+      "problem+json のエラー応答",
+      "azure-functions",
+      "http",
+      "serverless",
+      "problem-json",
+      "validation"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@azure/functions",
+        "range": "^4.17.1",
+        "kind": "runtime",
+        "notes": "Azure Functions の Node.js v4 プログラミングモデル。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/functions。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azureFunctionsHttp.ts",
+        "name": "Todo",
+        "declaration": "export interface Todo { id: string; title: string; dueDate?: string; done: boolean; createdAt: string }"
+      },
+      {
+        "file": "azureFunctionsHttp.ts",
+        "name": "CreateTodoInput",
+        "declaration": "export interface CreateTodoInput { title: string; dueDate?: string }"
+      },
+      {
+        "file": "azureFunctionsHttp.ts",
+        "name": "TodoStore",
+        "declaration": "export interface TodoStore {\n  get(id: string): Promise<Todo | undefined>;\n  create(input: CreateTodoInput): Promise<Todo>;\n  /** ヘルスチェック用（軽い読み取り）。 */\n  ping(): Promise<void>;\n}"
+      },
+      {
+        "file": "azureFunctionsHttp.ts",
+        "name": "FieldError",
+        "declaration": "export interface FieldError { field: string; message: string }"
+      },
+      {
+        "file": "azureFunctionsHttp.ts",
+        "name": "problem",
+        "declaration": "export function problem(status: number, title: string, extra: { detail?: string; errors?: FieldError[]; instance?: string } = {}): HttpResponseInit;"
+      },
+      {
+        "file": "azureFunctionsHttp.ts",
+        "name": "HttpProblem",
+        "declaration": "export class HttpProblem"
+      },
+      {
+        "file": "azureFunctionsHttp.ts",
+        "name": "readJsonBody",
+        "declaration": "export async function readJsonBody(request: HttpRequest, maxBytes = 64 * 1024): Promise<unknown>;"
+      },
+      {
+        "file": "azureFunctionsHttp.ts",
+        "name": "validateCreateTodo",
+        "declaration": "export function validateCreateTodo(body: unknown): CreateTodoInput;"
+      },
+      {
+        "file": "azureFunctionsHttp.ts",
+        "name": "createHttpHandlers",
+        "declaration": "export function createHttpHandlers(store: TodoStore);"
+      },
+      {
+        "file": "azureFunctionsHttp.ts",
+        "name": "registerHttpFunctions",
+        "declaration": "export function registerHttpFunctions(store: TodoStore): void;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azureFunctionsHttp.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（azureFunctionsHttp.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "ルートの前に host.json の routePrefix（既定 api）が付く。authLevel 'function' は関数キーが必要。@azure/functions は CommonJS なので、ESM のまま Node で直接 import すると一部の名前付き import が解決できない（TypeScript を CommonJS に出力するか、バンドルする）。",
+      "同梱テストで HttpRequest と InvocationContext を作ってハンドラーを直接呼び、201・Location・422（項目ごと）・415・400・413・500（内部メッセージを返さない）・404・ヘルスチェックの 503 を確認。Functions ホスト上での実行は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（azureFunctionsHttp.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azureFunctionsHttp.ts",
+    "commit": null,
+    "sha256": "c0497cbeaa7e2ef22d7decda8010bb64a0b4533428acf2a122c4335a63f3e02f",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azureFunctionsHttp.ts",
+      "path": "scripts/catalog/cloud-library/azure/azureFunctionsHttp.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "06fe4c96a206fe41eb8cc10b521e451fc70b1dd05e7c595bf84ac3a457f027e0",
+    "checkedAt": "2026-11-28T09:27:02.848Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.314Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.848Z"
+      }
+    ]
+  }
+}

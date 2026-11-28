@@ -1,0 +1,303 @@
+{
+  "schemaVersion": 2,
+  "id": "66a40b91-2409-46d2-bf69-93071e334ac4",
+  "title": "Amazon DynamoDB のリポジトリ（Python・boto3 公式 SDK 版・resource の Table：作成のみの put・バージョンでの楽観ロック・query のページングトークン・transact_write_items・batch_writer）",
+  "description": "boto3.resource('dynamodb').Table を受け取り、get、attribute_not_exists による作成、バージョン属性での楽観ロック更新と削除、LastEvaluatedKey を base64url のトークンにした query のページング、transact_write_items、batch_writer での一括書き込みを行う。\n前提・注意: 数値は Decimal で返り、float は書けない（Decimal で渡す）。batch_writer は UnprocessedItems を待たずに再送し続けるため、容量不足が続く場合はオンデマンドや容量の見直しが必要。ページトークンは署名していないため、同じパーティションのものかだけを確かめている。\n動作環境: Python 3.10 以上。pip install boto3 botocore。\n認証: 認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。\n検証: 同梱テスト（Table の meta.client に botocore の Stubber）で ConditionalCheckFailedException（modeled の Item 付き）・TransactionCanceledException の変換、ページトークンの往復、batch_writer の 25 件分割と UnprocessedItems の再送を確認。boto3 1.44.13 で実行。実際の AWS への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "AWS",
+    "Python",
+    "DynamoDB"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "aws",
+    "クラウド",
+    "公式SDK",
+    "DynamoDB",
+    "aws",
+    "dynamodb",
+    "nosql",
+    "optimistic-locking",
+    "pagination",
+    "boto3",
+    "python",
+    "official-sdk",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "aws_dynamo_repository.py",
+      "language": "python",
+      "code": "\"\"\"Amazon DynamoDB のリポジトリ（boto3.resource の Table・公式 SDK 版）。\n\n資格情報は既定のチェーン（IAM ロール）。Table を使うので項目は Python の型のまま読み書きできる\n（数値は Decimal で返る。float は書けないので Decimal で渡す）。\n提供: get・作成のみの put（attribute_not_exists）・バージョン属性での楽観ロック更新（ConditionalCheckFailedException →\nDynamoConflictError）・削除・query のページング（LastEvaluatedKey を base64url のトークンに）・transact_write_items・\nbatch_writer（25 件ずつ・UnprocessedItems の再送は boto3 の BatchWriter が行う）。スロットリングの再試行は botocore に任せる。\n\"\"\"\nfrom __future__ import annotations\n\nimport base64\nimport json\nimport os\nfrom decimal import Decimal\nfrom typing import Any, Iterable, Mapping, Optional, Union\n\nimport boto3\nfrom boto3.dynamodb.types import TypeDeserializer, TypeSerializer\nfrom botocore.config import Config\nfrom botocore.exceptions import ClientError\n\nKeyValue = Union[str, int, Decimal]\n_ser, _de = TypeSerializer(), TypeDeserializer()\n\n\ndef create_table(table_name: str, region: Optional[str] = None) -> Any:\n    \"\"\"リージョンは引数か AWS_REGION。boto3.resource('dynamodb').Table を返す。\"\"\"\n    region = region or os.environ.get(\"AWS_REGION\")\n    if not region:\n        raise ValueError(\"リージョンを引数か環境変数 AWS_REGION で指定してください\")\n    return boto3.resource(\"dynamodb\", region_name=region, config=Config(retries={\"mode\": \"standard\"})).Table(table_name)\n\n\nclass DynamoConflictError(Exception):\n    \"\"\"条件付き書き込みの失敗（作成済み・バージョン不一致・トランザクション内の条件不成立）。取り直して再実行する。\"\"\"\n\n    def __init__(self, message: str, current_version: Optional[int] = None) -> None:\n        super().__init__(message)\n        self.current_version = current_version\n\n\ndef encode_page_token(last_key: Optional[Mapping[str, Any]]) -> Optional[str]:\n    \"\"\"LastEvaluatedKey → 不透明なトークン（型を保つため DynamoDB の AttributeValue 形式で JSON にする）。署名はしない。\"\"\"\n    if not last_key:\n        return None\n    raw = json.dumps({k: _ser.serialize(v) for k, v in last_key.items()}, separators=(\",\", \":\"))\n    return base64.urlsafe_b64encode(raw.encode(\"utf-8\")).decode(\"ascii\").rstrip(\"=\")\n\n\ndef decode_page_token(token: str) -> dict[str, Any]:\n    try:\n        raw = json.loads(base64.urlsafe_b64decode(token + \"=\" * (-len(token) % 4)).decode(\"utf-8\"))\n        if isinstance(raw, dict) and raw:\n            return {k: _de.deserialize(v) for k, v in raw.items()}\n    except (ValueError, TypeError, AttributeError, KeyError):\n        pass\n    raise ValueError(\"ページトークンが不正です\")\n\n\ndef _code(e: ClientError) -> str:\n    return str(e.response.get(\"Error\", {}).get(\"Code\", \"\"))\n\n\ndef _as_int(v: Any) -> Optional[int]:\n    if isinstance(v, Mapping) and \"N\" in v:  # 例外に付く Item は AttributeValue のまま届く\n        return int(v[\"N\"])\n    if isinstance(v, (int, Decimal)):\n        return int(v)\n    return None\n\n\nclass DynamoRepository:\n    \"\"\"1 つのテーブルに対する CRUD。table は boto3.resource('dynamodb').Table(...)（テストでは table.meta.client に Stubber）。\"\"\"\n\n    def __init__(self, table: Any, partition_key: str, sort_key: Optional[str] = None, version_attribute: str = \"version\") -> None:\n        self.table = table\n        self.pk = partition_key\n        self.sk = sort_key\n        self.ver = version_attribute\n\n    def _key(self, item: Mapping[str, Any]) -> dict[str, KeyValue]:\n        out: dict[str, KeyValue] = {}\n        for name in (self.pk, self.sk):\n            if name is None:\n                continue\n            if name not in item:\n                raise KeyError(f\"キー属性 {name} がありません\")\n            out[name] = item[name]\n        return out\n\n    def get(self, key: Mapping[str, Any], *, consistent: bool = False) -> Optional[dict[str, Any]]:\n        \"\"\"1 件取得。無ければ None。直後の読み取りで最新が必要なら consistent=True（読み込み容量 2 倍）。\"\"\"\n        res = self.table.get_item(Key=self._key(key), ConsistentRead=consistent)\n        return res.get(\"Item\")\n\n    def create(self, item: Mapping[str, Any]) -> dict[str, Any]:\n        \"\"\"作成のみ。同じキーがあれば DynamoConflictError。バージョンは 1 から始める。\"\"\"\n        row = {**item, self.ver: 1}\n        try:\n            self.table.put_item(Item=row, ConditionExpression=\"attribute_not_exists(#pk)\", ExpressionAttributeNames={\"#pk\": self.pk})\n        except ClientError as e:\n            if _code(e) == \"ConditionalCheckFailedException\":\n                raise DynamoConflictError(\"同じキーの項目が既にあります\") from None\n            raise\n        return row\n\n    def update(self, key: Mapping[str, Any], changes: Mapping[str, Any], expected_version: int) -> dict[str, Any]:\n        \"\"\"expected_version と一致するときだけ changes を SET し、バージョンを +1 する（楽観ロック）。\"\"\"\n        names: dict[str, str] = {\"#ver\": self.ver}\n        values: dict[str, Any] = {\":expected\": expected_version, \":one\": 1}\n        sets: list[str] = []\n        for i, (name, value) in enumerate(changes.items()):\n            if name in (self.pk, self.sk, self.ver):\n                raise ValueError(f\"{name} は更新できません\")\n            names[f\"#f{i}\"] = name\n            values[f\":f{i}\"] = value\n            sets.append(f\"#f{i} = :f{i}\")\n        try:\n            res = self.table.update_item(\n                Key=self._key(key),\n                UpdateExpression=\"SET \" + \", \".join([*sets, \"#ver = #ver + :one\"]),\n                ConditionExpression=\"#ver = :expected\",\n                ExpressionAttributeNames=names,\n                ExpressionAttributeValues=values,\n                ReturnValues=\"ALL_NEW\",\n                ReturnValuesOnConditionCheckFailure=\"ALL_OLD\",  # 失敗時に今の値が付く（追加の読み取り不要）\n            )\n        except ClientError as e:\n            if _code(e) == \"ConditionalCheckFailedException\":\n                current = _as_int((e.response.get(\"Item\") or {}).get(self.ver))\n                msg = f\"バージョンが一致しません（期待 {expected_version}・現在 {current}）\" if current is not None else \"項目がありません\"\n                raise DynamoConflictError(msg, current) from None\n            raise\n        return res[\"Attributes\"]\n\n    def delete(self, key: Mapping[str, Any], *, expected_version: Optional[int] = None) -> None:\n        \"\"\"削除。expected_version を渡すとそのバージョンのときだけ消す。\"\"\"\n        extra: dict[str, Any] = {}\n        if expected_version is not None:\n            extra = {\"ConditionExpression\": \"#ver = :expected\", \"ExpressionAttributeNames\": {\"#ver\": self.ver}, \"ExpressionAttributeValues\": {\":expected\": expected_version}}\n        try:\n            self.table.delete_item(Key=self._key(key), **extra)\n        except ClientError as e:\n            if _code(e) == \"ConditionalCheckFailedException\":\n                raise DynamoConflictError(\"バージョンが一致しないため削除しませんでした\") from None\n            raise\n\n    def query_page(\n        self,\n        partition_value: KeyValue,\n        *,\n        limit: int = 50,\n        next_token: Optional[str] = None,\n        sort_key_begins_with: Optional[str] = None,\n        newest_first: bool = False,\n        index_name: Optional[str] = None,\n    ) -> tuple[list[dict[str, Any]], Optional[str]]:\n        \"\"\"パーティション内を 1 ページ取得し、(items, next_token) を返す。Limit は「評価する件数」（フィルターで減ることがある）。\"\"\"\n        names = {\"#pk\": self.pk}\n        values: dict[str, Any] = {\":pk\": partition_value}\n        cond = \"#pk = :pk\"\n        if sort_key_begins_with is not None:\n            if not self.sk:\n                raise ValueError(\"ソートキーの無いテーブルです\")\n            names[\"#sk\"] = self.sk\n            values[\":skp\"] = sort_key_begins_with\n            cond += \" AND begins_with(#sk, :skp)\"\n        params: dict[str, Any] = {\n            \"KeyConditionExpression\": cond, \"ExpressionAttributeNames\": names, \"ExpressionAttributeValues\": values,\n            \"Limit\": max(1, min(limit, 1000)), \"ScanIndexForward\": not newest_first,\n        }\n        if index_name:\n            params[\"IndexName\"] = index_name\n        if next_token:\n            start = decode_page_token(next_token)\n            # トークンは署名していないので、別のパーティションを覗かれないよう一致を確かめる\n            if start.get(self.pk) != partition_value:\n                raise ValueError(\"ページトークンが別のパーティションのものです\")\n            params[\"ExclusiveStartKey\"] = start\n        res = self.table.query(**params)\n        return res.get(\"Items\", []), encode_page_token(res.get(\"LastEvaluatedKey\"))\n\n    def transact_write(self, operations: list[dict[str, Any]], client_request_token: Optional[str] = None) -> None:\n        \"\"\"最大 100 操作をまとめて全部成功か全部失敗に。TableName を省いた操作はこのテーブルに向ける。\"\"\"\n        if not 1 <= len(operations) <= 100:\n            raise ValueError(\"transact_write_items は 1〜100 操作です\")\n        items = []\n        for op in operations:\n            ((kind, body),) = op.items()\n            items.append({kind: {\"TableName\": self.table.name, **body}})\n        params: dict[str, Any] = {\"TransactItems\": items}\n        if client_request_token:\n            params[\"ClientRequestToken\"] = client_request_token  # 10 分間は同じ要求の再送が冪等になる\n        try:\n            self.table.meta.client.transact_write_items(**params)\n        except ClientError as e:\n            reasons = e.response.get(\"CancellationReasons\") or []\n            failed = [i for i, r in enumerate(reasons) if r.get(\"Code\") == \"ConditionalCheckFailed\"]\n            if _code(e) == \"TransactionCanceledException\" and failed:\n                raise DynamoConflictError(f\"トランザクションの条件が成り立ちませんでした（操作 {', '.join(map(str, failed))} 番目）\") from None\n            raise\n\n    def batch_put(self, items: Iterable[Mapping[str, Any]]) -> None:\n        \"\"\"まとめて書き込む（条件なし・上書き）。同じキーが重なれば後勝ち（重複キーは BatchWriteItem がエラーにするため）。\"\"\"\n        with self.table.batch_writer(overwrite_by_pkeys=[k for k in (self.pk, self.sk) if k]) as batch:\n            for item in items:\n                batch.put_item(Item=dict(item))\n\n    def batch_delete(self, keys: Iterable[Mapping[str, Any]]) -> None:\n        with self.table.batch_writer(overwrite_by_pkeys=[k for k in (self.pk, self.sk) if k]) as batch:\n            for key in keys:\n                batch.delete_item(Key=self._key(key))\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"使用例: テーブル orders（PK: tenantId / SK: orderId）。\n\nIAM ロールに dynamodb:GetItem / PutItem / UpdateItem / DeleteItem / Query / BatchWriteItem（トランザクションは対象テーブルの各権限）を付ける。\n\"\"\"\nimport os\nfrom decimal import Decimal\n\nfrom aws_dynamo_repository import DynamoConflictError, DynamoRepository, create_table\n\norders = DynamoRepository(create_table(os.environ.get(\"TABLE_NAME\", \"orders\")), \"tenantId\", \"orderId\")\n\norders.create({\"tenantId\": \"t1\", \"orderId\": \"2026-11-28#0001\", \"status\": \"new\", \"total\": Decimal(\"1200\")})\n\n# 取り直し → 更新を、競合したら数回やり直す\nfor _ in range(3):\n    cur = orders.get({\"tenantId\": \"t1\", \"orderId\": \"2026-11-28#0001\"}, consistent=True)\n    if cur is None:\n        break\n    try:\n        orders.update(cur, {\"status\": \"paid\"}, int(cur[\"version\"]))\n        break\n    except DynamoConflictError:\n        continue\n\n# API の ?cursor= にそのまま使えるトークンでページング\ncursor = None\nwhile True:\n    items, cursor = orders.query_page(\"t1\", limit=50, sort_key_begins_with=\"2026-11\", newest_first=True, next_token=cursor)\n    print(len(items))\n    if not cursor:\n        break\n\n# 注文を作りつつ在庫を減らす（全部成功か全部失敗）\norders.transact_write(\n    [\n        {\"Put\": {\"Item\": {\"tenantId\": \"t1\", \"orderId\": \"2026-11-28#0002\", \"status\": \"new\", \"total\": Decimal(\"500\"), \"version\": 1},\n                 \"ConditionExpression\": \"attribute_not_exists(tenantId)\"}},\n        {\"Update\": {\"TableName\": \"stock\", \"Key\": {\"sku\": \"A-1\"}, \"UpdateExpression\": \"SET qty = qty - :n\",\n                    \"ConditionExpression\": \"qty >= :n\", \"ExpressionAttributeValues\": {\":n\": 1}}},\n    ],\n    client_request_token=\"order-2026-11-28-0002\",\n)\n\norders.batch_put({\"tenantId\": \"t1\", \"orderId\": f\"import#{n:04d}\", \"status\": \"imported\", \"version\": 1} for n in range(100))\n",
+      "role": "example"
+    },
+    {
+      "name": "test_aws_dynamo_repository.py",
+      "language": "python",
+      "code": "\"\"\"aws_dynamo_repository のテスト。Table の meta.client に botocore の Stubber を付け、本物の入出力の形で確かめる。\n\n期待する引数は Table に渡す Python の型、積む応答は DynamoDB の AttributeValue 形式（resource が変換する）。\n\"\"\"\nfrom __future__ import annotations\n\nfrom decimal import Decimal\n\nimport boto3\nimport pytest\nfrom botocore.stub import ANY, Stubber\n\nfrom aws_dynamo_repository import DynamoConflictError, DynamoRepository, decode_page_token, encode_page_token, create_table\n\n\n@pytest.fixture()\ndef table():\n    # テスト用のダミー資格情報（Stubber が応答するので送信はされない）\n    r = boto3.resource(\"dynamodb\", region_name=\"ap-northeast-1\", aws_access_key_id=\"AKIDTESTONLY\", aws_secret_access_key=\"test-only-secret\")\n    return r.Table(\"items\")\n\n\n@pytest.fixture()\ndef repo(table):\n    return DynamoRepository(table, \"tenant\", \"id\")\n\n\ndef test_get_と_無い項目(table, repo):\n    with Stubber(table.meta.client) as st:\n        st.add_response(\"get_item\", {\"Item\": {\"tenant\": {\"S\": \"t1\"}, \"id\": {\"S\": \"a\"}, \"version\": {\"N\": \"1\"}}}, {\"TableName\": \"items\", \"Key\": {\"tenant\": \"t1\", \"id\": \"a\"}, \"ConsistentRead\": True})\n        st.add_response(\"get_item\", {}, {\"TableName\": \"items\", \"Key\": {\"tenant\": \"t1\", \"id\": \"zz\"}, \"ConsistentRead\": False})\n        assert repo.get({\"tenant\": \"t1\", \"id\": \"a\"}, consistent=True) == {\"tenant\": \"t1\", \"id\": \"a\", \"version\": Decimal(1)}\n        assert repo.get({\"tenant\": \"t1\", \"id\": \"zz\"}) is None\n    with pytest.raises(KeyError):\n        repo.get({\"tenant\": \"t1\"})\n\n\ndef test_create_は作成のみ(table, repo):\n    expected = {\"TableName\": \"items\", \"Item\": {\"tenant\": \"t1\", \"id\": \"a\", \"name\": \"A\", \"version\": 1}, \"ConditionExpression\": \"attribute_not_exists(#pk)\", \"ExpressionAttributeNames\": {\"#pk\": \"tenant\"}}\n    with Stubber(table.meta.client) as st:\n        st.add_response(\"put_item\", {}, expected)\n        st.add_client_error(\"put_item\", service_error_code=\"ConditionalCheckFailedException\", http_status_code=400, expected_params=expected)\n        assert repo.create({\"tenant\": \"t1\", \"id\": \"a\", \"name\": \"A\"})[\"version\"] == 1\n        with pytest.raises(DynamoConflictError):\n            repo.create({\"tenant\": \"t1\", \"id\": \"a\", \"name\": \"A\"})\n\n\ndef test_update_は楽観ロックで_SET_して_version_を上げる(table, repo):\n    expected = {\n        \"TableName\": \"items\", \"Key\": {\"tenant\": \"t1\", \"id\": \"a\"},\n        \"UpdateExpression\": \"SET #f0 = :f0, #ver = #ver + :one\", \"ConditionExpression\": \"#ver = :expected\",\n        \"ExpressionAttributeNames\": {\"#ver\": \"version\", \"#f0\": \"name\"}, \"ExpressionAttributeValues\": {\":expected\": 1, \":one\": 1, \":f0\": \"B\"},\n        \"ReturnValues\": \"ALL_NEW\", \"ReturnValuesOnConditionCheckFailure\": \"ALL_OLD\",\n    }\n    with Stubber(table.meta.client) as st:\n        st.add_response(\"update_item\", {\"Attributes\": {\"tenant\": {\"S\": \"t1\"}, \"id\": {\"S\": \"a\"}, \"name\": {\"S\": \"B\"}, \"version\": {\"N\": \"2\"}}}, expected)\n        st.add_client_error(\"update_item\", service_error_code=\"ConditionalCheckFailedException\", http_status_code=400, modeled_fields={\"Item\": {\"version\": {\"N\": \"2\"}}})\n        st.add_client_error(\"update_item\", service_error_code=\"ConditionalCheckFailedException\", http_status_code=400)\n        assert repo.update({\"tenant\": \"t1\", \"id\": \"a\"}, {\"name\": \"B\"}, 1)[\"version\"] == 2\n        with pytest.raises(DynamoConflictError) as ei:\n            repo.update({\"tenant\": \"t1\", \"id\": \"a\"}, {\"name\": \"C\"}, 1)\n        assert ei.value.current_version == 2\n        with pytest.raises(DynamoConflictError, match=\"項目がありません\"):\n            repo.update({\"tenant\": \"t1\", \"id\": \"none\"}, {\"name\": \"x\"}, 1)\n    with pytest.raises(ValueError):\n        repo.update({\"tenant\": \"t1\", \"id\": \"a\"}, {\"version\": 9}, 1)\n\n\ndef test_delete_の条件(table, repo):\n    with Stubber(table.meta.client) as st:\n        st.add_client_error(\"delete_item\", service_error_code=\"ConditionalCheckFailedException\", http_status_code=400)\n        st.add_response(\"delete_item\", {}, {\"TableName\": \"items\", \"Key\": {\"tenant\": \"t1\", \"id\": \"a\"}})\n        with pytest.raises(DynamoConflictError):\n            repo.delete({\"tenant\": \"t1\", \"id\": \"a\"}, expected_version=5)\n        repo.delete({\"tenant\": \"t1\", \"id\": \"a\"})\n\n\ndef test_query_page_はトークンで続きを取る(table, repo):\n    with Stubber(table.meta.client) as st:\n        st.add_response(\n            \"query\",\n            {\"Items\": [{\"tenant\": {\"S\": \"t1\"}, \"id\": {\"S\": \"o#1\"}}], \"LastEvaluatedKey\": {\"tenant\": {\"S\": \"t1\"}, \"id\": {\"S\": \"o#1\"}}},\n            {\"TableName\": \"items\", \"KeyConditionExpression\": \"#pk = :pk AND begins_with(#sk, :skp)\", \"ExpressionAttributeNames\": {\"#pk\": \"tenant\", \"#sk\": \"id\"},\n             \"ExpressionAttributeValues\": {\":pk\": \"t1\", \":skp\": \"o#\"}, \"Limit\": 1, \"ScanIndexForward\": False},\n        )\n        st.add_response(\n            \"query\", {\"Items\": [{\"tenant\": {\"S\": \"t1\"}, \"id\": {\"S\": \"o#0\"}}]},\n            {\"TableName\": \"items\", \"KeyConditionExpression\": ANY, \"ExpressionAttributeNames\": ANY, \"ExpressionAttributeValues\": ANY, \"Limit\": 1, \"ScanIndexForward\": False,\n             \"ExclusiveStartKey\": {\"tenant\": \"t1\", \"id\": \"o#1\"}},\n        )\n        items, token = repo.query_page(\"t1\", limit=1, sort_key_begins_with=\"o#\", newest_first=True)\n        assert [i[\"id\"] for i in items] == [\"o#1\"] and token and \"=\" not in token\n        items2, token2 = repo.query_page(\"t1\", limit=1, sort_key_begins_with=\"o#\", newest_first=True, next_token=token)\n        assert [i[\"id\"] for i in items2] == [\"o#0\"] and token2 is None\n    with pytest.raises(ValueError, match=\"別のパーティション\"):\n        repo.query_page(\"t2\", next_token=token)\n\n\ndef test_ページトークンは型を保って往復する():\n    assert decode_page_token(encode_page_token({\"tenant\": \"t\", \"n\": Decimal(3)})) == {\"tenant\": \"t\", \"n\": Decimal(3)}\n    assert encode_page_token(None) is None\n    for bad in (\"!!!\", \"W10\", \"\"):\n        with pytest.raises(ValueError):\n            decode_page_token(bad)\n\n\ndef test_transact_write_の条件不成立(table, repo):\n    with Stubber(table.meta.client) as st:\n        st.add_client_error(\n            \"transact_write_items\", service_error_code=\"TransactionCanceledException\", http_status_code=400,\n            modeled_fields={\"CancellationReasons\": [{\"Code\": \"None\"}, {\"Code\": \"ConditionalCheckFailed\"}]},\n            expected_params={\"TransactItems\": [\n                {\"Put\": {\"TableName\": \"items\", \"Item\": {\"tenant\": \"t1\", \"id\": \"a\"}}},\n                {\"ConditionCheck\": {\"TableName\": \"stock\", \"Key\": {\"sku\": \"A\"}, \"ConditionExpression\": \"qty > :z\", \"ExpressionAttributeValues\": {\":z\": 0}}},\n            ], \"ClientRequestToken\": \"req-1\"},\n        )\n        with pytest.raises(DynamoConflictError, match=\"操作 1 番目\"):\n            repo.transact_write([\n                {\"Put\": {\"Item\": {\"tenant\": \"t1\", \"id\": \"a\"}}},\n                {\"ConditionCheck\": {\"TableName\": \"stock\", \"Key\": {\"sku\": \"A\"}, \"ConditionExpression\": \"qty > :z\", \"ExpressionAttributeValues\": {\":z\": 0}}},\n            ], client_request_token=\"req-1\")\n    with pytest.raises(ValueError):\n        repo.transact_write([])\n\n\ndef test_batch_put_は25件ずつ送り_UnprocessedItems_を再送する(table, repo):\n    items = [{\"tenant\": \"t1\", \"id\": f\"i{n:02d}\"} for n in range(30)]\n    with Stubber(table.meta.client) as st:\n        st.add_response(\n            \"batch_write_item\", {\"UnprocessedItems\": {\"items\": [{\"PutRequest\": {\"Item\": {\"tenant\": {\"S\": \"t1\"}, \"id\": {\"S\": \"i24\"}}}}]}},\n            {\"RequestItems\": {\"items\": [{\"PutRequest\": {\"Item\": i}} for i in items[:25]]}},\n        )\n        st.add_response(\n            \"batch_write_item\", {\"UnprocessedItems\": {}},\n            {\"RequestItems\": {\"items\": [{\"PutRequest\": {\"Item\": i}} for i in [items[24], *items[25:]]]}},  # 未処理分はバッファの先頭に戻ってから後続が足される\n        )\n        repo.batch_put(items)\n        st.assert_no_pending_responses()\n\n\ndef test_create_table_はリージョンが必要(monkeypatch):\n    monkeypatch.delenv(\"AWS_REGION\", raising=False)\n    with pytest.raises(ValueError):\n        create_table(\"items\")\n    assert create_table(\"items\", \"us-west-2\").name == \"items\"\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "boto3.resource('dynamodb').Table を受け取り、get、attribute_not_exists による作成、バージョン属性での楽観ロック更新と削除、LastEvaluatedKey を base64url のトークンにした query のページング、transact_write_items、batch_writer での一括書き込みを行う。",
+    "useCases": [
+      "AWS の DynamoDB を Python から公式 SDK で使う案件の実装で。",
+      "boto3.resource('dynamodb').Table を受け取り、get、attribute_not_exists による作成、バージョン属性での楽観ロック更新と削除、LastEvaluatedKey を base64url のトークンにした query のページング、transact_write_items、batch_writer での一括書き込みを行う。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "aws_dynamo_repository.py",
+      "AWS",
+      "DynamoDB",
+      "boto3 で DynamoDB を使いたい",
+      "boto3 の DynamoDB で楽観ロック",
+      "boto3 の LastEvaluatedKey をページトークンに",
+      "aws",
+      "dynamodb",
+      "nosql",
+      "optimistic-locking",
+      "pagination",
+      "boto3",
+      "python",
+      "official-sdk"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "base64",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "json",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "os",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "decimal",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "boto3",
+        "range": ">=1.35.0",
+        "kind": "runtime",
+        "notes": "pip install boto3。pip install boto3。公式 SDK（resource・TypeSerializer・batch_writer）。"
+      },
+      {
+        "name": "boto3.dynamodb.types",
+        "range": ">=1.35.0",
+        "kind": "runtime",
+        "notes": "pip install boto3。pip install boto3。公式 SDK（resource・TypeSerializer・batch_writer）。"
+      },
+      {
+        "name": "botocore.config",
+        "range": ">=1.35.0",
+        "kind": "runtime",
+        "notes": "pip install botocore。boto3 に同梱（Config・ClientError）。"
+      },
+      {
+        "name": "botocore.exceptions",
+        "range": ">=1.35.0",
+        "kind": "runtime",
+        "notes": "pip install botocore。boto3 に同梱（Config・ClientError）。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install boto3 botocore。",
+      "認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "create_table",
+        "declaration": "def create_table(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "DynamoConflictError",
+        "declaration": "class DynamoConflictError"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "encode_page_token",
+        "declaration": "def encode_page_token(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "decode_page_token",
+        "declaration": "def decode_page_token(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "_code",
+        "declaration": "def _code(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "_as_int",
+        "declaration": "def _as_int(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "DynamoRepository",
+        "declaration": "class DynamoRepository"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "_key",
+        "declaration": "def _key(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "get",
+        "declaration": "def get(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "create",
+        "declaration": "def create(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "update",
+        "declaration": "def update(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "delete",
+        "declaration": "def delete(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "query_page",
+        "declaration": "def query_page(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "transact_write",
+        "declaration": "def transact_write(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "batch_put",
+        "declaration": "def batch_put(...)"
+      },
+      {
+        "file": "aws_dynamo_repository.py",
+        "name": "batch_delete",
+        "declaration": "def batch_delete(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル aws_dynamo_repository.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_aws_dynamo_repository.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "数値は Decimal で返り、float は書けない（Decimal で渡す）。batch_writer は UnprocessedItems を待たずに再送し続けるため、容量不足が続く場合はオンデマンドや容量の見直しが必要。ページトークンは署名していないため、同じパーティションのものかだけを確かめている。",
+      "同梱テスト（Table の meta.client に botocore の Stubber）で ConditionalCheckFailedException（modeled の Item 付き）・TransactionCanceledException の変換、ページトークンの往復、batch_writer の 25 件分割と UnprocessedItems の再送を確認。boto3 1.44.13 で実行。実際の AWS への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_aws_dynamo_repository.py）を実行する（pip install boto3 botocore pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/aws/aws_dynamo_repository.py",
+    "commit": null,
+    "sha256": "de31dd970cdf4e2065da1eed7977a4360eccf5d0136e1cd5ee61b1a8512f9b22",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "aws_dynamo_repository.py",
+      "path": "scripts/catalog/cloud-library/aws/aws_dynamo_repository.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "e11d31049746ca2a2cf7c99b978e0d2fc46b0976e47afbbc18cd5d1781cc55ac",
+    "checkedAt": "2026-11-28T09:27:02.837Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（9 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.777Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.837Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,223 @@
+{
+  "schemaVersion": 2,
+  "id": "0c2e21fe-e8fa-456e-8677-6a1751da195c",
+  "title": "AWS Lambda のハンドラーの雛形（Node.js・@types/aws-lambda：HTTP API v2 の JSON 検証とエラー応答・S3 イベントのキーのデコード・EventBridge のスケジュール・SQS の batchItemFailures）",
+  "description": "API Gateway HTTP API（ペイロード v2）・S3 イベント通知・EventBridge のスケジュール・SQS の各トリガー向けに、入力の検証、エラー応答、キーの URL デコード、部分失敗の報告までを備えたハンドラーを作る関数群。\n前提・注意: SQS の部分失敗はイベントソースマッピングで ReportBatchItemFailures を有効にしないと無視される。S3 ハンドラーは 1 件でも失敗すると全体を投げるため、非同期呼び出しの再試行で成功済みの分も再実行される（冪等にする）。SDK を使わない部分バッチ処理だけなら biz-library の sqsBatch.ts。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @types/aws-lambda。\n認証: 認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。\n検証: 同梱テスト（手で組んだイベントと Context）で 415 / 400 / 413 / 500 の応答と例外内容の非公開、base64 本文、S3 キーのデコードと失敗時の throw、スケジュールの情報、SQS の標準・FIFO の batchItemFailures を確認。実際の Lambda での実行は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "AWS",
+    "TypeScript",
+    "Lambda"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "aws",
+    "クラウド",
+    "公式SDK",
+    "Lambda",
+    "aws",
+    "lambda",
+    "api-gateway",
+    "s3-event",
+    "eventbridge",
+    "sqs",
+    "serverless",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "awsLambdaHandlers.ts",
+      "language": "typescript",
+      "code": "/**\n * AWS Lambda のハンドラーの雛形（Node.js・@types/aws-lambda の型・公式の型定義版）。\n * - API Gateway HTTP API（ペイロード v2）: JSON 本文の検証（base64・Content-Type・サイズ）・HttpError → JSON のエラー応答・想定外は 500（requestId 付き）。\n * - S3 イベント通知: キーの URL デコード（'+' は空白）・テストイベント（Records なし）の無視・失敗したら最後にまとめて投げて再試行させる。\n * - EventBridge のスケジュール: 予定時刻と残り時間を渡す。\n * - SQS: batchItemFailures で部分失敗を返す（イベントソースマッピングで ReportBatchItemFailures を有効にする）。FIFO は最初の失敗以降を全部返す。\n * AWS SDK のクライアントはハンドラーの外（モジュールの読み込み時）で作り、ウォームスタートで使い回す。\n */\nimport type {\n  APIGatewayProxyEventV2, APIGatewayProxyStructuredResultV2, Context, S3Event, SQSBatchResponse, SQSEvent, SQSRecord, ScheduledEvent,\n} from 'aws-lambda';\n\n/** 呼び出し側の誤りを表す。status と code がそのまま応答になる（message は利用者に見せてよい文にする）。 */\nexport class HttpError extends Error {\n  constructor(readonly status: number, readonly code: string, message: string, readonly details?: unknown) { super(message); this.name = 'HttpError'; }\n}\n\ntype Headers = Record<string, string>;\nconst log = (level: 'info' | 'warn' | 'error', msg: string, extra: Record<string, unknown> = {}) =>\n  console[level](JSON.stringify({ level, msg, ...extra }));\n\nexport function json(status: number, body: unknown, headers: Headers = {}): APIGatewayProxyStructuredResultV2 {\n  return { statusCode: status, headers: { 'content-type': 'application/json; charset=utf-8', ...headers }, body: status === 204 ? '' : JSON.stringify(body) };\n}\n\n/** 本文を JSON として読み、validate に通す（zod の schema.parse 等をそのまま渡せる）。v2 のヘッダー名は小文字。 */\nexport function parseJsonBody<T>(event: APIGatewayProxyEventV2, validate: (value: unknown) => T, maxBytes = 1024 * 1024): T {\n  const ct = event.headers?.['content-type'] ?? '';\n  if (!/^application\\/(.+\\+)?json\\b/i.test(ct)) throw new HttpError(415, 'unsupported_media_type', 'Content-Type は application/json にしてください');\n  const raw = event.body ? (event.isBase64Encoded ? Buffer.from(event.body, 'base64').toString('utf8') : event.body) : '';\n  if (Buffer.byteLength(raw, 'utf8') > maxBytes) throw new HttpError(413, 'payload_too_large', `本文は ${maxBytes} バイトまでです`);\n  let value: unknown;\n  try { value = JSON.parse(raw); } catch { throw new HttpError(400, 'invalid_json', '本文が JSON として読めません'); }\n  try { return validate(value); } catch (e) {\n    if (e instanceof HttpError) throw e;\n    throw new HttpError(400, 'validation_failed', '入力が不正です', e instanceof Error ? e.message : undefined);\n  }\n}\n\nexport type HttpResult = APIGatewayProxyStructuredResultV2 | { status?: number; body?: unknown; headers?: Headers };\nconst isStructured = (r: HttpResult): r is APIGatewayProxyStructuredResultV2 => typeof (r as { statusCode?: unknown }).statusCode === 'number';\nexport interface HttpHandlerOptions { /** CORS を Lambda 側で返す場合の許可オリジン（HTTP API の CORS 設定を使うなら不要）。 */ allowOrigin?: string }\n\n/** HTTP API（v2）のハンドラーを作る。fn は { status, body } か完成した応答を返す。 */\nexport function httpHandler(fn: (event: APIGatewayProxyEventV2, ctx: Context) => Promise<HttpResult>, o: HttpHandlerOptions = {}) {\n  const extra: Headers = o.allowOrigin ? { 'access-control-allow-origin': o.allowOrigin, vary: 'origin' } : {};\n  return async (event: APIGatewayProxyEventV2, ctx: Context): Promise<APIGatewayProxyStructuredResultV2> => {\n    try {\n      const r = await fn(event, ctx);\n      if (isStructured(r)) return { ...r, headers: { ...extra, ...r.headers } };\n      const plain = r as { status?: number; body?: unknown; headers?: Headers };\n      return json(plain.status ?? 200, plain.body ?? null, { ...extra, ...plain.headers });\n    } catch (e) {\n      if (e instanceof HttpError) {\n        if (e.status >= 500) log('error', e.message, { requestId: ctx.awsRequestId, code: e.code });\n        return json(e.status, { error: { code: e.code, message: e.message, ...(e.details === undefined ? {} : { details: e.details }) } }, extra);\n      }\n      // 想定外の例外は中身を返さない（スタックや SQL 等の漏えいを防ぐ）。requestId で CloudWatch Logs を引けるようにする\n      log('error', '想定外のエラー', { requestId: ctx.awsRequestId, path: event.rawPath, error: e instanceof Error ? e.stack : String(e) });\n      return json(500, { error: { code: 'internal_error', message: 'サーバーでエラーが発生しました', requestId: ctx.awsRequestId } }, extra);\n    }\n  };\n}\n\nexport interface S3ObjectRef { bucket: string; key: string; size: number; eventName: string; versionId?: string; sequencer?: string }\n\n/** S3 の通知のキーは URL エンコード（空白は '+'）されて届く。デコードしないと日本語・空白入りのキーで NoSuchKey になる。 */\nexport const decodeS3Key = (key: string) => decodeURIComponent(key.replace(/\\+/g, ' '));\nexport function s3ObjectsFromEvent(event: S3Event): S3ObjectRef[] {\n  return (event.Records ?? []).map((r) => ({\n    bucket: r.s3.bucket.name, key: decodeS3Key(r.s3.object.key), size: r.s3.object.size ?? 0,\n    eventName: r.eventName, versionId: r.s3.object.versionId, sequencer: r.s3.object.sequencer,\n  }));\n}\n\n/** S3 通知のハンドラー。全レコードを試し、1 つでも失敗したら最後に投げる（非同期呼び出しの再試行で全件が再実行されるので冪等に）。 */\nexport function s3Handler(fn: (obj: S3ObjectRef, ctx: Context) => Promise<void>) {\n  return async (event: S3Event, ctx: Context): Promise<void> => {\n    const failed: string[] = [];\n    for (const obj of s3ObjectsFromEvent(event)) {\n      try { await fn(obj, ctx); } catch (e) {\n        failed.push(obj.key);\n        log('error', 'S3 オブジェクトの処理に失敗', { requestId: ctx.awsRequestId, bucket: obj.bucket, key: obj.key, error: e instanceof Error ? e.message : String(e) });\n      }\n    }\n    if (failed.length) throw new Error(`${failed.length} 件の S3 オブジェクトの処理に失敗しました`);\n  };\n}\n\n/** EventBridge（スケジュール）のハンドラー。scheduledAt は予定時刻（実行が遅れても同じ値なので、冪等キーに使える）。 */\nexport function scheduledHandler(fn: (info: { scheduledAt: Date; rule?: string; remainingMs: () => number }, ctx: Context) => Promise<void>) {\n  return async (event: ScheduledEvent, ctx: Context): Promise<void> => {\n    const info = { scheduledAt: new Date(event.time), rule: event.resources?.[0], remainingMs: () => ctx.getRemainingTimeInMillis() };\n    log('info', 'スケジュール実行', { requestId: ctx.awsRequestId, scheduledAt: event.time, rule: info.rule });\n    await fn(info, ctx);\n  };\n}\n\nexport interface SqsHandlerOptions<T> {\n  /** 本文の解釈（既定 JSON.parse）。解釈に失敗したレコードも失敗として返す（maxReceiveCount 後に DLQ へ）。 */\n  parse?: (body: string, record: SQSRecord) => T;\n  /** FIFO キュー。最初の失敗以降は処理せずに全部失敗として返し、順序を守る。 */\n  fifo?: boolean;\n}\n\n/** SQS のハンドラー。成功したレコードだけが削除され、batchItemFailures の分は再配信される。 */\nexport function sqsHandler<T = unknown>(fn: (body: T, record: SQSRecord, ctx: Context) => Promise<void>, o: SqsHandlerOptions<T> = {}) {\n  const parse = o.parse ?? ((b: string) => JSON.parse(b) as T);\n  return async (event: SQSEvent, ctx: Context): Promise<SQSBatchResponse> => {\n    const batchItemFailures: SQSBatchResponse['batchItemFailures'] = [];\n    for (const record of event.Records) {\n      if (o.fifo && batchItemFailures.length) { batchItemFailures.push({ itemIdentifier: record.messageId }); continue; }\n      try { await fn(parse(record.body, record), record, ctx); } catch (e) {\n        batchItemFailures.push({ itemIdentifier: record.messageId });\n        log('warn', 'SQS レコードの処理に失敗', { requestId: ctx.awsRequestId, messageId: record.messageId, receiveCount: record.attributes.ApproximateReceiveCount, error: e instanceof Error ? e.message : String(e) });\n      }\n    }\n    return { batchItemFailures };\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// 使用例: 1 つのファイルから 4 種類のハンドラーを export し、それぞれ別の Lambda 関数（handler: index.createItem 等）に割り当てる。\nimport { HttpError, httpHandler, parseJsonBody, s3Handler, scheduledHandler, sqsHandler } from './awsLambdaHandlers';\n\ntype NewItem = { name: string; price: number };\nconst validateNewItem = (v: unknown): NewItem => {\n  const o = v as Partial<NewItem>;\n  if (typeof o?.name !== 'string' || typeof o.price !== 'number' || o.price < 0) throw new Error('name（文字列）と price（0 以上の数）が必要です');\n  return { name: o.name, price: o.price };\n};\n\n// POST /tenants/{tenantId}/items（HTTP API・ペイロード v2）\nexport const createItem = httpHandler(async (event) => {\n  const tenantId = event.pathParameters?.tenantId;\n  if (!tenantId) throw new HttpError(400, 'missing_tenant', 'tenantId が必要です');\n  const item = parseJsonBody(event, validateNewItem);\n  // await repo.create({ tenantId, ...item }) など\n  return { status: 201, body: { tenantId, ...item } };\n});\n\n// s3:ObjectCreated:* の通知（日本語や空白を含むキーもデコード済みで届く）\nexport const onUpload = s3Handler(async ({ bucket, key, size }) => {\n  console.log(`s3://${bucket}/${key} (${size} バイト) を処理`);\n});\n\n// EventBridge Scheduler / ルールの cron(0 15 * * ? *)（日本時間 0 時）\nexport const nightly = scheduledHandler(async ({ scheduledAt, remainingMs }) => {\n  const day = scheduledAt.toISOString().slice(0, 10); // 冪等キー（同じ予定時刻の再実行で二重に集計しない）\n  while (remainingMs() > 10_000) { /* 残り 10 秒を切るまで少しずつ処理する */ break; }\n  console.log('日次集計', day);\n});\n\n// SQS（イベントソースマッピングで FunctionResponseTypes: ['ReportBatchItemFailures'] を設定）\nexport const onJob = sqsHandler<{ type: string; id: string }>(async (job, record) => {\n  console.log('ジョブ', job.type, job.id, record.messageId);\n});\n",
+      "role": "example"
+    },
+    {
+      "name": "awsLambdaHandlers.test.ts",
+      "language": "typescript",
+      "code": "import type { APIGatewayProxyEventV2, Context, S3Event, SQSEvent, SQSRecord, ScheduledEvent } from 'aws-lambda';\nimport { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';\nimport { HttpError, decodeS3Key, httpHandler, json, parseJsonBody, s3Handler, s3ObjectsFromEvent, scheduledHandler, sqsHandler } from './awsLambdaHandlers';\n\nconst ctx = { awsRequestId: 'req-123', getRemainingTimeInMillis: () => 12_345 } as unknown as Context;\nconst httpEvent = (o: Partial<APIGatewayProxyEventV2> = {}): APIGatewayProxyEventV2 => ({\n  version: '2.0', routeKey: 'POST /items', rawPath: '/items', rawQueryString: '', isBase64Encoded: false,\n  headers: { 'content-type': 'application/json' }, requestContext: {} as APIGatewayProxyEventV2['requestContext'], ...o,\n});\nconst validateItem = (v: unknown) => {\n  const o = v as { name?: unknown };\n  if (typeof o?.name !== 'string' || !o.name) throw new Error('name は必須です');\n  return { name: o.name };\n};\n\nbeforeEach(() => { vi.spyOn(console, 'error').mockImplementation(() => {}); vi.spyOn(console, 'warn').mockImplementation(() => {}); vi.spyOn(console, 'info').mockImplementation(() => {}); });\nafterEach(() => vi.restoreAllMocks());\n\ndescribe('HTTP API（v2）', () => {\n  const h = httpHandler(async (event) => ({ status: 201, body: parseJsonBody(event, validateItem) }), { allowOrigin: 'https://app.example.com' });\n  it('検証済みの JSON を返し、CORS ヘッダーを付ける', async () => {\n    const r = await h(httpEvent({ body: '{\"name\":\"a\"}' }), ctx);\n    expect(r).toMatchObject({ statusCode: 201, body: '{\"name\":\"a\"}' });\n    expect(r.headers).toMatchObject({ 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': 'https://app.example.com' });\n  });\n  it('base64 の本文も読む', async () => {\n    const r = await h(httpEvent({ body: Buffer.from('{\"name\":\"日本\"}').toString('base64'), isBase64Encoded: true }), ctx);\n    expect(JSON.parse(r.body!)).toEqual({ name: '日本' });\n  });\n  it('415・400（壊れた JSON・検証失敗）・413 を JSON のエラーで返す', async () => {\n    const err = async (e: APIGatewayProxyEventV2) => { const r = await h(e, ctx); return { s: r.statusCode, b: JSON.parse(r.body!) }; };\n    expect(await err(httpEvent({ headers: { 'content-type': 'text/plain' }, body: 'x' }))).toMatchObject({ s: 415, b: { error: { code: 'unsupported_media_type' } } });\n    expect(await err(httpEvent({ body: '{' }))).toMatchObject({ s: 400, b: { error: { code: 'invalid_json' } } });\n    expect(await err(httpEvent({ body: '{}' }))).toMatchObject({ s: 400, b: { error: { code: 'validation_failed', details: 'name は必須です' } } });\n    const big = httpHandler(async (e) => ({ body: parseJsonBody(e, (v) => v, 10) }));\n    expect((await big(httpEvent({ body: '{\"name\":\"0123456789\"}' }), ctx)).statusCode).toBe(413);\n  });\n  it('想定外の例外は中身を出さず 500 と requestId を返す', async () => {\n    const boom = httpHandler(async () => { throw new Error('password=secret の DB 接続に失敗'); });\n    const r = await boom(httpEvent(), ctx);\n    expect(r.statusCode).toBe(500);\n    expect(r.body).not.toContain('secret');\n    expect(JSON.parse(r.body!).error.requestId).toBe('req-123');\n    expect(console.error).toHaveBeenCalled();\n  });\n  it('HttpError の status / code をそのまま使い、完成した応答はそのまま返す', async () => {\n    const nf = httpHandler(async () => { throw new HttpError(404, 'not_found', '見つかりません'); });\n    expect((await nf(httpEvent(), ctx)).statusCode).toBe(404);\n    const raw = httpHandler(async () => ({ statusCode: 302, headers: { location: '/x' } }));\n    expect(await raw(httpEvent(), ctx)).toEqual({ statusCode: 302, headers: { location: '/x' } });\n    expect(json(204, null).body).toBe('');\n  });\n});\n\nconst s3Event = (keys: string[]): S3Event => ({\n  Records: keys.map((key) => ({ eventName: 'ObjectCreated:Put', s3: { bucket: { name: 'bkt' }, object: { key, size: 10, sequencer: '0A' } } })) as unknown as S3Event['Records'],\n});\n\ndescribe('S3 イベント', () => {\n  it('キーを URL デコードする（+ は空白、%2B は +）', () => {\n    expect(decodeS3Key('uploads/%E6%97%A5%E6%9C%AC+file%2B1.txt')).toBe('uploads/日本 file+1.txt');\n    expect(s3ObjectsFromEvent(s3Event(['a+b.txt']))[0]).toMatchObject({ bucket: 'bkt', key: 'a b.txt', size: 10, eventName: 'ObjectCreated:Put' });\n    expect(s3ObjectsFromEvent({} as S3Event)).toEqual([]);\n  });\n  it('全件を試し、失敗があれば最後に投げる', async () => {\n    const seen: string[] = [];\n    const h = s3Handler(async (o) => { seen.push(o.key); if (o.key === 'bad') throw new Error('x'); });\n    await expect(h(s3Event(['a', 'bad', 'c']), ctx)).rejects.toThrow(/1 件/);\n    expect(seen).toEqual(['a', 'bad', 'c']);\n  });\n});\n\ndescribe('EventBridge のスケジュール', () => {\n  it('予定時刻・ルール・残り時間を渡す', async () => {\n    const fn = vi.fn(async () => {});\n    const event = { time: '2026-11-28T00:00:00Z', resources: ['arn:aws:events:ap-northeast-1:123456789012:rule/nightly'], 'detail-type': 'Scheduled Event' } as ScheduledEvent;\n    await scheduledHandler(fn)(event, ctx);\n    const info = (fn.mock.calls[0] as unknown as [{ scheduledAt: Date; rule: string; remainingMs: () => number }])[0];\n    expect(info.scheduledAt.toISOString()).toBe('2026-11-28T00:00:00.000Z');\n    expect(info.rule).toMatch(/rule\\/nightly$/);\n    expect(info.remainingMs()).toBe(12_345);\n  });\n});\n\nconst sqsEvent = (bodies: string[]): SQSEvent => ({\n  Records: bodies.map((body, i) => ({ messageId: `m${i}`, body, attributes: { ApproximateReceiveCount: '1' } }) as unknown as SQSRecord),\n});\n\ndescribe('SQS（batchItemFailures）', () => {\n  it('解釈・処理に失敗したレコードだけを返す', async () => {\n    const h = sqsHandler<{ n: number }>(async (b) => { if (b.n === 2) throw new Error('x'); });\n    expect(await h(sqsEvent(['{\"n\":1}', '{\"n\":2}', 'not json', '{\"n\":4}']), ctx)).toEqual({ batchItemFailures: [{ itemIdentifier: 'm1' }, { itemIdentifier: 'm2' }] });\n  });\n  it('FIFO は最初の失敗以降を処理せず全部返す', async () => {\n    const seen: number[] = [];\n    const h = sqsHandler<{ n: number }>(async (b) => { seen.push(b.n); if (b.n === 2) throw new Error('x'); }, { fifo: true });\n    expect(await h(sqsEvent(['{\"n\":1}', '{\"n\":2}', '{\"n\":3}']), ctx)).toEqual({ batchItemFailures: [{ itemIdentifier: 'm1' }, { itemIdentifier: 'm2' }] });\n    expect(seen).toEqual([1, 2]);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "API Gateway HTTP API（ペイロード v2）・S3 イベント通知・EventBridge のスケジュール・SQS の各トリガー向けに、入力の検証、エラー応答、キーの URL デコード、部分失敗の報告までを備えたハンドラーを作る関数群。",
+    "useCases": [
+      "AWS の Lambda を TypeScript から公式 SDK で使う案件の実装で。",
+      "API Gateway HTTP API（ペイロード v2）・S3 イベント通知・EventBridge のスケジュール・SQS の各トリガー向けに、入力の検証、エラー応答、キーの URL デコード、部分失敗の報告までを備えたハンドラーを作る関数群。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "awsLambdaHandlers.ts",
+      "AWS",
+      "Lambda",
+      "Lambda のハンドラーの雛形",
+      "API Gateway HTTP API の Lambda で JSON を検証",
+      "S3 イベントのキーをデコード",
+      "SQS トリガーで部分失敗を返す",
+      "aws",
+      "lambda",
+      "api-gateway",
+      "s3-event",
+      "eventbridge",
+      "sqs",
+      "serverless"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "aws-lambda",
+        "range": null,
+        "kind": "runtime",
+        "notes": "型定義は @types/aws-lambda（npm install -D @types/aws-lambda）。型定義のみ（import type）。実行時の依存はない。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @types/aws-lambda。",
+      "認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "awsLambdaHandlers.ts",
+        "name": "HttpError",
+        "declaration": "export class HttpError"
+      },
+      {
+        "file": "awsLambdaHandlers.ts",
+        "name": "json",
+        "declaration": "export function json(status: number, body: unknown, headers: Headers = {}): APIGatewayProxyStructuredResultV2;"
+      },
+      {
+        "file": "awsLambdaHandlers.ts",
+        "name": "parseJsonBody",
+        "declaration": "export function parseJsonBody<T>(event: APIGatewayProxyEventV2, validate: (value: unknown) => T, maxBytes = 1024 * 1024): T;"
+      },
+      {
+        "file": "awsLambdaHandlers.ts",
+        "name": "HttpResult",
+        "declaration": "export type HttpResult = APIGatewayProxyStructuredResultV2 | { status?: number; body?: unknown; headers?: Headers };"
+      },
+      {
+        "file": "awsLambdaHandlers.ts",
+        "name": "HttpHandlerOptions",
+        "declaration": "export interface HttpHandlerOptions { /** CORS を Lambda 側で返す場合の許可オリジン（HTTP API の CORS 設定を使うなら不要）。 */ allowOrigin?: string }"
+      },
+      {
+        "file": "awsLambdaHandlers.ts",
+        "name": "httpHandler",
+        "declaration": "export function httpHandler(fn: (event: APIGatewayProxyEventV2, ctx: Context) => Promise<HttpResult>, o: HttpHandlerOptions = {});"
+      },
+      {
+        "file": "awsLambdaHandlers.ts",
+        "name": "S3ObjectRef",
+        "declaration": "export interface S3ObjectRef { bucket: string; key: string; size: number; eventName: string; versionId?: string; sequencer?: string }"
+      },
+      {
+        "file": "awsLambdaHandlers.ts",
+        "name": "decodeS3Key",
+        "declaration": "export const decodeS3Key"
+      },
+      {
+        "file": "awsLambdaHandlers.ts",
+        "name": "s3ObjectsFromEvent",
+        "declaration": "export function s3ObjectsFromEvent(event: S3Event): S3ObjectRef[];"
+      },
+      {
+        "file": "awsLambdaHandlers.ts",
+        "name": "s3Handler",
+        "declaration": "export function s3Handler(fn: (obj: S3ObjectRef, ctx: Context) => Promise<void>);"
+      },
+      {
+        "file": "awsLambdaHandlers.ts",
+        "name": "scheduledHandler",
+        "declaration": "export function scheduledHandler(fn: (info: { scheduledAt: Date; rule?: string; remainingMs: () => number }, ctx: Context) => Promise<void>);"
+      },
+      {
+        "file": "awsLambdaHandlers.ts",
+        "name": "SqsHandlerOptions",
+        "declaration": "export interface SqsHandlerOptions<T> {\n  /** 本文の解釈（既定 JSON.parse）。解釈に失敗したレコードも失敗として返す（maxReceiveCount 後に DLQ へ）。 */\n  parse?: (body: string, record: SQSRecord) => T;\n  /** FIFO キュー。最初の失敗以降は処理せずに全部失敗として返し、順序を守る。 */\n  fifo?: boolean;\n}"
+      },
+      {
+        "file": "awsLambdaHandlers.ts",
+        "name": "sqsHandler",
+        "declaration": "export function sqsHandler<T = unknown>(fn: (body: T, record: SQSRecord, ctx: Context) => Promise<void>, o: SqsHandlerOptions<T> = {});"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル awsLambdaHandlers.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（awsLambdaHandlers.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "SQS の部分失敗はイベントソースマッピングで ReportBatchItemFailures を有効にしないと無視される。S3 ハンドラーは 1 件でも失敗すると全体を投げるため、非同期呼び出しの再試行で成功済みの分も再実行される（冪等にする）。SDK を使わない部分バッチ処理だけなら biz-library の sqsBatch.ts。",
+      "同梱テスト（手で組んだイベントと Context）で 415 / 400 / 413 / 500 の応答と例外内容の非公開、base64 本文、S3 キーのデコードと失敗時の throw、スケジュールの情報、SQS の標準・FIFO の batchItemFailures を確認。実際の Lambda での実行は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（awsLambdaHandlers.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/aws/awsLambdaHandlers.ts",
+    "commit": null,
+    "sha256": "c744944f973a5491683c32fe381759e9a6c33aea20a751ef603f479669942471",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "awsLambdaHandlers.ts",
+      "path": "scripts/catalog/cloud-library/aws/awsLambdaHandlers.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "16b34e78978cc5083f59bd2caac493331c18070312d0863aa51c304f162d70a3",
+    "checkedAt": "2026-11-28T09:27:02.793Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.282Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.793Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,216 @@
+{
+  "schemaVersion": 2,
+  "id": "0639cd3c-dec8-45a9-b2a2-04cffd631416",
+  "title": "Azure Cosmos DB の型付きリポジトリ（公式 SDK・マネージド ID：取得・作成・ETag 楽観ロック・読み直して再実行・パッチ・継続トークンのページング）",
+  "description": "@azure/cosmos を aadCredentials（キーなし）で使う型付きリポジトリ。404 → undefined、409／412／404 を独自エラーに変換し、ETag の If-Match による置き換え、412 で読み直して再実行する update、条件付き patch、冪等な delete、パラメーター付きクエリの継続トークンでのページングを提供する（接続文字列だけで動く pc-library の azureCosmosClient.ts とは別の、公式 SDK 版）。\n前提・注意: Cosmos DB のデータプレーン RBAC（Cosmos DB Built-in Data Contributor）を MI に付与する必要があり、Azure の IAM ロールでは読み書きできない。データプレーン RBAC ではデータベース・コンテナーを作れないので IaC で作る。429 の再試行は SDK の既定に任せている。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/cosmos @azure/identity。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テスト（SDK の Container と同じ形の偽物）で 404・409・412・再実行・patch の条件・冪等な delete・空ページを含むページングを確認。実際の Azure への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "TypeScript",
+    "Cosmos DB"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Cosmos DB",
+    "cosmos-db",
+    "nosql",
+    "managed-identity",
+    "optimistic-concurrency",
+    "pagination",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azureCosmosRepository.ts",
+      "language": "typescript",
+      "code": "/**\n * Azure Cosmos DB（NoSQL API）の型付きリポジトリ。公式 SDK（@azure/cosmos）+ Microsoft Entra ID（マネージド ID）で接続する。\n * ※ 接続文字列・アカウントキーで REST を直接呼ぶ版（pc-library の azureCosmosClient.ts）とは別物。キーを持たずに済む。\n * 提供: get（404 → undefined）・create（409 → 独自エラー）・upsert・replace（ETag の If-Match、412 → 独自エラー）・\n *       読み直して再実行する update・patch（部分更新と条件）・冪等な delete・パラメーター付きクエリ（継続トークンのページング）。\n * 429（スロットリング）の再試行は SDK の既定（retryOptions）に任せ、ここでは重ねない。\n */\nimport { CosmosClient, type Container, type PartitionKey, type PatchOperation, type SqlParameter, type JSONValue } from '@azure/cosmos';\nimport type { TokenCredential } from '@azure/identity';\n\n/** アプリのドキュメント。id は必須（パーティション内で一意、255 文字まで、/ \\ ? # は使えない）。 */\nexport type CosmosDoc = { id: string } & Record<string, unknown>;\n/** 読み出した結果。楽観ロック用に _etag と更新時刻 _ts を残し、ほかのシステムプロパティ（_rid・_self・_attachments）は落とす。 */\nexport type Stored<T> = T & { _etag: string; _ts: number };\n\nexport class CosmosRepositoryError extends Error {\n  constructor(message: string, readonly status: number, readonly cause?: unknown) {\n    super(message);\n    this.name = new.target.name;\n  }\n}\n/** create で同じ id がすでにある（409）。 */\nexport class CosmosConflictError extends CosmosRepositoryError {}\n/** If-Match の ETag が古い（412）。最新を読み直してやり直す。 */\nexport class CosmosPreconditionFailedError extends CosmosRepositoryError {}\n/** replace / patch の対象がない（404）。 */\nexport class CosmosNotFoundError extends CosmosRepositoryError {}\n\n/** SDK のエラー（ErrorResponse）からステータスコードを取り出す。 */\nexport function cosmosStatus(e: unknown): number | undefined {\n  if (e && typeof e === 'object') {\n    const code = (e as { code?: unknown; statusCode?: unknown }).code ?? (e as { statusCode?: unknown }).statusCode;\n    if (typeof code === 'number') return code;\n    if (typeof code === 'string' && /^\\d+$/.test(code)) return Number(code);\n  }\n  return undefined;\n}\n\n/**\n * Cosmos のクライアントをマネージド ID で作る。アプリ全体で 1 つを使い回す（接続・メタデータのキャッシュを共有するため）。\n * 必要なロール: Cosmos DB の「データ プレーン」RBAC（Cosmos DB Built-in Data Contributor）。Azure の IAM（コントロール プレーン）の閲覧者等では読めない。\n */\nexport function createCosmosClient(endpoint: string, credential: TokenCredential, o: { userAgentSuffix?: string; preferredLocations?: string[] } = {}): CosmosClient {\n  if (!/^https:\\/\\/[^/]+\\.documents\\.azure\\.com(:443)?\\/?$/.test(endpoint)) throw new Error(`Cosmos のエンドポイントの形式が不正です: ${endpoint}`);\n  return new CosmosClient({\n    endpoint,\n    aadCredentials: credential,\n    userAgentSuffix: o.userAgentSuffix,\n    connectionPolicy: o.preferredLocations ? { preferredLocations: o.preferredLocations } : undefined,\n    // 429 の再試行（既定: 9 回・合計 30 秒まで）は SDK に任せる。長い一括処理なら maxWaitTimeInSeconds を延ばす。\n  });\n}\n\nexport interface QueryPage<T> { items: Stored<T>[]; continuationToken?: string; requestCharge: number }\nexport interface QueryOptions {\n  /** 1 パーティションに絞る（クロスパーティションより安く速い）。 */\n  partitionKey?: PartitionKey;\n  /** 1 ページの最大件数（既定 100）。 */\n  maxItemCount?: number;\n  /** 前のページで返った継続トークン（API の次ページ要求にそのまま載せる。中身は解釈しない）。 */\n  continuationToken?: string;\n}\n\nexport class CosmosRepository<T extends CosmosDoc> {\n  /**\n   * @param container `client.database(db).container(name)`。コンテナの作成はアプリで行わず IaC で（データプレーン RBAC では作れない）。\n   * @param partitionKeyOf ドキュメントからパーティションキーの値を取り出す（例: (d) => d.tenantId）。\n   */\n  constructor(private readonly container: Container, private readonly partitionKeyOf: (doc: T) => PartitionKey) {}\n\n  /** id とパーティションキーで 1 件読む（ポイント読み取り。最も安い）。なければ undefined。 */\n  async get(id: string, partitionKey: PartitionKey): Promise<Stored<T> | undefined> {\n    try {\n      const res = await this.container.item(id, partitionKey).read<T>();\n      // SDK は 404 を例外にせず statusCode 404・resource undefined で返す。\n      if (res.statusCode === 404 || !res.resource) return undefined;\n      return strip<T>(res.resource);\n    } catch (e) {\n      if (cosmosStatus(e) === 404) return undefined;\n      throw e;\n    }\n  }\n\n  /** 新規作成。同じ id がすでにあれば CosmosConflictError（二重登録の防止に使える）。 */\n  async create(doc: T): Promise<Stored<T>> {\n    try {\n      const { resource } = await this.container.items.create<T>(doc);\n      return strip<T>(must(resource, 'create'));\n    } catch (e) {\n      if (cosmosStatus(e) === 409) throw new CosmosConflictError(`同じ id のドキュメントがすでにあります: ${doc.id}`, 409, e);\n      throw e;\n    }\n  }\n\n  /** あれば置き換え、なければ作成（最後に書いた方が勝つ。競合を検出したいなら replace + ifMatch か update を使う）。 */\n  async upsert(doc: T): Promise<Stored<T>> {\n    const { resource } = await this.container.items.upsert<T>(doc);\n    return strip<T>(must(resource, 'upsert'));\n  }\n\n  /**\n   * 置き換え。ifMatch に読んだときの _etag を渡すと、その後に他者が更新していれば CosmosPreconditionFailedError（412）。\n   * 渡す doc に _etag が付いていれば、それを ifMatch として使う。\n   */\n  async replace(doc: T | Stored<T>, o: { ifMatch?: string } = {}): Promise<Stored<T>> {\n    const { _etag, _ts, ...rest } = doc as Stored<T>;\n    void _ts;\n    const body = rest as unknown as T;\n    const etag = o.ifMatch ?? _etag;\n    try {\n      const { resource } = await this.container\n        .item(doc.id, this.partitionKeyOf(body))\n        .replace<T>(body, etag ? { accessCondition: { type: 'IfMatch', condition: etag } } : {});\n      return strip<T>(must(resource, 'replace'));\n    } catch (e) {\n      throw this.mapWriteError(e, doc.id);\n    }\n  }\n\n  /**\n   * 読み直して再実行する更新（楽観ロック）。mutate は最新のドキュメントから新しいドキュメントを作る純粋な関数にする（何度も呼ばれうる）。\n   * 412 のたびに読み直し、maxAttempts（既定 5）回で諦める。対象がなければ CosmosNotFoundError。\n   */\n  async update(id: string, partitionKey: PartitionKey, mutate: (current: T) => T | Promise<T>, o: { maxAttempts?: number } = {}): Promise<Stored<T>> {\n    const max = o.maxAttempts ?? 5;\n    for (let attempt = 1; ; attempt++) {\n      const current = await this.get(id, partitionKey);\n      if (!current) throw new CosmosNotFoundError(`更新対象がありません: ${id}`, 404);\n      const { _etag, _ts, ...plain } = current;\n      void _ts;\n      const next = await mutate(structuredClone(plain) as unknown as T);\n      if (next.id !== id) throw new Error('update で id は変えられません（新しい id で create し、古い方を delete する）');\n      try {\n        return await this.replace(next, { ifMatch: _etag });\n      } catch (e) {\n        if (e instanceof CosmosPreconditionFailedError && attempt < max) continue;\n        throw e;\n      }\n    }\n  }\n\n  /**\n   * 部分更新（読まずに書けるので RU が安く、競合も起きにくい）。1 回 10 操作まで。\n   * condition は SQL の条件（例: 'FROM c WHERE c.status = \"open\"'）。満たさなければ 412。ifMatch も使える。\n   */\n  async patch(id: string, partitionKey: PartitionKey, operations: PatchOperation[], o: { condition?: string; ifMatch?: string } = {}): Promise<Stored<T>> {\n    if (operations.length === 0 || operations.length > 10) throw new RangeError('patch の操作は 1〜10 個にしてください');\n    try {\n      const { resource } = await this.container\n        .item(id, partitionKey)\n        .patch<T>(o.condition ? { operations, condition: o.condition } : operations, o.ifMatch ? { accessCondition: { type: 'IfMatch', condition: o.ifMatch } } : {});\n      return strip<T>(must(resource, 'patch'));\n    } catch (e) {\n      throw this.mapWriteError(e, id);\n    }\n  }\n\n  /** 削除。なければ false（冪等。再試行で 2 回呼ばれても失敗にしない）。ifMatch で他者の更新後なら 412。 */\n  async delete(id: string, partitionKey: PartitionKey, o: { ifMatch?: string } = {}): Promise<boolean> {\n    try {\n      await this.container.item(id, partitionKey).delete(o.ifMatch ? { accessCondition: { type: 'IfMatch', condition: o.ifMatch } } : {});\n      return true;\n    } catch (e) {\n      if (cosmosStatus(e) === 404) return false;\n      throw this.mapWriteError(e, id);\n    }\n  }\n\n  /**\n   * パラメーター付きクエリを 1 ページ返す（値は必ず parameters に。文字列連結は SQL インジェクションの元）。\n   * 例: queryPage('SELECT * FROM c WHERE c.status = @s ORDER BY c._ts DESC', { '@s': 'open' }, { partitionKey: 't1' })\n   * 空ページが続くことがある（クロスパーティション）ので、結果が出るか終わるまで読み進める。\n   */\n  async queryPage(query: string, parameters: Record<string, JSONValue> = {}, o: QueryOptions = {}): Promise<QueryPage<T>> {\n    const params: SqlParameter[] = Object.entries(parameters).map(([name, value]) => {\n      if (!name.startsWith('@')) throw new Error(`パラメーター名は @ で始めてください: ${name}`);\n      return { name, value };\n    });\n    const iterator = this.container.items.query<Stored<T>>(\n      { query, parameters: params },\n      { maxItemCount: o.maxItemCount ?? 100, continuationToken: o.continuationToken, partitionKey: o.partitionKey },\n    );\n    let requestCharge = 0;\n    for (;;) {\n      const page = await iterator.fetchNext();\n      requestCharge += page.requestCharge ?? 0;\n      const token = page.hasMoreResults ? page.continuationToken || undefined : undefined;\n      if (page.resources.length > 0 || !token) return { items: page.resources.map((r) => strip<T>(r)), continuationToken: token, requestCharge };\n    }\n  }\n\n  /** すべてのページを順に読む（バッチ処理用。API で全件を返すのは避け、queryPage でページングする）。 */\n  async *queryAll(query: string, parameters: Record<string, JSONValue> = {}, o: Omit<QueryOptions, 'continuationToken'> = {}): AsyncGenerator<Stored<T>> {\n    let continuationToken: string | undefined;\n    do {\n      const page = await this.queryPage(query, parameters, { ...o, continuationToken });\n      yield* page.items;\n      continuationToken = page.continuationToken;\n    } while (continuationToken);\n  }\n\n  private mapWriteError(e: unknown, id: string): unknown {\n    const s = cosmosStatus(e);\n    if (s === 412) return new CosmosPreconditionFailedError(`他の更新と競合しました（ETag / 条件の不一致）: ${id}`, 412, e);\n    if (s === 404) return new CosmosNotFoundError(`対象がありません: ${id}`, 404, e);\n    return e;\n  }\n}\n\nfunction must<R>(r: R | undefined, op: string): R {\n  if (!r) throw new CosmosRepositoryError(`${op} の応答に本文がありません`, 500);\n  return r;\n}\n\nfunction strip<U>(r: object): Stored<U> {\n  const { _rid, _self, _attachments, ...rest } = r as Record<string, unknown>;\n  void _rid; void _self; void _attachments;\n  return rest as Stored<U>;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// App Service / Functions（マネージド ID）から Cosmos DB を使う例。キーは使わない。\n// 事前に: az cosmosdb sql role assignment create --account-name <acct> -g <rg> \\\n//   --role-definition-id 00000000-0000-0000-0000-000000000002 --principal-id <MI の objectId> --scope \"/\"\nimport { DefaultAzureCredential } from '@azure/identity';\nimport { CosmosPreconditionFailedError, CosmosRepository, createCosmosClient } from './azureCosmosRepository';\n\ntype Order = { id: string; tenantId: string; status: 'open' | 'paid' | 'cancelled'; total: number; items: { sku: string; qty: number }[] };\n\nconst credential = new DefaultAzureCredential(); // 本番は azureCredential.ts の getAzureCredential() を推奨\nconst client = createCosmosClient(process.env.COSMOS_ENDPOINT!, credential); // https://<acct>.documents.azure.com:443/\nconst orders = new CosmosRepository<Order>(client.database('shop').container('orders'), (o) => o.tenantId);\n\n// 作成（同じ id は CosmosConflictError）\nawait orders.create({ id: 'o-1001', tenantId: 't1', status: 'open', total: 1200, items: [{ sku: 'A', qty: 2 }] });\n\n// 楽観ロックつきの更新（他者と同時に更新しても取りこぼさない）\nawait orders.update('o-1001', 't1', (o) => ({ ...o, items: [...o.items, { sku: 'B', qty: 1 }], total: o.total + 800 }));\n\n// 条件つき部分更新（open のときだけ paid にする）\ntry {\n  await orders.patch('o-1001', 't1', [{ op: 'set', path: '/status', value: 'paid' }], { condition: \"FROM c WHERE c.status = 'open'\" });\n} catch (e) {\n  if (e instanceof CosmosPreconditionFailedError) console.warn('すでに open ではありません');\n  else throw e;\n}\n\n// API のページング: 継続トークンをそのまま次のリクエストに渡す\nconst page = await orders.queryPage('SELECT * FROM c WHERE c.status = @s ORDER BY c._ts DESC', { '@s': 'paid' }, { partitionKey: 't1', maxItemCount: 50 });\nconsole.log(page.items.length, 'next:', page.continuationToken, 'RU:', page.requestCharge);\n\nclient.dispose(); // プロセス終了時（常駐アプリでは作り直さず使い回す）\n",
+      "role": "example"
+    },
+    {
+      "name": "azureCosmosRepository.test.ts",
+      "language": "typescript",
+      "code": "import type { Container } from '@azure/cosmos';\nimport { describe, expect, it } from 'vitest';\nimport { CosmosConflictError, CosmosNotFoundError, CosmosPreconditionFailedError, CosmosRepository, createCosmosClient } from './azureCosmosRepository';\n\ntype Order = { id: string; tenantId: string; status: string; total: number };\n\n/** SDK の Container と同じ形の偽物（メモリ上・ETag 付き）。エラーは SDK と同じく code に HTTP ステータスを持つ。 */\nfunction fakeContainer(o: { pageSize?: number; emptyFirstPage?: boolean } = {}) {\n  const docs = new Map<string, Record<string, unknown>>();\n  let seq = 0;\n  const calls: { op: string; options?: unknown }[] = [];\n  const err = (code: number) => Object.assign(new Error(`status ${code}`), { code });\n  const key = (pk: unknown, id: string) => `${JSON.stringify(pk)}|${id}`;\n  const save = (pk: unknown, body: Record<string, unknown>) => {\n    const d = { ...body, _rid: 'rid', _self: 'self', _attachments: 'att', _etag: `\"e${++seq}\"`, _ts: seq };\n    docs.set(key(pk, String(body.id)), d);\n    return d;\n  };\n  const checkIfMatch = (cur: Record<string, unknown>, options?: { accessCondition?: { condition: string } }) => {\n    if (options?.accessCondition && options.accessCondition.condition !== cur._etag) throw err(412);\n  };\n  const container = {\n    item: (id: string, pk: unknown) => ({\n      read: async () => {\n        calls.push({ op: 'read' });\n        const d = docs.get(key(pk, id));\n        return d ? { statusCode: 200, resource: d } : { statusCode: 404, resource: undefined };\n      },\n      replace: async (body: Record<string, unknown>, options?: { accessCondition?: { condition: string } }) => {\n        calls.push({ op: 'replace', options });\n        const cur = docs.get(key(pk, id));\n        if (!cur) throw err(404);\n        checkIfMatch(cur, options);\n        return { resource: save(pk, body) };\n      },\n      patch: async (body: unknown, options?: { accessCondition?: { condition: string } }) => {\n        calls.push({ op: 'patch', options: { body, options } });\n        const cur = docs.get(key(pk, id));\n        if (!cur) throw err(404);\n        checkIfMatch(cur, options);\n        const ops = Array.isArray(body) ? body : (body as { operations: { op: string; path: string; value: unknown }[]; condition?: string }).operations;\n        if (!Array.isArray(body) && (body as { condition?: string }).condition?.includes('closed')) throw err(412);\n        const next: Record<string, unknown> = { ...cur };\n        for (const op of ops as { op: string; path: string; value: number }[]) {\n          const f = op.path.slice(1);\n          next[f] = op.op === 'incr' ? Number(next[f]) + op.value : op.value;\n        }\n        return { resource: save(pk, next) };\n      },\n      delete: async (options?: { accessCondition?: { condition: string } }) => {\n        const cur = docs.get(key(pk, id));\n        if (!cur) throw err(404);\n        checkIfMatch(cur, options);\n        docs.delete(key(pk, id));\n        return { statusCode: 204 };\n      },\n    }),\n    items: {\n      create: async (body: Order) => {\n        if (docs.has(key(body.tenantId, body.id))) throw err(409);\n        return { resource: save(body.tenantId, body) };\n      },\n      upsert: async (body: Order) => ({ resource: save(body.tenantId, body) }),\n      query: (spec: { query: string; parameters: { name: string; value: unknown }[] }, options: { maxItemCount: number; continuationToken?: string; partitionKey?: string }) => {\n        calls.push({ op: 'query', options: { spec, options } });\n        const status = spec.parameters.find((p) => p.name === '@s')?.value;\n        const all = [...docs.values()].filter((d) => (!options.partitionKey || d.tenantId === options.partitionKey) && (!status || d.status === status));\n        let pos = Number(options.continuationToken ?? 0);\n        let first = !!o.emptyFirstPage;\n        const size = Math.min(options.maxItemCount, o.pageSize ?? 1e9);\n        return {\n          fetchNext: async () => {\n            if (first) { first = false; return { resources: [], hasMoreResults: true, continuationToken: String(pos), requestCharge: 1 }; }\n            const page = all.slice(pos, pos + size);\n            pos += size;\n            const more = pos < all.length;\n            return { resources: page, hasMoreResults: more, continuationToken: more ? String(pos) : undefined, requestCharge: 2.5 };\n          },\n        };\n      },\n    },\n  };\n  return { container: container as unknown as Container, docs, calls };\n}\n\nconst order = (id: string, extra: Partial<Order> = {}): Order => ({ id, tenantId: 't1', status: 'open', total: 100, ...extra });\nconst repoOf = (f = fakeContainer()) => ({ ...f, repo: new CosmosRepository<Order>(f.container, (d) => d.tenantId) });\n\ndescribe('CosmosRepository', () => {\n  it('get: 404 は undefined、システムプロパティは _etag/_ts 以外を落とす', async () => {\n    const { repo } = repoOf();\n    expect(await repo.get('nope', 't1')).toBeUndefined();\n    await repo.create(order('o1'));\n    const got = await repo.get('o1', 't1');\n    expect(got).toEqual({ ...order('o1'), _etag: '\"e1\"', _ts: 1 });\n  });\n\n  it('create: 同じ id は CosmosConflictError（409）', async () => {\n    const { repo } = repoOf();\n    await repo.create(order('o1'));\n    await expect(repo.create(order('o1'))).rejects.toBeInstanceOf(CosmosConflictError);\n    expect((await repo.upsert(order('o1', { total: 5 }))).total).toBe(5);\n  });\n\n  it('replace: 古い ETag は CosmosPreconditionFailedError（412）、読んだ _etag をそのまま使う', async () => {\n    const { repo, calls } = repoOf();\n    const v1 = await repo.create(order('o1'));\n    const v2 = await repo.replace({ ...v1, status: 'paid' });\n    expect(calls.at(-1)!.options).toEqual({ accessCondition: { type: 'IfMatch', condition: '\"e1\"' } });\n    expect(v2.status).toBe('paid');\n    await expect(repo.replace({ ...v1, status: 'void' })).rejects.toBeInstanceOf(CosmosPreconditionFailedError);\n    await expect(repo.replace(order('ghost'))).rejects.toBeInstanceOf(CosmosNotFoundError);\n  });\n\n  it('update: 412 なら読み直して再実行する', async () => {\n    const f = repoOf();\n    await f.repo.create(order('o1', { total: 100 }));\n    let raced = false;\n    const result = await f.repo.update('o1', 't1', async (cur) => {\n      if (!raced) { raced = true; await f.repo.upsert({ ...order('o1'), total: 150 }); } // 途中で他者が更新\n      return { ...cur, total: cur.total + 1 };\n    });\n    expect(result.total).toBe(151);\n    expect(f.calls.filter((c) => c.op === 'read')).toHaveLength(2);\n    await expect(f.repo.update('none', 't1', (c) => c)).rejects.toBeInstanceOf(CosmosNotFoundError);\n    await expect(f.repo.update('o1', 't1', (c) => ({ ...c, id: 'x' }))).rejects.toThrow(/id は変えられません/);\n  });\n\n  it('update: 競合が続けば maxAttempts で諦める', async () => {\n    const f = repoOf();\n    await f.repo.create(order('o1'));\n    await expect(f.repo.update('o1', 't1', async (cur) => { await f.repo.upsert(order('o1')); return cur; }, { maxAttempts: 3 })).rejects.toBeInstanceOf(CosmosPreconditionFailedError);\n    expect(f.calls.filter((c) => c.op === 'read')).toHaveLength(3);\n  });\n\n  it('patch: 操作と条件を渡す。条件不成立は 412、件数の上限を検査', async () => {\n    const f = repoOf();\n    await f.repo.create(order('o1'));\n    const p = await f.repo.patch('o1', 't1', [{ op: 'incr', path: '/total', value: 5 }, { op: 'set', path: '/status', value: 'paid' }]);\n    expect(p).toMatchObject({ total: 105, status: 'paid' });\n    await expect(f.repo.patch('o1', 't1', [{ op: 'set', path: '/status', value: 'x' }], { condition: 'FROM c WHERE c.status = \"closed\"' })).rejects.toBeInstanceOf(CosmosPreconditionFailedError);\n    await expect(f.repo.patch('o1', 't1', [])).rejects.toThrow(RangeError);\n    await expect(f.repo.patch('none', 't1', [{ op: 'set', path: '/status', value: 'x' }])).rejects.toBeInstanceOf(CosmosNotFoundError);\n  });\n\n  it('delete: 冪等（2 回目は false）、ETag 不一致は 412', async () => {\n    const { repo } = repoOf();\n    const v = await repo.create(order('o1'));\n    await repo.upsert(order('o1'));\n    await expect(repo.delete('o1', 't1', { ifMatch: v._etag })).rejects.toBeInstanceOf(CosmosPreconditionFailedError);\n    expect(await repo.delete('o1', 't1')).toBe(true);\n    expect(await repo.delete('o1', 't1')).toBe(false);\n  });\n\n  it('queryPage: パラメーターを渡し、継続トークンでページングする（空ページは読み飛ばす）', async () => {\n    const f = repoOf(fakeContainer({ pageSize: 2, emptyFirstPage: true }));\n    for (const i of [1, 2, 3, 4, 5]) await f.repo.create(order(`o${i}`, { status: i === 3 ? 'paid' : 'open' }));\n    const p1 = await f.repo.queryPage('SELECT * FROM c WHERE c.status = @s', { '@s': 'open' }, { partitionKey: 't1', maxItemCount: 2 });\n    expect(p1.items.map((d) => d.id)).toEqual(['o1', 'o2']);\n    expect(p1.continuationToken).toBe('2');\n    expect(p1.requestCharge).toBe(3.5);\n    const q = f.calls.find((c) => c.op === 'query')!.options as { spec: unknown; options: unknown };\n    expect(q.spec).toEqual({ query: 'SELECT * FROM c WHERE c.status = @s', parameters: [{ name: '@s', value: 'open' }] });\n    const p2 = await f.repo.queryPage('SELECT * FROM c WHERE c.status = @s', { '@s': 'open' }, { partitionKey: 't1', maxItemCount: 2, continuationToken: p1.continuationToken });\n    expect(p2.items.map((d) => d.id)).toEqual(['o4', 'o5']);\n    expect(p2.continuationToken).toBeUndefined();\n    await expect(f.repo.queryPage('SELECT 1', { s: 1 })).rejects.toThrow(/@ で始めて/);\n  });\n\n  it('queryAll: 全ページを順に返す', async () => {\n    const f = repoOf(fakeContainer({ pageSize: 2 }));\n    for (const i of [1, 2, 3, 4, 5]) await f.repo.create(order(`o${i}`));\n    const ids: string[] = [];\n    for await (const d of f.repo.queryAll('SELECT * FROM c', {}, { maxItemCount: 2 })) ids.push(d.id);\n    expect(ids).toEqual(['o1', 'o2', 'o3', 'o4', 'o5']);\n  });\n\n  it('createCosmosClient: エンドポイントの形式を検査する', () => {\n    const cred = { getToken: async () => ({ token: 't', expiresOnTimestamp: 0 }) };\n    expect(() => createCosmosClient('https://evil.example.com', cred)).toThrow(/形式が不正/);\n    expect(createCosmosClient('https://acct.documents.azure.com:443/', cred)).toBeDefined();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "@azure/cosmos を aadCredentials（キーなし）で使う型付きリポジトリ。404 → undefined、409／412／404 を独自エラーに変換し、ETag の If-Match による置き換え、412 で読み直して再実行する update、条件付き patch、冪等な delete、パラメーター付きクエリの継続トークンでのページングを提供する（接続文字列だけで動く pc-library の azureCosmosClient.ts とは別の、公式 SDK 版）。",
+    "useCases": [
+      "Azure の Cosmos DB を TypeScript から公式 SDK で使う案件の実装で。",
+      "@azure/cosmos を aadCredentials（キーなし）で使う型付きリポジトリ。404 → undefined、409／412／404 を独自エラーに変換し、ETag の If-Match による置き換え、412 で読み直して再実行する update、条件付き patch、冪等な delete、パラメーター付きクエリの継続トークンでのページングを提供する（接続文字列だけで動く pc-library の azureCosmosClient.ts とは別の、公式 SDK 版）。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azureCosmosRepository.ts",
+      "Azure",
+      "Cosmos DB",
+      "Cosmos DB を SDK で使いたい",
+      "マネージド ID で Cosmos に接続",
+      "Cosmos の ETag で楽観ロック",
+      "Cosmos の継続トークンでページング",
+      "Cosmos DB の patch 部分更新",
+      "cosmos-db",
+      "nosql",
+      "managed-identity",
+      "optimistic-concurrency",
+      "pagination"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@azure/cosmos",
+        "range": "^4.10.2",
+        "kind": "runtime",
+        "notes": "公式 SDK（Cosmos DB NoSQL API）。"
+      },
+      {
+        "name": "@azure/identity",
+        "range": "^4.14.1",
+        "kind": "runtime",
+        "notes": "TokenCredential の型（資格情報は呼び出し側で作る）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/cosmos @azure/identity。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azureCosmosRepository.ts",
+        "name": "CosmosDoc",
+        "declaration": "export type CosmosDoc = { id: string } & Record<string, unknown>;"
+      },
+      {
+        "file": "azureCosmosRepository.ts",
+        "name": "Stored",
+        "declaration": "export type Stored<T> = T & { _etag: string; _ts: number };"
+      },
+      {
+        "file": "azureCosmosRepository.ts",
+        "name": "CosmosRepositoryError",
+        "declaration": "export class CosmosRepositoryError"
+      },
+      {
+        "file": "azureCosmosRepository.ts",
+        "name": "CosmosConflictError",
+        "declaration": "export class CosmosConflictError"
+      },
+      {
+        "file": "azureCosmosRepository.ts",
+        "name": "CosmosPreconditionFailedError",
+        "declaration": "export class CosmosPreconditionFailedError"
+      },
+      {
+        "file": "azureCosmosRepository.ts",
+        "name": "CosmosNotFoundError",
+        "declaration": "export class CosmosNotFoundError"
+      },
+      {
+        "file": "azureCosmosRepository.ts",
+        "name": "cosmosStatus",
+        "declaration": "export function cosmosStatus(e: unknown): number | undefined;"
+      },
+      {
+        "file": "azureCosmosRepository.ts",
+        "name": "createCosmosClient",
+        "declaration": "export function createCosmosClient(endpoint: string, credential: TokenCredential, o: { userAgentSuffix?: string; preferredLocations?: string[] } = {}): CosmosClient;"
+      },
+      {
+        "file": "azureCosmosRepository.ts",
+        "name": "QueryPage",
+        "declaration": "export interface QueryPage<T> { items: Stored<T>[]; continuationToken?: string; requestCharge: number }"
+      },
+      {
+        "file": "azureCosmosRepository.ts",
+        "name": "QueryOptions",
+        "declaration": "export interface QueryOptions {\n  /** 1 パーティションに絞る（クロスパーティションより安く速い）。 */\n  partitionKey?: PartitionKey;\n  /** 1 ページの最大件数（既定 100）。 */\n  maxItemCount?: number;\n  /** 前のページで返った継続トークン（API の次ページ要求にそのまま載せる。中身は解釈しない）。 */\n  continuationToken?: string;\n}"
+      },
+      {
+        "file": "azureCosmosRepository.ts",
+        "name": "CosmosRepository",
+        "declaration": "export class CosmosRepository"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azureCosmosRepository.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（azureCosmosRepository.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "Cosmos DB のデータプレーン RBAC（Cosmos DB Built-in Data Contributor）を MI に付与する必要があり、Azure の IAM ロールでは読み書きできない。データプレーン RBAC ではデータベース・コンテナーを作れないので IaC で作る。429 の再試行は SDK の既定に任せている。",
+      "同梱テスト（SDK の Container と同じ形の偽物）で 404・409・412・再実行・patch の条件・冪等な delete・空ページを含むページングを確認。実際の Azure への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（azureCosmosRepository.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azureCosmosRepository.ts",
+    "commit": null,
+    "sha256": "926042855e5b7d59d3b95634874313eedef629353ff39d43c526746d919b2ddd",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azureCosmosRepository.ts",
+      "path": "scripts/catalog/cloud-library/azure/azureCosmosRepository.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "6ca674e1645bbf8b5a24902121d9bb5d9b15284f9cabbe8917577f51dab63054",
+    "checkedAt": "2026-11-28T09:27:02.782Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.279Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.782Z"
+      }
+    ]
+  }
+}

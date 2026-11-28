@@ -1,0 +1,208 @@
+{
+  "schemaVersion": 2,
+  "id": "65a99dfb-0fce-431b-8c84-712958d71daa",
+  "title": "Amazon SQS の送受信（AWS SDK v3 公式 SDK 版・IAM ロール：10 件・サイズ上限でのバッチ送信と再送・FIFO・ロングポーリングの受信ループ・可視性の延長・AbortSignal で停止）",
+  "description": "SendMessageBatch を 10 件・合計サイズの上限で分割して送り、サーバー側の失敗だけを再送する。受信はロングポーリングのループで、処理中は ChangeMessageVisibility で延長し、成功分を DeleteMessageBatch で消し、AbortSignal で止める。\n前提・注意: 必要な権限は sqs:SendMessage / ReceiveMessage / DeleteMessage / ChangeMessageVisibility。配信は少なくとも 1 回なのでハンドラーは冪等にする。サイズ上限の既定は 256 KiB で、キューの MaximumMessageSize を上げている場合は maxBatchBytes で広げる。Lambda のイベントソースで受ける場合は awsLambdaHandlers や biz-library の sqsBatch.ts を使う。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @aws-sdk/client-sqs。\n認証: 認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。\n検証: 同梱テスト（send を差し替えた SQSClient）で分割・SenderFault とサーバー側失敗の扱い・FIFO の属性、受信ループの削除対象・可視性の延長・FIFO のグループ単位の飛ばし・abort での停止を確認。実際の AWS への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "AWS",
+    "TypeScript",
+    "SQS"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "aws",
+    "クラウド",
+    "公式SDK",
+    "SQS",
+    "aws",
+    "sqs",
+    "queue",
+    "fifo",
+    "long-polling",
+    "iam-role",
+    "official-sdk",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "awsSqsQueue.ts",
+      "language": "typescript",
+      "code": "/**\n * Amazon SQS の送受信（AWS SDK for JavaScript v3・公式 SDK 版）。資格情報は既定のチェーン（IAM ロール）。\n * 送信: SendMessageBatch を 10 件・合計サイズの上限で分割し、Failed のうちサーバー側の失敗だけ再送する。FIFO は MessageGroupId 必須。\n * 受信: ロングポーリング（WaitTimeSeconds 20）のループ。処理中は ChangeMessageVisibility で可視性タイムアウトを延ばし、\n * 成功分を DeleteMessageBatch で消す。失敗分は消さず、可視性タイムアウト後に再配信させる（DLQ は redrive ポリシーで）。AbortSignal で停止。\n * 少なくとも 1 回の配信なので、ハンドラーは冪等にする（MessageId や業務キーで重複を弾く）。\n */\nimport {\n  ChangeMessageVisibilityCommand, DeleteMessageBatchCommand, ReceiveMessageCommand, SQSClient, SendMessageBatchCommand,\n  type Message, type MessageAttributeValue, type SendMessageBatchRequestEntry,\n} from '@aws-sdk/client-sqs';\n\nexport function createSqsClient(region = process.env.AWS_REGION): SQSClient {\n  if (!region) throw new Error('リージョンを引数か環境変数 AWS_REGION で指定してください');\n  return new SQSClient({ region });\n}\n\nexport interface OutgoingMessage {\n  body: string;\n  /** FIFO キューでは必須（同じグループ内で順序が保たれる）。 */\n  groupId?: string;\n  /** FIFO の重複排除 ID（5 分間）。キューで ContentBasedDeduplication を有効にしていなければ必須。 */\n  deduplicationId?: string;\n  /** 標準キューのみ（FIFO はキュー単位の遅延のみ）。 */\n  delaySeconds?: number;\n  attributes?: Record<string, string>;\n}\nexport interface SendResult { sent: number; failed: { message: OutgoingMessage; code?: string; reason?: string }[] }\n\n/** SendMessageBatch の上限。サイズはキューの MaximumMessageSize に合わせて maxBatchBytes で広げられる。 */\nexport const SQS_BATCH_MAX_ENTRIES = 10;\nexport const SQS_DEFAULT_MAX_BATCH_BYTES = 256 * 1024;\n\nconst isFifo = (queueUrl: string) => queueUrl.endsWith('.fifo');\nconst bytes = (s: string) => Buffer.byteLength(s, 'utf8');\n/** SQS が数えるサイズ（本文＋属性の名前・型・値）。 */\nexport const sqsMessageSize = (m: OutgoingMessage) =>\n  bytes(m.body) + Object.entries(m.attributes ?? {}).reduce((n, [k, v]) => n + bytes(k) + bytes('String') + bytes(v), 0);\n\n/** 10 件かつ合計 maxBytes 以下に分ける。1 件で上限を超えるものはエラー（S3 に置いてキーだけ送る等を検討）。 */\nexport function chunkSqsBatch(messages: OutgoingMessage[], maxBytes = SQS_DEFAULT_MAX_BATCH_BYTES): OutgoingMessage[][] {\n  const out: OutgoingMessage[][] = [];\n  let cur: OutgoingMessage[] = [], size = 0;\n  for (const m of messages) {\n    const s = sqsMessageSize(m);\n    if (s > maxBytes) throw new RangeError(`メッセージが ${maxBytes} バイトを超えています（${s} バイト）`);\n    if (cur.length === SQS_BATCH_MAX_ENTRIES || size + s > maxBytes) { out.push(cur); cur = []; size = 0; }\n    cur.push(m); size += s;\n  }\n  if (cur.length) out.push(cur);\n  return out;\n}\n\nfunction toEntry(m: OutgoingMessage, id: string, fifo: boolean): SendMessageBatchRequestEntry {\n  if (fifo && !m.groupId) throw new TypeError('FIFO キューには groupId（MessageGroupId）が必要です');\n  const attrs: Record<string, MessageAttributeValue> = {};\n  for (const [k, v] of Object.entries(m.attributes ?? {})) attrs[k] = { DataType: 'String', StringValue: v };\n  return {\n    Id: id, MessageBody: m.body, MessageAttributes: m.attributes ? attrs : undefined,\n    ...(fifo ? { MessageGroupId: m.groupId, MessageDeduplicationId: m.deduplicationId } : { DelaySeconds: m.delaySeconds }),\n  };\n}\n\n/** まとめて送る。SenderFault（入力の誤り）は再送せず failed に、サーバー側の失敗は maxAttempts 回まで再送する。 */\nexport async function sendMessages(client: SQSClient, queueUrl: string, messages: OutgoingMessage[], o: { maxAttempts?: number; maxBatchBytes?: number; sleep?: (ms: number) => Promise<void> } = {}): Promise<SendResult> {\n  const fifo = isFifo(queueUrl), max = o.maxAttempts ?? 3;\n  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));\n  const result: SendResult = { sent: 0, failed: [] };\n  for (const chunk of chunkSqsBatch(messages, o.maxBatchBytes)) {\n    let pending = chunk.map((m, i) => ({ id: String(i), m }));\n    for (let attempt = 1; pending.length > 0; attempt++) {\n      if (attempt > 1) await sleep(Math.min(100 * 2 ** attempt, 3_000));\n      const res = await client.send(new SendMessageBatchCommand({ QueueUrl: queueUrl, Entries: pending.map((p) => toEntry(p.m, p.id, fifo)) }));\n      result.sent += res.Successful?.length ?? 0;\n      const retry: typeof pending = [];\n      for (const f of res.Failed ?? []) {\n        const p = pending.find((x) => x.id === f.Id);\n        if (!p) continue;\n        if (!f.SenderFault && attempt < max) retry.push(p);\n        else result.failed.push({ message: p.m, code: f.Code, reason: f.Message });\n      }\n      pending = retry;\n    }\n  }\n  return result;\n}\n\nexport interface ConsumerOptions {\n  signal: AbortSignal;\n  /** 1 回の受信件数（1〜10）。 */\n  maxMessages?: number;\n  /** ロングポーリングの待ち秒数（最大 20）。空受信の課金とループの空回りを減らす。 */\n  waitTimeSeconds?: number;\n  /** 受信時に設定し、処理中に延ばす可視性タイムアウト（秒）。 */\n  visibilityTimeout?: number;\n  /** 延長の間隔（既定は visibilityTimeout の半分）。 */\n  heartbeatIntervalMs?: number;\n  onError?: (err: unknown, message?: Message) => void;\n}\n\n/**\n * signal が abort されるまで受信・処理・削除を繰り返す。abort すると受信中のロングポーリングも中断し、処理中の分を終えてから戻る。\n * 標準キューは 1 回の受信分を並行処理、FIFO はグループの順序を守るため順に処理し、失敗したグループの後続は飛ばす（消さない）。\n */\nexport async function runConsumer(client: SQSClient, queueUrl: string, handler: (message: Message) => Promise<void>, o: ConsumerOptions): Promise<void> {\n  const vt = o.visibilityTimeout ?? 30, fifo = isFifo(queueUrl);\n  const onError = o.onError ?? ((e: unknown) => console.error('SQS の処理に失敗しました', e instanceof Error ? e.message : e));\n  while (!o.signal.aborted) {\n    let messages: Message[];\n    try {\n      const res = await client.send(new ReceiveMessageCommand({\n        QueueUrl: queueUrl, MaxNumberOfMessages: o.maxMessages ?? 10, WaitTimeSeconds: o.waitTimeSeconds ?? 20,\n        VisibilityTimeout: vt, MessageSystemAttributeNames: ['ApproximateReceiveCount', 'MessageGroupId'], MessageAttributeNames: ['All'],\n      }), { abortSignal: o.signal });\n      messages = res.Messages ?? [];\n    } catch (e) {\n      if (o.signal.aborted) break;\n      onError(e);\n      await new Promise((r) => setTimeout(r, 1_000)); // SDK の再試行を使い切った後の失敗。少し待って続ける\n      continue;\n    }\n    const done: Message[] = [];\n    const work = async (m: Message) => {\n      // 処理が長引いても他のコンシューマーへ再配信されないよう、可視性タイムアウトを延ばし続ける\n      const timer = setInterval(() => {\n        client.send(new ChangeMessageVisibilityCommand({ QueueUrl: queueUrl, ReceiptHandle: m.ReceiptHandle, VisibilityTimeout: vt })).catch((e: unknown) => onError(e, m));\n      }, o.heartbeatIntervalMs ?? (vt * 1000) / 2);\n      try { await handler(m); done.push(m); return true; } catch (e) { onError(e, m); return false; } finally { clearInterval(timer); }\n    };\n    if (fifo) {\n      const failedGroups = new Set<string>();\n      for (const m of messages) {\n        const g = m.Attributes?.MessageGroupId ?? '';\n        if (failedGroups.has(g)) continue;\n        if (!(await work(m))) failedGroups.add(g);\n      }\n    } else {\n      await Promise.all(messages.map(work));\n    }\n    if (done.length) {\n      const res = await client.send(new DeleteMessageBatchCommand({ QueueUrl: queueUrl, Entries: done.map((m, i) => ({ Id: String(i), ReceiptHandle: m.ReceiptHandle })) }));\n      // 削除に失敗した分は再配信される（冪等なハンドラーなら害はない）\n      for (const f of res.Failed ?? []) onError(new Error(`DeleteMessageBatch に失敗: ${f.Code}`), done[Number(f.Id)]);\n    }\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// 使用例: ECS タスクなど常駐プロセスでの送信と受信ループ。IAM ロールに sqs:SendMessage / ReceiveMessage / DeleteMessage / ChangeMessageVisibility を付ける。\nimport { createSqsClient, runConsumer, sendMessages } from './awsSqsQueue';\n\nconst sqs = createSqsClient();\nconst queueUrl = process.env.QUEUE_URL ?? 'https://sqs.ap-northeast-1.amazonaws.com/123456789012/jobs.fifo';\n\nconst { sent, failed } = await sendMessages(sqs, queueUrl, [\n  { body: JSON.stringify({ type: 'invoice.created', id: 'inv-1' }), groupId: 'tenant-1', deduplicationId: 'invoice.created:inv-1' },\n  { body: JSON.stringify({ type: 'invoice.paid', id: 'inv-1' }), groupId: 'tenant-1', deduplicationId: 'invoice.paid:inv-1' },\n]);\nconsole.log(`送信 ${sent} 件`, failed.length ? `失敗 ${failed.length} 件` : '');\n\n// SIGTERM（ECS の停止・デプロイ）で受信をやめ、処理中の分を終えてから抜ける\nconst ac = new AbortController();\nprocess.once('SIGTERM', () => ac.abort());\n\nawait runConsumer(sqs, queueUrl, async (message) => {\n  const job = JSON.parse(message.Body ?? '{}') as { type: string; id: string };\n  console.log('処理', job.type, job.id, '受信回数', message.Attributes?.ApproximateReceiveCount);\n  // ここで業務処理（冪等に）。投げると削除されず、可視性タイムアウト後に再配信される\n}, { signal: ac.signal, visibilityTimeout: 60 });\n\nsqs.destroy();\n",
+      "role": "example"
+    },
+    {
+      "name": "awsSqsQueue.test.ts",
+      "language": "typescript",
+      "code": "import {\n  ChangeMessageVisibilityCommand, DeleteMessageBatchCommand, ReceiveMessageCommand, SQSClient, type Message,\n} from '@aws-sdk/client-sqs';\nimport { describe, expect, it } from 'vitest';\nimport { chunkSqsBatch, runConsumer, sendMessages, sqsMessageSize, type OutgoingMessage } from './awsSqsQueue';\n\ntype Cmd = { input: Record<string, unknown> };\nconst STD = 'https://sqs.ap-northeast-1.amazonaws.com/123456789012/jobs';\nconst FIFO = `${STD}.fifo`;\n\n/** send をコマンドの型で振り分ける偽物に差し替えた SQSClient（資格情報は使われない）。 */\nfunction fakeSqs(handler: (cmd: Cmd, opts?: { abortSignal?: AbortSignal }) => unknown) {\n  const c = new SQSClient({ region: 'ap-northeast-1', credentials: { accessKeyId: 'AKIDTESTONLY', secretAccessKey: 'test-only-secret' } });\n  const calls: Cmd[] = [];\n  (c as unknown as { send: (cmd: Cmd, opts?: { abortSignal?: AbortSignal }) => Promise<unknown> }).send = async (cmd, opts) => { calls.push(cmd); return handler(cmd, opts); };\n  return { c, calls };\n}\nconst entries = (cmd: Cmd) => cmd.input.Entries as Record<string, unknown>[];\n\ndescribe('chunkSqsBatch', () => {\n  it('10 件ごと、かつ合計サイズの上限で分ける', () => {\n    const msgs: OutgoingMessage[] = Array.from({ length: 23 }, (_, i) => ({ body: `m${i}` }));\n    expect(chunkSqsBatch(msgs).map((c) => c.length)).toEqual([10, 10, 3]);\n    const big = Array.from({ length: 4 }, () => ({ body: 'x'.repeat(100 * 1024) }));\n    expect(chunkSqsBatch(big).map((c) => c.length)).toEqual([2, 2]);\n    expect(() => chunkSqsBatch([{ body: 'x'.repeat(256 * 1024 + 1) }])).toThrow(RangeError);\n    expect(sqsMessageSize({ body: 'あ', attributes: { k: 'v' } })).toBe(3 + 1 + 6 + 1);\n  });\n});\n\ndescribe('sendMessages', () => {\n  it('サーバー側の失敗だけ再送し、SenderFault は failed に返す', async () => {\n    let n = 0;\n    const { c, calls } = fakeSqs((cmd) => {\n      const es = entries(cmd);\n      if (n++ === 0) return { Successful: es.slice(2).map((e) => ({ Id: e.Id })), Failed: [{ Id: '0', SenderFault: false, Code: 'InternalError' }, { Id: '1', SenderFault: true, Code: 'InvalidParameterValue', Message: 'bad' }] };\n      return { Successful: es.map((e) => ({ Id: e.Id })), Failed: [] };\n    });\n    const r = await sendMessages(c, STD, [{ body: 'a' }, { body: 'b' }, { body: 'c', attributes: { type: 'x' } }], { sleep: async () => {} });\n    expect(r.sent).toBe(2);\n    expect(r.failed).toEqual([{ message: { body: 'b' }, code: 'InvalidParameterValue', reason: 'bad' }]);\n    expect(calls).toHaveLength(2);\n    expect(entries(calls[1]!).map((e) => e.MessageBody)).toEqual(['a']);\n    expect(entries(calls[0]!)[2]!.MessageAttributes).toEqual({ type: { DataType: 'String', StringValue: 'x' } });\n  });\n  it('FIFO は MessageGroupId / MessageDeduplicationId を付け、groupId が無ければ送らない', async () => {\n    const { c, calls } = fakeSqs((cmd) => ({ Successful: entries(cmd).map((e) => ({ Id: e.Id })) }));\n    await sendMessages(c, FIFO, [{ body: 'a', groupId: 'user-1', deduplicationId: 'evt-1' }]);\n    expect(entries(calls[0]!)[0]).toMatchObject({ MessageGroupId: 'user-1', MessageDeduplicationId: 'evt-1' });\n    expect(entries(calls[0]!)[0]!.DelaySeconds).toBeUndefined();\n    await expect(sendMessages(c, FIFO, [{ body: 'b' }])).rejects.toThrow(/groupId/);\n  });\n});\n\ndescribe('runConsumer', () => {\n  it('ロングポーリングで受け、成功分だけ DeleteMessageBatch、処理中は可視性を延長し、abort で止まる', async () => {\n    const ac = new AbortController();\n    let receives = 0;\n    const { c, calls } = fakeSqs((cmd, opts) => {\n      if (cmd instanceof ReceiveMessageCommand) {\n        expect(opts?.abortSignal).toBe(ac.signal);\n        if (receives++ > 0) { ac.abort(); return { Messages: [] }; }\n        return { Messages: [{ MessageId: '1', ReceiptHandle: 'r1', Body: 'ok' }, { MessageId: '2', ReceiptHandle: 'r2', Body: 'ng' }, { MessageId: '3', ReceiptHandle: 'r3', Body: 'slow' }] };\n      }\n      if (cmd instanceof DeleteMessageBatchCommand) return { Successful: [], Failed: [] };\n      return {};\n    });\n    const errors: unknown[] = [];\n    await runConsumer(c, STD, async (m: Message) => {\n      if (m.Body === 'ng') throw new Error('処理失敗');\n      if (m.Body === 'slow') await new Promise((r) => setTimeout(r, 40));\n    }, { signal: ac.signal, visibilityTimeout: 60, heartbeatIntervalMs: 10, onError: (e) => errors.push(e) });\n    const recv = calls.find((x) => x instanceof ReceiveMessageCommand)!;\n    expect(recv.input).toMatchObject({ WaitTimeSeconds: 20, MaxNumberOfMessages: 10, VisibilityTimeout: 60 });\n    const del = calls.filter((x) => x instanceof DeleteMessageBatchCommand);\n    expect(del).toHaveLength(1);\n    expect(entries(del[0]!).map((e) => e.ReceiptHandle).sort()).toEqual(['r1', 'r3']);\n    const ext = calls.filter((x) => x instanceof ChangeMessageVisibilityCommand);\n    expect(ext.length).toBeGreaterThanOrEqual(2);\n    expect(ext.every((x) => x.input.ReceiptHandle === 'r3' && x.input.VisibilityTimeout === 60)).toBe(true);\n    expect(errors).toHaveLength(1);\n  });\n  it('FIFO は順に処理し、失敗したグループの後続は処理も削除もしない', async () => {\n    const ac = new AbortController();\n    const msg = (id: string, g: string): Message => ({ MessageId: id, ReceiptHandle: `r${id}`, Body: id, Attributes: { MessageGroupId: g } });\n    let first = true;\n    const { c, calls } = fakeSqs((cmd) => {\n      if (cmd instanceof ReceiveMessageCommand) {\n        if (!first) { ac.abort(); return {}; }\n        first = false;\n        return { Messages: [msg('1', 'A'), msg('2', 'B'), msg('3', 'A'), msg('4', 'B')] };\n      }\n      return { Failed: [] };\n    });\n    const seen: string[] = [];\n    await runConsumer(c, FIFO, async (m) => { seen.push(m.Body!); if (m.Body === '1') throw new Error('x'); }, { signal: ac.signal, onError: () => {} });\n    expect(seen).toEqual(['1', '2', '4']);\n    const del = calls.find((x) => x instanceof DeleteMessageBatchCommand)!;\n    expect(entries(del).map((e) => e.ReceiptHandle)).toEqual(['r2', 'r4']);\n  });\n  it('受信中に abort されたら（中断のエラーでも）静かに終わる', async () => {\n    const ac = new AbortController();\n    const { c } = fakeSqs(() => { ac.abort(); throw Object.assign(new Error('Request aborted'), { name: 'AbortError' }); });\n    const errors: unknown[] = [];\n    await runConsumer(c, STD, async () => {}, { signal: ac.signal, onError: (e) => errors.push(e) });\n    expect(errors).toHaveLength(0);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "SendMessageBatch を 10 件・合計サイズの上限で分割して送り、サーバー側の失敗だけを再送する。受信はロングポーリングのループで、処理中は ChangeMessageVisibility で延長し、成功分を DeleteMessageBatch で消し、AbortSignal で止める。",
+    "useCases": [
+      "AWS の SQS を TypeScript から公式 SDK で使う案件の実装で。",
+      "SendMessageBatch を 10 件・合計サイズの上限で分割して送り、サーバー側の失敗だけを再送する。受信はロングポーリングのループで、処理中は ChangeMessageVisibility で延長し、成功分を DeleteMessageBatch で消し、AbortSignal で止める。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "awsSqsQueue.ts",
+      "AWS",
+      "SQS",
+      "SQS を公式 SDK で使いたい",
+      "SQS のバッチ送信",
+      "SQS のロングポーリングで受信ループ",
+      "SQS の可視性タイムアウトを延長",
+      "aws",
+      "sqs",
+      "queue",
+      "fifo",
+      "long-polling",
+      "iam-role",
+      "official-sdk"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@aws-sdk/client-sqs",
+        "range": "^3.1179.0",
+        "kind": "runtime",
+        "notes": "公式 SDK（AWS SDK for JavaScript v3）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @aws-sdk/client-sqs。",
+      "認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "awsSqsQueue.ts",
+        "name": "createSqsClient",
+        "declaration": "export function createSqsClient(region = process.env.AWS_REGION): SQSClient;"
+      },
+      {
+        "file": "awsSqsQueue.ts",
+        "name": "OutgoingMessage",
+        "declaration": "export interface OutgoingMessage {\n  body: string;\n  /** FIFO キューでは必須（同じグループ内で順序が保たれる）。 */\n  groupId?: string;\n  /** FIFO の重複排除 ID（5 分間）。キューで ContentBasedDeduplication を有効にしていなければ必須。 */\n  deduplicationId?: string;\n  /** 標準キューのみ（FIFO はキュー単位の遅延のみ）。 */\n  delaySeconds?: number;\n  attributes?: Record<string, string>;\n}"
+      },
+      {
+        "file": "awsSqsQueue.ts",
+        "name": "SendResult",
+        "declaration": "export interface SendResult { sent: number; failed: { message: OutgoingMessage; code?: string; reason?: string }[] }"
+      },
+      {
+        "file": "awsSqsQueue.ts",
+        "name": "SQS_BATCH_MAX_ENTRIES",
+        "declaration": "export const SQS_BATCH_MAX_ENTRIES"
+      },
+      {
+        "file": "awsSqsQueue.ts",
+        "name": "SQS_DEFAULT_MAX_BATCH_BYTES",
+        "declaration": "export const SQS_DEFAULT_MAX_BATCH_BYTES"
+      },
+      {
+        "file": "awsSqsQueue.ts",
+        "name": "sqsMessageSize",
+        "declaration": "export const sqsMessageSize"
+      },
+      {
+        "file": "awsSqsQueue.ts",
+        "name": "chunkSqsBatch",
+        "declaration": "export function chunkSqsBatch(messages: OutgoingMessage[], maxBytes = SQS_DEFAULT_MAX_BATCH_BYTES): OutgoingMessage[][];"
+      },
+      {
+        "file": "awsSqsQueue.ts",
+        "name": "sendMessages",
+        "declaration": "export async function sendMessages(client: SQSClient, queueUrl: string, messages: OutgoingMessage[], o: { maxAttempts?: number; maxBatchBytes?: number; sleep?: (ms: number) => Promise<void> } = {}): Promise<SendResult>;"
+      },
+      {
+        "file": "awsSqsQueue.ts",
+        "name": "ConsumerOptions",
+        "declaration": "export interface ConsumerOptions {\n  signal: AbortSignal;\n  /** 1 回の受信件数（1〜10）。 */\n  maxMessages?: number;\n  /** ロングポーリングの待ち秒数（最大 20）。空受信の課金とループの空回りを減らす。 */\n  waitTimeSeconds?: number;\n  /** 受信時に設定し、処理中に延ばす可視性タイムアウト（秒）。 */\n  visibilityTimeout?: number;\n  /** 延長の間隔（既定は visibilityTimeout の半分）。 */\n  heartbeatIntervalMs?: number;\n  onError?: (err: unknown, message?: Message) => void;\n}"
+      },
+      {
+        "file": "awsSqsQueue.ts",
+        "name": "runConsumer",
+        "declaration": "export async function runConsumer(client: SQSClient, queueUrl: string, handler: (message: Message) => Promise<void>, o: ConsumerOptions): Promise<void>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル awsSqsQueue.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（awsSqsQueue.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "必要な権限は sqs:SendMessage / ReceiveMessage / DeleteMessage / ChangeMessageVisibility。配信は少なくとも 1 回なのでハンドラーは冪等にする。サイズ上限の既定は 256 KiB で、キューの MaximumMessageSize を上げている場合は maxBatchBytes で広げる。Lambda のイベントソースで受ける場合は awsLambdaHandlers や biz-library の sqsBatch.ts を使う。",
+      "同梱テスト（send を差し替えた SQSClient）で分割・SenderFault とサーバー側失敗の扱い・FIFO の属性、受信ループの削除対象・可視性の延長・FIFO のグループ単位の飛ばし・abort での停止を確認。実際の AWS への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（awsSqsQueue.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/aws/awsSqsQueue.ts",
+    "commit": null,
+    "sha256": "e354072ef6a0f713751d38b32e575589e990d9a86e869d6d8208579ef54d683a",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "awsSqsQueue.ts",
+      "path": "scripts/catalog/cloud-library/aws/awsSqsQueue.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "79a4df324e5dba363c5f62ab9cf2270e6fa8ee24b06ac2a2385fc4d789e6cd95",
+    "checkedAt": "2026-11-28T09:27:02.836Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.296Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.836Z"
+      }
+    ]
+  }
+}

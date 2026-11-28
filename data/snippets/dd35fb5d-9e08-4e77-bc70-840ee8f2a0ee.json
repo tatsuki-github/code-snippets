@@ -1,0 +1,305 @@
+{
+  "schemaVersion": 2,
+  "id": "dd35fb5d-9e08-4e77-bc70-840ee8f2a0ee",
+  "title": "Amazon S3 のオブジェクト操作（Python・boto3 公式 SDK 版・IAM ロール：上書き禁止の put・get・head の 404・list_objects_v2 のページネーター・署名付き GET / PUT）",
+  "description": "boto3 の S3 クライアントを受け取り、IfNoneMatch による作成のみのアップロード、bytes での取得、head での存在確認、get_paginator('list_objects_v2') による一覧、削除、generate_presigned_url による署名付き GET / PUT URL の発行を行う。\n前提・注意: 必要な権限は s3:PutObject / GetObject / ListBucket / DeleteObject。signature_version='s3v4' を指定しないと署名付き URL が旧方式で作られることがあるため create_s3_client で明示している。有効期限は最大 7 日だが、IAM ロールの一時資格情報ではセッションの失効時刻で先に切れる。\n動作環境: Python 3.10 以上。pip install boto3 botocore。\n認証: 認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。\n検証: 同梱テスト（botocore の Stubber）で IfNoneMatch と 412、NoSuchKey / 404、ContinuationToken のページングを確認し、署名付き URL は本物の generate_presigned_url でオフライン生成して確認。boto3 1.44.13 で実行。実際の AWS への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "AWS",
+    "Python",
+    "S3"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "aws",
+    "クラウド",
+    "公式SDK",
+    "S3",
+    "aws",
+    "s3",
+    "object-storage",
+    "presigned-url",
+    "boto3",
+    "python",
+    "official-sdk",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "aws_s3_storage.py",
+      "language": "python",
+      "code": "\"\"\"Amazon S3 のオブジェクト操作（boto3・公式 SDK 版）。\n\n資格情報は既定のチェーン（Lambda / ECS / EC2 の IAM ロール、ローカルは AWS_PROFILE 等）に任せ、コードにキーを書かない。\n提供: put（ContentType・IfNoneMatch='*' で上書き禁止）・get を bytes で・head で存在確認（404 → None）・\nget_paginator('list_objects_v2') での一覧・削除・generate_presigned_url による署名付き GET / PUT（有効期限は最大 7 日）。\n再試行は botocore の standard モードに任せ、ここでは重ねない。\n\"\"\"\nfrom __future__ import annotations\n\nimport os\nfrom dataclasses import dataclass, field\nfrom datetime import datetime\nfrom typing import Any, Iterator, Mapping, Optional, Union\nfrom urllib.parse import quote\n\nimport boto3\nfrom botocore.config import Config\nfrom botocore.exceptions import ClientError\n\n#: SigV4 の署名付き URL の有効期限の上限（7 日）。IAM ロールの一時資格情報では、セッションの失効時刻で先に切れる。\nS3_PRESIGN_MAX_SECONDS = 7 * 24 * 60 * 60\n\n\ndef create_s3_client(region: Optional[str] = None) -> Any:\n    \"\"\"リージョンは引数か AWS_REGION。資格情報は渡さない（既定のチェーン）。\n\n    signature_version='s3v4' を明示する（省略すると generate_presigned_url が旧方式の SigV2 になることがある）。\n    \"\"\"\n    region = region or os.environ.get(\"AWS_REGION\")\n    if not region:\n        raise ValueError(\"リージョンを引数か環境変数 AWS_REGION で指定してください\")\n    return boto3.client(\"s3\", region_name=region, config=Config(signature_version=\"s3v4\", retries={\"mode\": \"standard\"}))\n\n\nclass S3ObjectExistsError(Exception):\n    \"\"\"overwrite=False の put で、同じキーが既にある（412 PreconditionFailed）。\"\"\"\n\n    def __init__(self, bucket: str, key: str) -> None:\n        super().__init__(f\"s3://{bucket}/{key} は既に存在します（上書き禁止）\")\n        self.bucket = bucket\n        self.key = key\n\n\n@dataclass\nclass S3ObjectInfo:\n    key: str\n    size: int\n    etag: Optional[str] = None\n    last_modified: Optional[datetime] = None\n    content_type: Optional[str] = None\n    metadata: dict[str, str] = field(default_factory=dict)\n\n\n@dataclass\nclass S3GetResult(S3ObjectInfo):\n    body: bytes = b\"\"\n\n\ndef _error_code(e: ClientError) -> str:\n    return str(e.response.get(\"Error\", {}).get(\"Code\", \"\"))\n\n\ndef _status(e: ClientError) -> Optional[int]:\n    return e.response.get(\"ResponseMetadata\", {}).get(\"HTTPStatusCode\")\n\n\ndef _is_not_found(e: ClientError) -> bool:\n    return _error_code(e) in (\"404\", \"NoSuchKey\", \"NotFound\") or _status(e) == 404\n\n\ndef _check_key(key: str) -> str:\n    if not key or key.startswith(\"/\") or len(key.encode(\"utf-8\")) > 1024:\n        raise ValueError(f\"オブジェクトキーが不正です（空・先頭の / ・1024 バイト超）: {key!r}\")\n    return key\n\n\ndef _check_expires(seconds: int) -> int:\n    if not isinstance(seconds, int) or not 1 <= seconds <= S3_PRESIGN_MAX_SECONDS:\n        raise ValueError(f\"有効期限は 1〜{S3_PRESIGN_MAX_SECONDS} 秒の整数で指定してください: {seconds}\")\n    return seconds\n\n\nclass S3Storage:\n    \"\"\"1 つのバケットに対する読み書き。client は boto3.client('s3') を渡す（テストでは Stubber を付けたもの）。\"\"\"\n\n    def __init__(self, client: Any, bucket: str) -> None:\n        if not bucket:\n            raise ValueError(\"バケット名が必要です\")\n        self.client = client\n        self.bucket = bucket\n\n    def put(\n        self,\n        key: str,\n        body: Union[bytes, str],\n        *,\n        content_type: Optional[str] = None,\n        overwrite: bool = True,\n        metadata: Optional[Mapping[str, str]] = None,\n        cache_control: Optional[str] = None,\n    ) -> dict[str, Optional[str]]:\n        \"\"\"アップロードする。overwrite=False なら作成のみ（同時に作ろうとしても片方だけ成功）。\"\"\"\n        data = body.encode(\"utf-8\") if isinstance(body, str) else body\n        params: dict[str, Any] = {\n            \"Bucket\": self.bucket,\n            \"Key\": _check_key(key),\n            \"Body\": data,\n            \"ContentType\": content_type or (\"text/plain; charset=utf-8\" if isinstance(body, str) else \"application/octet-stream\"),\n        }\n        if metadata:\n            params[\"Metadata\"] = dict(metadata)\n        if cache_control:\n            params[\"CacheControl\"] = cache_control\n        if not overwrite:\n            params[\"IfNoneMatch\"] = \"*\"\n        try:\n            res = self.client.put_object(**params)\n        except ClientError as e:\n            # 412 = 既にある。409 ConditionalRequestConflict（同じキーへの同時書き込み）は再試行してよい失敗なのでそのまま投げる。\n            if not overwrite and (_status(e) == 412 or _error_code(e) == \"PreconditionFailed\"):\n                raise S3ObjectExistsError(self.bucket, key) from None\n            raise\n        return {\"etag\": res.get(\"ETag\"), \"version_id\": res.get(\"VersionId\")}\n\n    def get(self, key: str) -> Optional[S3GetResult]:\n        \"\"\"中身を bytes で読む。無ければ None。大きいファイルは res['Body'].iter_chunks() でストリームのまま扱う。\"\"\"\n        try:\n            res = self.client.get_object(Bucket=self.bucket, Key=_check_key(key))\n        except ClientError as e:\n            if _is_not_found(e):\n                return None\n            raise\n        stream = res[\"Body\"]\n        try:\n            data = stream.read()\n        finally:\n            stream.close()\n        return S3GetResult(\n            key=key, size=res.get(\"ContentLength\", len(data)), etag=res.get(\"ETag\"), last_modified=res.get(\"LastModified\"),\n            content_type=res.get(\"ContentType\"), metadata=res.get(\"Metadata\", {}), body=data,\n        )\n\n    def head(self, key: str) -> Optional[S3ObjectInfo]:\n        \"\"\"存在確認とメタデータ。HEAD は本文が無いので 404 は Error.Code '404' で返る。\"\"\"\n        try:\n            res = self.client.head_object(Bucket=self.bucket, Key=_check_key(key))\n        except ClientError as e:\n            if _is_not_found(e):\n                return None\n            raise\n        return S3ObjectInfo(\n            key=key, size=res.get(\"ContentLength\", 0), etag=res.get(\"ETag\"), last_modified=res.get(\"LastModified\"),\n            content_type=res.get(\"ContentType\"), metadata=res.get(\"Metadata\", {}),\n        )\n\n    def exists(self, key: str) -> bool:\n        return self.head(key) is not None\n\n    def list(self, prefix: str = \"\", *, page_size: int = 1000) -> Iterator[S3ObjectInfo]:\n        \"\"\"prefix 配下を順に列挙する（ContinuationToken はページネーターが辿る）。\"\"\"\n        paginator = self.client.get_paginator(\"list_objects_v2\")\n        for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix, PaginationConfig={\"PageSize\": page_size}):\n            for c in page.get(\"Contents\", []):\n                yield S3ObjectInfo(key=c[\"Key\"], size=c.get(\"Size\", 0), etag=c.get(\"ETag\"), last_modified=c.get(\"LastModified\"))\n\n    def delete(self, key: str) -> None:\n        \"\"\"削除する。無いキーでも成功する（S3 の DELETE は冪等）。\"\"\"\n        self.client.delete_object(Bucket=self.bucket, Key=_check_key(key))\n\n    def presign_get(self, key: str, expires_in: int = 900, *, download_name: Optional[str] = None) -> str:\n        \"\"\"ダウンロード用の署名付き GET。download_name で保存名（Content-Disposition: attachment）を指定する。\"\"\"\n        params: dict[str, Any] = {\"Bucket\": self.bucket, \"Key\": _check_key(key)}\n        if download_name:\n            params[\"ResponseContentDisposition\"] = f\"attachment; filename*=UTF-8''{quote(download_name, safe='')}\"\n        return str(self.client.generate_presigned_url(\"get_object\", Params=params, ExpiresIn=_check_expires(expires_in)))\n\n    def presign_put(self, key: str, content_type: str, expires_in: int = 900) -> str:\n        \"\"\"ブラウザから直接アップロードさせる署名付き PUT。送信側は同じ Content-Type ヘッダーで PUT する（違えば 403）。\"\"\"\n        params = {\"Bucket\": self.bucket, \"Key\": _check_key(key), \"ContentType\": content_type}\n        return str(self.client.generate_presigned_url(\"put_object\", Params=params, ExpiresIn=_check_expires(expires_in)))\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"使用例: Lambda / ECS などの IAM ロールで動かす（キーは書かない）。\n\n必要な権限: s3:PutObject / GetObject / ListBucket / DeleteObject。\n\"\"\"\nimport json\nimport os\n\nfrom aws_s3_storage import S3ObjectExistsError, S3Storage, create_s3_client\n\nstorage = S3Storage(create_s3_client(), os.environ.get(\"BUCKET_NAME\", \"my-app-bucket\"))\n\n# 作成のみ（同じキーがあればスキップ）\ntry:\n    storage.put(\"reports/2026-11.json\", json.dumps({\"total\": 42}), content_type=\"application/json\", overwrite=False)\nexcept S3ObjectExistsError:\n    print(\"既に作成済みなのでスキップ\")\n\nreport = storage.get(\"reports/2026-11.json\")\nprint(json.loads(report.body) if report else \"無し\")\n\nfor obj in storage.list(\"reports/\"):\n    print(obj.key, obj.size)\n\n# ブラウザへ渡す URL（15 分）。PUT は同じ Content-Type で送ってもらう。\nprint(storage.presign_get(\"reports/2026-11.json\", 900, download_name=\"11月レポート.json\"))\nprint(storage.presign_put(\"uploads/avatar.png\", \"image/png\", 300))\n\nstorage.delete(\"reports/2026-11.json\")\n",
+      "role": "example"
+    },
+    {
+      "name": "test_aws_s3_storage.py",
+      "language": "python",
+      "code": "\"\"\"aws_s3_storage のテスト。botocore の Stubber で SDK の本物の入出力の形を確かめる（ネットワークなし）。\"\"\"\nfrom __future__ import annotations\n\nimport io\nfrom urllib.parse import parse_qs, quote, unquote, urlparse\n\nimport boto3\nimport pytest\nfrom botocore.config import Config\nfrom botocore.response import StreamingBody\nfrom botocore.stub import ANY, Stubber\n\nfrom aws_s3_storage import S3_PRESIGN_MAX_SECONDS, S3ObjectExistsError, S3Storage, create_s3_client\n\n\n@pytest.fixture()\ndef client():\n    # テスト用のダミー資格情報（署名付き URL をオフラインで作るためだけ。実在のキーではない）。\n    # create_s3_client と同じく s3v4 を指定する（指定しないと署名付き URL が旧方式の SigV2 で作られることがある）\n    return boto3.client(\n        \"s3\", region_name=\"ap-northeast-1\", aws_access_key_id=\"AKIDTESTONLY\", aws_secret_access_key=\"test-only-secret\",\n        config=Config(signature_version=\"s3v4\"),\n    )\n\n\ndef _body(data: bytes) -> StreamingBody:\n    return StreamingBody(io.BytesIO(data), len(data))\n\n\ndef test_put_と_get(client):\n    s = S3Storage(client, \"bkt\")\n    with Stubber(client) as st:\n        st.add_response(\n            \"put_object\", {\"ETag\": '\"e1\"'},\n            {\"Bucket\": \"bkt\", \"Key\": \"a.json\", \"Body\": b'{\"x\":1}', \"ContentType\": \"application/json\", \"Metadata\": {\"owner\": \"u1\"}},\n        )\n        st.add_response(\n            \"get_object\", {\"Body\": _body(b'{\"x\":1}'), \"ContentLength\": 7, \"ContentType\": \"application/json\", \"Metadata\": {\"owner\": \"u1\"}},\n            {\"Bucket\": \"bkt\", \"Key\": \"a.json\"},\n        )\n        assert s.put(\"a.json\", '{\"x\":1}', content_type=\"application/json\", metadata={\"owner\": \"u1\"}) == {\"etag\": '\"e1\"', \"version_id\": None}\n        got = s.get(\"a.json\")\n        st.assert_no_pending_responses()\n    assert got is not None and got.body == b'{\"x\":1}' and got.metadata == {\"owner\": \"u1\"} and got.size == 7\n\n\ndef test_上書き禁止は_IfNoneMatch_で_412_を独自エラーにする(client):\n    s = S3Storage(client, \"bkt\")\n    with Stubber(client) as st:\n        st.add_response(\"put_object\", {\"ETag\": '\"e1\"'}, {\"Bucket\": \"bkt\", \"Key\": \"k\", \"Body\": ANY, \"ContentType\": ANY, \"IfNoneMatch\": \"*\"})\n        st.add_client_error(\"put_object\", service_error_code=\"PreconditionFailed\", http_status_code=412, expected_params={\"Bucket\": \"bkt\", \"Key\": \"k\", \"Body\": ANY, \"ContentType\": ANY, \"IfNoneMatch\": \"*\"})\n        s.put(\"k\", b\"v1\", overwrite=False)\n        with pytest.raises(S3ObjectExistsError):\n            s.put(\"k\", b\"v2\", overwrite=False)\n\n\ndef test_無いキーは_None_他のエラーは投げる(client):\n    s = S3Storage(client, \"bkt\")\n    with Stubber(client) as st:\n        st.add_client_error(\"get_object\", service_error_code=\"NoSuchKey\", http_status_code=404)\n        st.add_client_error(\"head_object\", service_error_code=\"404\", http_status_code=404)\n        st.add_response(\"head_object\", {\"ContentLength\": 3, \"ETag\": '\"x\"'}, {\"Bucket\": \"bkt\", \"Key\": \"k\"})\n        st.add_client_error(\"head_object\", service_error_code=\"403\", http_status_code=403)\n        assert s.get(\"none\") is None\n        assert s.exists(\"none\") is False\n        info = s.head(\"k\")\n        assert info is not None and info.size == 3\n        with pytest.raises(Exception) as ei:\n            s.head(\"k\")\n        assert \"403\" in str(ei.value)\n\n\ndef test_不正なキーは送信前に拒否する(client):\n    s = S3Storage(client, \"bkt\")\n    with Stubber(client):  # 応答を積んでいないので、送信されれば失敗する\n        with pytest.raises(ValueError):\n            s.put(\"\", b\"x\")\n        with pytest.raises(ValueError):\n            s.get(\"/abs\")\n\n\ndef test_list_は継続トークンを辿る(client):\n    s = S3Storage(client, \"bkt\")\n    with Stubber(client) as st:\n        st.add_response(\n            \"list_objects_v2\",\n            {\"Contents\": [{\"Key\": \"logs/0.txt\", \"Size\": 1}, {\"Key\": \"logs/1.txt\", \"Size\": 2}], \"IsTruncated\": True, \"NextContinuationToken\": \"t1\"},\n            {\"Bucket\": \"bkt\", \"Prefix\": \"logs/\", \"MaxKeys\": 2},\n        )\n        st.add_response(\n            \"list_objects_v2\", {\"Contents\": [{\"Key\": \"logs/2.txt\", \"Size\": 3}], \"IsTruncated\": False},\n            {\"Bucket\": \"bkt\", \"Prefix\": \"logs/\", \"MaxKeys\": 2, \"ContinuationToken\": \"t1\"},\n        )\n        keys = [o.key for o in s.list(\"logs/\", page_size=2)]\n        st.assert_no_pending_responses()\n    assert keys == [\"logs/0.txt\", \"logs/1.txt\", \"logs/2.txt\"]\n\n\ndef test_delete(client):\n    s = S3Storage(client, \"bkt\")\n    with Stubber(client) as st:\n        st.add_response(\"delete_object\", {}, {\"Bucket\": \"bkt\", \"Key\": \"k\"})\n        s.delete(\"k\")\n        st.assert_no_pending_responses()\n\n\ndef test_署名付き_GET_は有効期限と保存名を含む(client):\n    url = urlparse(S3Storage(client, \"bkt\").presign_get(\"dir/レポート.pdf\", 600, download_name=\"報告書.pdf\"))\n    q = parse_qs(url.query)\n    assert url.hostname == \"bkt.s3.amazonaws.com\" or url.hostname.startswith(\"bkt.s3.\")\n    assert unquote(url.path) == \"/dir/レポート.pdf\"\n    assert q[\"X-Amz-Expires\"] == [\"600\"]\n    assert q[\"X-Amz-Algorithm\"] == [\"AWS4-HMAC-SHA256\"]\n    assert q[\"response-content-disposition\"] == [f\"attachment; filename*=UTF-8''{quote('報告書.pdf', safe='')}\"]\n\n\ndef test_署名付き_PUT_と有効期限の上限(client):\n    s = S3Storage(client, \"bkt\")\n    q = parse_qs(urlparse(s.presign_put(\"up/a.png\", \"image/png\", 300)).query)\n    assert q[\"X-Amz-Expires\"] == [\"300\"]\n    assert \"content-type\" in q[\"X-Amz-SignedHeaders\"][0].split(\";\")\n    with pytest.raises(ValueError):\n        s.presign_get(\"k\", S3_PRESIGN_MAX_SECONDS + 1)\n    with pytest.raises(ValueError):\n        s.presign_put(\"k\", \"text/plain\", 0)\n\n\ndef test_create_s3_client_はリージョンが必要(monkeypatch):\n    monkeypatch.delenv(\"AWS_REGION\", raising=False)\n    with pytest.raises(ValueError):\n        create_s3_client()\n    assert create_s3_client(\"us-west-2\").meta.region_name == \"us-west-2\"\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "boto3 の S3 クライアントを受け取り、IfNoneMatch による作成のみのアップロード、bytes での取得、head での存在確認、get_paginator('list_objects_v2') による一覧、削除、generate_presigned_url による署名付き GET / PUT URL の発行を行う。",
+    "useCases": [
+      "AWS の S3 を Python から公式 SDK で使う案件の実装で。",
+      "boto3 の S3 クライアントを受け取り、IfNoneMatch による作成のみのアップロード、bytes での取得、head での存在確認、get_paginator('list_objects_v2') による一覧、削除、generate_presigned_url による署名付き GET / PUT URL の発行を行う。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "aws_s3_storage.py",
+      "AWS",
+      "S3",
+      "boto3 で S3 を使いたい",
+      "boto3 で署名付き URL",
+      "boto3 の head_object で 404 を None に",
+      "aws",
+      "s3",
+      "object-storage",
+      "presigned-url",
+      "boto3",
+      "python",
+      "official-sdk"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "os",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "datetime",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "urllib.parse",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "boto3",
+        "range": ">=1.35.0",
+        "kind": "runtime",
+        "notes": "pip install boto3。pip install boto3。公式 SDK。"
+      },
+      {
+        "name": "botocore.config",
+        "range": ">=1.35.0",
+        "kind": "runtime",
+        "notes": "pip install botocore。boto3 に同梱（Config・ClientError）。put_object の IfNoneMatch に対応した版が必要。"
+      },
+      {
+        "name": "botocore.exceptions",
+        "range": ">=1.35.0",
+        "kind": "runtime",
+        "notes": "pip install botocore。boto3 に同梱（Config・ClientError）。put_object の IfNoneMatch に対応した版が必要。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install boto3 botocore。",
+      "認証はアクセスキーを書かず、既定の資格情報チェーン（Lambda / ECS の IAM ロール、ローカルは AWS SSO などのプロファイル）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "aws_s3_storage.py",
+        "name": "create_s3_client",
+        "declaration": "def create_s3_client(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "S3ObjectExistsError",
+        "declaration": "class S3ObjectExistsError"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "S3ObjectInfo",
+        "declaration": "class S3ObjectInfo"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "S3GetResult",
+        "declaration": "class S3GetResult"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "_error_code",
+        "declaration": "def _error_code(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "_status",
+        "declaration": "def _status(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "_is_not_found",
+        "declaration": "def _is_not_found(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "_check_key",
+        "declaration": "def _check_key(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "_check_expires",
+        "declaration": "def _check_expires(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "S3Storage",
+        "declaration": "class S3Storage"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "put",
+        "declaration": "def put(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "get",
+        "declaration": "def get(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "head",
+        "declaration": "def head(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "exists",
+        "declaration": "def exists(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "list",
+        "declaration": "def list(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "delete",
+        "declaration": "def delete(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "presign_get",
+        "declaration": "def presign_get(...)"
+      },
+      {
+        "file": "aws_s3_storage.py",
+        "name": "presign_put",
+        "declaration": "def presign_put(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル aws_s3_storage.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_aws_s3_storage.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "必要な権限は s3:PutObject / GetObject / ListBucket / DeleteObject。signature_version='s3v4' を指定しないと署名付き URL が旧方式で作られることがあるため create_s3_client で明示している。有効期限は最大 7 日だが、IAM ロールの一時資格情報ではセッションの失効時刻で先に切れる。",
+      "同梱テスト（botocore の Stubber）で IfNoneMatch と 412、NoSuchKey / 404、ContinuationToken のページングを確認し、署名付き URL は本物の generate_presigned_url でオフライン生成して確認。boto3 1.44.13 で実行。実際の AWS への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_aws_s3_storage.py）を実行する（pip install boto3 botocore pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/aws/aws_s3_storage.py",
+    "commit": null,
+    "sha256": "4e74806766b944c3c6444efff03114d9e4d29b7e4d871bb528017c711dcfe9dd",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "aws_s3_storage.py",
+      "path": "scripts/catalog/cloud-library/aws/aws_s3_storage.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "aaf1f943e4372e828d4a28f11889e3e15ad6adcf7b27461da8a9a48d0176830a",
+    "checkedAt": "2026-11-28T09:27:02.866Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（9 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.795Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.866Z"
+      }
+    ]
+  }
+}

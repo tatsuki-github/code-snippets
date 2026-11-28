@@ -1,0 +1,289 @@
+{
+  "schemaVersion": 2,
+  "id": "a3d1209a-912c-4835-b254-35864f25cfa2",
+  "title": "Azure Blob Storage の操作（Python・公式 SDK・マネージド ID：上書き禁止のアップロード・404 は None・接頭辞の一覧とページング・ユーザー委任 SAS）",
+  "description": "azure-storage-blob の BlobServiceClient を資格情報で使い、Content-Type 付きで上書きしないアップロード、ダウンロード（404 は None）、exists、冪等な削除、接頭辞と継続トークンでの一覧、アカウントキーなしのユーザー委任 SAS（委任キーの使い回し・時計ずれ対策・有効期限の上限）を提供する。\n前提・注意: 読み書きと委任キーの取得には「ストレージ BLOB データ共同作成者」（読み取りだけなら閲覧者または BLOB 委任者）が必要。ユーザー委任 SAS と委任キーは最長 7 日。SAS URL 自体が鍵なのでログに出さない。download は全体をメモリに読むので大きいものは chunks() で読む。接続文字列だけで動く SDK なしの TypeScript 版は pc-library にある。\n動作環境: Python 3.10 以上。pip install azure-storage-blob azure-core。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テスト（偽のサービス・コンテナー・BLOB と本物の ItemPaged）で上書き禁止・404・接頭辞の一覧と継続トークンを確認し、SAS は本物の generate_blob_sas でオフライン生成して sp・st（5 分前）・se・rscd と委任キーの使い回し・取り直しを確認。実際の Azure への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "Python",
+    "Blob Storage"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Blob Storage",
+    "azure",
+    "python",
+    "blob-storage",
+    "object-storage",
+    "sas",
+    "user-delegation-sas",
+    "managed-identity",
+    "official-sdk",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azure_blob_storage.py",
+      "language": "python",
+      "code": "\"\"\"Azure Blob Storage のよく使う操作。公式 SDK（azure-storage-blob）+ マネージド ID / DefaultAzureCredential。\n\n- アップロードは既定で上書きしない（``overwrite=False``。既にあれば BlobAlreadyExistsError）。Content-Type も付ける。\n- ダウンロード・削除は 404 を None / False にする（削除は冪等）。\n- 一覧は接頭辞 + 継続トークンでページングする（API のページングにそのまま使える）。\n- 共有用 URL はユーザー委任 SAS（アカウントキー不要）。委任キーは最長 7 日なので使い回し、期限前に取り直す。\n  開始時刻は時計のずれを見込んで少し過去にし、有効期限には上限を設ける。\n\n必要なロール: 読み書きは「ストレージ BLOB データ共同作成者」。委任キーの取得（generateUserDelegationKey）も\nこのロールに含まれる（読み取り専用なら「ストレージ BLOB データ閲覧者」または「ストレージ BLOB 委任者」）。\n\"\"\"\nfrom __future__ import annotations\n\nimport threading\nfrom collections.abc import Callable, Iterator, Mapping\nfrom dataclasses import dataclass\nfrom datetime import datetime, timedelta, timezone\nfrom typing import IO, Any, Optional, Union\n\nfrom azure.core.credentials import TokenCredential\nfrom azure.core.exceptions import ResourceExistsError, ResourceNotFoundError\nfrom azure.storage.blob import (\n    BlobSasPermissions,\n    BlobServiceClient,\n    ContentSettings,\n    UserDelegationKey,\n    generate_blob_sas,\n)\n\nBlobData = Union[bytes, str, IO[bytes]]\n\nCLOCK_SKEW = timedelta(minutes=5)  # SAS の開始を少し過去にする（クライアントとサーバーの時計のずれ対策）\nMAX_SAS_TTL = timedelta(days=7)  # ユーザー委任 SAS（と委任キー）の上限\nDELEGATION_KEY_TTL = timedelta(days=1)  # 委任キーを取り直す間隔\n\n\nclass BlobAlreadyExistsError(Exception):\n    \"\"\"overwrite=False で既に同名の BLOB がある（409）。\"\"\"\n\n\n@dataclass(frozen=True)\nclass BlobEntry:\n    name: str\n    size: int\n    content_type: Optional[str]\n    last_modified: Optional[datetime]\n    etag: Optional[str]\n\n\n@dataclass(frozen=True)\nclass BlobPage:\n    entries: list[BlobEntry]\n    continuation_token: Optional[str]\n\n\ndef create_blob_service_client(account_name: str, credential: TokenCredential, **kwargs: Any) -> BlobServiceClient:\n    \"\"\"https://<account>.blob.core.windows.net に資格情報で接続する（プロセスで 1 つを使い回す）。\"\"\"\n    if not account_name.isalnum() or not 3 <= len(account_name) <= 24:\n        raise ValueError(f\"ストレージアカウント名が不正です（英数字 3〜24 文字）: {account_name}\")\n    return BlobServiceClient(f\"https://{account_name}.blob.core.windows.net\", credential=credential, **kwargs)\n\n\nclass BlobStore:\n    \"\"\"1 つのコンテナーを操作する。\"\"\"\n\n    def __init__(\n        self,\n        service: BlobServiceClient,\n        container: str,\n        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),\n    ) -> None:\n        if not service.account_name:\n            raise ValueError(\"BlobServiceClient からアカウント名を取得できません\")\n        self._service = service\n        self._account_name: str = service.account_name\n        self._container = container\n        self._cc = service.get_container_client(container)\n        self._now = now\n        self._key_lock = threading.Lock()\n        self._key: Optional[UserDelegationKey] = None\n        self._key_expiry: Optional[datetime] = None\n\n    def upload(\n        self,\n        name: str,\n        data: BlobData,\n        *,\n        content_type: str = \"application/octet-stream\",\n        cache_control: Optional[str] = None,\n        metadata: Optional[Mapping[str, str]] = None,\n        overwrite: bool = False,\n    ) -> str:\n        \"\"\"アップロードして ETag を返す。大きなファイルは SDK がブロックに分けて送る（max_concurrency で並列化）。\"\"\"\n        try:\n            result = self._cc.get_blob_client(name).upload_blob(\n                data,\n                overwrite=overwrite,\n                content_settings=ContentSettings(content_type=content_type, cache_control=cache_control),\n                metadata=dict(metadata) if metadata else None,\n            )\n        except ResourceExistsError as e:\n            raise BlobAlreadyExistsError(f\"BLOB は既に存在します: {self._container}/{name}\") from e\n        return str(result.get(\"etag\", \"\"))\n\n    def download(self, name: str) -> Optional[bytes]:\n        \"\"\"全体をメモリに読む。なければ None。大きいものは download_blob().chunks() で少しずつ読む。\"\"\"\n        try:\n            return self._cc.get_blob_client(name).download_blob().readall()\n        except ResourceNotFoundError:\n            return None\n\n    def download_text(self, name: str, encoding: str = \"utf-8\") -> Optional[str]:\n        data = self.download(name)\n        return None if data is None else data.decode(encoding)\n\n    def exists(self, name: str) -> bool:\n        return bool(self._cc.get_blob_client(name).exists())\n\n    def delete(self, name: str) -> bool:\n        \"\"\"スナップショットごと削除。既に無ければ False（冪等）。\"\"\"\n        try:\n            self._cc.delete_blob(name, delete_snapshots=\"include\")\n            return True\n        except ResourceNotFoundError:\n            return False\n\n    def list_page(\n        self, prefix: str = \"\", *, page_size: int = 100, continuation_token: Optional[str] = None\n    ) -> BlobPage:\n        \"\"\"接頭辞で 1 ページ分を一覧する。返した継続トークンを次回に渡す（None なら最後）。\"\"\"\n        if not 1 <= page_size <= 5000:\n            raise ValueError(\"page_size は 1〜5000 にしてください\")\n        pages = self._cc.list_blobs(name_starts_with=prefix or None, results_per_page=page_size).by_page(\n            continuation_token=continuation_token\n        )\n        try:\n            entries = [_entry(b) for b in next(pages)]\n        except StopIteration:\n            return BlobPage([], None)\n        return BlobPage(entries, getattr(pages, \"continuation_token\", None) or None)\n\n    def iter_names(self, prefix: str = \"\") -> Iterator[str]:\n        \"\"\"接頭辞に一致する全 BLOB 名（SDK が継続トークンを追う）。\"\"\"\n        for b in self._cc.list_blobs(name_starts_with=prefix or None):\n            yield b.name\n\n    def generate_read_url(\n        self,\n        name: str,\n        ttl: timedelta = timedelta(minutes=15),\n        *,\n        download_as: Optional[str] = None,\n        write: bool = False,\n    ) -> str:\n        \"\"\"ユーザー委任 SAS 付きの URL を返す（既定は読み取り専用・15 分）。URL はログに出さない。\n\n        download_as を渡すと Content-Disposition: attachment; filename=… で返させる。\n        write=True はブラウザーから直接アップロードさせる用途（作成・書き込みのみ許可）。\n        \"\"\"\n        if ttl <= timedelta(0) or ttl > MAX_SAS_TTL:\n            raise ValueError(\"ttl は 0 より大きく 7 日以下にしてください\")\n        now = self._now()\n        expiry = now + ttl\n        key = self._delegation_key(now, expiry)\n        permission = BlobSasPermissions(create=True, write=True) if write else BlobSasPermissions(read=True)\n        extra: dict[str, Any] = {}\n        if download_as:\n            safe = download_as.replace('\"', \"\").replace(\"\\r\", \"\").replace(\"\\n\", \"\")\n            extra[\"content_disposition\"] = f'attachment; filename=\"{safe}\"'\n        sas = generate_blob_sas(\n            account_name=self._account_name,\n            container_name=self._container,\n            blob_name=name,\n            user_delegation_key=key,\n            permission=permission,\n            start=now - CLOCK_SKEW,\n            expiry=expiry,\n            **extra,\n        )\n        return f\"{self._cc.get_blob_client(name).url}?{sas}\"\n\n    def _delegation_key(self, now: datetime, needed_until: datetime) -> UserDelegationKey:\n        \"\"\"委任キーを使い回す。SAS の期限より先に切れるなら取り直す（キーの期限を超える SAS は無効になる）。\"\"\"\n        with self._key_lock:\n            if self._key is None or self._key_expiry is None or self._key_expiry < needed_until:\n                key_expiry = min(now + MAX_SAS_TTL, max(needed_until, now + DELEGATION_KEY_TTL))\n                self._key = self._service.get_user_delegation_key(\n                    key_start_time=now - CLOCK_SKEW, key_expiry_time=key_expiry\n                )\n                self._key_expiry = key_expiry\n            return self._key\n\n\ndef _entry(b: Any) -> BlobEntry:\n    settings = getattr(b, \"content_settings\", None)\n    return BlobEntry(\n        name=b.name,\n        size=int(getattr(b, \"size\", 0) or 0),\n        content_type=getattr(settings, \"content_type\", None),\n        last_modified=getattr(b, \"last_modified\", None),\n        etag=getattr(b, \"etag\", None),\n    )\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"Blob Storage をマネージド ID / az login で使う例（アカウントキー・接続文字列・SAS の埋め込みなし）。\n\n前提: 実行する ID に「ストレージ BLOB データ共同作成者」をストレージアカウント（またはコンテナー）単位で割り当てる。\n環境変数: STORAGE_ACCOUNT（アカウント名）、STORAGE_CONTAINER。\n\"\"\"\nimport json\nimport os\nfrom datetime import timedelta\n\nfrom azure.identity import DefaultAzureCredential\n\nfrom azure_blob_storage import BlobAlreadyExistsError, BlobStore, create_blob_service_client\n\ncredential = DefaultAzureCredential()\nservice = create_blob_service_client(os.environ[\"STORAGE_ACCOUNT\"], credential)  # プロセスで 1 つ\nstore = BlobStore(service, os.environ[\"STORAGE_CONTAINER\"])\n\ntry:\n    store.upload(\"reports/2026-11.json\", json.dumps({\"total\": 42}), content_type=\"application/json\")\nexcept BlobAlreadyExistsError:\n    print(\"既にあるので上書きしない\")\n\nprint(store.download_text(\"reports/2026-11.json\"))\n\n# 一覧（API のページング用: 継続トークンを返す）\npage = store.list_page(\"reports/\", page_size=100)\nprint([e.name for e in page.entries], \"more\" if page.continuation_token else \"end\")\n\n# 15 分だけ読める URL（ユーザー委任 SAS）。URL 自体が鍵なのでログ・チャットに貼らない。\nurl = store.generate_read_url(\"reports/2026-11.json\", timedelta(minutes=15), download_as=\"report.json\")\nprint(\"SAS URL generated:\", len(url) > 0)\n\nstore.delete(\"reports/2026-11.json\")\nservice.close()\ncredential.close()\n",
+      "role": "example"
+    },
+    {
+      "name": "test_azure_blob_storage.py",
+      "language": "python",
+      "code": "import base64\nfrom datetime import datetime, timedelta, timezone\nfrom types import SimpleNamespace\nfrom urllib.parse import parse_qs, urlsplit\n\nimport pytest\nfrom azure.core.exceptions import ResourceExistsError, ResourceNotFoundError\nfrom azure.core.paging import ItemPaged\nfrom azure.storage.blob import UserDelegationKey\n\nfrom azure_blob_storage import BlobAlreadyExistsError, BlobStore, create_blob_service_client\n\nNOW = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)\n\n\nclass FakeBlob:\n    def __init__(self, store: dict, name: str) -> None:\n        self.store, self.name = store, name\n        self.url = f\"https://acct.blob.core.windows.net/files/{name.replace(' ', '%20')}\"\n\n    def upload_blob(self, data, overwrite=False, content_settings=None, metadata=None):\n        if self.name in self.store and not overwrite:\n            raise ResourceExistsError(\"BlobAlreadyExists\")\n        body = data.encode() if isinstance(data, str) else data\n        self.store[self.name] = SimpleNamespace(\n            name=self.name, size=len(body), data=body, etag=f\"etag-{len(self.store)}\",\n            content_settings=content_settings, metadata=metadata, last_modified=NOW,\n        )\n        return {\"etag\": self.store[self.name].etag}\n\n    def download_blob(self):\n        if self.name not in self.store:\n            raise ResourceNotFoundError(\"BlobNotFound\")\n        return SimpleNamespace(readall=lambda: self.store[self.name].data)\n\n    def exists(self):\n        return self.name in self.store\n\n\nclass FakeContainer:\n    def __init__(self) -> None:\n        self.store: dict = {}\n        self.list_calls: list = []\n\n    def get_blob_client(self, name):\n        return FakeBlob(self.store, name)\n\n    def delete_blob(self, name, delete_snapshots=None):\n        assert delete_snapshots == \"include\"\n        if name not in self.store:\n            raise ResourceNotFoundError(\"BlobNotFound\")\n        del self.store[name]\n\n    def list_blobs(self, name_starts_with=None, results_per_page=None):\n        self.list_calls.append((name_starts_with, results_per_page))\n        rows = [b for n, b in sorted(self.store.items()) if n.startswith(name_starts_with or \"\")]\n        size = results_per_page or 5000\n\n        def get_next(token):\n            start = int(token or 0)\n            return start, rows[start : start + size]\n\n        def extract(resp):\n            start, chunk = resp\n            nxt = start + len(chunk)\n            return (str(nxt) if nxt < len(rows) else None), iter(chunk)\n\n        return ItemPaged(get_next, extract)\n\n\nclass FakeService:\n    account_name = \"acct\"\n\n    def __init__(self) -> None:\n        self.container = FakeContainer()\n        self.key_requests: list = []\n\n    def get_container_client(self, name):\n        assert name == \"files\"\n        return self.container\n\n    def get_user_delegation_key(self, key_start_time, key_expiry_time):\n        self.key_requests.append((key_start_time, key_expiry_time))\n        k = UserDelegationKey()\n        k.signed_oid, k.signed_tid = \"oid-1\", \"tid-1\"\n        k.signed_start = key_start_time.strftime(\"%Y-%m-%dT%H:%M:%SZ\")\n        k.signed_expiry = key_expiry_time.strftime(\"%Y-%m-%dT%H:%M:%SZ\")\n        k.signed_service, k.signed_version = \"b\", \"2025-01-05\"\n        k.value = base64.b64encode(b\"0\" * 32).decode()\n        return k\n\n\n@pytest.fixture()\ndef env():\n    clock = [NOW]\n    svc = FakeService()\n    return BlobStore(svc, \"files\", now=lambda: clock[0]), svc, clock  # type: ignore[arg-type]\n\n\ndef test_upload_does_not_overwrite_by_default(env):\n    store, svc, _ = env\n    assert store.upload(\"a.json\", b\"{}\", content_type=\"application/json\").startswith(\"etag-\")\n    assert svc.container.store[\"a.json\"].content_settings.content_type == \"application/json\"\n    with pytest.raises(BlobAlreadyExistsError):\n        store.upload(\"a.json\", b\"{}\")\n    store.upload(\"a.json\", \"新しい\", overwrite=True)\n    assert store.download_text(\"a.json\") == \"新しい\"\n\n\ndef test_download_exists_delete_handle_missing(env):\n    store, _, _ = env\n    assert store.download(\"none\") is None and store.exists(\"none\") is False\n    store.upload(\"x\", b\"1\")\n    assert store.exists(\"x\") and store.delete(\"x\") is True and store.delete(\"x\") is False\n\n\ndef test_list_page_by_prefix_with_continuation(env):\n    store, svc, _ = env\n    for n in [\"logs/1\", \"logs/2\", \"logs/3\", \"other/1\"]:\n        store.upload(n, b\"x\", content_type=\"text/plain\")\n    p1 = store.list_page(\"logs/\", page_size=2)\n    p2 = store.list_page(\"logs/\", page_size=2, continuation_token=p1.continuation_token)\n    assert [e.name for e in p1.entries] == [\"logs/1\", \"logs/2\"] and p1.continuation_token\n    assert [e.name for e in p2.entries] == [\"logs/3\"] and p2.continuation_token is None\n    assert p1.entries[0].content_type == \"text/plain\" and p1.entries[0].size == 1\n    assert svc.container.list_calls[0] == (\"logs/\", 2)\n    assert list(store.iter_names(\"other/\")) == [\"other/1\"]\n    with pytest.raises(ValueError):\n        store.list_page(page_size=0)\n\n\ndef test_user_delegation_sas_is_read_only_with_skew_and_cached_key(env):\n    store, svc, clock = env\n    url = store.generate_read_url(\"report 1.pdf\", timedelta(minutes=15), download_as='re\"port.pdf')\n    parts = urlsplit(url)\n    q = parse_qs(parts.query)\n    assert parts.path == \"/files/report%201.pdf\"\n    assert q[\"sp\"] == [\"r\"] and q[\"skoid\"] == [\"oid-1\"] and \"sig\" in q\n    assert q[\"st\"] == [\"2026-11-28T11:55:00Z\"] and q[\"se\"] == [\"2026-11-28T12:15:00Z\"]\n    assert q[\"rscd\"] == ['attachment; filename=\"report.pdf\"']\n    assert \"sv\" in q and \"AccountKey\" not in url\n    # 委任キーは使い回す\n    clock[0] = NOW + timedelta(hours=1)\n    store.generate_read_url(\"b\", timedelta(minutes=5))\n    assert len(svc.key_requests) == 1\n    # キーの期限を超える SAS を求めたら取り直す（キーは最長 7 日）\n    store.generate_read_url(\"b\", timedelta(days=3))\n    assert len(svc.key_requests) == 2\n    start, expiry = svc.key_requests[1]\n    assert expiry - start <= timedelta(days=7, minutes=5)\n\n\ndef test_write_sas_and_ttl_limits(env):\n    store, _, _ = env\n    q = parse_qs(urlsplit(store.generate_read_url(\"up.bin\", write=True)).query)\n    assert q[\"sp\"] == [\"cw\"]\n    with pytest.raises(ValueError):\n        store.generate_read_url(\"x\", timedelta(days=8))\n    with pytest.raises(ValueError):\n        store.generate_read_url(\"x\", timedelta(0))\n\n\ndef test_account_name_validation():\n    with pytest.raises(ValueError):\n        create_blob_service_client(\"bad-name\", credential=object())  # type: ignore[arg-type]\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "azure-storage-blob の BlobServiceClient を資格情報で使い、Content-Type 付きで上書きしないアップロード、ダウンロード（404 は None）、exists、冪等な削除、接頭辞と継続トークンでの一覧、アカウントキーなしのユーザー委任 SAS（委任キーの使い回し・時計ずれ対策・有効期限の上限）を提供する。",
+    "useCases": [
+      "Azure の Blob Storage を Python から公式 SDK で使う案件の実装で。",
+      "azure-storage-blob の BlobServiceClient を資格情報で使い、Content-Type 付きで上書きしないアップロード、ダウンロード（404 は None）、exists、冪等な削除、接頭辞と継続トークンでの一覧、アカウントキーなしのユーザー委任 SAS（委任キーの使い回し・時計ずれ対策・有効期限の上限）を提供する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azure_blob_storage.py",
+      "Azure",
+      "Blob Storage",
+      "Python で Blob Storage を公式 SDK で使いたい",
+      "ユーザー委任 SAS を Python で作る",
+      "アカウントキーなしで SAS URL を発行",
+      "Blob を上書きせずにアップロード",
+      "Blob を接頭辞で一覧してページング",
+      "azure",
+      "python",
+      "blob-storage",
+      "object-storage",
+      "sas",
+      "user-delegation-sas",
+      "managed-identity",
+      "official-sdk"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "threading",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "collections.abc",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "datetime",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "azure.core.credentials",
+        "range": ">=1.31.0",
+        "kind": "runtime",
+        "notes": "pip install azure-core。pip install azure-core（各 Azure SDK の依存として入る）。例外・MatchConditions・資格情報の型。"
+      },
+      {
+        "name": "azure.core.exceptions",
+        "range": ">=1.31.0",
+        "kind": "runtime",
+        "notes": "pip install azure-core。pip install azure-core（各 Azure SDK の依存として入る）。例外・MatchConditions・資格情報の型。"
+      },
+      {
+        "name": "azure.storage.blob",
+        "range": ">=12.19.0",
+        "kind": "runtime",
+        "notes": "pip install azure-storage-blob。pip install azure-storage-blob。公式 SDK。12.31 で検証。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install azure-storage-blob azure-core。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azure_blob_storage.py",
+        "name": "BlobAlreadyExistsError",
+        "declaration": "class BlobAlreadyExistsError"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "BlobEntry",
+        "declaration": "class BlobEntry"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "BlobPage",
+        "declaration": "class BlobPage"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "create_blob_service_client",
+        "declaration": "def create_blob_service_client(...)"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "BlobStore",
+        "declaration": "class BlobStore"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "upload",
+        "declaration": "def upload(...)"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "download",
+        "declaration": "def download(...)"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "download_text",
+        "declaration": "def download_text(...)"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "exists",
+        "declaration": "def exists(...)"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "delete",
+        "declaration": "def delete(...)"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "list_page",
+        "declaration": "def list_page(...)"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "iter_names",
+        "declaration": "def iter_names(...)"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "generate_read_url",
+        "declaration": "def generate_read_url(...)"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "_delegation_key",
+        "declaration": "def _delegation_key(...)"
+      },
+      {
+        "file": "azure_blob_storage.py",
+        "name": "_entry",
+        "declaration": "def _entry(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azure_blob_storage.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_azure_blob_storage.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "読み書きと委任キーの取得には「ストレージ BLOB データ共同作成者」（読み取りだけなら閲覧者または BLOB 委任者）が必要。ユーザー委任 SAS と委任キーは最長 7 日。SAS URL 自体が鍵なのでログに出さない。download は全体をメモリに読むので大きいものは chunks() で読む。接続文字列だけで動く SDK なしの TypeScript 版は pc-library にある。",
+      "同梱テスト（偽のサービス・コンテナー・BLOB と本物の ItemPaged）で上書き禁止・404・接頭辞の一覧と継続トークンを確認し、SAS は本物の generate_blob_sas でオフライン生成して sp・st（5 分前）・se・rscd と委任キーの使い回し・取り直しを確認。実際の Azure への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_azure_blob_storage.py）を実行する（pip install azure-storage-blob azure-core pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azure_blob_storage.py",
+    "commit": null,
+    "sha256": "9cb9f002c6aff0df5279b1bfe73d45721f0f4efec7ac657360e45de8d9023838",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azure_blob_storage.py",
+      "path": "scripts/catalog/cloud-library/azure/azure_blob_storage.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "a29a8e5d61eaf94ac215c3bab2648e361dded63d1ef9ee3f5d61745401657dfa",
+    "checkedAt": "2026-11-28T09:27:02.849Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（6 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.779Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.849Z"
+      }
+    ]
+  }
+}

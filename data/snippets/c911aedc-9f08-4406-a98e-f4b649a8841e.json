@@ -1,0 +1,283 @@
+{
+  "schemaVersion": 2,
+  "id": "c911aedc-9f08-4406-a98e-f4b649a8841e",
+  "title": "Durable Functions の承認待ちと監視（Python v2・df.Blueprint：wait_for_external_event と create_timer を task_any・タイマーの cancel・raise_event の HTTP・continue_as_new の監視）",
+  "description": "承認依頼を送って外部イベントと期限のタイマーを task_any で競わせ、承認が先なら残ったタイマーを cancel、期限が先ならエスカレーションする。承認の HTTP は Easy Auth のサインイン名が承認者本人で実行中のときだけ raise_event する。監視パターンは状態を確認し、未完了ならタイマーで待って continue_as_new する。\n前提・注意: 承認の HTTP は auth_level=ANONYMOUS で、App Service 認証（Easy Auth）を必ず有効にする（無効だと x-ms-client-principal-name を偽装できる）。期限切れ判定の時刻は起動側で入力に入れ、オーケストレーター内で現在時刻を取らない。既定では同じ instanceId で起動すると実行中でも上書きされるので、監視の起動前に状態を確かめている。\n動作環境: Python 3.10 以上。pip install azure-functions-durable azure-functions。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テスト（偽の context とタイマー・外部イベントのタスク）で承認時のタイマー cancel・却下（JSON 文字列のイベント）・期限切れのエスカレーションと上限・監視の continue_as_new と終了条件を確認し、HTTP は偽のクライアントで 202・401・403・404・409・422 を確認。Functions ホストでの実行は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "Python",
+    "Durable Functions"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Durable Functions",
+    "azure",
+    "python",
+    "durable-functions",
+    "human-interaction",
+    "approval",
+    "external-event",
+    "monitor",
+    "continue-as-new",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azure_durable_human_interaction.py",
+      "language": "python",
+      "code": "\"\"\"Durable Functions（Python v2）の「人の操作を待つ」パターンと「監視」パターン。\n\n承認待ち（approval_workflow）:\n  依頼を送る → wait_for_external_event と create_timer（期限）を task_any で競わせる。\n  承認が先なら残ったタイマーを cancel（しないと期限まで終了しない）、期限が先ならエスカレーション。\n承認の HTTP（POST /api/approvals/{instance_id}/decision）:\n  実行中か・呼び出した人が承認者本人かを確かめてから raise_event で結果を届ける。\n  本人確認は App Service 認証（Easy Auth）が付けるヘッダー x-ms-client-principal-name を使う\n  （Easy Auth を有効にすると外部からこのヘッダーを偽装できない。無効のまま公開しないこと）。\n監視（job_monitor）:\n  状態を確認 → 終わっていなければタイマーで待って continue_as_new（履歴を毎回リセットして肥大化を防ぐ）。\n  期限（expiresAt）は起動側で決めて入力に入れる（オーケストレーター内で現在時刻を取らない）。\n\nオーケストレーターは決定的に書く（current_utc_datetime を使い、datetime.now()・I/O はアクティビティへ）。\nこのファイルでは from __future__ import annotations を使わない（ワーカーがバインドの型注釈を実体で検査する）。\n\"\"\"\nimport json\nimport logging\nfrom collections.abc import Generator\nfrom datetime import datetime, timedelta, timezone\nfrom typing import Any, Optional, cast\n\nimport azure.durable_functions as df\nimport azure.functions as func\nfrom azure.durable_functions.models.Task import TimerTask\n\nlog = logging.getLogger(__name__)\nbp = df.Blueprint()\n\nAPPROVAL_EVENT = \"ApprovalDecision\"\nMAX_TIMEOUT_HOURS = 24 * 30\nOrchestration = Generator[Any, Any, Any]\n_ACTIVE = {df.OrchestrationRuntimeStatus.Pending, df.OrchestrationRuntimeStatus.Running}\n\n\n# ---- アクティビティ ----\n\n@bp.activity_trigger(input_name=\"request\")\ndef send_approval_request(request: dict) -> None:\n    # 実際はメールや Teams に承認リンクを送る（instanceId を含める）\n    log.info(\"承認依頼: request_id=%s approver=%s\", request.get(\"requestId\"), request.get(\"approver\"))\n\n\n@bp.activity_trigger(input_name=\"decision\")\ndef apply_decision(decision: dict) -> dict:\n    return {**decision, \"applied\": True}\n\n\n@bp.activity_trigger(input_name=\"request\")\ndef escalate(request: dict) -> None:\n    log.warning(\"承認期限切れ: request_id=%s\", request.get(\"requestId\"))\n\n\n@bp.activity_trigger(input_name=\"job_id\")\ndef check_job_status(job_id: str) -> dict:\n    return {\"jobId\": job_id, \"state\": \"Running\"}  # 実際は外部ジョブの API を呼ぶ\n\n\n@bp.activity_trigger(input_name=\"result\")\ndef notify_job_result(result: dict) -> None:\n    log.info(\"ジョブ結果: %s\", result)\n\n\n# ---- オーケストレーター ----\n\ndef approval_workflow(context: df.DurableOrchestrationContext) -> Orchestration:\n    \"\"\"入力: {\"requestId\": \"...\", \"approver\": \"user@example.com\", \"timeoutHours\": 72}。\"\"\"\n    req = context.get_input() or {}\n    hours = min(float(req.get(\"timeoutHours\", 72)), MAX_TIMEOUT_HOURS)\n    yield context.call_activity(\"send_approval_request\", {**req, \"instanceId\": context.instance_id})\n    context.set_custom_status({\"state\": \"waiting\", \"approver\": req.get(\"approver\")})\n\n    timer = cast(TimerTask, context.create_timer(context.current_utc_datetime + timedelta(hours=hours)))\n    decision_task = context.wait_for_external_event(APPROVAL_EVENT)\n    winner = yield context.task_any([decision_task, timer])\n\n    if winner is decision_task:\n        if not timer.is_completed:\n            timer.cancel()  # 残ったタイマーがあるとインスタンスが期限まで完了しない\n        decision = _as_dict(decision_task.result)\n        approved = decision.get(\"approved\") is True\n        result = yield context.call_activity(\n            \"apply_decision\", {\"requestId\": req.get(\"requestId\"), \"approved\": approved, \"by\": decision.get(\"by\")}\n        )\n        context.set_custom_status({\"state\": \"approved\" if approved else \"rejected\"})\n        return result\n    yield context.call_activity(\"escalate\", req)\n    context.set_custom_status({\"state\": \"timed_out\"})\n    return {\"requestId\": req.get(\"requestId\"), \"approved\": False, \"timedOut\": True}\n\n\ndef job_monitor(context: df.DurableOrchestrationContext) -> Orchestration:\n    \"\"\"入力: {\"jobId\": \"...\", \"pollSeconds\": 60, \"expiresAt\": \"2026-11-28T12:00:00+00:00\"}。\"\"\"\n    inp = context.get_input() or {}\n    now = context.current_utc_datetime\n    expires_at = datetime.fromisoformat(inp[\"expiresAt\"])\n    if now >= expires_at:\n        yield context.call_activity(\"notify_job_result\", {\"jobId\": inp[\"jobId\"], \"state\": \"MonitorExpired\"})\n        return {\"jobId\": inp[\"jobId\"], \"state\": \"MonitorExpired\"}\n\n    status = yield context.call_activity(\"check_job_status\", inp[\"jobId\"])\n    if status.get(\"state\") in (\"Succeeded\", \"Failed\", \"Canceled\"):\n        yield context.call_activity(\"notify_job_result\", status)\n        return status\n\n    poll = max(10, int(inp.get(\"pollSeconds\", 60)))\n    yield context.create_timer(min(now + timedelta(seconds=poll), expires_at))\n    context.continue_as_new(inp)  # 同じ入力で新しい周回を始める（履歴はリセットされる）\n    return None\n\n\nfor _fn in (approval_workflow, job_monitor):\n    bp.orchestration_trigger(context_name=\"context\", orchestration=_fn.__name__)(_fn)\n\n\ndef _as_dict(value: Any) -> dict:\n    if isinstance(value, str):\n        try:\n            value = json.loads(value)\n        except ValueError:\n            return {}\n    return value if isinstance(value, dict) else {}\n\n\n# ---- HTTP ----\n\ndef _json(body: Any, status: int) -> func.HttpResponse:\n    return func.HttpResponse(json.dumps(body, ensure_ascii=False), status_code=status, mimetype=\"application/json\")\n\n\ndef _problem(status: int, title: str) -> func.HttpResponse:\n    return func.HttpResponse(\n        json.dumps({\"type\": \"about:blank\", \"title\": title, \"status\": status}, ensure_ascii=False),\n        status_code=status, mimetype=\"application/problem+json\", charset=\"utf-8\",\n    )\n\n\nasync def submit_decision(req: func.HttpRequest, client: df.DurableOrchestrationClient) -> func.HttpResponse:\n    instance_id = req.route_params.get(\"instance_id\", \"\")\n    caller = (req.headers.get(\"x-ms-client-principal-name\") or \"\").strip().lower()\n    if not caller:\n        return _problem(401, \"サインインが必要です（App Service 認証を有効にしてください）\")\n    try:\n        body = req.get_json()\n    except ValueError:\n        return _problem(400, \"本文が JSON として読めません\")\n    if not isinstance(body, dict) or not isinstance(body.get(\"approved\"), bool):\n        return _problem(422, \"approved（true / false）が必要です\")\n    status = await client.get_status(instance_id, show_input=True)\n    if status is None or status.runtime_status is None:\n        return _problem(404, \"承認依頼が見つかりません\")\n    if status.runtime_status not in _ACTIVE:\n        return _problem(409, \"この承認依頼は既に終わっています\")\n    approver = str(_as_dict(status.input_).get(\"approver\", \"\")).strip().lower()\n    if approver != caller:\n        return _problem(403, \"この依頼の承認者ではありません\")\n    await client.raise_event(instance_id, APPROVAL_EVENT, {\"approved\": body[\"approved\"], \"by\": caller})\n    return _json({\"instanceId\": instance_id, \"accepted\": True}, 202)\n\n\nasync def start_monitor(req: func.HttpRequest, client: df.DurableOrchestrationClient,\n                        now: Optional[datetime] = None) -> func.HttpResponse:\n    try:\n        body = req.get_json()\n    except ValueError:\n        return _problem(400, \"本文が JSON として読めません\")\n    job_id = body.get(\"jobId\") if isinstance(body, dict) else None\n    if not isinstance(job_id, str) or not job_id or any(c in job_id for c in \"/\\\\#?\"):\n        return _problem(422, \"jobId が必要です（/ \\\\ # ? は使えません）\")\n    hours = min(float(body.get(\"maxHours\", 6)), 72)\n    started = now or datetime.now(timezone.utc)  # クライアント関数では現在時刻を使ってよい\n    inp = {\"jobId\": job_id, \"pollSeconds\": int(body.get(\"pollSeconds\", 60)),\n           \"expiresAt\": (started + timedelta(hours=hours)).isoformat()}\n    instance_id = f\"monitor-{job_id}\"  # ジョブごとに 1 つ\n    existing = await client.get_status(instance_id)\n    # 既定（host.json の overridableExistingInstanceStates=AnyState）では実行中でも上書きされるので先に確かめる\n    if existing is not None and existing.runtime_status in _ACTIVE | {df.OrchestrationRuntimeStatus.ContinuedAsNew}:\n        return _problem(409, f\"{instance_id} は監視中です\")\n    await client.start_new(\"job_monitor\", instance_id, inp)\n    return client.create_check_status_response(req, instance_id)\n\n\nasync def start_approval(req: func.HttpRequest, client: df.DurableOrchestrationClient) -> func.HttpResponse:\n    try:\n        body = req.get_json()\n    except ValueError:\n        return _problem(400, \"本文が JSON として読めません\")\n    if not isinstance(body, dict) or not body.get(\"requestId\") or not body.get(\"approver\"):\n        return _problem(422, \"requestId と approver が必要です\")\n    instance_id = await client.start_new(\"approval_workflow\", None, body)\n    return client.create_check_status_response(req, instance_id)\n\n\n@bp.function_name(\"StartApproval\")\n@bp.route(route=\"approvals\", methods=[func.HttpMethod.POST], auth_level=func.AuthLevel.FUNCTION)\n@bp.durable_client_input(client_name=\"client\")\nasync def http_start_approval(req: func.HttpRequest, client) -> func.HttpResponse:\n    return await start_approval(req, client)\n\n\n@bp.function_name(\"SubmitApprovalDecision\")\n@bp.route(route=\"approvals/{instance_id}/decision\", methods=[func.HttpMethod.POST], auth_level=func.AuthLevel.ANONYMOUS)\n@bp.durable_client_input(client_name=\"client\")\nasync def http_submit_decision(req: func.HttpRequest, client) -> func.HttpResponse:\n    # 関数キーではなく Easy Auth のサインインで守る（承認者がブラウザーから押すため）\n    return await submit_decision(req, client)\n\n\n@bp.function_name(\"StartJobMonitor\")\n@bp.route(route=\"monitors\", methods=[func.HttpMethod.POST], auth_level=func.AuthLevel.FUNCTION)\n@bp.durable_client_input(client_name=\"client\")\nasync def http_start_monitor(req: func.HttpRequest, client) -> func.HttpResponse:\n    return await start_monitor(req, client)\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"function_app.py の例: 承認待ちと監視のオーケストレーションを登録する。\n\n承認の流れ:\n  1) POST /api/approvals?code=<関数キー>  {\"requestId\": \"r-1\", \"approver\": \"boss@example.com\", \"timeoutHours\": 72}\n     → 202（id が instanceId）。send_approval_request が承認者へリンクを送る。\n  2) 承認者がサインインして POST /api/approvals/<instanceId>/decision  {\"approved\": true}\n     → App Service 認証（Easy Auth）を有効にし、未認証の要求はログインへリダイレクト／401 にする設定にしておく。\n  3) 72 時間以内に応答がなければ escalate。\n監視: POST /api/monitors?code=<関数キー>  {\"jobId\": \"export-123\", \"pollSeconds\": 60, \"maxHours\": 6}\n     → 同じ jobId が監視中なら 409。\n\"\"\"\nimport azure.durable_functions as df\nimport azure.functions as func\n\nfrom azure_durable_human_interaction import bp\n\napp = df.DFApp(http_auth_level=func.AuthLevel.FUNCTION)\napp.register_functions(bp)\n\nif __name__ == \"__main__\":\n    for f in app.get_functions():\n        print(f.get_function_name())\n",
+      "role": "example"
+    },
+    {
+      "name": "test_azure_durable_human_interaction.py",
+      "language": "python",
+      "code": "import asyncio\nimport json\nfrom datetime import datetime, timedelta, timezone\nfrom types import SimpleNamespace\nfrom typing import Any, Optional\n\nimport azure.durable_functions as df\nimport azure.functions as func\n\nfrom azure_durable_human_interaction import (\n    APPROVAL_EVENT,\n    approval_workflow,\n    bp,\n    job_monitor,\n    start_approval,\n    start_monitor,\n    submit_decision,\n)\n\nT0 = datetime(2026, 11, 28, 9, 0, tzinfo=timezone.utc)\n\n\n# ---- 偽の context（タスクは結果と完了状態を持つ） ----\n\nclass Task:\n    def __init__(self, kind: str, name: str = \"\", input: Any = None, fire_at: Optional[datetime] = None):\n        self.kind, self.name, self.input, self.fire_at = kind, name, input, fire_at\n        self.result: Any = None\n        self.is_completed = False\n        self.cancelled = False\n\n    def cancel(self):\n        assert not self.is_completed, \"完了したタイマーは cancel できない（本物の SDK も ValueError）\"\n        self.cancelled = True\n\n\nclass AnyTask:\n    def __init__(self, tasks):\n        self.tasks = tasks\n\n\nclass FakeContext:\n    def __init__(self, inp, instance_id=\"inst-1\", now=T0):\n        self.input, self.instance_id, self.current_utc_datetime = inp, instance_id, now\n        self.calls: list[Task] = []\n        self.timers: list[Task] = []\n        self.statuses: list = []\n        self.continued_with: Any = \"not-called\"\n\n    def get_input(self):\n        return self.input\n\n    def call_activity(self, name, input_=None):\n        t = Task(\"activity\", name, input_)\n        self.calls.append(t)\n        return t\n\n    def create_timer(self, fire_at):\n        t = Task(\"timer\", fire_at=fire_at)\n        self.timers.append(t)\n        return t\n\n    def wait_for_external_event(self, name):\n        return Task(\"event\", name)\n\n    def task_any(self, tasks):\n        return AnyTask(tasks)\n\n    def set_custom_status(self, s):\n        self.statuses.append(s)\n\n    def continue_as_new(self, inp):\n        self.continued_with = inp\n\n\ndef run(gen, on_any, activity=lambda t: {**(t.input or {}), \"ok\": True} if isinstance(t.input, dict) else None):\n    \"\"\"task_any は on_any で勝者を決める。勝者は完了扱いにして返す。\"\"\"\n    value: Any = None\n    try:\n        while True:\n            task = gen.send(value)\n            if isinstance(task, AnyTask):\n                winner = on_any(task.tasks)\n                winner.is_completed = True\n                value = winner\n            elif task.kind == \"timer\":\n                task.is_completed = True\n                value = None\n            else:\n                value = activity(task)\n    except StopIteration as stop:\n        return stop.value\n\n\nREQ = {\"requestId\": \"r1\", \"approver\": \"boss@example.com\", \"timeoutHours\": 48}\n\n\ndef test_approval_wins_and_timer_is_cancelled():\n    ctx: Any = FakeContext(REQ)\n\n    def approve(tasks):\n        event = next(t for t in tasks if t.kind == \"event\")\n        assert event.name == APPROVAL_EVENT\n        event.result = {\"approved\": True, \"by\": \"boss@example.com\"}\n        return event\n\n    result = run(approval_workflow(ctx), approve)\n    assert ctx.timers[0].fire_at == T0 + timedelta(hours=48) and ctx.timers[0].cancelled\n    assert [c.name for c in ctx.calls] == [\"send_approval_request\", \"apply_decision\"]\n    assert ctx.calls[0].input[\"instanceId\"] == \"inst-1\"\n    assert result[\"approved\"] is True and ctx.statuses[-1] == {\"state\": \"approved\"}\n\n\ndef test_rejection_with_json_string_payload():\n    ctx: Any = FakeContext(REQ)\n\n    def reject(tasks):\n        event = next(t for t in tasks if t.kind == \"event\")\n        event.result = json.dumps({\"approved\": False, \"by\": \"boss@example.com\"})\n        return event\n\n    assert run(approval_workflow(ctx), reject)[\"approved\"] is False\n    assert ctx.statuses[-1] == {\"state\": \"rejected\"}\n\n\ndef test_timeout_escalates():\n    ctx: Any = FakeContext({**REQ, \"timeoutHours\": 10_000})\n    result = run(approval_workflow(ctx), lambda tasks: next(t for t in tasks if t.kind == \"timer\"))\n    assert result[\"timedOut\"] is True and [c.name for c in ctx.calls][-1] == \"escalate\"\n    assert ctx.timers[0].fire_at == T0 + timedelta(days=30)  # 上限で丸める\n\n\ndef test_monitor_waits_then_continues_as_new():\n    inp = {\"jobId\": \"j1\", \"pollSeconds\": 60, \"expiresAt\": (T0 + timedelta(hours=1)).isoformat()}\n    ctx: Any = FakeContext(inp)\n    assert run(job_monitor(ctx), on_any=None, activity=lambda t: {\"jobId\": \"j1\", \"state\": \"Running\"}) is None\n    assert ctx.timers[0].fire_at == T0 + timedelta(seconds=60) and ctx.continued_with == inp\n\n\ndef test_monitor_finishes_on_terminal_state_and_on_expiry():\n    inp = {\"jobId\": \"j1\", \"expiresAt\": (T0 + timedelta(hours=1)).isoformat()}\n    ctx: Any = FakeContext(inp)\n    out = run(job_monitor(ctx), None, activity=lambda t: {\"jobId\": \"j1\", \"state\": \"Succeeded\"} if t.name == \"check_job_status\" else None)\n    assert out[\"state\"] == \"Succeeded\" and ctx.calls[-1].name == \"notify_job_result\" and ctx.continued_with == \"not-called\"\n    late: Any = FakeContext(inp, now=T0 + timedelta(hours=2))\n    assert run(job_monitor(late), None)[\"state\"] == \"MonitorExpired\"\n\n\ndef test_registered_functions():\n    app = df.DFApp()\n    app.register_functions(bp)\n    names = {f.get_function_name() for f in app.get_functions()}\n    assert {\"approval_workflow\", \"job_monitor\", \"SubmitApprovalDecision\", \"StartJobMonitor\", \"StartApproval\"} <= names\n\n\n# ---- HTTP ----\n\nclass FakeClient:\n    def __init__(self, runtime_status: Optional[Any] = df.OrchestrationRuntimeStatus.Running, inp=None):\n        self.status = SimpleNamespace(runtime_status=runtime_status, input_=json.dumps(inp or REQ))\n        self.events: list = []\n        self.started: list = []\n\n    async def get_status(self, instance_id, show_input=False):\n        return self.status\n\n    async def raise_event(self, instance_id, event_name, event_data=None):\n        self.events.append((instance_id, event_name, event_data))\n\n    async def start_new(self, name, instance_id=None, client_input=None):\n        self.started.append((name, instance_id, client_input))\n        return instance_id or \"new-id\"\n\n    def create_check_status_response(self, req, instance_id):\n        return func.HttpResponse(json.dumps({\"id\": instance_id}), status_code=202)\n\n\ndef decision_req(body, principal: Optional[str] = \"Boss@example.com\"):\n    headers = {\"Content-Type\": \"application/json\"}\n    if principal:\n        headers[\"x-ms-client-principal-name\"] = principal\n    return func.HttpRequest(\"POST\", \"http://localhost/api/approvals/inst-1/decision\", headers=headers,\n                            route_params={\"instance_id\": \"inst-1\"}, body=json.dumps(body).encode())\n\n\ndef call(coro):\n    return asyncio.run(coro)\n\n\ndef test_submit_decision_raises_event_for_the_approver():\n    client = FakeClient()\n    res = call(submit_decision(decision_req({\"approved\": True}), client))  # type: ignore[arg-type]\n    assert res.status_code == 202\n    assert client.events == [(\"inst-1\", APPROVAL_EVENT, {\"approved\": True, \"by\": \"boss@example.com\"})]\n\n\ndef test_submit_decision_rejects_bad_requests():\n    assert call(submit_decision(decision_req({\"approved\": True}, principal=None), FakeClient())).status_code == 401  # type: ignore[arg-type]\n    assert call(submit_decision(decision_req({\"approved\": \"yes\"}), FakeClient())).status_code == 422  # type: ignore[arg-type]\n    assert call(submit_decision(decision_req({\"approved\": True}, \"other@example.com\"), FakeClient())).status_code == 403  # type: ignore[arg-type]\n    done = FakeClient(runtime_status=df.OrchestrationRuntimeStatus.Completed)\n    assert call(submit_decision(decision_req({\"approved\": True}), done)).status_code == 409  # type: ignore[arg-type]\n    missing = FakeClient(runtime_status=None)\n    assert call(submit_decision(decision_req({\"approved\": True}), missing)).status_code == 404  # type: ignore[arg-type]\n    assert done.events == [] and missing.events == []\n\n\ndef json_req(body):\n    return func.HttpRequest(\"POST\", \"http://localhost/api/x\", headers={\"Content-Type\": \"application/json\"},\n                            body=json.dumps(body).encode())\n\n\ndef test_start_monitor_computes_expiry_and_prevents_duplicates():\n    idle = FakeClient(runtime_status=None)\n    res = call(start_monitor(json_req({\"jobId\": \"j1\", \"maxHours\": 2}), idle, now=T0))  # type: ignore[arg-type]\n    assert res.status_code == 202\n    name, instance_id, inp = idle.started[0]\n    assert (name, instance_id) == (\"job_monitor\", \"monitor-j1\")\n    assert inp[\"expiresAt\"] == (T0 + timedelta(hours=2)).isoformat()\n    busy = FakeClient(runtime_status=df.OrchestrationRuntimeStatus.Running)\n    assert call(start_monitor(json_req({\"jobId\": \"j1\"}), busy)).status_code == 409  # type: ignore[arg-type]\n    assert call(start_monitor(json_req({\"jobId\": \"a/b\"}), idle)).status_code == 422  # type: ignore[arg-type]\n\n\ndef test_start_approval_validates_input():\n    client = FakeClient()\n    assert call(start_approval(json_req({\"requestId\": \"r1\"}), client)).status_code == 422  # type: ignore[arg-type]\n    assert call(start_approval(json_req(REQ), client)).status_code == 202  # type: ignore[arg-type]\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "承認依頼を送って外部イベントと期限のタイマーを task_any で競わせ、承認が先なら残ったタイマーを cancel、期限が先ならエスカレーションする。承認の HTTP は Easy Auth のサインイン名が承認者本人で実行中のときだけ raise_event する。監視パターンは状態を確認し、未完了ならタイマーで待って continue_as_new する。",
+    "useCases": [
+      "Azure の Durable Functions を Python から公式 SDK で使う案件の実装で。",
+      "承認依頼を送って外部イベントと期限のタイマーを task_any で競わせ、承認が先なら残ったタイマーを cancel、期限が先ならエスカレーションする。承認の HTTP は Easy Auth のサインイン名が承認者本人で実行中のときだけ raise_event する。監視パターンは状態を確認し、未完了ならタイマーで待って continue_as_new する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azure_durable_human_interaction.py",
+      "Azure",
+      "Durable Functions",
+      "Durable Functions で承認待ち（Python）",
+      "wait_for_external_event とタイムアウト",
+      "Durable Functions の raise_event を HTTP で",
+      "Durable Functions の監視パターン",
+      "continue_as_new で履歴をリセット",
+      "azure",
+      "python",
+      "durable-functions",
+      "human-interaction",
+      "approval",
+      "external-event",
+      "monitor",
+      "continue-as-new"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "json",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "logging",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "collections.abc",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "datetime",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "azure.durable_functions",
+        "range": ">=1.2.9",
+        "kind": "runtime",
+        "notes": "pip install azure-functions-durable。pip install azure-functions-durable。df.Blueprint / DFApp。1.7 で検証。"
+      },
+      {
+        "name": "azure.functions",
+        "range": ">=1.21.0",
+        "kind": "runtime",
+        "notes": "pip install azure-functions。pip install azure-functions。Python v2 プログラミングモデル（Blueprint）。2.4 で検証。"
+      },
+      {
+        "name": "azure.durable_functions.models.Task",
+        "range": ">=1.2.9",
+        "kind": "runtime",
+        "notes": "pip install azure-functions-durable。pip install azure-functions-durable。df.Blueprint / DFApp。1.7 で検証。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install azure-functions-durable azure-functions。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "send_approval_request",
+        "declaration": "def send_approval_request(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "apply_decision",
+        "declaration": "def apply_decision(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "escalate",
+        "declaration": "def escalate(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "check_job_status",
+        "declaration": "def check_job_status(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "notify_job_result",
+        "declaration": "def notify_job_result(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "approval_workflow",
+        "declaration": "def approval_workflow(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "job_monitor",
+        "declaration": "def job_monitor(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "_as_dict",
+        "declaration": "def _as_dict(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "_json",
+        "declaration": "def _json(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "_problem",
+        "declaration": "def _problem(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "submit_decision",
+        "declaration": "def submit_decision(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "start_monitor",
+        "declaration": "def start_monitor(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "start_approval",
+        "declaration": "def start_approval(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "http_start_approval",
+        "declaration": "def http_start_approval(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "http_submit_decision",
+        "declaration": "def http_submit_decision(...)"
+      },
+      {
+        "file": "azure_durable_human_interaction.py",
+        "name": "http_start_monitor",
+        "declaration": "def http_start_monitor(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azure_durable_human_interaction.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_azure_durable_human_interaction.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "承認の HTTP は auth_level=ANONYMOUS で、App Service 認証（Easy Auth）を必ず有効にする（無効だと x-ms-client-principal-name を偽装できる）。期限切れ判定の時刻は起動側で入力に入れ、オーケストレーター内で現在時刻を取らない。既定では同じ instanceId で起動すると実行中でも上書きされるので、監視の起動前に状態を確かめている。",
+      "同梱テスト（偽の context とタイマー・外部イベントのタスク）で承認時のタイマー cancel・却下（JSON 文字列のイベント）・期限切れのエスカレーションと上限・監視の continue_as_new と終了条件を確認し、HTTP は偽のクライアントで 202・401・403・404・409・422 を確認。Functions ホストでの実行は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_azure_durable_human_interaction.py）を実行する（pip install azure-functions-durable azure-functions pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azure_durable_human_interaction.py",
+    "commit": null,
+    "sha256": "c9d12f4acf2e1e727fd364ee0b9563676e5a583f25e91921284f03abd9069dc0",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azure_durable_human_interaction.py",
+      "path": "scripts/catalog/cloud-library/azure/azure_durable_human_interaction.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "881da89c85ca08378ae38c57aab549819f59373112928b9b509628167e0aa30e",
+    "checkedAt": "2026-11-28T09:27:02.863Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（10 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.794Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.863Z"
+      }
+    ]
+  }
+}
