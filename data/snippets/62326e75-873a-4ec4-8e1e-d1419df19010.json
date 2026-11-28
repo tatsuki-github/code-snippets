@@ -1,0 +1,304 @@
+{
+  "schemaVersion": 2,
+  "id": "62326e75-873a-4ec4-8e1e-d1419df19010",
+  "title": "Azure Cosmos DB のリポジトリ（Python・公式 SDK・マネージド ID：404 は None・409・ETag 楽観ロック（412）・読み直し更新・patch・継続トークンのページング）",
+  "description": "azure-cosmos の ContainerProxy を包み、ポイント読み取り（404 は None）、作成（409 は独自例外）、upsert、ETag と MatchConditions.IfNotModified による置き換え（412 は独自例外）、412 のたびに読み直す update、patch_item（filter_predicate 付き）、冪等な delete、パラメーター付きクエリ、by_page と継続トークンによる 1 ページ取得を提供する。\n前提・注意: データプレーン RBAC の「Cosmos DB 組み込みデータ共同作成者」をマネージド ID に割り当てる（キー認証は使わない）。429 は SDK が再試行するので重ねない。patch は 1 回 10 操作まで、update の mutate は再実行されるので副作用を入れない。パーティションをまたぐ ORDER BY などは継続トークンの扱いに制限がある。接続文字列だけで動く SDK なしの TypeScript 版は pc-library の azureCosmosClient.ts。\n動作環境: Python 3.10 以上。pip install azure-cosmos azure-core。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テスト（偽の ContainerProxy と本物の azure.core.paging.ItemPaged）で 404→None・409・412・競合時の読み直し・filter_predicate の 412・冪等な削除・パラメーターの組み立て・継続トークンのページングを確認。実際の Azure への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "Python",
+    "Cosmos DB"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Cosmos DB",
+    "azure",
+    "python",
+    "cosmos-db",
+    "nosql",
+    "optimistic-concurrency",
+    "pagination",
+    "managed-identity",
+    "official-sdk",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azure_cosmos_repository.py",
+      "language": "python",
+      "code": "\"\"\"Azure Cosmos DB（NoSQL API）のリポジトリ。公式 SDK（azure-cosmos）+ マネージド ID / DefaultAzureCredential。\n\n- 404 は None（delete は False）にし、409（作成の重複）・412（ETag 不一致）は独自例外にする。\n- ``replace`` は ``_etag`` を使った楽観ロック（``MatchConditions.IfNotModified``）。\n- ``update`` は「読む → 関数で変更 → ETag 付きで置き換え」を 412 のたびに読み直して再実行する。\n- ``patch`` は部分更新（読まずに set / incr / add / remove）。``filter_predicate`` で条件付きにできる。\n- クエリは必ずパラメーター付き（文字列連結しない）。``query_page`` は継続トークンでページングする。\n\n429（スロットリング）は SDK が既定で再試行する（``retry_total`` などは CosmosClient 側の設定）。ここでは重ねない。\nデータプレーンの RBAC（「Cosmos DB 組み込みデータ共同作成者」）をマネージド ID に割り当てておくこと。\n\"\"\"\nfrom __future__ import annotations\n\nimport copy\nfrom collections.abc import Callable, Iterator, Mapping, Sequence\nfrom dataclasses import dataclass\nfrom typing import Any, Optional, Union\n\nfrom azure.core import MatchConditions\nfrom azure.core.credentials import TokenCredential\nfrom azure.cosmos import ContainerProxy, CosmosClient\nfrom azure.cosmos.exceptions import (\n    CosmosAccessConditionFailedError,\n    CosmosHttpResponseError,\n    CosmosResourceExistsError,\n    CosmosResourceNotFoundError,\n)\n\nPartitionKey = Union[str, int, float, bool, None, Sequence[Union[str, int, float, bool, None]]]\nItem = dict[str, Any]\n\n\nclass CosmosRepositoryError(Exception):\n    \"\"\"このリポジトリが送出する例外の基底。\"\"\"\n\n\nclass ItemAlreadyExistsError(CosmosRepositoryError):\n    \"\"\"同じ id とパーティションキーのアイテムが既にある（409）。\"\"\"\n\n\nclass PreconditionFailedError(CosmosRepositoryError):\n    \"\"\"ETag が古い、または patch の filter_predicate を満たさない（412）。読み直して判断する。\"\"\"\n\n\ndef create_cosmos_client(endpoint: str, credential: TokenCredential, **kwargs: Any) -> CosmosClient:\n    \"\"\"CosmosClient を作る（プロセスで 1 つを使い回す）。endpoint は https://<account>.documents.azure.com:443/。\"\"\"\n    if not endpoint.startswith(\"https://\"):\n        raise ValueError(f\"endpoint は https:// で始めてください: {endpoint}\")\n    return CosmosClient(endpoint, credential=credential, **kwargs)\n\n\ndef _is_412(e: CosmosHttpResponseError) -> bool:\n    return isinstance(e, CosmosAccessConditionFailedError) or e.status_code == 412\n\n\ndef _check_id(item_id: str) -> str:\n    if not item_id or len(item_id) > 255 or any(c in item_id for c in \"/\\\\?#\"):\n        raise ValueError(f\"id が不正です（空・255 文字超・/ \\\\ ? # を含む）: {item_id!r}\")\n    return item_id\n\n\n@dataclass(frozen=True)\nclass Page:\n    items: list[Item]\n    # 次のページの継続トークン。None なら最後のページ。クライアントに返すときは不透明な文字列として扱う。\n    continuation_token: Optional[str]\n\n\nclass CosmosRepository:\n    \"\"\"1 つのコンテナーを操作する。パーティションキーの値は呼び出し側が渡す。\"\"\"\n\n    def __init__(self, container: ContainerProxy) -> None:\n        self._c = container\n\n    def get(self, item_id: str, partition_key: PartitionKey) -> Optional[Item]:\n        \"\"\"ポイント読み取り（最安の読み方）。なければ None。\"\"\"\n        try:\n            return dict(self._c.read_item(item=item_id, partition_key=partition_key))\n        except CosmosResourceNotFoundError:\n            return None\n\n    def create(self, item: Mapping[str, Any]) -> Item:\n        \"\"\"新規作成。既にあれば ItemAlreadyExistsError（上書きしたいなら upsert）。\"\"\"\n        _check_id(str(item.get(\"id\", \"\")))\n        try:\n            return dict(self._c.create_item(body=dict(item)))\n        except CosmosResourceExistsError as e:\n            raise ItemAlreadyExistsError(f\"アイテムは既に存在します: id={item.get('id')}\") from e\n\n    def upsert(self, item: Mapping[str, Any]) -> Item:\n        \"\"\"なければ作成・あれば丸ごと置き換え（同時更新の競合は検出しない）。\"\"\"\n        _check_id(str(item.get(\"id\", \"\")))\n        return dict(self._c.upsert_item(body=dict(item)))\n\n    def replace(self, item: Mapping[str, Any], etag: Optional[str] = None) -> Item:\n        \"\"\"ETag が一致するときだけ置き換える。etag を省くと item[\"_etag\"]（読んだときの値）を使う。\"\"\"\n        tag = etag or item.get(\"_etag\")\n        if not tag:\n            raise ValueError(\"replace には etag（または読み取り結果の _etag）が必要です\")\n        try:\n            return dict(\n                self._c.replace_item(\n                    item=_check_id(str(item[\"id\"])),\n                    body=dict(item),\n                    etag=tag,\n                    match_condition=MatchConditions.IfNotModified,\n                )\n            )\n        except CosmosHttpResponseError as e:\n            if _is_412(e):\n                raise PreconditionFailedError(f\"他で更新されています（ETag 不一致）: id={item['id']}\") from e\n            raise\n\n    def update(\n        self,\n        item_id: str,\n        partition_key: PartitionKey,\n        mutate: Callable[[Item], Optional[Item]],\n        max_attempts: int = 5,\n    ) -> Optional[Item]:\n        \"\"\"読み直しつきの更新。mutate は複製を受け取り、変更後を返す（None を返すと中断）。なければ None。\n\n        mutate は 412 のたびに再実行されるので、外部への副作用（メール送信など）を入れない。\n        \"\"\"\n        for _ in range(max_attempts):\n            current = self.get(item_id, partition_key)\n            if current is None:\n                return None\n            changed = mutate(copy.deepcopy(current))\n            if changed is None:\n                return current\n            changed[\"id\"] = current[\"id\"]  # id の書き換えは別アイテムになるので禁止\n            try:\n                return self.replace(changed, etag=current[\"_etag\"])\n            except PreconditionFailedError:\n                continue\n        raise PreconditionFailedError(f\"競合が続いたため更新できませんでした（{max_attempts} 回）: id={item_id}\")\n\n    def patch(\n        self,\n        item_id: str,\n        partition_key: PartitionKey,\n        operations: list[dict[str, Any]],\n        *,\n        filter_predicate: Optional[str] = None,\n        etag: Optional[str] = None,\n    ) -> Optional[Item]:\n        \"\"\"部分更新。例: [{\"op\": \"incr\", \"path\": \"/count\", \"value\": 1}]。1 回に 10 操作まで。なければ None。\n\n        filter_predicate（例 \"from c where c.status = 'open'\"）を満たさないと 412 → PreconditionFailedError。\n        \"\"\"\n        if not 1 <= len(operations) <= 10:\n            raise ValueError(\"patch の操作は 1〜10 件にしてください\")\n        kwargs: dict[str, Any] = {}\n        if filter_predicate:\n            kwargs[\"filter_predicate\"] = filter_predicate\n        if etag:\n            kwargs.update(etag=etag, match_condition=MatchConditions.IfNotModified)\n        try:\n            return dict(\n                self._c.patch_item(item=item_id, partition_key=partition_key, patch_operations=operations, **kwargs)\n            )\n        except CosmosResourceNotFoundError:\n            return None\n        except CosmosHttpResponseError as e:\n            if _is_412(e):\n                raise PreconditionFailedError(f\"patch の条件を満たしません: id={item_id}\") from e\n            raise\n\n    def delete(self, item_id: str, partition_key: PartitionKey, etag: Optional[str] = None) -> bool:\n        \"\"\"削除。既に無ければ False（冪等）。etag を渡すと一致したときだけ消す。\"\"\"\n        kwargs: dict[str, Any] = {}\n        if etag:\n            kwargs.update(etag=etag, match_condition=MatchConditions.IfNotModified)\n        try:\n            self._c.delete_item(item=item_id, partition_key=partition_key, **kwargs)\n            return True\n        except CosmosResourceNotFoundError:\n            return False\n        except CosmosHttpResponseError as e:\n            if _is_412(e):\n                raise PreconditionFailedError(f\"他で更新されています（ETag 不一致）: id={item_id}\") from e\n            raise\n\n    def query(\n        self,\n        sql: str,\n        parameters: Optional[Mapping[str, Any]] = None,\n        partition_key: PartitionKey = None,\n        page_size: Optional[int] = None,\n    ) -> Iterator[Item]:\n        \"\"\"全件をイテレートする（SDK が継続トークンを追う）。partition_key を省くとパーティションをまたぐ。\"\"\"\n        yield from self._query_items(sql, parameters, partition_key, page_size)\n\n    def query_page(\n        self,\n        sql: str,\n        parameters: Optional[Mapping[str, Any]] = None,\n        *,\n        page_size: int = 100,\n        continuation_token: Optional[str] = None,\n        partition_key: PartitionKey = None,\n    ) -> Page:\n        \"\"\"1 ページだけ取る（API のページングに使う）。返した継続トークンを次回そのまま渡す。\"\"\"\n        if page_size < 1:\n            raise ValueError(\"page_size は 1 以上にしてください\")\n        pager = self._query_items(sql, parameters, partition_key, page_size).by_page(continuation_token)\n        try:\n            items = [dict(x) for x in next(pager)]\n        except StopIteration:\n            return Page([], None)\n        return Page(items, getattr(pager, \"continuation_token\", None) or None)\n\n    def _query_items(\n        self, sql: str, parameters: Optional[Mapping[str, Any]], partition_key: PartitionKey, page_size: Optional[int]\n    ) -> Any:\n        params = [{\"name\": k if k.startswith(\"@\") else f\"@{k}\", \"value\": v} for k, v in (parameters or {}).items()]\n        kwargs: dict[str, Any] = {\"query\": sql, \"parameters\": params}\n        if partition_key is not None:\n            kwargs[\"partition_key\"] = partition_key  # None を渡さない（省略＝パーティションをまたぐクエリ）\n        if page_size is not None:\n            kwargs[\"max_item_count\"] = page_size\n        return self._c.query_items(**kwargs)\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"Cosmos DB をマネージド ID / az login で使う例（キー・接続文字列なし）。\n\n前提: アカウントのデータプレーン RBAC で、実行する ID に「Cosmos DB 組み込みデータ共同作成者」を割り当てる\n（az cosmosdb sql role assignment create … --role-definition-id 00000000-0000-0000-0000-000000000002）。\n環境変数: COSMOS_ENDPOINT=https://<account>.documents.azure.com:443/、COSMOS_DATABASE、COSMOS_CONTAINER（パーティションキー /pk）。\n\"\"\"\nimport os\n\nfrom azure.identity import DefaultAzureCredential\n\nfrom azure_cosmos_repository import CosmosRepository, ItemAlreadyExistsError, create_cosmos_client\n\ncredential = DefaultAzureCredential()  # Azure 上ではマネージド ID が使われる\nclient = create_cosmos_client(os.environ[\"COSMOS_ENDPOINT\"], credential)  # プロセスで 1 つ\ncontainer = client.get_database_client(os.environ[\"COSMOS_DATABASE\"]).get_container_client(os.environ[\"COSMOS_CONTAINER\"])\nrepo = CosmosRepository(container)\n\ntry:\n    repo.create({\"id\": \"order-1\", \"pk\": \"tenant-a\", \"status\": \"open\", \"count\": 0})\nexcept ItemAlreadyExistsError:\n    pass\n\n# 読み直しつきの更新（412 のときは自動で読み直す）\nrepo.update(\"order-1\", \"tenant-a\", lambda d: {**d, \"count\": d[\"count\"] + 1})\n\n# 部分更新（status が open のときだけ）\nrepo.patch(\n    \"order-1\",\n    \"tenant-a\",\n    [{\"op\": \"set\", \"path\": \"/status\", \"value\": \"closed\"}],\n    filter_predicate=\"from c where c.status = 'open'\",\n)\n\n# API のページング: 継続トークンをクライアントへ返し、次のリクエストでそのまま受け取る\npage = repo.query_page(\"SELECT * FROM c WHERE c.pk = @pk\", {\"pk\": \"tenant-a\"}, page_size=50, partition_key=\"tenant-a\")\nprint(len(page.items), \"items; next token:\", \"yes\" if page.continuation_token else \"none\")\n\nrepo.delete(\"order-1\", \"tenant-a\")  # 2 回目以降は False\nclient.close()\ncredential.close()\n",
+      "role": "example"
+    },
+    {
+      "name": "test_azure_cosmos_repository.py",
+      "language": "python",
+      "code": "import copy\nimport itertools\nfrom typing import Any\n\nimport pytest\nfrom azure.core import MatchConditions\nfrom azure.core.paging import ItemPaged\nfrom azure.cosmos.exceptions import (\n    CosmosAccessConditionFailedError,\n    CosmosHttpResponseError,\n    CosmosResourceExistsError,\n    CosmosResourceNotFoundError,\n)\n\nfrom azure_cosmos_repository import (\n    CosmosRepository,\n    ItemAlreadyExistsError,\n    PreconditionFailedError,\n    create_cosmos_client,\n)\n\n\nclass FakeContainer:\n    \"\"\"ContainerProxy の構造的な偽物。キーは (id, pk)。ETag は書き込みごとに変わる。\"\"\"\n\n    def __init__(self) -> None:\n        self.items: dict[tuple[str, Any], dict[str, Any]] = {}\n        self.calls: list[tuple[str, dict[str, Any]]] = []\n        self._seq = itertools.count(1)\n        self.before_replace = None  # 競合を差し込むフック\n\n    def _save(self, body: dict[str, Any]) -> dict[str, Any]:\n        doc = {**body, \"_etag\": f'\"{next(self._seq)}\"'}\n        self.items[(doc[\"id\"], doc[\"pk\"])] = doc\n        return copy.deepcopy(doc)\n\n    def _check(self, key, etag, match_condition):\n        if match_condition == MatchConditions.IfNotModified and self.items[key][\"_etag\"] != etag:\n            raise CosmosAccessConditionFailedError(status_code=412, message=\"Precondition Failed\")\n\n    def read_item(self, item, partition_key):\n        if (item, partition_key) not in self.items:\n            raise CosmosResourceNotFoundError(status_code=404, message=\"NotFound\")\n        return copy.deepcopy(self.items[(item, partition_key)])\n\n    def create_item(self, body):\n        if (body[\"id\"], body[\"pk\"]) in self.items:\n            raise CosmosResourceExistsError(status_code=409, message=\"Conflict\")\n        return self._save(body)\n\n    def upsert_item(self, body):\n        return self._save(body)\n\n    def replace_item(self, item, body, etag=None, match_condition=None):\n        self.calls.append((\"replace\", {\"etag\": etag, \"match_condition\": match_condition}))\n        if self.before_replace:\n            hook, self.before_replace = self.before_replace, None\n            hook()\n        key = (item, body[\"pk\"])\n        self._check(key, etag, match_condition)\n        return self._save(body)\n\n    def patch_item(self, item, partition_key, patch_operations, **kwargs):\n        self.calls.append((\"patch\", kwargs))\n        key = (item, partition_key)\n        if key not in self.items:\n            raise CosmosResourceNotFoundError(status_code=404, message=\"NotFound\")\n        if kwargs.get(\"filter_predicate\") == \"from c where c.status = 'open'\" and self.items[key].get(\"status\") != \"open\":\n            raise CosmosHttpResponseError(status_code=412, message=\"Precondition Failed\")\n        doc = dict(self.items[key])\n        for op in patch_operations:\n            field = op[\"path\"].lstrip(\"/\")\n            doc[field] = doc.get(field, 0) + op[\"value\"] if op[\"op\"] == \"incr\" else op[\"value\"]\n        return self._save(doc)\n\n    def delete_item(self, item, partition_key, **kwargs):\n        key = (item, partition_key)\n        if key not in self.items:\n            raise CosmosResourceNotFoundError(status_code=404, message=\"NotFound\")\n        self._check(key, kwargs.get(\"etag\"), kwargs.get(\"match_condition\"))\n        del self.items[key]\n\n    def query_items(self, **kwargs):\n        self.calls.append((\"query\", kwargs))\n        rows = sorted(self.items.values(), key=lambda d: d[\"id\"])\n        size = kwargs.get(\"max_item_count\") or 1000\n\n        def get_next(token):\n            start = int(token or 0)\n            return start, rows[start : start + size]\n\n        def extract(resp):\n            start, chunk = resp\n            nxt = start + len(chunk)\n            return (str(nxt) if nxt < len(rows) else None), iter(chunk)\n\n        return ItemPaged(get_next, extract)\n\n\n@pytest.fixture()\ndef repo_and_container():\n    c = FakeContainer()\n    return CosmosRepository(c), c  # type: ignore[arg-type]\n\n\ndef test_get_returns_none_on_404(repo_and_container):\n    repo, _ = repo_and_container\n    assert repo.get(\"missing\", \"t1\") is None\n\n\ndef test_create_conflict_raises(repo_and_container):\n    repo, _ = repo_and_container\n    repo.create({\"id\": \"a\", \"pk\": \"t1\", \"name\": \"x\"})\n    with pytest.raises(ItemAlreadyExistsError):\n        repo.create({\"id\": \"a\", \"pk\": \"t1\"})\n    with pytest.raises(ValueError):\n        repo.create({\"id\": \"a/b\", \"pk\": \"t1\"})\n\n\ndef test_replace_uses_etag_and_maps_412(repo_and_container):\n    repo, c = repo_and_container\n    first = repo.create({\"id\": \"a\", \"pk\": \"t1\", \"v\": 1})\n    second = repo.replace({**first, \"v\": 2})\n    assert c.calls[-1] == (\"replace\", {\"etag\": first[\"_etag\"], \"match_condition\": MatchConditions.IfNotModified})\n    with pytest.raises(PreconditionFailedError):\n        repo.replace({**first, \"v\": 3})  # 古い ETag\n    assert repo.get(\"a\", \"t1\")[\"v\"] == 2 and second[\"_etag\"] != first[\"_etag\"]\n    with pytest.raises(ValueError):\n        repo.replace({\"id\": \"a\", \"pk\": \"t1\"})\n\n\ndef test_update_rereads_and_retries_on_conflict(repo_and_container):\n    repo, c = repo_and_container\n    repo.create({\"id\": \"a\", \"pk\": \"t1\", \"count\": 0})\n    # 1 回目の replace の直前に他のプロセスが書き込む\n    c.before_replace = lambda: c.upsert_item({**c.items[(\"a\", \"t1\")], \"count\": 10})\n    calls = []\n\n    def inc(doc):\n        calls.append(doc[\"count\"])\n        doc[\"count\"] += 1\n        return doc\n\n    result = repo.update(\"a\", \"t1\", inc)\n    assert calls == [0, 10] and result[\"count\"] == 11\n    assert repo.update(\"missing\", \"t1\", inc) is None\n\n\ndef test_update_gives_up_after_max_attempts(repo_and_container):\n    repo, c = repo_and_container\n    repo.create({\"id\": \"a\", \"pk\": \"t1\", \"count\": 0})\n\n    def always_conflict(doc):\n        c.upsert_item({**c.items[(\"a\", \"t1\")]})  # 読んだ直後に ETag が変わる\n        return doc\n\n    with pytest.raises(PreconditionFailedError, match=\"2 回\"):\n        repo.update(\"a\", \"t1\", always_conflict, max_attempts=2)\n\n\ndef test_patch_and_filter_predicate(repo_and_container):\n    repo, c = repo_and_container\n    repo.create({\"id\": \"a\", \"pk\": \"t1\", \"count\": 1, \"status\": \"open\"})\n    assert repo.patch(\"a\", \"t1\", [{\"op\": \"incr\", \"path\": \"/count\", \"value\": 2}])[\"count\"] == 3\n    assert repo.patch(\"nope\", \"t1\", [{\"op\": \"set\", \"path\": \"/x\", \"value\": 1}]) is None\n    repo.patch(\"a\", \"t1\", [{\"op\": \"set\", \"path\": \"/status\", \"value\": \"closed\"}])\n    with pytest.raises(PreconditionFailedError):\n        repo.patch(\"a\", \"t1\", [{\"op\": \"set\", \"path\": \"/x\", \"value\": 1}], filter_predicate=\"from c where c.status = 'open'\")\n    with pytest.raises(ValueError):\n        repo.patch(\"a\", \"t1\", [])\n\n\ndef test_delete_is_idempotent_and_honours_etag(repo_and_container):\n    repo, _ = repo_and_container\n    doc = repo.create({\"id\": \"a\", \"pk\": \"t1\"})\n    repo.upsert({**doc, \"v\": 2})\n    with pytest.raises(PreconditionFailedError):\n        repo.delete(\"a\", \"t1\", etag=doc[\"_etag\"])\n    assert repo.delete(\"a\", \"t1\") is True\n    assert repo.delete(\"a\", \"t1\") is False\n\n\ndef test_query_builds_parameters_and_omits_none_partition_key(repo_and_container):\n    repo, c = repo_and_container\n    for i in range(3):\n        repo.create({\"id\": f\"i{i}\", \"pk\": \"t1\"})\n    rows = list(repo.query(\"SELECT * FROM c WHERE c.pk = @pk\", {\"pk\": \"t1\"}))\n    assert [r[\"id\"] for r in rows] == [\"i0\", \"i1\", \"i2\"]\n    kwargs = c.calls[-1][1]\n    assert kwargs[\"parameters\"] == [{\"name\": \"@pk\", \"value\": \"t1\"}] and \"partition_key\" not in kwargs\n    list(repo.query(\"SELECT * FROM c\", partition_key=\"t1\"))\n    assert c.calls[-1][1][\"partition_key\"] == \"t1\"\n\n\ndef test_query_page_follows_continuation_token(repo_and_container):\n    repo, _ = repo_and_container\n    for i in range(5):\n        repo.create({\"id\": f\"i{i}\", \"pk\": \"t1\"})\n    p1 = repo.query_page(\"SELECT * FROM c\", page_size=2)\n    p2 = repo.query_page(\"SELECT * FROM c\", page_size=2, continuation_token=p1.continuation_token)\n    p3 = repo.query_page(\"SELECT * FROM c\", page_size=2, continuation_token=p2.continuation_token)\n    assert [[d[\"id\"] for d in p.items] for p in (p1, p2, p3)] == [[\"i0\", \"i1\"], [\"i2\", \"i3\"], [\"i4\"]]\n    assert p3.continuation_token is None\n\n\ndef test_create_client_requires_https():\n    with pytest.raises(ValueError):\n        create_cosmos_client(\"http://localhost:8081\", credential=object())  # type: ignore[arg-type]\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "azure-cosmos の ContainerProxy を包み、ポイント読み取り（404 は None）、作成（409 は独自例外）、upsert、ETag と MatchConditions.IfNotModified による置き換え（412 は独自例外）、412 のたびに読み直す update、patch_item（filter_predicate 付き）、冪等な delete、パラメーター付きクエリ、by_page と継続トークンによる 1 ページ取得を提供する。",
+    "useCases": [
+      "Azure の Cosmos DB を Python から公式 SDK で使う案件の実装で。",
+      "azure-cosmos の ContainerProxy を包み、ポイント読み取り（404 は None）、作成（409 は独自例外）、upsert、ETag と MatchConditions.IfNotModified による置き換え（412 は独自例外）、412 のたびに読み直す update、patch_item（filter_predicate 付き）、冪等な delete、パラメーター付きクエリ、by_page と継続トークンによる 1 ページ取得を提供する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azure_cosmos_repository.py",
+      "Azure",
+      "Cosmos DB",
+      "Python で Cosmos DB を公式 SDK で使いたい",
+      "Cosmos DB の ETag で楽観ロック（Python）",
+      "Cosmos DB の継続トークンでページング",
+      "Cosmos DB を部分更新（patch_item）",
+      "マネージド ID で Cosmos に接続（Python）",
+      "azure",
+      "python",
+      "cosmos-db",
+      "nosql",
+      "optimistic-concurrency",
+      "pagination",
+      "managed-identity",
+      "official-sdk"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "copy",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "collections.abc",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "azure.core",
+        "range": ">=1.31.0",
+        "kind": "runtime",
+        "notes": "pip install azure-core。pip install azure-core（各 Azure SDK の依存として入る）。例外・MatchConditions・資格情報の型。"
+      },
+      {
+        "name": "azure.core.credentials",
+        "range": ">=1.31.0",
+        "kind": "runtime",
+        "notes": "pip install azure-core。pip install azure-core（各 Azure SDK の依存として入る）。例外・MatchConditions・資格情報の型。"
+      },
+      {
+        "name": "azure.cosmos",
+        "range": ">=4.7.0",
+        "kind": "runtime",
+        "notes": "pip install azure-cosmos。pip install azure-cosmos。公式 SDK。4.17 で検証。"
+      },
+      {
+        "name": "azure.cosmos.exceptions",
+        "range": ">=4.7.0",
+        "kind": "runtime",
+        "notes": "pip install azure-cosmos。pip install azure-cosmos。公式 SDK。4.17 で検証。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install azure-cosmos azure-core。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "CosmosRepositoryError",
+        "declaration": "class CosmosRepositoryError"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "ItemAlreadyExistsError",
+        "declaration": "class ItemAlreadyExistsError"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "PreconditionFailedError",
+        "declaration": "class PreconditionFailedError"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "create_cosmos_client",
+        "declaration": "def create_cosmos_client(...)"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "_is_412",
+        "declaration": "def _is_412(...)"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "_check_id",
+        "declaration": "def _check_id(...)"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "Page",
+        "declaration": "class Page"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "CosmosRepository",
+        "declaration": "class CosmosRepository"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "get",
+        "declaration": "def get(...)"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "create",
+        "declaration": "def create(...)"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "upsert",
+        "declaration": "def upsert(...)"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "replace",
+        "declaration": "def replace(...)"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "update",
+        "declaration": "def update(...)"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "patch",
+        "declaration": "def patch(...)"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "delete",
+        "declaration": "def delete(...)"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "query",
+        "declaration": "def query(...)"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "query_page",
+        "declaration": "def query_page(...)"
+      },
+      {
+        "file": "azure_cosmos_repository.py",
+        "name": "_query_items",
+        "declaration": "def _query_items(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azure_cosmos_repository.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_azure_cosmos_repository.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "データプレーン RBAC の「Cosmos DB 組み込みデータ共同作成者」をマネージド ID に割り当てる（キー認証は使わない）。429 は SDK が再試行するので重ねない。patch は 1 回 10 操作まで、update の mutate は再実行されるので副作用を入れない。パーティションをまたぐ ORDER BY などは継続トークンの扱いに制限がある。接続文字列だけで動く SDK なしの TypeScript 版は pc-library の azureCosmosClient.ts。",
+      "同梱テスト（偽の ContainerProxy と本物の azure.core.paging.ItemPaged）で 404→None・409・412・競合時の読み直し・filter_predicate の 412・冪等な削除・パラメーターの組み立て・継続トークンのページングを確認。実際の Azure への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_azure_cosmos_repository.py）を実行する（pip install azure-cosmos azure-core pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azure_cosmos_repository.py",
+    "commit": null,
+    "sha256": "3a6f503707e193a6f9c65da969247b72c87b1ab396449bcd98b1b2a0f6fa632f",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azure_cosmos_repository.py",
+      "path": "scripts/catalog/cloud-library/azure/azure_cosmos_repository.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "04fdce728857258bc6fe1e99f69b9baff3555e15547e3a0439c6dc9b73ca83de",
+    "checkedAt": "2026-11-28T09:27:02.835Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（10 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.774Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.835Z"
+      }
+    ]
+  }
+}

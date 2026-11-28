@@ -1,0 +1,203 @@
+{
+  "schemaVersion": 2,
+  "id": "942a114b-7fc8-4b16-a0ce-bb0e11253d77",
+  "title": "Firestore の型付きリポジトリ（公式 SDK・ADC：withConverter・create の重複検知・lastUpdateTime の楽観ロック・startAfter のページング・トランザクション・500 件ずつのバッチ）",
+  "description": "@google-cloud/firestore で 1 コレクションを型付きに扱うリポジトリ。get（なければ undefined）・create（既存なら DocumentAlreadyExistsError）・lastUpdateTime 前提条件での更新・フィールド＋文書 ID のカーソルでのページング・runTransaction・WriteBatch（500 件ずつ）・BulkWriter での大量削除を提供する。\n前提・注意: 実行サービスアカウントに roles/datastore.user が要る。where と orderBy を組み合わせるクエリには複合インデックスが必要。バッチは原子的だがバッチ間は原子的ではなく、1 リクエストは 10 MiB 以下に収める。トランザクションの関数は競合時に再実行されるので副作用を持たせない。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @google-cloud/firestore。\n認証: 認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。\n検証: 同梱テスト（メモリ上の偽の Firestore）で ALREADY_EXISTS・FAILED_PRECONDITION・NOT_FOUND の変換、文書 ID 順とフィールド順（昇順・降順）のページング、トランザクションの再実行、500 件ずつのバッチ、BulkWriter の再試行と失敗の集計を確認。実際の Firestore への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Google Cloud",
+    "TypeScript",
+    "Firestore"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "gcp",
+    "クラウド",
+    "公式SDK",
+    "Firestore",
+    "firestore",
+    "nosql",
+    "optimistic-locking",
+    "pagination",
+    "adc",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "gcpFirestoreRepository.ts",
+      "language": "typescript",
+      "code": "/**\n * Firestore（ネイティブ モード）の型付きリポジトリ（公式 SDK @google-cloud/firestore・ADC）。鍵ファイルは使わない。\n * 認証は ADC: Cloud Run / Functions ではアタッチしたサービスアカウント、ローカルでは `gcloud auth application-default login`。\n * 提供: withConverter による型付け・get（なければ undefined）・create（既存なら DocumentAlreadyExistsError）・\n * lastUpdateTime の前提条件での更新（楽観ロック）・カーソル（startAfter）でのページング・トランザクション・\n * バッチ書き込み（500 件ずつ）・BulkWriter による大量削除。\n * 再試行は SDK 既定に任せる（トランザクションは ABORTED のとき SDK が関数ごと再実行する）。\n */\nimport { FieldPath, Timestamp } from '@google-cloud/firestore';\nimport type {\n  CollectionReference, DocumentData, DocumentReference, DocumentSnapshot, Firestore, FirestoreDataConverter,\n  PartialWithFieldValue, Query, QueryDocumentSnapshot, UpdateData,\n} from '@google-cloud/firestore';\n\n/** gRPC のステータスコード（SDK の GrpcStatus は型だけで実行時には公開されていないため、使う分を書く）。 */\nexport const GRPC_CODE = { NOT_FOUND: 5, ALREADY_EXISTS: 6, FAILED_PRECONDITION: 9, ABORTED: 10 } as const;\n\nexport class FirestoreRepositoryError extends Error {\n  constructor(message: string, readonly code?: number, options?: { cause?: unknown }) { super(message, options); this.name = 'FirestoreRepositoryError'; }\n}\nexport class DocumentAlreadyExistsError extends FirestoreRepositoryError { constructor(m: string, o?: { cause?: unknown }) { super(m, GRPC_CODE.ALREADY_EXISTS, o); this.name = 'DocumentAlreadyExistsError'; } }\nexport class DocumentNotFoundError extends FirestoreRepositoryError { constructor(m: string, o?: { cause?: unknown }) { super(m, GRPC_CODE.NOT_FOUND, o); this.name = 'DocumentNotFoundError'; } }\n/** lastUpdateTime が一致しない（他の誰かが先に更新した）。読み直してから再実行する。 */\nexport class StaleDocumentError extends FirestoreRepositoryError { constructor(m: string, o?: { cause?: unknown }) { super(m, GRPC_CODE.FAILED_PRECONDITION, o); this.name = 'StaleDocumentError'; } }\n\nexport const grpcCodeOf = (e: unknown): number | undefined => {\n  const c = e && typeof e === 'object' ? (e as { code?: unknown }).code : undefined;\n  return typeof c === 'number' ? c : undefined;\n};\n\n/**\n * 型付きの変換器。parse で読み取り時に形を確かめる（Firestore はスキーマを強制しないため、古いデータや他のクライアントの書き込みに備える）。\n * 書き込みはそのまま（undefined のフィールドは SDK が拒むので、使わないフィールドは省くか ignoreUndefinedProperties を設定する）。\n */\nexport function typedConverter<T extends DocumentData>(parse: (data: DocumentData, id: string) => T): FirestoreDataConverter<T, DocumentData> {\n  return {\n    toFirestore: (model: PartialWithFieldValue<T>) => model as DocumentData,\n    fromFirestore: (snapshot: QueryDocumentSnapshot) => parse(snapshot.data(), snapshot.id),\n  };\n}\n\nexport interface StoredDocument<T> { id: string; data: T; updateTime: Timestamp; createTime?: Timestamp }\nexport interface Page<T> { items: StoredDocument<T>[]; nextCursor?: string }\ntype CursorValue = string | number | boolean | null;\n\nconst toStored = <T>(snap: DocumentSnapshot<T, DocumentData>): StoredDocument<T> | undefined => {\n  const data = snap.exists ? snap.data() : undefined;\n  if (data === undefined || !snap.updateTime) return undefined;\n  return { id: snap.id, data, updateTime: snap.updateTime, createTime: snap.createTime };\n};\n\n// カーソルは「並べ替えフィールドの値と文書 ID」を base64url の JSON にする（API の応答にそのまま返せる）。Timestamp は秒・ナノ秒で持つ。\nconst encodeCursor = (value: unknown, id: string) => {\n  const v = value instanceof Timestamp ? { $ts: [value.seconds, value.nanoseconds] } : value;\n  if (v !== null && typeof v === 'object' && !('$ts' in v)) throw new TypeError('並べ替えフィールドは文字列・数値・真偽値・null・Timestamp にしてください');\n  return Buffer.from(JSON.stringify([v, id])).toString('base64url');\n};\nconst decodeCursor = (cursor: string): [CursorValue | Timestamp, string] => {\n  let parsed: unknown;\n  try { parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')); } catch { throw new RangeError('カーソルが不正です'); }\n  if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[1] !== 'string') throw new RangeError('カーソルが不正です');\n  const [v, id] = parsed as [unknown, string];\n  if (v && typeof v === 'object' && '$ts' in v) { const [s, n] = (v as { $ts: [number, number] }).$ts; return [new Timestamp(s, n), id]; }\n  if (v !== null && typeof v === 'object') throw new RangeError('カーソルが不正です');\n  return [v as CursorValue, id];\n};\n\nexport class FirestoreRepository<T extends DocumentData> {\n  readonly collection: CollectionReference<T, DocumentData>;\n  constructor(private readonly db: Firestore, readonly collectionPath: string, converter: FirestoreDataConverter<T, DocumentData>) {\n    this.collection = db.collection(collectionPath).withConverter(converter);\n  }\n\n  ref(id: string): DocumentReference<T, DocumentData> {\n    // 文書 ID は 1〜1500 バイト。'/' を含むとサブコレクションのパスになってしまうので拒否する。'.' '..' と __.*__ は予約。\n    if (!id || id.includes('/') || id === '.' || id === '..' || /^__.*__$/.test(id) || Buffer.byteLength(id) > 1500) throw new RangeError(`文書 ID が不正です: ${JSON.stringify(id)}`);\n    return this.collection.doc(id);\n  }\n\n  /** 取得する。存在しなければ undefined。 */\n  async get(id: string): Promise<StoredDocument<T> | undefined> {\n    return toStored(await this.ref(id).get());\n  }\n\n  /** 作成する（既に同じ ID があれば DocumentAlreadyExistsError）。冪等にしたい作成（受信イベントの記録など）に向く。 */\n  async create(id: string, data: T): Promise<StoredDocument<T>> {\n    try {\n      const r = await this.ref(id).create(data);\n      return { id, data, updateTime: r.writeTime, createTime: r.writeTime };\n    } catch (e) {\n      if (grpcCodeOf(e) === GRPC_CODE.ALREADY_EXISTS) throw new DocumentAlreadyExistsError(`${this.collectionPath}/${id} は既に存在します`, { cause: e });\n      throw e;\n    }\n  }\n\n  /**\n   * 前提条件（lastUpdateTime）付きで部分更新する。get で得た updateTime を渡すと、その後に誰かが更新していれば StaleDocumentError。\n   * patch はフィールドパス（'profile.name' など）単位の更新で、変換器は通らない。戻り値は新しい updateTime。\n   */\n  async update(id: string, patch: UpdateData<DocumentData>, expectedUpdateTime: Timestamp): Promise<Timestamp> {\n    try {\n      return (await this.ref(id).update(patch, { lastUpdateTime: expectedUpdateTime })).writeTime;\n    } catch (e) {\n      const code = grpcCodeOf(e);\n      if (code === GRPC_CODE.FAILED_PRECONDITION) throw new StaleDocumentError(`${this.collectionPath}/${id} は読み取り後に更新されています`, { cause: e });\n      if (code === GRPC_CODE.NOT_FOUND) throw new DocumentNotFoundError(`${this.collectionPath}/${id} が見つかりません`, { cause: e });\n      throw e;\n    }\n  }\n\n  /**\n   * 1 ページ分を返す。並べ替えは指定フィールド＋文書 ID（同値でも順序が安定する）。nextCursor を次の呼び出しに渡す。\n   * where と orderBy を組み合わせるときは複合インデックスが要る（エラーメッセージに作成用の URL が出る）。\n   */\n  async list(o: { pageSize?: number; cursor?: string; orderBy?: string; direction?: 'asc' | 'desc' } = {}): Promise<Page<T>> {\n    const size = o.pageSize ?? 50;\n    if (!Number.isInteger(size) || size < 1 || size > 500) throw new RangeError('pageSize は 1〜500 の整数にしてください');\n    const dir = o.direction ?? 'asc';\n    let q: Query<T, DocumentData> = o.orderBy ? this.collection.orderBy(o.orderBy, dir).orderBy(FieldPath.documentId(), dir) : this.collection.orderBy(FieldPath.documentId(), dir);\n    if (o.cursor) {\n      const [value, id] = decodeCursor(o.cursor);\n      q = o.orderBy ? q.startAfter(value, id) : q.startAfter(id);\n    }\n    // 1 件多く読んで「次があるか」を判定する（最後のページで空のページを返さないため）。\n    const snap = await q.limit(size + 1).get();\n    const docs = snap.docs.slice(0, size);\n    const items = docs.map((d) => ({ id: d.id, data: d.data(), updateTime: d.updateTime, createTime: d.createTime }));\n    const last = docs[docs.length - 1];\n    const nextCursor = snap.docs.length > size && last ? encodeCursor(o.orderBy ? last.get(o.orderBy) : null, last.id) : undefined;\n    return { items, nextCursor };\n  }\n\n  /**\n   * トランザクションで読み取り→変更→書き込みする。mutate は競合時に SDK が再実行するので、副作用を持たせない（純粋関数にする）。\n   * mutate が undefined を返したら書き込まない。戻り値は書き込んだ値（書かなければ現在の値）。\n   */\n  async mutate(id: string, mutate: (current: T | undefined) => T | undefined, o: { maxAttempts?: number } = {}): Promise<T | undefined> {\n    const ref = this.ref(id);\n    return this.db.runTransaction(async (tx) => {\n      const snap = await tx.get(ref);\n      const current = snap.exists ? snap.data() : undefined;\n      const next = mutate(current);\n      if (next === undefined) return current;\n      tx.set(ref, next);\n      return next;\n    }, { maxAttempts: o.maxAttempts ?? 5 });\n  }\n\n  /**\n   * まとめて set する。chunkSize 件（既定 500）ずつの WriteBatch に分けて順にコミットする。\n   * 各バッチの中は原子的だが、バッチ間は原子的ではない（途中で失敗したら、それより前のバッチは書き込み済み）。\n   * 1 リクエストは 10 MiB 以下という制限もあるので、大きな文書は chunkSize を下げる。\n   */\n  async setMany(items: { id: string; data: T }[], o: { chunkSize?: number; merge?: boolean } = {}): Promise<number> {\n    const chunk = o.chunkSize ?? 500;\n    if (!Number.isInteger(chunk) || chunk < 1 || chunk > 500) throw new RangeError('chunkSize は 1〜500 の整数にしてください');\n    let written = 0;\n    for (let i = 0; i < items.length; i += chunk) {\n      const batch = this.db.batch();\n      for (const { id, data } of items.slice(i, i + chunk)) {\n        if (o.merge) batch.set(this.ref(id), data, { merge: true });\n        else batch.set(this.ref(id), data);\n      }\n      await batch.commit();\n      written += Math.min(chunk, items.length - i);\n    }\n    return written;\n  }\n\n  /**\n   * BulkWriter で大量に削除する（原子的ではないが、500/50/5 ルールで流量を徐々に上げ、失敗は再試行する）。\n   * 失敗した ID を返す。存在しない文書の削除は成功扱い（冪等）。\n   */\n  async deleteMany(ids: string[], o: { maxAttempts?: number } = {}): Promise<{ deleted: number; failed: { id: string; code?: number }[] }> {\n    const writer = this.db.bulkWriter();\n    const maxAttempts = o.maxAttempts ?? 5;\n    // 既定でも一部のエラーは再試行されるが、回数を明示する（failedAttempts は試行済みの回数）。\n    writer.onWriteError((err) => err.failedAttempts < maxAttempts && [GRPC_CODE.ABORTED, 4, 8, 13, 14].includes(err.code as number));\n    const failed: { id: string; code?: number }[] = [];\n    let deleted = 0;\n    const pending = ids.map((id) => writer.delete(this.ref(id)).then(() => { deleted++; }, (e: unknown) => { failed.push({ id, code: grpcCodeOf(e) }); }));\n    await writer.close();\n    await Promise.all(pending);\n    return { deleted, failed };\n  }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { Firestore } from '@google-cloud/firestore';\nimport { DocumentAlreadyExistsError, FirestoreRepository, StaleDocumentError, typedConverter } from './gcpFirestoreRepository';\n\n// ADC で認証する。データベースが (default) 以外なら databaseId を渡す。\nconst db = new Firestore({ projectId: process.env.GOOGLE_CLOUD_PROJECT, databaseId: process.env.FIRESTORE_DATABASE ?? '(default)', ignoreUndefinedProperties: true });\n\ntype Order = { customerId: string; total: number; status: 'new' | 'paid' | 'shipped' };\nconst orders = new FirestoreRepository<Order>(db, 'orders', typedConverter<Order>((d, id) => {\n  if (typeof d.customerId !== 'string' || typeof d.total !== 'number') throw new TypeError(`orders/${id} の形が不正です`);\n  return { customerId: d.customerId, total: d.total, status: d.status === 'paid' || d.status === 'shipped' ? d.status : 'new' };\n}));\n\n// 冪等な作成（同じ注文 ID の二重登録を防ぐ）\ntry { await orders.create('o-1001', { customerId: 'c-1', total: 3200, status: 'new' }); }\ncatch (e) { if (!(e instanceof DocumentAlreadyExistsError)) throw e; }\n\n// 読んだ時点から変わっていなければ更新（楽観ロック）\nconst cur = await orders.get('o-1001');\nif (cur) {\n  try { await orders.update('o-1001', { status: 'paid' }, cur.updateTime); }\n  catch (e) { if (e instanceof StaleDocumentError) console.log('他で更新されたので読み直してください'); else throw e; }\n}\n\n// トランザクション（mutate は再実行され得るので純粋に）\nawait orders.mutate('o-1001', (o) => (o && o.status === 'paid' ? { ...o, status: 'shipped' } : undefined));\n\n// ページング（nextCursor を API の応答に返し、次のリクエストで受け取る）\nconst page1 = await orders.list({ orderBy: 'total', direction: 'desc', pageSize: 20 });\nconst page2 = page1.nextCursor ? await orders.list({ orderBy: 'total', direction: 'desc', pageSize: 20, cursor: page1.nextCursor }) : undefined;\nconsole.log(page1.items.length, page2?.items.length);\n\nawait orders.setMany([{ id: 'o-2001', data: { customerId: 'c-2', total: 500, status: 'new' } }]);\nconsole.log(await orders.deleteMany(['o-2001']));\nawait db.terminate();\n",
+      "role": "example"
+    },
+    {
+      "name": "gcpFirestoreRepository.test.ts",
+      "language": "typescript",
+      "code": "import { Timestamp } from '@google-cloud/firestore';\nimport type { DocumentData, Firestore, FirestoreDataConverter } from '@google-cloud/firestore';\nimport { describe, expect, it } from 'vitest';\nimport {\n  DocumentAlreadyExistsError, DocumentNotFoundError, FirestoreRepository, GRPC_CODE, StaleDocumentError, typedConverter,\n} from './gcpFirestoreRepository';\n\ntype Row = { raw: DocumentData; createTime: Timestamp; updateTime: Timestamp };\ntype Conv = FirestoreDataConverter<unknown, DocumentData>;\nconst grpcError = (code: number, msg: string) => Object.assign(new Error(`${code} ${msg}`), { code });\n\n/**\n * SDK の Firestore のうち、リポジトリが使う部分だけを持つメモリ上の偽物。\n * 書き込みごとに updateTime を進め、create の ALREADY_EXISTS・lastUpdateTime の FAILED_PRECONDITION・\n * orderBy（文書 ID は FieldPath）＋ startAfter・runTransaction の再実行・batch・bulkWriter を再現する。\n */\nfunction fakeFirestore() {\n  const store = new Map<string, Row>();\n  let clock = 1_000;\n  const tick = () => Timestamp.fromMillis(++clock);\n  const log = { batchSizes: [] as number[], txAttempts: 0, queries: [] as unknown[][] };\n  let conflictOnce = false;\n\n  const write = (path: string, raw: DocumentData) => {\n    const t = tick(); const cur = store.get(path);\n    store.set(path, { raw: { ...raw }, createTime: cur?.createTime ?? t, updateTime: t });\n    return { writeTime: t };\n  };\n  const snapOf = (id: string, path: string, conv: Conv) => {\n    const row = store.get(path);\n    const base = { id, ref: { id, path }, readTime: Timestamp.fromMillis(clock), get: (f: string) => row?.raw[f] };\n    if (!row) return { ...base, exists: false, data: () => undefined };\n    const s = { ...base, exists: true, createTime: row.createTime, updateTime: row.updateTime, data: () => conv.fromFirestore({ id, data: () => ({ ...row.raw }) } as never) };\n    return s;\n  };\n\n  const collection = (colPath: string, conv: Conv) => {\n    const doc = (id: string) => {\n      const path = `${colPath}/${id}`;\n      return {\n        id, path, __conv: conv,\n        get: async () => snapOf(id, path, conv),\n        create: async (data: unknown) => {\n          if (store.has(path)) throw grpcError(GRPC_CODE.ALREADY_EXISTS, 'ALREADY_EXISTS: Document already exists');\n          return write(path, conv.toFirestore(data as never) as DocumentData);\n        },\n        update: async (patch: DocumentData, pre: { lastUpdateTime?: Timestamp } = {}) => {\n          const row = store.get(path);\n          if (!row) throw grpcError(GRPC_CODE.NOT_FOUND, 'NOT_FOUND: No document to update');\n          if (pre.lastUpdateTime && !pre.lastUpdateTime.isEqual(row.updateTime)) throw grpcError(GRPC_CODE.FAILED_PRECONDITION, 'FAILED_PRECONDITION: stored version does not match');\n          return write(path, { ...row.raw, ...patch });\n        },\n      };\n    };\n    type Order = { field: string | null; dir: 'asc' | 'desc' };\n    const query = (orders: Order[], after?: unknown[], lim?: number) => ({\n      orderBy: (field: unknown, dir: 'asc' | 'desc' = 'asc') => query([...orders, { field: typeof field === 'string' ? field : null, dir }], after, lim),\n      startAfter: (...vals: unknown[]) => query(orders, vals, lim),\n      limit: (n: number) => query(orders, after, n),\n      get: async () => {\n        log.queries.push([orders, after, lim]);\n        const keyOf = (id: string, raw: DocumentData) => orders.map((o) => (o.field === null ? id : raw[o.field]) as string | number);\n        const cmp = (a: (string | number)[], b: (string | number)[]) => {\n          for (let i = 0; i < orders.length; i++) { const s = orders[i]!.dir === 'asc' ? 1 : -1; if (a[i]! < b[i]!) return -s; if (a[i]! > b[i]!) return s; }\n          return 0;\n        };\n        let rows = [...store.entries()].filter(([p]) => p.startsWith(`${colPath}/`)).map(([p, r]) => ({ id: p.slice(colPath.length + 1), r }));\n        rows.sort((x, y) => cmp(keyOf(x.id, x.r.raw), keyOf(y.id, y.r.raw)));\n        if (after) rows = rows.filter((x) => cmp(keyOf(x.id, x.r.raw), after as (string | number)[]) > 0);\n        if (lim !== undefined) rows = rows.slice(0, lim);\n        return { docs: rows.map((x) => snapOf(x.id, `${colPath}/${x.id}`, conv)) };\n      },\n    });\n    return { doc, ...query([]) };\n  };\n\n  type Ref = { path: string; id: string; __conv: Conv };\n  const db = {\n    collection: (p: string) => ({ withConverter: (conv: Conv) => collection(p, conv) }),\n    runTransaction: async <R>(fn: (tx: unknown) => Promise<R>, opts: { maxAttempts?: number } = {}) => {\n      for (let attempt = 1; ; attempt++) {\n        log.txAttempts++;\n        const reads = new Map<string, number>(); const writes: [Ref, unknown][] = [];\n        const tx = {\n          get: async (ref: Ref) => { reads.set(ref.path, store.get(ref.path)?.updateTime.toMillis() ?? 0); return snapOf(ref.id, ref.path, ref.__conv); },\n          set: (ref: Ref, data: unknown) => { writes.push([ref, data]); return tx; },\n        };\n        const result = await fn(tx);\n        if (conflictOnce) { conflictOnce = false; const [p] = [...reads.keys()]; if (p) write(p, { ...store.get(p)?.raw, age: 100 }); }\n        const changed = [...reads].some(([p, t]) => (store.get(p)?.updateTime.toMillis() ?? 0) !== t);\n        if (changed) { if (attempt >= (opts.maxAttempts ?? 5)) throw grpcError(GRPC_CODE.ABORTED, 'ABORTED'); continue; }\n        for (const [ref, data] of writes) write(ref.path, ref.__conv.toFirestore(data as never) as DocumentData);\n        return result;\n      }\n    },\n    batch: () => {\n      const ops: [Ref, unknown][] = [];\n      const b = {\n        set: (ref: Ref, data: unknown) => { ops.push([ref, data]); return b; },\n        commit: async () => {\n          if (ops.length > 500) throw grpcError(3, 'INVALID_ARGUMENT: too many writes');\n          log.batchSizes.push(ops.length);\n          return ops.map(([ref, data]) => write(ref.path, ref.__conv.toFirestore(data as never) as DocumentData));\n        },\n      };\n      return b;\n    },\n    bulkWriter: () => {\n      let onErr: (e: { code: number; failedAttempts: number }) => boolean = () => false;\n      const jobs: Promise<unknown>[] = [];\n      return {\n        onWriteError: (f: typeof onErr) => { onErr = f; },\n        delete: (ref: Ref) => {\n          const p = (async () => {\n            for (let n = 1; ; n++) {\n              if (ref.id.startsWith('flaky') && n < 3) { if (onErr({ code: 14, failedAttempts: n })) continue; throw grpcError(14, 'UNAVAILABLE'); }\n              if (ref.id.startsWith('denied')) { if (onErr({ code: 7, failedAttempts: n })) continue; throw grpcError(7, 'PERMISSION_DENIED'); }\n              store.delete(ref.path); return { writeTime: tick() };\n            }\n          })();\n          jobs.push(p.catch(() => undefined)); return p;\n        },\n        close: async () => { await Promise.all(jobs); },\n      };\n    },\n  };\n  return { db: db as unknown as Firestore, store, log, conflictNextTransaction: () => { conflictOnce = true; } };\n}\n\ntype User = { name: string; age: number };\nconst userConverter = typedConverter<User>((d, id) => {\n  if (typeof d.name !== 'string' || typeof d.age !== 'number') throw new TypeError(`users/${id} の形が不正です`);\n  return { name: d.name, age: d.age };\n});\nconst mk = () => { const f = fakeFirestore(); return { f, repo: new FirestoreRepository<User>(f.db, 'users', userConverter) }; };\n\ndescribe('get / create', () => {\n  it('なければ undefined、作成後は型付きで読める。重複作成は DocumentAlreadyExistsError', async () => {\n    const { repo } = mk();\n    expect(await repo.get('u1')).toBeUndefined();\n    const c = await repo.create('u1', { name: 'A', age: 20 });\n    expect(c.updateTime).toBeInstanceOf(Timestamp);\n    const got = await repo.get('u1');\n    expect(got?.data).toEqual({ name: 'A', age: 20 });\n    expect(got?.updateTime.isEqual(c.updateTime)).toBe(true);\n    await expect(repo.create('u1', { name: 'B', age: 1 })).rejects.toBeInstanceOf(DocumentAlreadyExistsError);\n  });\n  it('変換器の parse で形の崩れたデータを弾く。不正な ID は RangeError', async () => {\n    const { f, repo } = mk();\n    f.store.set('users/bad', { raw: { name: 1 }, createTime: Timestamp.fromMillis(1), updateTime: Timestamp.fromMillis(1) });\n    await expect(repo.get('bad')).rejects.toThrow(/形が不正/);\n    expect(() => repo.ref('a/b')).toThrow(RangeError);\n    expect(() => repo.ref('__x__')).toThrow(RangeError);\n    expect(() => repo.ref('')).toThrow(RangeError);\n  });\n});\n\ndescribe('lastUpdateTime による楽観ロック', () => {\n  it('読んだ時点の updateTime なら更新でき、古い値では StaleDocumentError、なければ DocumentNotFoundError', async () => {\n    const { repo } = mk();\n    await repo.create('u1', { name: 'A', age: 20 });\n    const first = (await repo.get('u1'))!;\n    const t2 = await repo.update('u1', { age: 21 }, first.updateTime);\n    expect((await repo.get('u1'))!.data.age).toBe(21);\n    await expect(repo.update('u1', { age: 99 }, first.updateTime)).rejects.toBeInstanceOf(StaleDocumentError);\n    await repo.update('u1', { age: 22 }, t2);\n    await expect(repo.update('none', { age: 1 }, t2)).rejects.toBeInstanceOf(DocumentNotFoundError);\n  });\n});\n\ndescribe('ページング', () => {\n  it('文書 ID 順に startAfter で続きを読み、最後のページは nextCursor なし', async () => {\n    const { repo } = mk();\n    for (const id of ['e', 'a', 'd', 'b', 'c']) await repo.create(id, { name: id, age: 1 });\n    const p1 = await repo.list({ pageSize: 2 });\n    expect(p1.items.map((x) => x.id)).toEqual(['a', 'b']);\n    const p2 = await repo.list({ pageSize: 2, cursor: p1.nextCursor });\n    expect(p2.items.map((x) => x.id)).toEqual(['c', 'd']);\n    const p3 = await repo.list({ pageSize: 2, cursor: p2.nextCursor });\n    expect(p3.items.map((x) => x.id)).toEqual(['e']);\n    expect(p3.nextCursor).toBeUndefined();\n    const exact = await repo.list({ pageSize: 5 });\n    expect(exact.nextCursor).toBeUndefined(); // ちょうど割り切れても空のページを返さない\n  });\n  it('フィールド＋文書 ID で並べ（同値でも安定）、降順も扱う。壊れたカーソルは RangeError', async () => {\n    const { f, repo } = mk();\n    for (const [id, age] of [['a', 30], ['b', 20], ['c', 20], ['d', 10]] as const) await repo.create(id, { name: id, age });\n    const p1 = await repo.list({ orderBy: 'age', pageSize: 2 });\n    expect(p1.items.map((x) => x.id)).toEqual(['d', 'b']);\n    const p2 = await repo.list({ orderBy: 'age', pageSize: 2, cursor: p1.nextCursor });\n    expect(p2.items.map((x) => x.id)).toEqual(['c', 'a']);\n    expect(f.log.queries.at(-1)![1]).toEqual([20, 'b']);\n    const desc = await repo.list({ orderBy: 'age', direction: 'desc', pageSize: 3 });\n    expect(desc.items.map((x) => x.id)).toEqual(['a', 'c', 'b']);\n    await expect(repo.list({ cursor: 'not-a-cursor' })).rejects.toBeInstanceOf(RangeError);\n    await expect(repo.list({ pageSize: 0 })).rejects.toBeInstanceOf(RangeError);\n  });\n});\n\ndescribe('トランザクション', () => {\n  it('読み取り→変更→書き込み。競合すると mutate が再実行される', async () => {\n    const { f, repo } = mk();\n    expect(await repo.mutate('c', (cur) => ({ name: 'counter', age: (cur?.age ?? 0) + 1 }))).toEqual({ name: 'counter', age: 1 });\n    f.conflictNextTransaction();\n    const seen: (number | undefined)[] = [];\n    const r = await repo.mutate('c', (cur) => { seen.push(cur?.age); return { name: 'counter', age: (cur?.age ?? 0) + 1 }; });\n    expect(seen).toEqual([1, 100]); // 1 回目は割り込まれて捨てられ、最新値で再実行\n    expect(r?.age).toBe(101);\n    expect((await repo.get('c'))!.data.age).toBe(101);\n    expect(await repo.mutate('c', () => undefined)).toEqual({ name: 'counter', age: 101 });\n  });\n});\n\ndescribe('一括書き込み・削除', () => {\n  it('setMany は 500 件ずつのバッチに分けてコミットする', async () => {\n    const { f, repo } = mk();\n    const items = Array.from({ length: 1201 }, (_, i) => ({ id: `u${i}`, data: { name: `n${i}`, age: i } }));\n    expect(await repo.setMany(items)).toBe(1201);\n    expect(f.log.batchSizes).toEqual([500, 500, 201]);\n    expect(f.store.size).toBe(1201);\n    await expect(repo.setMany(items, { chunkSize: 501 })).rejects.toBeInstanceOf(RangeError);\n  });\n  it('deleteMany は BulkWriter で削除し、一時的な失敗は再試行・恒久的な失敗は返す', async () => {\n    const { f, repo } = mk();\n    await repo.setMany(['a', 'flaky1', 'denied1'].map((id) => ({ id, data: { name: id, age: 0 } })));\n    const r = await repo.deleteMany(['a', 'flaky1', 'denied1', 'missing']);\n    expect(r.deleted).toBe(3);\n    expect(r.failed).toEqual([{ id: 'denied1', code: 7 }]);\n    expect([...f.store.keys()]).toEqual(['users/denied1']);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "@google-cloud/firestore で 1 コレクションを型付きに扱うリポジトリ。get（なければ undefined）・create（既存なら DocumentAlreadyExistsError）・lastUpdateTime 前提条件での更新・フィールド＋文書 ID のカーソルでのページング・runTransaction・WriteBatch（500 件ずつ）・BulkWriter での大量削除を提供する。",
+    "useCases": [
+      "Google Cloud の Firestore を TypeScript から公式 SDK で使う案件の実装で。",
+      "@google-cloud/firestore で 1 コレクションを型付きに扱うリポジトリ。get（なければ undefined）・create（既存なら DocumentAlreadyExistsError）・lastUpdateTime 前提条件での更新・フィールド＋文書 ID のカーソルでのページング・runTransaction・WriteBatch（500 件ずつ）・BulkWriter での大量削除を提供する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "gcpFirestoreRepository.ts",
+      "Google Cloud",
+      "Firestore",
+      "Firestore を TypeScript で型付きに使いたい",
+      "Firestore の楽観ロック",
+      "Firestore のカーソル ページング",
+      "firestore",
+      "nosql",
+      "optimistic-locking",
+      "pagination",
+      "adc"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@google-cloud/firestore",
+        "range": "^9.4.1",
+        "kind": "runtime",
+        "notes": "公式 SDK（FieldPath と Timestamp を使う）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @google-cloud/firestore。",
+      "認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "gcpFirestoreRepository.ts",
+        "name": "GRPC_CODE",
+        "declaration": "export const GRPC_CODE"
+      },
+      {
+        "file": "gcpFirestoreRepository.ts",
+        "name": "FirestoreRepositoryError",
+        "declaration": "export class FirestoreRepositoryError"
+      },
+      {
+        "file": "gcpFirestoreRepository.ts",
+        "name": "DocumentAlreadyExistsError",
+        "declaration": "export class DocumentAlreadyExistsError"
+      },
+      {
+        "file": "gcpFirestoreRepository.ts",
+        "name": "DocumentNotFoundError",
+        "declaration": "export class DocumentNotFoundError"
+      },
+      {
+        "file": "gcpFirestoreRepository.ts",
+        "name": "StaleDocumentError",
+        "declaration": "export class StaleDocumentError"
+      },
+      {
+        "file": "gcpFirestoreRepository.ts",
+        "name": "grpcCodeOf",
+        "declaration": "export const grpcCodeOf"
+      },
+      {
+        "file": "gcpFirestoreRepository.ts",
+        "name": "typedConverter",
+        "declaration": "export function typedConverter<T extends DocumentData>(parse: (data: DocumentData, id: string) => T): FirestoreDataConverter<T, DocumentData>;"
+      },
+      {
+        "file": "gcpFirestoreRepository.ts",
+        "name": "StoredDocument",
+        "declaration": "export interface StoredDocument<T> { id: string; data: T; updateTime: Timestamp; createTime?: Timestamp }"
+      },
+      {
+        "file": "gcpFirestoreRepository.ts",
+        "name": "Page",
+        "declaration": "export interface Page<T> { items: StoredDocument<T>[]; nextCursor?: string }"
+      },
+      {
+        "file": "gcpFirestoreRepository.ts",
+        "name": "FirestoreRepository",
+        "declaration": "export class FirestoreRepository"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル gcpFirestoreRepository.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（gcpFirestoreRepository.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "実行サービスアカウントに roles/datastore.user が要る。where と orderBy を組み合わせるクエリには複合インデックスが必要。バッチは原子的だがバッチ間は原子的ではなく、1 リクエストは 10 MiB 以下に収める。トランザクションの関数は競合時に再実行されるので副作用を持たせない。",
+      "同梱テスト（メモリ上の偽の Firestore）で ALREADY_EXISTS・FAILED_PRECONDITION・NOT_FOUND の変換、文書 ID 順とフィールド順（昇順・降順）のページング、トランザクションの再実行、500 件ずつのバッチ、BulkWriter の再試行と失敗の集計を確認。実際の Firestore への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（gcpFirestoreRepository.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/gcp/gcpFirestoreRepository.ts",
+    "commit": null,
+    "sha256": "d2c840fc92b699bd8c6009a1965d9887464860dfa2bcfb6f834581806132caa5",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "gcpFirestoreRepository.ts",
+      "path": "scripts/catalog/cloud-library/gcp/gcpFirestoreRepository.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "f2dad9b7b8c68ccdb9a33df3eac12d28156ae84c4fb888e5bab11acb84c16dc0",
+    "checkedAt": "2026-11-28T09:27:02.845Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.307Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.845Z"
+      }
+    ]
+  }
+}

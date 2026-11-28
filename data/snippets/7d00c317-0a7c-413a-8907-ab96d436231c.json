@@ -1,0 +1,272 @@
+{
+  "schemaVersion": 2,
+  "id": "7d00c317-0a7c-413a-8907-ab96d436231c",
+  "title": "Google Cloud Storage の操作（Python 公式 SDK・ADC：if_generation_match=0・list_blobs のページング・V4 署名付き URL を Cloud Run で鍵なしで作る）",
+  "description": "google-cloud-storage でアップロード（if_generation_match=0 で上書き禁止）・bytes へのダウンロード（NotFound → None）・exists・page_size と page_token の一覧・冪等な削除・V4 署名付き URL を提供する。Cloud Run では ADC のサービスアカウントのメールとアクセストークンを渡して IAM に署名させる。\n前提・注意: 署名付き URL を鍵なしで作るには、実行サービスアカウントに自分自身への「サービス アカウント トークン作成者」（roles/iam.serviceAccountTokenCreator）が要る。ローカルのユーザー資格情報では署名できないので、サービスアカウントへの成り代わりを使う。V4 の有効期限は最長 7 日。\n動作環境: Python 3.10 以上。pip install google-cloud-storage google-api-core google-auth。\n認証: 認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。\n検証: 同梱テスト（偽の Bucket / Blob / Client と unittest.mock）で PreconditionFailed・NotFound の扱い、page_token のページング、generate_signed_url の version=\"v4\"・service_account_email・access_token の受け渡し、ADC からのメールとトークンの取得を確認。実際の GCP への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Google Cloud",
+    "Python",
+    "Cloud Storage"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "gcp",
+    "クラウド",
+    "公式SDK",
+    "Cloud Storage",
+    "cloud-storage",
+    "gcs",
+    "signed-url",
+    "adc",
+    "python",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "gcp_cloud_storage.py",
+      "language": "python",
+      "code": "\"\"\"Google Cloud Storage の操作（公式 SDK google-cloud-storage・ADC）。鍵ファイル（JSON キー）は使わない。\n\n認証は ADC: Cloud Run / Cloud Functions ではアタッチしたサービスアカウント、ローカルでは\n``gcloud auth application-default login``。バケット名・プロジェクト ID は引数か環境変数で渡す。\n\n提供: アップロード（content_type・if_generation_match=0 で上書き禁止）・bytes へのダウンロード（404 → None）・\nexists・接頭辞での一覧（page_size と page_token）・削除（NotFound を無視）・V4 署名付き URL（最長 7 日）。\nCloud Run には秘密鍵がないので、署名付き URL は service_account_email と access_token を渡して\nIAM Credentials API の signBlob で署名させる（「サービス アカウント トークン作成者」ロールが必要）。\n再試行は SDK 既定に任せる（アップロードは if_generation_match を付けたときだけ SDK が再試行する）。\n\"\"\"\nfrom __future__ import annotations\n\nimport datetime as dt\nimport re\nfrom dataclasses import dataclass, field\nfrom typing import Any, Iterator, Optional, Union\nfrom urllib.parse import quote\n\nfrom google.api_core import exceptions as gexc\nfrom google.cloud.storage import Bucket, Client\n\n#: V4 署名付き URL の最長有効期間（7 日）。\nMAX_V4_EXPIRATION = dt.timedelta(days=7)\n\n\nclass GcsError(Exception):\n    \"\"\"Cloud Storage の操作に失敗した。\"\"\"\n\n\nclass GcsPreconditionError(GcsError):\n    \"\"\"if_generation_match の前提条件が満たされなかった（412）。既に存在する、または世代が変わった。\"\"\"\n\n\ndef _object_name(name: str) -> str:\n    # オブジェクト名は UTF-8 で 1〜1024 バイト。改行と \".\" / \"..\" は使えない。\n    if not name or len(name.encode(\"utf-8\")) > 1024 or \"\\r\" in name or \"\\n\" in name or name in (\".\", \"..\"):\n        raise ValueError(f\"オブジェクト名が不正です: {name!r}\")\n    return name\n\n\ndef upload_object(\n    bucket: Bucket,\n    name: str,\n    data: Union[bytes, str],\n    *,\n    content_type: str,\n    overwrite: bool = False,\n    if_generation_match: Optional[int] = None,\n    cache_control: Optional[str] = None,\n    metadata: Optional[dict[str, str]] = None,\n    timeout: float = 60.0,\n) -> int:\n    \"\"\"アップロードして世代（generation）を返す。\n\n    既定は ``if_generation_match=0``（存在しないときだけ作る）。``overwrite=True`` で上書きを許し、\n    ``if_generation_match`` に既知の世代を渡すと楽観ロックになる（こちらが優先）。\n    \"\"\"\n    blob = bucket.blob(_object_name(name))\n    if cache_control:\n        blob.cache_control = cache_control\n    if metadata:\n        blob.metadata = metadata\n    match = if_generation_match if if_generation_match is not None else (None if overwrite else 0)\n    try:\n        blob.upload_from_string(data, content_type=content_type, if_generation_match=match, timeout=timeout)\n    except gexc.PreconditionFailed as e:\n        raise GcsPreconditionError(\n            f\"gs://{bucket.name}/{name} の前提条件（if_generation_match={match}）が満たされません\"\n        ) from e\n    return int(blob.generation)\n\n\ndef download_object(bucket: Bucket, name: str, *, timeout: float = 60.0) -> Optional[bytes]:\n    \"\"\"bytes にダウンロードする。存在しなければ None。大きいファイルは download_to_filename を使う。\"\"\"\n    try:\n        return bytes(bucket.blob(_object_name(name)).download_as_bytes(timeout=timeout))\n    except gexc.NotFound:\n        return None\n\n\ndef object_exists(bucket: Bucket, name: str) -> bool:\n    return bool(bucket.blob(_object_name(name)).exists())\n\n\n@dataclass(frozen=True)\nclass ObjectSummary:\n    name: str\n    size: int\n    content_type: Optional[str]\n    generation: Optional[int]\n    updated: Optional[dt.datetime]\n\n\n@dataclass(frozen=True)\nclass ListPage:\n    items: list[ObjectSummary] = field(default_factory=list)\n    next_page_token: Optional[str] = None\n\n\ndef list_objects(\n    client: Client,\n    bucket_name: str,\n    *,\n    prefix: Optional[str] = None,\n    page_size: int = 100,\n    page_token: Optional[str] = None,\n    delimiter: Optional[str] = None,\n) -> ListPage:\n    \"\"\"1 ページ分を一覧する。next_page_token を次の呼び出しの page_token に渡す。\n\n    max_results は「全体の上限」なので使わず、page_size と最初のページだけを読む。\n    \"\"\"\n    if not 1 <= page_size <= 1000:\n        raise ValueError(\"page_size は 1〜1000 にしてください\")\n    iterator = client.list_blobs(bucket_name, prefix=prefix, delimiter=delimiter, page_size=page_size, page_token=page_token)\n    page = next(iterator.pages, None)\n    blobs = list(page) if page is not None else []\n    items = [\n        ObjectSummary(\n            name=b.name,\n            size=int(b.size or 0),\n            content_type=b.content_type,\n            generation=int(b.generation) if b.generation is not None else None,\n            updated=b.updated,\n        )\n        for b in blobs\n    ]\n    return ListPage(items=items, next_page_token=iterator.next_page_token or None)\n\n\ndef iter_objects(client: Client, bucket_name: str, prefix: str, *, page_size: int = 1000, max_items: int = 100_000) -> Iterator[ObjectSummary]:\n    \"\"\"接頭辞に一致するものを全件たどる（上限付き。暴走防止）。\"\"\"\n    token: Optional[str] = None\n    n = 0\n    while True:\n        page = list_objects(client, bucket_name, prefix=prefix, page_size=page_size, page_token=token)\n        for item in page.items:\n            if n >= max_items:\n                return\n            n += 1\n            yield item\n        token = page.next_page_token\n        if not token:\n            return\n\n\ndef delete_object(bucket: Bucket, name: str, *, if_generation_match: Optional[int] = None) -> None:\n    \"\"\"削除する。存在しなくても成功（冪等）。if_generation_match を渡すとその世代のときだけ消す。\"\"\"\n    try:\n        bucket.blob(_object_name(name)).delete(if_generation_match=if_generation_match)\n    except gexc.NotFound:\n        return\n    except gexc.PreconditionFailed as e:\n        raise GcsPreconditionError(f\"gs://{bucket.name}/{name} の世代が一致しないため削除しませんでした\") from e\n\n\ndef signing_identity_from_adc() -> tuple[str, str]:\n    \"\"\"ADC のサービスアカウントのメールとアクセストークンを返す（Cloud Run / Functions で署名付き URL を作るため）。\n\n    ローカルのユーザー資格情報（gcloud auth application-default login）にはサービスアカウントがないので使えない。\n    その場合は ``gcloud auth application-default login --impersonate-service-account=...`` で成り代わる。\n    \"\"\"\n    import google.auth\n    import google.auth.transport.requests\n\n    credentials, _ = google.auth.default(scopes=[\"https://www.googleapis.com/auth/cloud-platform\"])\n    credentials.refresh(google.auth.transport.requests.Request())  # メタデータ サーバーからメールとトークンを得る\n    email = getattr(credentials, \"service_account_email\", None)\n    if not email or email == \"default\" or not credentials.token:\n        raise GcsError(\"ADC の資格情報がサービスアカウントではないため、署名付き URL を作れません\")\n    return email, credentials.token\n\n\ndef generate_signed_url(\n    bucket: Bucket,\n    name: str,\n    *,\n    method: str = \"GET\",\n    expires_in: dt.timedelta = dt.timedelta(minutes=15),\n    content_type: Optional[str] = None,\n    download_file_name: Optional[str] = None,\n    service_account_email: Optional[str] = None,\n    access_token: Optional[str] = None,\n) -> str:\n    \"\"\"V4 署名付き URL を作る。\n\n    鍵を持たない環境（Cloud Run など）では service_account_email と access_token を渡す（signing_identity_from_adc の戻り値）。\n    サービスアカウントに自分自身への roles/iam.serviceAccountTokenCreator が要る。\n    PUT 用は content_type を固定する（クライアントは同じ Content-Type を送る必要がある）。\n    \"\"\"\n    if method not in (\"GET\", \"PUT\", \"DELETE\"):\n        raise ValueError(\"method は GET / PUT / DELETE のいずれかにしてください\")\n    if not dt.timedelta(seconds=1) <= expires_in <= MAX_V4_EXPIRATION:\n        raise ValueError(\"expires_in は 1 秒〜7 日にしてください\")\n    if (service_account_email is None) != (access_token is None):\n        raise ValueError(\"service_account_email と access_token は両方渡すか、両方省いてください\")\n    kwargs: dict[str, Any] = {\"version\": \"v4\", \"expiration\": expires_in, \"method\": method}\n    if method == \"PUT\" and content_type:\n        kwargs[\"content_type\"] = content_type\n    if method == \"GET\" and download_file_name:\n        # 引用符・改行を除き、日本語名は RFC 5987 の filename* で渡す。\n        ascii_name = re.sub(r'[^A-Za-z0-9._-]', \"_\", download_file_name)\n        kwargs[\"response_disposition\"] = f\"attachment; filename=\\\"{ascii_name}\\\"; filename*=UTF-8''{quote(download_file_name, safe='')}\"\n    if service_account_email is not None:\n        kwargs[\"service_account_email\"] = service_account_email\n        kwargs[\"access_token\"] = access_token\n    return str(bucket.blob(_object_name(name)).generate_signed_url(**kwargs))\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"gcp_cloud_storage の使用例（Cloud Run / ローカルの ADC）。\"\"\"\nimport datetime as dt\nimport os\n\nfrom google.cloud import storage\n\nfrom gcp_cloud_storage import (\n    GcsPreconditionError,\n    delete_object,\n    download_object,\n    generate_signed_url,\n    iter_objects,\n    list_objects,\n    signing_identity_from_adc,\n    upload_object,\n)\n\nclient = storage.Client(project=os.environ.get(\"GOOGLE_CLOUD_PROJECT\"))  # ADC\nbucket_name = os.environ.get(\"GCS_BUCKET\", \"my-app-uploads\")\nbucket = client.bucket(bucket_name)\n\ntry:\n    gen = upload_object(bucket, \"reports/2026-11.json\", '{\"ok\": true}', content_type=\"application/json\")\n    print(\"作成しました\", gen)\nexcept GcsPreconditionError:\n    print(\"既に存在します\")\n\nbody = download_object(bucket, \"reports/2026-11.json\")\nprint(body.decode() if body is not None else \"見つかりません\")\n\npage = list_objects(client, bucket_name, prefix=\"reports/\", page_size=50)\nprint([o.name for o in page.items], page.next_page_token)\nfor obj in iter_objects(client, bucket_name, \"reports/\"):\n    print(obj.name, obj.size)\n\n# Cloud Run では鍵がないので、サービスアカウントのメールとアクセストークンで IAM に署名させる\nemail, token = signing_identity_from_adc()\nurl = generate_signed_url(bucket, \"uploads/avatar.png\", method=\"PUT\", content_type=\"image/png\", expires_in=dt.timedelta(minutes=15), service_account_email=email, access_token=token)\nprint(\"PUT 先\", url.split(\"?\")[0])  # 署名部分はログに出さない\n\ndelete_object(bucket, \"reports/2026-11.json\")\n",
+      "role": "example"
+    },
+    {
+      "name": "test_gcp_cloud_storage.py",
+      "language": "python",
+      "code": "\"\"\"gcp_cloud_storage のテスト（ネットワークなし。バケット・クライアントはメモリ上の偽物）。\"\"\"\nfrom __future__ import annotations\n\nimport datetime as dt\nfrom typing import Any, Optional\nfrom unittest import mock\n\nimport pytest\nfrom google.api_core import exceptions as gexc\n\nfrom gcp_cloud_storage import (\n    MAX_V4_EXPIRATION,\n    GcsError,\n    GcsPreconditionError,\n    delete_object,\n    download_object,\n    generate_signed_url,\n    iter_objects,\n    list_objects,\n    object_exists,\n    signing_identity_from_adc,\n    upload_object,\n)\n\n\nclass FakeBlob:\n    def __init__(self, bucket: \"FakeBucket\", name: str) -> None:\n        self.bucket, self.name = bucket, name\n        self.metadata: Optional[dict[str, str]] = None\n        self.cache_control: Optional[str] = None\n        self.generation: Optional[int] = None\n        self.size: Optional[int] = None\n        self.content_type: Optional[str] = None\n        self.updated: Optional[dt.datetime] = None\n        self.signed_kwargs: dict[str, Any] = {}\n\n    def upload_from_string(self, data: Any, content_type: str, if_generation_match: Optional[int], timeout: float) -> None:\n        self.bucket.calls.append((\"upload\", if_generation_match))\n        cur = self.bucket.objects.get(self.name)\n        if if_generation_match is not None and if_generation_match != (cur[\"generation\"] if cur else 0):\n            raise gexc.PreconditionFailed(\"conditionNotMet\")\n        self.bucket.gen += 1\n        raw = data.encode() if isinstance(data, str) else data\n        self.bucket.objects[self.name] = {\"data\": raw, \"generation\": self.bucket.gen, \"content_type\": content_type, \"metadata\": self.metadata, \"cache_control\": self.cache_control}\n        self.generation = self.bucket.gen\n\n    def download_as_bytes(self, timeout: float) -> bytes:\n        if self.name not in self.bucket.objects:\n            raise gexc.NotFound(\"No such object\")\n        return self.bucket.objects[self.name][\"data\"]\n\n    def exists(self) -> bool:\n        return self.name in self.bucket.objects\n\n    def delete(self, if_generation_match: Optional[int] = None) -> None:\n        cur = self.bucket.objects.get(self.name)\n        if cur is None:\n            raise gexc.NotFound(\"No such object\")\n        if if_generation_match is not None and if_generation_match != cur[\"generation\"]:\n            raise gexc.PreconditionFailed(\"conditionNotMet\")\n        del self.bucket.objects[self.name]\n\n    def generate_signed_url(self, **kwargs: Any) -> str:\n        self.bucket.signed.append(kwargs)\n        return f\"https://storage.googleapis.com/{self.bucket.name}/{self.name}?X-Goog-Signature=x\"\n\n\nclass FakeBucket:\n    def __init__(self, name: str = \"b\") -> None:\n        self.name = name\n        self.objects: dict[str, dict[str, Any]] = {}\n        self.gen = 1000\n        self.calls: list[tuple[str, Any]] = []\n        self.signed: list[dict[str, Any]] = []\n\n    def blob(self, name: str) -> FakeBlob:\n        return FakeBlob(self, name)\n\n\nclass FakeIterator:\n    \"\"\"google.api_core の HTTPIterator のうち pages と next_page_token だけを再現する。\"\"\"\n\n    def __init__(self, blobs: list[FakeBlob], token: Optional[str]) -> None:\n        self.pages = iter([iter(blobs)])\n        self.next_page_token = token\n\n\nclass FakeClient:\n    def __init__(self, bucket: FakeBucket) -> None:\n        self.bucket = bucket\n        self.calls: list[dict[str, Any]] = []\n\n    def list_blobs(self, bucket_name: str, **kw: Any) -> FakeIterator:\n        self.calls.append({\"bucket\": bucket_name, **kw})\n        names = sorted(n for n in self.bucket.objects if n.startswith(kw.get(\"prefix\") or \"\"))\n        start = int(kw[\"page_token\"]) if kw.get(\"page_token\") else 0\n        size = kw[\"page_size\"]\n        blobs = []\n        for n in names[start : start + size]:\n            b = FakeBlob(self.bucket, n)\n            o = self.bucket.objects[n]\n            b.size, b.generation, b.content_type = len(o[\"data\"]), o[\"generation\"], o[\"content_type\"]\n            b.updated = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)\n            blobs.append(b)\n        return FakeIterator(blobs, str(start + size) if start + size < len(names) else None)\n\n\ndef test_upload_defaults_to_no_overwrite() -> None:\n    b = FakeBucket()\n    g = upload_object(b, \"a/1.json\", '{\"x\":1}', content_type=\"application/json\", cache_control=\"no-store\", metadata={\"owner\": \"t\"})\n    assert g == 1001\n    assert b.calls == [(\"upload\", 0)]\n    assert b.objects[\"a/1.json\"][\"cache_control\"] == \"no-store\"\n    assert b.objects[\"a/1.json\"][\"metadata\"] == {\"owner\": \"t\"}\n    with pytest.raises(GcsPreconditionError):\n        upload_object(b, \"a/1.json\", \"{}\", content_type=\"application/json\")\n\n\ndef test_upload_overwrite_and_optimistic_lock() -> None:\n    b = FakeBucket()\n    g1 = upload_object(b, \"k\", b\"v1\", content_type=\"text/plain\")\n    upload_object(b, \"k\", b\"v2\", content_type=\"text/plain\", overwrite=True)\n    assert b.calls[-1] == (\"upload\", None)\n    with pytest.raises(GcsPreconditionError):\n        upload_object(b, \"k\", b\"v3\", content_type=\"text/plain\", if_generation_match=g1)\n    assert b.objects[\"k\"][\"data\"] == b\"v2\"\n    with pytest.raises(ValueError):\n        upload_object(b, \"\", b\"x\", content_type=\"text/plain\")\n    with pytest.raises(ValueError):\n        upload_object(b, \"a\\nb\", b\"x\", content_type=\"text/plain\")\n\n\ndef test_download_exists_delete() -> None:\n    b = FakeBucket()\n    assert download_object(b, \"none\") is None\n    assert object_exists(b, \"none\") is False\n    upload_object(b, \"f\", b\"\\x01\\x02\", content_type=\"application/octet-stream\")\n    assert download_object(b, \"f\") == b\"\\x01\\x02\"\n    assert object_exists(b, \"f\") is True\n    delete_object(b, \"none\")  # 冪等\n    with pytest.raises(GcsPreconditionError):\n        delete_object(b, \"f\", if_generation_match=1)\n    delete_object(b, \"f\", if_generation_match=b.objects[\"f\"][\"generation\"])\n    assert \"f\" not in b.objects\n\n\ndef test_list_pages_and_iterate() -> None:\n    b = FakeBucket()\n    for n in [\"r/1\", \"r/2\", \"r/3\", \"r/4\", \"r/5\", \"x/1\"]:\n        upload_object(b, n, n, content_type=\"text/plain\")\n    c = FakeClient(b)\n    p1 = list_objects(c, \"b\", prefix=\"r/\", page_size=2)\n    assert c.calls[0] == {\"bucket\": \"b\", \"prefix\": \"r/\", \"delimiter\": None, \"page_size\": 2, \"page_token\": None}\n    assert [i.name for i in p1.items] == [\"r/1\", \"r/2\"]\n    assert p1.items[0].size == 3 and p1.items[0].content_type == \"text/plain\" and p1.items[0].generation is not None\n    p3 = list_objects(c, \"b\", prefix=\"r/\", page_size=2, page_token=\"4\")\n    assert [i.name for i in p3.items] == [\"r/5\"] and p3.next_page_token is None\n    assert [o.name for o in iter_objects(c, \"b\", \"r/\", page_size=2)] == [\"r/1\", \"r/2\", \"r/3\", \"r/4\", \"r/5\"]\n    assert len(list(iter_objects(c, \"b\", \"r/\", page_size=2, max_items=3))) == 3\n    with pytest.raises(ValueError):\n        list_objects(c, \"b\", page_size=0)\n\n\ndef test_signed_url_v4_with_iam_signing() -> None:\n    b = FakeBucket()\n    url = generate_signed_url(b, \"u/a.png\", method=\"PUT\", content_type=\"image/png\", expires_in=dt.timedelta(minutes=10), service_account_email=\"sa@p.iam.gserviceaccount.com\", access_token=\"tok\")\n    assert url.startswith(\"https://storage.googleapis.com/b/u/a.png?\")\n    assert b.signed[0] == {\"version\": \"v4\", \"expiration\": dt.timedelta(minutes=10), \"method\": \"PUT\", \"content_type\": \"image/png\", \"service_account_email\": \"sa@p.iam.gserviceaccount.com\", \"access_token\": \"tok\"}\n    generate_signed_url(b, \"r.pdf\", download_file_name='報告 \"1\".pdf')\n    disp = b.signed[1][\"response_disposition\"]\n    assert disp.startswith('attachment; filename=\"____1_.pdf\"; filename*=UTF-8\\'\\'') and '\"1\"' not in disp\n    with pytest.raises(ValueError):\n        generate_signed_url(b, \"x\", expires_in=MAX_V4_EXPIRATION + dt.timedelta(seconds=1))\n    with pytest.raises(ValueError):\n        generate_signed_url(b, \"x\", service_account_email=\"sa@x\")\n    with pytest.raises(ValueError):\n        generate_signed_url(b, \"x\", method=\"POST\")\n    generate_signed_url(b, \"x\", expires_in=MAX_V4_EXPIRATION)\n\n\ndef test_signing_identity_from_adc() -> None:\n    creds = mock.Mock(service_account_email=\"run-sa@p.iam.gserviceaccount.com\", token=\"ya29.x\")\n    with mock.patch(\"google.auth.default\", return_value=(creds, \"p\")) as default:\n        assert signing_identity_from_adc() == (\"run-sa@p.iam.gserviceaccount.com\", \"ya29.x\")\n    creds.refresh.assert_called_once()\n    assert default.call_args.kwargs[\"scopes\"] == [\"https://www.googleapis.com/auth/cloud-platform\"]\n    user_creds = mock.Mock(spec=[\"refresh\", \"token\"], token=\"t\")\n    with mock.patch(\"google.auth.default\", return_value=(user_creds, \"p\")), pytest.raises(GcsError):\n        signing_identity_from_adc()\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "google-cloud-storage でアップロード（if_generation_match=0 で上書き禁止）・bytes へのダウンロード（NotFound → None）・exists・page_size と page_token の一覧・冪等な削除・V4 署名付き URL を提供する。Cloud Run では ADC のサービスアカウントのメールとアクセストークンを渡して IAM に署名させる。",
+    "useCases": [
+      "Google Cloud の Cloud Storage を Python から公式 SDK で使う案件の実装で。",
+      "google-cloud-storage でアップロード（if_generation_match=0 で上書き禁止）・bytes へのダウンロード（NotFound → None）・exists・page_size と page_token の一覧・冪等な削除・V4 署名付き URL を提供する。Cloud Run では ADC のサービスアカウントのメールとアクセストークンを渡して IAM に署名させる。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "gcp_cloud_storage.py",
+      "Google Cloud",
+      "Cloud Storage",
+      "GCS に Python でアップロードしたい",
+      "Cloud Run で署名付き URL を作りたい",
+      "list_blobs をページングしたい",
+      "cloud-storage",
+      "gcs",
+      "signed-url",
+      "adc",
+      "python"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "datetime",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "urllib.parse",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "google.api_core",
+        "range": ">=2.44.0",
+        "kind": "runtime",
+        "notes": "pip install google-api-core。google-cloud-storage の依存。NotFound / PreconditionFailed の例外に使う。"
+      },
+      {
+        "name": "google.cloud.storage",
+        "range": ">=3.17.2",
+        "kind": "runtime",
+        "notes": "pip install google-cloud-storage。pip install google-cloud-storage。公式 SDK。"
+      },
+      {
+        "name": "google.auth",
+        "range": ">=2.63.1",
+        "kind": "runtime",
+        "notes": "pip install google-auth。google-cloud-storage の依存。ADC の資格情報の取得に使う（requests も必要）。"
+      },
+      {
+        "name": "google.auth.transport.requests",
+        "range": ">=2.63.1",
+        "kind": "runtime",
+        "notes": "pip install google-auth。google-cloud-storage の依存。ADC の資格情報の取得に使う（requests も必要）。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install google-cloud-storage google-api-core google-auth。",
+      "認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "gcp_cloud_storage.py",
+        "name": "GcsError",
+        "declaration": "class GcsError"
+      },
+      {
+        "file": "gcp_cloud_storage.py",
+        "name": "GcsPreconditionError",
+        "declaration": "class GcsPreconditionError"
+      },
+      {
+        "file": "gcp_cloud_storage.py",
+        "name": "_object_name",
+        "declaration": "def _object_name(...)"
+      },
+      {
+        "file": "gcp_cloud_storage.py",
+        "name": "upload_object",
+        "declaration": "def upload_object(...)"
+      },
+      {
+        "file": "gcp_cloud_storage.py",
+        "name": "download_object",
+        "declaration": "def download_object(...)"
+      },
+      {
+        "file": "gcp_cloud_storage.py",
+        "name": "object_exists",
+        "declaration": "def object_exists(...)"
+      },
+      {
+        "file": "gcp_cloud_storage.py",
+        "name": "ObjectSummary",
+        "declaration": "class ObjectSummary"
+      },
+      {
+        "file": "gcp_cloud_storage.py",
+        "name": "ListPage",
+        "declaration": "class ListPage"
+      },
+      {
+        "file": "gcp_cloud_storage.py",
+        "name": "list_objects",
+        "declaration": "def list_objects(...)"
+      },
+      {
+        "file": "gcp_cloud_storage.py",
+        "name": "iter_objects",
+        "declaration": "def iter_objects(...)"
+      },
+      {
+        "file": "gcp_cloud_storage.py",
+        "name": "delete_object",
+        "declaration": "def delete_object(...)"
+      },
+      {
+        "file": "gcp_cloud_storage.py",
+        "name": "signing_identity_from_adc",
+        "declaration": "def signing_identity_from_adc(...)"
+      },
+      {
+        "file": "gcp_cloud_storage.py",
+        "name": "generate_signed_url",
+        "declaration": "def generate_signed_url(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル gcp_cloud_storage.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_gcp_cloud_storage.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "署名付き URL を鍵なしで作るには、実行サービスアカウントに自分自身への「サービス アカウント トークン作成者」（roles/iam.serviceAccountTokenCreator）が要る。ローカルのユーザー資格情報では署名できないので、サービスアカウントへの成り代わりを使う。V4 の有効期限は最長 7 日。",
+      "同梱テスト（偽の Bucket / Blob / Client と unittest.mock）で PreconditionFailed・NotFound の扱い、page_token のページング、generate_signed_url の version=\"v4\"・service_account_email・access_token の受け渡し、ADC からのメールとトークンの取得を確認。実際の GCP への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_gcp_cloud_storage.py）を実行する（pip install google-cloud-storage google-api-core google-auth pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/gcp/gcp_cloud_storage.py",
+    "commit": null,
+    "sha256": "97a41d524849b63b2983bf21a53ec726db991d0af9c51544917df78a52bc2a01",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "gcp_cloud_storage.py",
+      "path": "scripts/catalog/cloud-library/gcp/gcp_cloud_storage.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "24bef224b2a36c9f011893aa3c372d173f46d53d6fb78879a95c475c614c5f7e",
+    "checkedAt": "2026-11-28T09:27:02.841Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（6 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.776Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.841Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,199 @@
+{
+  "schemaVersion": 2,
+  "id": "a79d4e60-ac3a-459a-a48a-1f80dbcfe0e3",
+  "title": "Azure Functions のトリガーと出力バインド（Node.js v4 モデル・ID ベース接続：タイマー・キューと有害メッセージ・Blob（Event Grid）・Service Bus・Cosmos DB 変更フィード）",
+  "description": "タイマー（isPastDue・再試行ポリシー）、ストレージ キュー（dequeueCount と有害メッセージ、不正な入力は output.storageQueue で隔離キューへ）、Blob（source: 'EventGrid'）、Service Bus キュー（deliveryCount）、Cosmos DB の変更フィード（リース コンテナー）のハンドラーと登録をまとめる。接続はすべて ID ベースで、必要なアプリ設定名（__accountName・__queueServiceUri・__fullyQualifiedNamespace・__accountEndpoint など）をコメントで示す。\n前提・注意: ID ベース接続には拡張機能バンドル 4.x（各拡張の 5.x 以降）と、MI へのデータプレーンのロール付与が必要。Blob の Event Grid ソースには Event Grid のサブスクリプション作成が別途必要。リース コンテナー（パーティションキー /id）は IaC で先に作る。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/functions。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テストで InvocationContext（triggerMetadata・extraOutputs）を作ってハンドラーを直接呼び、isPastDue の警告・隔離キューへの出力・dequeueCount の最終回の記録・Blob 名・Service Bus の不正本文の破棄を確認。Functions ホスト上での実行・アプリ設定名の実機確認は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "TypeScript",
+    "Azure Functions"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Azure Functions",
+    "azure-functions",
+    "timer",
+    "queue",
+    "service-bus",
+    "cosmos-db",
+    "change-feed",
+    "managed-identity",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azureFunctionsTriggers.ts",
+      "language": "typescript",
+      "code": "/**\n * Azure Functions（Node.js・v4 モデル）の HTTP 以外のトリガーと出力バインド。接続はすべて ID ベース（マネージド ID）。\n * - タイマー（isPastDue の扱い・再試行ポリシー）\n * - ストレージ キュー（dequeueCount と有害メッセージ。不正な入力は例外にせず隔離キューへ出力バインドで送る）\n * - Blob（source: 'EventGrid'。ポーリングより速く確実。Event Grid のサブスクリプションが必要）\n * - Service Bus キュー（deliveryCount。例外 → 再配信 → maxDeliveryCount 超で配信不能キュー）\n * - Cosmos DB 変更フィード（リース コンテナー、ID ベース接続）\n *\n * ID ベース接続のアプリ設定（connection に書く名前 = 接頭辞。値は「キーではなく場所」だけ）:\n *   AzureWebJobsStorage__accountName      = <ストレージ アカウント名>     … ホスト用（タイマーのロック・キュー トリガーの内部）\n *   QueueStorage__queueServiceUri         = https://<acct>.queue.core.windows.net\n *   BlobStorage__blobServiceUri           = https://<acct>.blob.core.windows.net\n *   BlobStorage__queueServiceUri          = https://<acct>.queue.core.windows.net  … Blob トリガーは内部でキューも使う\n *   ServiceBusConnection__fullyQualifiedNamespace = <ns>.servicebus.windows.net\n *   CosmosDB__accountEndpoint             = https://<acct>.documents.azure.com:443/\n *   （ユーザー割り当て MI を使うなら <接頭辞>__credential = managedidentity と <接頭辞>__clientId = <クライアント ID> も）\n * 必要なロール（関数アプリの MI）: Storage Queue Data Contributor / Storage Blob Data Owner（ホスト）/ Azure Service Bus Data Receiver /\n *   Cosmos DB Built-in Data Contributor（データプレーン。監視対象とリース コンテナーの両方）。\n */\nimport { app, output, type InvocationContext, type Timer } from '@azure/functions';\n\nexport interface WorkItem { id: string; kind: 'resize' | 'notify'; payload: Record<string, unknown> }\nexport interface OrderChange { id: string; tenantId: string; status: string; _ts?: number }\n\n/** 依存（業務処理）。テストでは偽物を渡す。 */\nexport interface TriggerDeps {\n  runNightlyCleanup(now: Date): Promise<number>;\n  processWorkItem(item: WorkItem): Promise<void>;\n  processUploadedBlob(name: string, data: Buffer): Promise<void>;\n  handleOrderEvent(event: { orderId: string }, messageId: string): Promise<void>;\n  projectOrderChanges(docs: OrderChange[]): Promise<void>;\n}\n\n/** 隔離（検証エラー）キューへの出力バインド。connection は上の ID ベースの接頭辞。 */\nexport const invalidWorkItemsOutput = output.storageQueue({ queueName: 'work-items-invalid', connection: 'QueueStorage' });\n\n/** host.json の extensions.queues.maxDequeueCount（既定 5）と合わせる。超えると <queue>-poison へ自動で移る。 */\nexport const MAX_DEQUEUE_COUNT = 5;\n\nexport function parseWorkItem(raw: unknown): WorkItem | undefined {\n  // キュー トリガーは JSON の文字列を自動でオブジェクトにする（JSON でなければ文字列のまま来る）\n  const v = typeof raw === 'string' ? safeJson(raw) : raw;\n  if (!v || typeof v !== 'object') return undefined;\n  const o = v as Record<string, unknown>;\n  if (typeof o.id !== 'string' || (o.kind !== 'resize' && o.kind !== 'notify') || !o.payload || typeof o.payload !== 'object') return undefined;\n  return o as unknown as WorkItem;\n}\n\nexport function createTriggerHandlers(deps: TriggerDeps) {\n  return {\n    /** 毎晩 3:00（WEBSITE_TIME_ZONE 未設定なら UTC。Linux の従量課金では TZ を変えられないので UTC で書く）。 */\n    nightlyCleanup: async (timer: Timer, ctx: InvocationContext): Promise<void> => {\n      // isPastDue: アプリの停止・再起動などで予定時刻を過ぎてから起動された。二重実行しても安全な処理にしておく。\n      if (timer.isPastDue) ctx.warn(`予定時刻を過ぎて実行されました（前回: ${timer.scheduleStatus?.last ?? '不明'}）`);\n      const removed = await deps.runNightlyCleanup(new Date());\n      ctx.log(`クリーンアップ完了: ${removed} 件`);\n    },\n\n    /**\n     * キューのメッセージ。例外を投げると再試行され、maxDequeueCount 回失敗すると <queue>-poison へ移る。\n     * 何度やっても通らない入力（検証エラー）は例外にせず、隔離キューへ送って完了扱いにする（再試行の無駄を省く）。\n     */\n    workItem: async (raw: unknown, ctx: InvocationContext): Promise<void> => {\n      const dequeueCount = Number(ctx.triggerMetadata?.dequeueCount ?? 1);\n      const item = parseWorkItem(raw);\n      if (!item) {\n        ctx.warn('不正なメッセージを隔離キューへ送ります');\n        ctx.extraOutputs.set(invalidWorkItemsOutput, { reason: 'invalid-schema', raw, messageId: ctx.triggerMetadata?.id, at: new Date().toISOString() });\n        return;\n      }\n      try {\n        await deps.processWorkItem(item);\n      } catch (e) {\n        if (dequeueCount >= MAX_DEQUEUE_COUNT) ctx.error(`最後の再試行も失敗しました。有害メッセージ キューへ移ります: ${item.id}`, e);\n        else ctx.warn(`処理に失敗しました（${dequeueCount}/${MAX_DEQUEUE_COUNT} 回目）。再試行されます: ${item.id}`);\n        throw e;\n      }\n    },\n\n    /** 有害メッセージ キュー（work-items-poison）の監視。通知だけして完了させる（ここでまた失敗させない）。 */\n    workItemPoison: async (raw: unknown, ctx: InvocationContext): Promise<void> => {\n      ctx.error('有害メッセージ（手動で確認が必要）', { id: ctx.triggerMetadata?.id, raw });\n    },\n\n    /** Blob の作成（Event Grid 経由）。同じ Blob で複数回呼ばれることがあるので処理は冪等に。 */\n    uploadedBlob: async (blob: unknown, ctx: InvocationContext): Promise<void> => {\n      const name = String(ctx.triggerMetadata?.name ?? '');\n      if (!name) throw new Error('triggerMetadata.name がありません');\n      const data = Buffer.isBuffer(blob) ? blob : Buffer.from(blob as Uint8Array);\n      await deps.processUploadedBlob(name, data);\n    },\n\n    /** Service Bus キュー。例外 → abandon → 再配信（maxDeliveryCount 超で配信不能キュー）。 */\n    orderEvent: async (message: unknown, ctx: InvocationContext): Promise<void> => {\n      const messageId = String(ctx.triggerMetadata?.messageId ?? '');\n      const deliveryCount = Number(ctx.triggerMetadata?.deliveryCount ?? 1);\n      const body = message as { orderId?: unknown };\n      if (typeof body?.orderId !== 'string') {\n        // 検証エラーは再試行しても通らない。例外にすると maxDeliveryCount 回ムダに再配信されるので、記録して完了させる。\n        ctx.error(`orderId のないメッセージを破棄します: messageId=${messageId}`);\n        return;\n      }\n      if (deliveryCount > 1) ctx.warn(`再配信 ${deliveryCount} 回目: messageId=${messageId}`);\n      await deps.handleOrderEvent({ orderId: body.orderId }, messageId);\n    },\n\n    /** Cosmos DB の変更フィード（作成・更新。削除は流れないので論理削除 + TTL にする）。 */\n    orderChanges: async (documents: unknown[], ctx: InvocationContext): Promise<void> => {\n      const docs = documents as OrderChange[];\n      ctx.log(`変更 ${docs.length} 件`);\n      // 例外を投げるとこのバッチを retry ポリシーに従って再試行し、それでも失敗すればリースのチェックポイントは進む（取りこぼしに注意）\n      await deps.projectOrderChanges(docs);\n    },\n  };\n}\n\n/** 関数を登録する（エントリーポイントから 1 回呼ぶ）。 */\nexport function registerTriggerFunctions(deps: TriggerDeps): void {\n  const h = createTriggerHandlers(deps);\n  app.timer('nightlyCleanup', {\n    schedule: '0 0 3 * * *', // 秒 分 時 日 月 曜日（6 フィールド）\n    runOnStartup: false, // true にすると再起動・スケールのたびに実行される（本番では使わない）\n    retry: { strategy: 'exponentialBackoff', maxRetryCount: 3, minimumInterval: { seconds: 30 }, maximumInterval: { minutes: 5 } },\n    handler: h.nightlyCleanup,\n  });\n  app.storageQueue('workItem', { queueName: 'work-items', connection: 'QueueStorage', extraOutputs: [invalidWorkItemsOutput], handler: h.workItem });\n  app.storageQueue('workItemPoison', { queueName: 'work-items-poison', connection: 'QueueStorage', handler: h.workItemPoison });\n  app.storageBlob('uploadedBlob', { path: 'uploads/{name}', connection: 'BlobStorage', source: 'EventGrid', handler: h.uploadedBlob });\n  app.serviceBusQueue('orderEvent', { queueName: 'orders', connection: 'ServiceBusConnection', handler: h.orderEvent });\n  app.cosmosDB('orderChanges', {\n    connection: 'CosmosDB',\n    databaseName: 'shop',\n    containerName: 'orders',\n    // リース コンテナーは IaC で先に作る（パーティションキー /id）。データプレーン RBAC ではコンテナーを作れないので false。\n    leaseContainerName: 'leases',\n    leaseContainerPrefix: 'orderChanges-', // 同じ監視対象を複数の関数で読むときに区別する\n    createLeaseContainerIfNotExists: false,\n    startFromBeginning: false,\n    maxItemsPerInvocation: 100,\n    retry: { strategy: 'fixedDelay', maxRetryCount: 5, delayInterval: { seconds: 10 } },\n    handler: h.orderChanges,\n  });\n}\n\nfunction safeJson(s: string): unknown {\n  try { return JSON.parse(s); } catch { return undefined; }\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// src/functions/triggers.ts — 依存（業務処理）を組み立てて、トリガー関数をまとめて登録する例。\n// local.settings.json（ローカル。Azure ではアプリ設定）に ID ベース接続の設定を書く:\n// {\n//   \"IsEncrypted\": false,\n//   \"Values\": {\n//     \"FUNCTIONS_WORKER_RUNTIME\": \"node\",\n//     \"AzureWebJobsStorage\": \"UseDevelopmentStorage=true\",          // ローカルは Azurite（Azure 上は AzureWebJobsStorage__accountName）\n//     \"QueueStorage__queueServiceUri\": \"https://myacct.queue.core.windows.net\",\n//     \"BlobStorage__blobServiceUri\": \"https://myacct.blob.core.windows.net\",\n//     \"BlobStorage__queueServiceUri\": \"https://myacct.queue.core.windows.net\",\n//     \"ServiceBusConnection__fullyQualifiedNamespace\": \"my-ns.servicebus.windows.net\",\n//     \"CosmosDB__accountEndpoint\": \"https://my-cosmos.documents.azure.com:443/\"\n//   }\n// }\n// ローカルでは az login した自分のアカウントで各リソースにつながる（同じロールを自分にも付与しておく）。\nimport { registerTriggerFunctions } from './azureFunctionsTriggers';\n\nregisterTriggerFunctions({\n  runNightlyCleanup: async (now) => {\n    console.log('期限切れデータを削除', now.toISOString());\n    return 0;\n  },\n  processWorkItem: async (item) => {\n    // 同じ item.id が 2 回来ても結果が変わらないように（例: 処理済みフラグを条件付き書き込みで立てる）\n    console.log('work item', item.id, item.kind);\n  },\n  processUploadedBlob: async (name, data) => {\n    console.log('アップロード', name, data.length, 'バイト');\n  },\n  handleOrderEvent: async ({ orderId }, messageId) => {\n    console.log('注文イベント', orderId, messageId);\n  },\n  projectOrderChanges: async (docs) => {\n    // 例: 検索用の集計コンテナーや Azure AI Search へ反映\n    console.log('変更', docs.map((d) => `${d.id}:${d.status}`).join(', '));\n  },\n});\n\n// host.json の例:\n// { \"version\": \"2.0\",\n//   \"extensionBundle\": { \"id\": \"Microsoft.Azure.Functions.ExtensionBundle\", \"version\": \"[4.*, 5.0.0)\" },\n//   \"extensions\": { \"queues\": { \"maxDequeueCount\": 5, \"visibilityTimeout\": \"00:00:30\" },\n//                   \"serviceBus\": { \"maxConcurrentCalls\": 16, \"autoCompleteMessages\": true } } }\n",
+      "role": "example"
+    },
+    {
+      "name": "azureFunctionsTriggers.test.ts",
+      "language": "typescript",
+      "code": "import { InvocationContext, type Timer } from '@azure/functions';\nimport { describe, expect, it } from 'vitest';\nimport { MAX_DEQUEUE_COUNT, createTriggerHandlers, invalidWorkItemsOutput, parseWorkItem, type TriggerDeps } from './azureFunctionsTriggers';\n\nfunction deps(o: { failWork?: boolean } = {}) {\n  const calls: { fn: string; args: unknown[] }[] = [];\n  const d: TriggerDeps = {\n    runNightlyCleanup: async (now) => { calls.push({ fn: 'cleanup', args: [now] }); return 3; },\n    processWorkItem: async (item) => { calls.push({ fn: 'work', args: [item] }); if (o.failWork) throw new Error('一時的な失敗'); },\n    processUploadedBlob: async (name, data) => { calls.push({ fn: 'blob', args: [name, data.toString()] }); },\n    handleOrderEvent: async (e, id) => { calls.push({ fn: 'order', args: [e, id] }); },\n    projectOrderChanges: async (docs) => { calls.push({ fn: 'changes', args: [docs.length] }); },\n  };\n  return { d, calls };\n}\nfunction ctx(triggerMetadata: Record<string, unknown> = {}) {\n  const logs: { level: string; args: unknown[] }[] = [];\n  const c = new InvocationContext({ invocationId: 'i1', functionName: 'f', triggerMetadata, logHandler: (level, ...args) => logs.push({ level, args }) });\n  return { c, logs };\n}\nconst timer = (isPastDue: boolean): Timer => ({ isPastDue, schedule: { adjustForDST: false }, scheduleStatus: { last: '2026-11-27T03:00:00Z', next: '2026-11-28T03:00:00Z', lastUpdated: '' } });\n\ndescribe('タイマー', () => {\n  it('isPastDue なら警告を出して実行する', async () => {\n    const { d, calls } = deps();\n    const { c, logs } = ctx();\n    await createTriggerHandlers(d).nightlyCleanup(timer(true), c);\n    expect(calls[0]!.fn).toBe('cleanup');\n    expect(logs.some((l) => l.level === 'warning' && String(l.args[0]).includes('予定時刻を過ぎて'))).toBe(true);\n  });\n});\n\ndescribe('ストレージ キュー', () => {\n  const valid = { id: 'w1', kind: 'resize', payload: { w: 100 } };\n  it('正しいメッセージを処理する（文字列の JSON も受ける）', async () => {\n    const { d, calls } = deps();\n    await createTriggerHandlers(d).workItem(JSON.stringify(valid), ctx({ dequeueCount: 1 }).c);\n    expect(calls).toEqual([{ fn: 'work', args: [valid] }]);\n  });\n  it('不正なメッセージは例外にせず、隔離キューへ出力する', async () => {\n    const { d, calls } = deps();\n    const { c } = ctx({ dequeueCount: 1, id: 'q-1' });\n    await createTriggerHandlers(d).workItem('not json', c);\n    expect(calls).toHaveLength(0);\n    expect(c.extraOutputs.get(invalidWorkItemsOutput)).toMatchObject({ reason: 'invalid-schema', raw: 'not json', messageId: 'q-1' });\n  });\n  it('一時的な失敗は例外を投げて再試行させ、最後の回は error で記録する', async () => {\n    const { d } = deps({ failWork: true });\n    const first = ctx({ dequeueCount: 1 });\n    await expect(createTriggerHandlers(d).workItem(valid, first.c)).rejects.toThrow('一時的な失敗');\n    expect(first.logs.map((l) => l.level)).toContain('warning');\n    const last = ctx({ dequeueCount: MAX_DEQUEUE_COUNT });\n    await expect(createTriggerHandlers(d).workItem(valid, last.c)).rejects.toThrow();\n    expect(last.logs.some((l) => l.level === 'error' && String(l.args[0]).includes('有害メッセージ'))).toBe(true);\n  });\n  it('parseWorkItem: 形の検査', () => {\n    expect(parseWorkItem({ id: 'x', kind: 'delete', payload: {} })).toBeUndefined();\n    expect(parseWorkItem({ id: 'x', kind: 'notify' })).toBeUndefined();\n    expect(parseWorkItem(valid)).toEqual(valid);\n  });\n});\n\ndescribe('Blob・Service Bus・Cosmos DB', () => {\n  it('Blob: triggerMetadata.name と内容を渡す', async () => {\n    const { d, calls } = deps();\n    await createTriggerHandlers(d).uploadedBlob(Buffer.from('hello'), ctx({ name: 'a/b.txt' }).c);\n    expect(calls).toEqual([{ fn: 'blob', args: ['a/b.txt', 'hello'] }]);\n    await expect(createTriggerHandlers(d).uploadedBlob(Buffer.from('x'), ctx().c)).rejects.toThrow(/name/);\n  });\n  it('Service Bus: messageId を冪等キーとして渡す。不正な本文は破棄（再配信させない）', async () => {\n    const { d, calls } = deps();\n    const h = createTriggerHandlers(d);\n    const { c, logs } = ctx({ messageId: 'm-1', deliveryCount: 2 });\n    await h.orderEvent({ orderId: 'o-1' }, c);\n    expect(calls).toEqual([{ fn: 'order', args: [{ orderId: 'o-1' }, 'm-1'] }]);\n    expect(logs.some((l) => String(l.args[0]).includes('再配信 2 回目'))).toBe(true);\n    await h.orderEvent({ nope: true }, ctx({ messageId: 'm-2' }).c);\n    expect(calls).toHaveLength(1);\n  });\n  it('Cosmos DB: 変更のバッチを渡す', async () => {\n    const { d, calls } = deps();\n    await createTriggerHandlers(d).orderChanges([{ id: '1', tenantId: 't', status: 'paid' }, { id: '2', tenantId: 't', status: 'open' }], ctx().c);\n    expect(calls).toEqual([{ fn: 'changes', args: [2] }]);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "タイマー（isPastDue・再試行ポリシー）、ストレージ キュー（dequeueCount と有害メッセージ、不正な入力は output.storageQueue で隔離キューへ）、Blob（source: 'EventGrid'）、Service Bus キュー（deliveryCount）、Cosmos DB の変更フィード（リース コンテナー）のハンドラーと登録をまとめる。接続はすべて ID ベースで、必要なアプリ設定名（__accountName・__queueServiceUri・__fullyQualifiedNamespace・__accountEndpoint など）をコメントで示す。",
+    "useCases": [
+      "Azure の Azure Functions を TypeScript から公式 SDK で使う案件の実装で。",
+      "タイマー（isPastDue・再試行ポリシー）、ストレージ キュー（dequeueCount と有害メッセージ、不正な入力は output.storageQueue で隔離キューへ）、Blob（source: 'EventGrid'）、Service Bus キュー（deliveryCount）、Cosmos DB の変更フィード（リース コンテナー）のハンドラーと登録をまとめる。接続はすべて ID ベースで、必要なアプリ設定名（__accountName・__queueServiceUri・__fullyQualifiedNamespace・__accountEndpoint など）をコメントで示す。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azureFunctionsTriggers.ts",
+      "Azure",
+      "Azure Functions",
+      "Azure Functions のキュー トリガー",
+      "有害メッセージの扱い",
+      "Cosmos DB トリガーを ID ベース接続で",
+      "Functions の ID ベース接続の設定名",
+      "Blob トリガーを Event Grid で",
+      "azure-functions",
+      "timer",
+      "queue",
+      "service-bus",
+      "cosmos-db",
+      "change-feed",
+      "managed-identity"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "@azure/functions",
+        "range": "^4.17.1",
+        "kind": "runtime",
+        "notes": "Azure Functions の Node.js v4 プログラミングモデル。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install @azure/functions。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azureFunctionsTriggers.ts",
+        "name": "WorkItem",
+        "declaration": "export interface WorkItem { id: string; kind: 'resize' | 'notify'; payload: Record<string, unknown> }"
+      },
+      {
+        "file": "azureFunctionsTriggers.ts",
+        "name": "OrderChange",
+        "declaration": "export interface OrderChange { id: string; tenantId: string; status: string; _ts?: number }"
+      },
+      {
+        "file": "azureFunctionsTriggers.ts",
+        "name": "TriggerDeps",
+        "declaration": "export interface TriggerDeps {\n  runNightlyCleanup(now: Date): Promise<number>;\n  processWorkItem(item: WorkItem): Promise<void>;\n  processUploadedBlob(name: string, data: Buffer): Promise<void>;\n  handleOrderEvent(event: { orderId: string }, messageId: string): Promise<void>;\n  projectOrderChanges(docs: OrderChange[]): Promise<void>;\n}"
+      },
+      {
+        "file": "azureFunctionsTriggers.ts",
+        "name": "invalidWorkItemsOutput",
+        "declaration": "export const invalidWorkItemsOutput"
+      },
+      {
+        "file": "azureFunctionsTriggers.ts",
+        "name": "MAX_DEQUEUE_COUNT",
+        "declaration": "export const MAX_DEQUEUE_COUNT"
+      },
+      {
+        "file": "azureFunctionsTriggers.ts",
+        "name": "parseWorkItem",
+        "declaration": "export function parseWorkItem(raw: unknown): WorkItem | undefined;"
+      },
+      {
+        "file": "azureFunctionsTriggers.ts",
+        "name": "createTriggerHandlers",
+        "declaration": "export function createTriggerHandlers(deps: TriggerDeps);"
+      },
+      {
+        "file": "azureFunctionsTriggers.ts",
+        "name": "registerTriggerFunctions",
+        "declaration": "export function registerTriggerFunctions(deps: TriggerDeps): void;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azureFunctionsTriggers.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（azureFunctionsTriggers.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "ID ベース接続には拡張機能バンドル 4.x（各拡張の 5.x 以降）と、MI へのデータプレーンのロール付与が必要。Blob の Event Grid ソースには Event Grid のサブスクリプション作成が別途必要。リース コンテナー（パーティションキー /id）は IaC で先に作る。",
+      "同梱テストで InvocationContext（triggerMetadata・extraOutputs）を作ってハンドラーを直接呼び、isPastDue の警告・隔離キューへの出力・dequeueCount の最終回の記録・Blob 名・Service Bus の不正本文の破棄を確認。Functions ホスト上での実行・アプリ設定名の実機確認は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（azureFunctionsTriggers.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azureFunctionsTriggers.ts",
+    "commit": null,
+    "sha256": "9189b070cd865f13f590d353e0a7ff05f24df221d9992b41d31be2fecc22a62e",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azureFunctionsTriggers.ts",
+      "path": "scripts/catalog/cloud-library/azure/azureFunctionsTriggers.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "cff250d124fb280148c78d646af706da13f8bfebe69e146cf8c1952506261391",
+    "checkedAt": "2026-11-28T09:27:02.852Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.317Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.852Z"
+      }
+    ]
+  }
+}

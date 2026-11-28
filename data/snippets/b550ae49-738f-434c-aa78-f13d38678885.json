@@ -1,0 +1,140 @@
+{
+  "schemaVersion": 2,
+  "id": "b550ae49-738f-434c-aa78-f13d38678885",
+  "title": "Azure App Service（Linux・Node 22 LTS）の Bicep（マネージド ID・HTTPS のみ・TLS 1.2・FTP 無効・正常性チェック・Key Vault 参照・staging スロット）",
+  "description": "App Service プラン（Linux）と Web アプリ（linuxFxVersion 'NODE|22-lts'）を作る Bicep。システム割り当てマネージド ID、httpsOnly、minTlsVersion 1.2、ftpsState Disabled と基本認証の無効化、alwaysOn、healthCheckPath、appCommandLine、WEBSITE_RUN_FROM_PACKAGE などのアプリ設定、Key Vault 参照の秘密と Key Vault Secrets User のロール割り当て、staging スロットとスロット固定の設定を含む。\n前提・注意: スロットと Always On には S1 以上のプランが必要。テンプレートを適用する ID には Key Vault にロールを付ける権限が要る。ロールの反映前は Key Vault 参照が解決されないことがある。\n動作環境: Azure CLI 2.60 以上（az bicep / az deployment group create）。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: リソース種別・API バージョン（Microsoft.Web 2024-04-01）・プロパティ名を Azure の ARM スキーマ（azure-resource-manager-schemas の Microsoft.Web.json）と照合した。az bicep build・実際のデプロイは未検証（環境に Bicep CLI がないため。example.md に az bicep build と what-if の手順を記載）。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "Bicep",
+    "App Service"
+  ],
+  "category": "Config",
+  "tags": [
+    "bicep",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "App Service",
+    "app-service",
+    "bicep",
+    "iac",
+    "nodejs",
+    "managed-identity",
+    "key-vault",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azureAppServiceNode22.bicep",
+      "language": "bicep",
+      "code": "// Azure App Service（Linux）+ Node.js 22 LTS の Web アプリ（本番 + staging スロット）\n// - システム割り当てマネージド ID（Key Vault 参照・Cosmos / Storage へのキーなし接続に使う）\n// - HTTPS のみ・TLS 1.2 以上・FTP 無効（FTP / SCM の基本認証も無効）・Always On・正常性チェック\n// - 秘密はアプリ設定に直接書かず Key Vault 参照（@Microsoft.KeyVault(...)）。MI に「Key Vault Secrets User」を付与する\n// デプロイ: az deployment group create -g <rg> -f azureAppServiceNode22.bicep -p name=<name> keyVaultName=<kv>\n// API バージョン・プロパティ名は Microsoft Learn の ARM テンプレート リファレンス（Microsoft.Web/sites）に合わせている。適用前に az bicep build で確認する。\n\n@description('リソース名の基になる名前（英小文字・数字・ハイフン）。Web アプリ名は app-<name>（全世界で一意）')\n@minLength(2)\n@maxLength(40)\nparam name string\n\nparam location string = resourceGroup().location\n\n@description('App Service プランの SKU。スロットと Always On には Standard（S1）以上が必要。P0v3 / P1v3 を推奨')\n@allowed(['S1', 'P0v3', 'P1v3', 'P2v3'])\nparam skuName string = 'P0v3'\n\n@description('インスタンス数（正常性チェックでの入れ替えには 2 以上が必要）')\n@minValue(1)\nparam instanceCount int = 2\n\n@description('起動コマンド。空なら package.json の start スクリプト')\nparam appCommandLine string = 'node dist/server.js'\n\n@description('正常性チェックのパス（アプリの /healthz と合わせる）')\nparam healthCheckPath string = '/healthz'\n\n@description('既存の Key Vault（RBAC モード）の名前。同じリソース グループにあるもの')\nparam keyVaultName string\n\n@description('Key Vault のシークレット名 → アプリ設定名。例: { \"DbPassword\": \"db-password\" }')\nparam keyVaultSecretSettings object = {}\n\n@description('ほかのアプリ設定（秘密を入れない）')\nparam appSettings object = {}\n\n@description('Zip を wwwroot に展開せず、パッケージのまま実行する（読み取り専用になり、起動が速く、デプロイが原子的になる）')\nparam runFromPackage bool = true\n\n@description('スワップしてもスロットに残すアプリ設定の名前（例: スロットごとに違う接続先）')\nparam stickySettingNames array = []\n\nparam tags object = {}\n\nvar appName = 'app-${name}'\nvar allTags = union({ ManagedBy: 'bicep', Stack: name }, tags)\nvar keyVaultSecretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6' // Key Vault Secrets User（組み込みロール）\n\nvar baseSettings = union({\n  // ビルド済みの成果物（node_modules を含む Zip）をデプロイする前提。Oryx のビルドを止める\n  SCM_DO_BUILD_DURING_DEPLOYMENT: 'false'\n  NODE_ENV: 'production'\n  // 正常性チェックに連続で失敗したインスタンスを外すまでの回数（2〜10）\n  WEBSITE_HEALTHCHECK_MAXPINGFAILURES: '5'\n}, runFromPackage ? { WEBSITE_RUN_FROM_PACKAGE: '1' } : {}, appSettings)\n\n// Key Vault 参照: 値はアプリが起動時に MI で取り出す（ポータル・ARM に秘密が残らない）\nvar secretSettings = toObject(items(keyVaultSecretSettings), item => item.key, item => '@Microsoft.KeyVault(VaultName=${keyVaultName};SecretName=${item.value})')\nvar allSettings = union(baseSettings, secretSettings)\nvar appSettingsArray = [for s in items(allSettings): { name: s.key, value: string(s.value) }]\n\nvar siteConfig = {\n  linuxFxVersion: 'NODE|22-lts'\n  appCommandLine: appCommandLine\n  alwaysOn: true\n  healthCheckPath: healthCheckPath\n  minTlsVersion: '1.2'\n  scmMinTlsVersion: '1.2'\n  ftpsState: 'Disabled'\n  http20Enabled: true\n  use32BitWorkerProcess: false\n  appSettings: appSettingsArray\n}\n\nresource plan 'Microsoft.Web/serverfarms@2024-04-01' = {\n  name: 'asp-${name}'\n  location: location\n  kind: 'linux'\n  sku: {\n    name: skuName\n    capacity: instanceCount\n  }\n  properties: {\n    reserved: true // Linux プランには必須\n  }\n  tags: allTags\n}\n\nresource app 'Microsoft.Web/sites@2024-04-01' = {\n  name: appName\n  location: location\n  kind: 'app,linux'\n  identity: {\n    type: 'SystemAssigned'\n  }\n  properties: {\n    serverFarmId: plan.id\n    httpsOnly: true\n    clientAffinityEnabled: false // ステートレスにして ARR アフィニティ Cookie を使わない\n    keyVaultReferenceIdentity: 'SystemAssigned'\n    siteConfig: siteConfig\n  }\n  tags: allTags\n}\n\n// FTP と SCM（Kudu）の基本認証（発行プロファイルのユーザー名 / パスワード）を無効にする。デプロイは Entra ID（az / GitHub Actions の OIDC）で\nresource ftpBasicAuth 'Microsoft.Web/sites/basicPublishingCredentialsPolicies@2024-04-01' = {\n  parent: app\n  name: 'ftp'\n  properties: { allow: false }\n}\nresource scmBasicAuth 'Microsoft.Web/sites/basicPublishingCredentialsPolicies@2024-04-01' = {\n  parent: app\n  name: 'scm'\n  properties: { allow: false }\n}\n\n// staging スロット: ここへデプロイ → 正常性を確認 → スワップ（ダウンタイムなし・すぐ戻せる）\nresource staging 'Microsoft.Web/sites/slots@2024-04-01' = {\n  parent: app\n  name: 'staging'\n  location: location\n  kind: 'app,linux'\n  identity: {\n    type: 'SystemAssigned' // スロットは別の ID になる。Key Vault のロールもスロットごとに付ける\n  }\n  properties: {\n    serverFarmId: plan.id\n    httpsOnly: true\n    clientAffinityEnabled: false\n    keyVaultReferenceIdentity: 'SystemAssigned'\n    siteConfig: siteConfig // 同じプランで動くので Always On にしても追加料金はない（Always On はスワップされずスロットに残る設定）\n  }\n  tags: allTags\n}\n\n// スワップしてもスロットに残す設定（スロット固有の値）\nresource stickySettings 'Microsoft.Web/sites/config@2024-04-01' = {\n  parent: app\n  name: 'slotConfigNames'\n  properties: {\n    appSettingNames: stickySettingNames\n  }\n}\n\nresource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' existing = {\n  name: keyVaultName\n}\n\nresource kvRoleApp 'Microsoft.Authorization/roleAssignments@2022-04-01' = {\n  name: guid(keyVault.id, app.id, keyVaultSecretsUserRoleId)\n  scope: keyVault\n  properties: {\n    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)\n    principalId: app.identity.principalId\n    principalType: 'ServicePrincipal'\n  }\n}\n\nresource kvRoleStaging 'Microsoft.Authorization/roleAssignments@2022-04-01' = {\n  name: guid(keyVault.id, staging.id, keyVaultSecretsUserRoleId)\n  scope: keyVault\n  properties: {\n    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRoleId)\n    principalId: staging.identity.principalId\n    principalType: 'ServicePrincipal'\n  }\n}\n\noutput appName string = app.name\noutput defaultHostName string = app.properties.defaultHostName\noutput stagingHostName string = staging.properties.defaultHostName\noutput principalId string = app.identity.principalId\noutput stagingPrincipalId string = staging.identity.principalId\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.md",
+      "language": "markdown",
+      "code": "# App Service（Linux・Node 22 LTS）を Bicep で作ってデプロイする\n\n`azureAppServiceNode22.bicep` は、App Service プラン（Linux）と Web アプリ（`NODE|22-lts`）、staging スロット、Key Vault 参照のためのロール割り当てを作る。\nアプリ側の起動コード（`PORT` で待ち受け・`/healthz`・SIGTERM で正常終了）は `azureAppServiceServer.ts` を参照。\n\n## 前提\n\n- Azure CLI（`az bicep` が使える版）と、デプロイ先のリソース グループ。\n- RBAC モードの Key Vault が同じリソース グループにあること（`--enable-rbac-authorization true`）。\n- デプロイする人に、リソース グループの「共同作成者」と、Key Vault にロールを付けるための「ユーザー アクセス管理者」（または「ロールベースのアクセス制御の管理者」）。\n\n## 1. テンプレートを確かめる\n\nAPI バージョンとプロパティ名は Microsoft Learn の ARM テンプレート リファレンス（Microsoft.Web/sites・serverfarms・sites/slots・sites/basicPublishingCredentialsPolicies）に合わせてあるが、適用前に必ずビルドと検証をする。\n\n```bash\naz bicep build --file azureAppServiceNode22.bicep          # 構文・型・API バージョンの警告\naz deployment group what-if -g rg-myapp -f azureAppServiceNode22.bicep \\\n  -p name=myapp keyVaultName=kv-myapp                       # 何が作られ・変わるか\n```\n\n## 2. デプロイする\n\n```bash\naz deployment group create -g rg-myapp -f azureAppServiceNode22.bicep \\\n  -p name=myapp keyVaultName=kv-myapp \\\n     keyVaultSecretSettings='{\"DB_PASSWORD\":\"db-password\",\"STRIPE_API_KEY\":\"stripe-api-key\"}' \\\n     appSettings='{\"COSMOS_ENDPOINT\":\"https://cosmos-myapp.documents.azure.com:443/\"}'\n```\n\n- `keyVaultSecretSettings` の値は Key Vault の **シークレット名**（値そのものではない）。アプリ設定には `@Microsoft.KeyVault(VaultName=kv-myapp;SecretName=db-password)` が入り、App Service が MI で読み出して環境変数 `DB_PASSWORD` として渡す。\n- ロールの反映には数分かかる。直後の起動で参照が解決できないときは、ポータルの「環境変数」で参照の状態（緑のチェック）を確かめ、`az webapp restart` する。\n- Cosmos DB・Storage・Service Bus を使うなら、出力の `principalId`（と `stagingPrincipalId`）にデータ プレーンのロールを付ける。\n\n## 3. アプリをデプロイする（ビルド済みの Zip）\n\n`SCM_DO_BUILD_DURING_DEPLOYMENT=false` と `WEBSITE_RUN_FROM_PACKAGE=1` にしているので、**`node_modules` を含めてビルドした Zip** を送る。wwwroot は読み取り専用になる（実行時にファイルを書くなら `/tmp` か Blob へ）。Linux で Run From Package を使う場合の対応状況・制限は Learn の「Run your app from a ZIP package」で確認する。\n\n```bash\nnpm ci && npm run build && npm prune --omit=dev\nzip -r app.zip dist node_modules package.json\n\n# まず staging スロットへ\naz webapp deploy -g rg-myapp -n app-myapp --slot staging --src-path app.zip --type zip\ncurl -fsS https://app-myapp-staging.azurewebsites.net/healthz\n\n# 問題なければ本番とスワップ（戻すときは同じコマンドをもう一度）\naz webapp deployment slot swap -g rg-myapp -n app-myapp --slot staging --target-slot production\n```\n\nFTP / SCM の基本認証は無効にしてあるので、デプロイは `az login`（Entra ID）か GitHub Actions の OIDC（`azure/login` + `azure/webapps-deploy`）で行う。発行プロファイルは使えない。\n\n## 4. 確認とログ\n\n```bash\naz webapp config show -g rg-myapp -n app-myapp --query \"{fx:linuxFxVersion, tls:minTlsVersion, ftps:ftpsState, health:healthCheckPath, cmd:appCommandLine}\"\naz webapp log config -g rg-myapp -n app-myapp --docker-container-logging filesystem\naz webapp log tail -g rg-myapp -n app-myapp\n```\n\n## 注意\n\n- スロットと Always On には Standard（S1）以上のプランが要る。正常性チェックで不健全なインスタンスを入れ替えるには 2 インスタンス以上にする。\n- フロントエンドは 1 要求を 230 秒で打ち切る。長い処理はキュー（Service Bus）と状態確認 API に分ける。\n- Node 22 の LTS 期間が終わる前に `NODE|24-lts` などへ上げる（`az webapp list-runtimes --os linux` で使える版を確認）。\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "App Service プラン（Linux）と Web アプリ（linuxFxVersion 'NODE|22-lts'）を作る Bicep。システム割り当てマネージド ID、httpsOnly、minTlsVersion 1.2、ftpsState Disabled と基本認証の無効化、alwaysOn、healthCheckPath、appCommandLine、WEBSITE_RUN_FROM_PACKAGE などのアプリ設定、Key Vault 参照の秘密と Key Vault Secrets User のロール割り当て、staging スロットとスロット固定の設定を含む。",
+    "useCases": [
+      "Azure の App Service を使う案件の実装で。",
+      "App Service プラン（Linux）と Web アプリ（linuxFxVersion 'NODE|22-lts'）を作る Bicep。システム割り当てマネージド ID、httpsOnly、minTlsVersion 1.2、ftpsState Disabled と基本認証の無効化、alwaysOn、healthCheckPath、appCommandLine、WEBSITE_RUN_FROM_PACKAGE などのアプリ設定、Key Vault 参照の秘密と Key Vault Secrets User のロール割り当て、staging スロットとスロット固定の設定を含む。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azureAppServiceNode22.bicep",
+      "Azure",
+      "App Service",
+      "App Service を Bicep で作る",
+      "Node 22 の App Service",
+      "App Service のステージング スロット",
+      "Key Vault 参照のアプリ設定",
+      "app-service",
+      "bicep",
+      "iac",
+      "nodejs",
+      "managed-identity",
+      "key-vault"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Azure CLI 2.60 以上（az bicep / az deployment group create）。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azureAppServiceNode22.bicep",
+        "name": "azureAppServiceNode22",
+        "declaration": "# azureAppServiceNode22.bicep"
+      }
+    ],
+    "exampleFiles": [
+      "example.md"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azureAppServiceNode22.bicep を配置する。",
+      "example.md を参考に組み込む。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "スロットと Always On には S1 以上のプランが必要。テンプレートを適用する ID には Key Vault にロールを付ける権限が要る。ロールの反映前は Key Vault 参照が解決されないことがある。",
+      "リソース種別・API バージョン（Microsoft.Web 2024-04-01）・プロパティ名を Azure の ARM スキーマ（azure-resource-manager-schemas の Microsoft.Web.json）と照合した。az bicep build・実際のデプロイは未検証（環境に Bicep CLI がないため。example.md に az bicep build と what-if の手順を記載）。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "az bicep build でエラーと警告がないことを確認する。",
+      "example.md の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azureAppServiceNode22.bicep",
+    "commit": null,
+    "sha256": "40d28ab819c4e2c704f64fbd00d0c9aac92d549ff8948e7c62c5516aa9adfc7a",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azureAppServiceNode22.bicep",
+      "path": "scripts/catalog/cloud-library/azure/azureAppServiceNode22.bicep",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "30e8dc5bf58e4e89ced4b90c6a4213df37f08fb81f144ea86e02e4d5675a0bdd",
+    "checkedAt": "2026-11-28T09:27:02.858Z",
+    "checks": [
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.858Z"
+      }
+    ]
+  }
+}

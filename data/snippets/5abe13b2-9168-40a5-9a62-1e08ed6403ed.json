@@ -1,0 +1,233 @@
+{
+  "schemaVersion": 2,
+  "id": "5abe13b2-9168-40a5-9a62-1e08ed6403ed",
+  "title": "Azure の資格情報の選択と使い回し（Python・公式 SDK：ローカルは DefaultAzureCredential・Azure 上はマネージド ID・ChainedTokenCredential・トークン取得）",
+  "description": "環境変数から、ローカルは開発者の DefaultAzureCredential、App Service / Functions / Container Apps はマネージド ID（AZURE_CLIENT_ID があればユーザー割り当て）、AKS はワークロード ID を選び、プロセスで 1 つを使い回す。REST 用のトークン取得と Bearer ヘッダーも作る。\n前提・注意: Azure VM は IMDS の環境変数が出ないので AZURE_CREDENTIAL_KIND=managed_identity を明示する。ローカルの developer モードはマネージド ID と環境変数の秘密（EnvironmentCredential）を除外する。SDK のクライアントには資格情報をそのまま渡し、トークンは自分で保持しない。\n動作環境: Python 3.10 以上。pip install azure-identity azure-core。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テスト（環境変数の辞書と unittest.mock）で種類の選択・ユーザー割り当ての client_id・共有と close・get_token_info / get_token のフォールバックを確認。実際の Entra ID からのトークン取得は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "Python",
+    "Microsoft Entra ID"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Microsoft Entra ID",
+    "azure",
+    "python",
+    "managed-identity",
+    "default-azure-credential",
+    "entra-id",
+    "official-sdk",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azure_credential.py",
+      "language": "python",
+      "code": "\"\"\"Azure の資格情報を 1 か所で作って使い回す（ローカルは開発者の資格情報、Azure 上はマネージド ID）。\n\n- ローカル: ``DefaultAzureCredential``（``az login`` / ``azd auth login`` / VS Code など）。\n  マネージド ID とワークロード ID は除外する（IMDS の探索待ちで初回が遅くなるのを避ける）。\n- Azure 上（App Service / Functions / Container Apps）: ``ManagedIdentityCredential``。\n  ``AZURE_CLIENT_ID`` があればユーザー割り当て、なければシステム割り当て。\n- AKS のワークロード ID: ``WorkloadIdentityCredential``（Webhook が環境変数を注入する）。\n- どちらでも動かしたいスクリプト: ``ChainedTokenCredential(マネージド ID → Azure CLI)``。\n\n選択は環境変数 ``AZURE_CREDENTIAL_KIND``（managed_identity / workload_identity / developer / chained）で\n明示でき、未指定なら実行環境の環境変数から推定する。Azure VM は環境変数が出ないので明示すること。\n資格情報はトークンをキャッシュするので、プロセスで 1 つ作って全クライアントに渡す（毎回作らない）。\n\"\"\"\nfrom __future__ import annotations\n\nimport os\nimport threading\nimport time\nfrom collections.abc import Mapping\nfrom typing import Literal, Union\n\nfrom azure.core.credentials import AccessTokenInfo, SupportsTokenInfo, TokenCredential\nfrom azure.identity import (\n    AzureCliCredential,\n    ChainedTokenCredential,\n    DefaultAzureCredential,\n    ManagedIdentityCredential,\n    WorkloadIdentityCredential,\n)\n\nCredentialKind = Literal[\"managed_identity\", \"workload_identity\", \"developer\", \"chained\"]\nAzureCredential = Union[TokenCredential, SupportsTokenInfo]\n\nKIND_ENV = \"AZURE_CREDENTIAL_KIND\"\n\n# よく使うスコープ（リソース ID + \"/.default\"）。\nSCOPES: dict[str, str] = {\n    \"arm\": \"https://management.azure.com/.default\",\n    \"storage\": \"https://storage.azure.com/.default\",\n    \"keyvault\": \"https://vault.azure.net/.default\",\n    \"servicebus\": \"https://servicebus.azure.net/.default\",\n    \"cognitive\": \"https://cognitiveservices.azure.com/.default\",\n    \"sql\": \"https://database.windows.net/.default\",\n    \"graph\": \"https://graph.microsoft.com/.default\",\n}\n\n\ndef detect_credential_kind(env: Mapping[str, str] | None = None) -> CredentialKind:\n    \"\"\"環境変数から使う資格情報の種類を決める。``AZURE_CREDENTIAL_KIND`` が最優先。\"\"\"\n    env = os.environ if env is None else env\n    explicit = (env.get(KIND_ENV) or \"\").strip().lower()\n    if explicit:\n        if explicit not in (\"managed_identity\", \"workload_identity\", \"developer\", \"chained\"):\n            raise ValueError(\n                f\"{KIND_ENV} は managed_identity / workload_identity / developer / chained のいずれかです: {explicit}\"\n            )\n        return explicit  # type: ignore[return-value]\n    # AKS のワークロード ID（Webhook がトークンファイルのパスを注入する）。\n    if env.get(\"AZURE_FEDERATED_TOKEN_FILE\"):\n        return \"workload_identity\"\n    # App Service / Functions / Container Apps は ID を有効にすると IDENTITY_ENDPOINT が入る（古い環境は MSI_ENDPOINT）。\n    if env.get(\"IDENTITY_ENDPOINT\") or env.get(\"MSI_ENDPOINT\"):\n        return \"managed_identity\"\n    # ID を有効にし忘れた App Service でも、開発者の資格情報に落ちずに分かりやすく失敗させる。\n    # ローカルの Functions ホストなどでこれらが入っていて誤判定するなら AZURE_CREDENTIAL_KIND=developer を指定する。\n    if env.get(\"WEBSITE_SITE_NAME\") or env.get(\"CONTAINER_APP_NAME\"):\n        return \"managed_identity\"\n    return \"developer\"\n\n\ndef build_credential(env: Mapping[str, str] | None = None) -> AzureCredential:\n    \"\"\"種類に応じた資格情報を新しく作る。通常は :func:`get_credential` で使い回す。\"\"\"\n    env = os.environ if env is None else env\n    kind = detect_credential_kind(env)\n    client_id = env.get(\"AZURE_CLIENT_ID\") or None  # ユーザー割り当て ID のクライアント ID（秘密ではない）\n    if kind == \"managed_identity\":\n        return ManagedIdentityCredential(client_id=client_id)\n    if kind == \"workload_identity\":\n        # tenant_id / client_id / token_file_path は既定で環境変数（AZURE_*）から読まれる。\n        return WorkloadIdentityCredential()\n    if kind == \"chained\":\n        return ChainedTokenCredential(ManagedIdentityCredential(client_id=client_id), AzureCliCredential())\n    # developer: 秘密を環境変数に置く EnvironmentCredential も除外し、開発者のサインインだけを使う。\n    return DefaultAzureCredential(\n        exclude_environment_credential=True,\n        exclude_managed_identity_credential=True,\n        exclude_workload_identity_credential=True,\n        exclude_interactive_browser_credential=True,\n    )\n\n\n_lock = threading.Lock()\n_shared: AzureCredential | None = None\n\n\ndef get_credential() -> AzureCredential:\n    \"\"\"プロセスで共有する資格情報を返す（初回だけ作る。スレッドセーフ）。\"\"\"\n    global _shared\n    if _shared is None:\n        with _lock:\n            if _shared is None:\n                _shared = build_credential()\n    return _shared\n\n\ndef close_credential() -> None:\n    \"\"\"共有の資格情報を閉じて捨てる（シャットダウン時やテストで使う）。\"\"\"\n    global _shared\n    with _lock:\n        cred, _shared = _shared, None\n    close = getattr(cred, \"close\", None)\n    if callable(close):\n        close()\n\n\ndef get_access_token(credential: AzureCredential, scope: str) -> AccessTokenInfo:\n    \"\"\"トークンを取得する。SDK のクライアントに渡すなら不要（クライアントが自分で取る）。\n\n    REST を直接呼ぶときだけ使う。資格情報側がキャッシュと期限前の更新をするので、呼び出し側で保持しなくてよい。\n    \"\"\"\n    if not scope.endswith(\"/.default\"):\n        raise ValueError(f\"スコープは '<リソース>/.default' の形で指定してください: {scope}\")\n    if hasattr(credential, \"get_token_info\"):\n        return credential.get_token_info(scope)  # type: ignore[union-attr]\n    tok = credential.get_token(scope)  # type: ignore[union-attr]\n    return AccessTokenInfo(tok.token, tok.expires_on)\n\n\ndef bearer_header(credential: AzureCredential, scope: str) -> dict[str, str]:\n    \"\"\"``{\"Authorization\": \"Bearer …\"}`` を返す。値はログに出さないこと。\"\"\"\n    return {\"Authorization\": f\"Bearer {get_access_token(credential, scope).token}\"}\n\n\ndef seconds_until_expiry(info: AccessTokenInfo, now: float | None = None) -> float:\n    \"\"\"トークンの残り秒数（負なら期限切れ）。長い処理の前に余裕があるか確かめる用途。\"\"\"\n    return info.expires_on - (time.time() if now is None else now)\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"資格情報を 1 つ作って各 SDK クライアントに渡す例（接続文字列・キーは使わない）。\n\nローカル: `az login` してから実行。Azure 上: マネージド ID を有効にし、必要なロールを割り当てる。\nユーザー割り当て ID なら App 設定に AZURE_CLIENT_ID（クライアント ID）を入れる。\n\"\"\"\nimport os\n\nfrom azure_credential import SCOPES, close_credential, detect_credential_kind, get_access_token, get_credential\n\nprint(\"credential kind:\", detect_credential_kind())\ncredential = get_credential()  # プロセスで 1 つ。全クライアントで共有する\n\n# SDK のクライアントには資格情報をそのまま渡す（トークンはクライアントが自分で取る）。\n# from azure.storage.blob import BlobServiceClient\n# blobs = BlobServiceClient(f\"https://{os.environ['STORAGE_ACCOUNT']}.blob.core.windows.net\", credential=credential)\n\nif os.environ.get(\"RUN_TOKEN_DEMO\") == \"1\":\n    # REST を直接呼ぶときだけトークンを取る。トークンの値は表示しない。\n    info = get_access_token(credential, SCOPES[\"arm\"])\n    print(\"token acquired, expires_on:\", info.expires_on)\n\nclose_credential()  # シャットダウン時\n",
+      "role": "example"
+    },
+    {
+      "name": "test_azure_credential.py",
+      "language": "python",
+      "code": "from unittest import mock\n\nimport pytest\nfrom azure.core.credentials import AccessToken, AccessTokenInfo\nfrom azure.identity import ChainedTokenCredential, DefaultAzureCredential\n\nimport azure_credential as ac\nfrom azure_credential import (\n    bearer_header,\n    build_credential,\n    close_credential,\n    detect_credential_kind,\n    get_access_token,\n    get_credential,\n    seconds_until_expiry,\n)\n\n\ndef test_detect_local_is_developer():\n    assert detect_credential_kind({}) == \"developer\"\n\n\ndef test_detect_app_service_and_functions():\n    assert detect_credential_kind({\"IDENTITY_ENDPOINT\": \"http://localhost:8081/msi/token\"}) == \"managed_identity\"\n    assert detect_credential_kind({\"MSI_ENDPOINT\": \"http://x\"}) == \"managed_identity\"\n    assert detect_credential_kind({\"WEBSITE_SITE_NAME\": \"my-func\"}) == \"managed_identity\"\n\n\ndef test_detect_aks_workload_identity():\n    assert detect_credential_kind({\"AZURE_FEDERATED_TOKEN_FILE\": \"/var/run/token\"}) == \"workload_identity\"\n\n\ndef test_explicit_kind_wins_and_is_validated():\n    assert detect_credential_kind({\"AZURE_CREDENTIAL_KIND\": \"Chained\", \"IDENTITY_ENDPOINT\": \"x\"}) == \"chained\"\n    with pytest.raises(ValueError, match=\"AZURE_CREDENTIAL_KIND\"):\n        detect_credential_kind({\"AZURE_CREDENTIAL_KIND\": \"secret\"})\n\n\ndef test_managed_identity_user_assigned_when_client_id():\n    with mock.patch.object(ac, \"ManagedIdentityCredential\") as mi:\n        build_credential({\"IDENTITY_ENDPOINT\": \"x\", \"AZURE_CLIENT_ID\": \"00000000-0000-0000-0000-000000000001\"})\n        mi.assert_called_once_with(client_id=\"00000000-0000-0000-0000-000000000001\")\n    with mock.patch.object(ac, \"ManagedIdentityCredential\") as mi:\n        build_credential({\"IDENTITY_ENDPOINT\": \"x\"})\n        mi.assert_called_once_with(client_id=None)  # システム割り当て\n\n\ndef test_developer_excludes_managed_identity():\n    with mock.patch.object(ac, \"DefaultAzureCredential\") as dac:\n        build_credential({})\n        kwargs = dac.call_args.kwargs\n        assert kwargs[\"exclude_managed_identity_credential\"] is True\n        assert kwargs[\"exclude_environment_credential\"] is True\n\n\ndef test_real_classes_are_constructed_without_network():\n    assert isinstance(build_credential({}), DefaultAzureCredential)\n    assert isinstance(build_credential({\"AZURE_CREDENTIAL_KIND\": \"chained\"}), ChainedTokenCredential)\n\n\ndef test_get_credential_is_shared_and_closable():\n    close_credential()\n    fake = mock.Mock()\n    with mock.patch.object(ac, \"build_credential\", return_value=fake) as build:\n        assert get_credential() is get_credential()\n        assert build.call_count == 1\n        close_credential()\n        fake.close.assert_called_once()\n        get_credential()\n        assert build.call_count == 2\n    close_credential()\n\n\ndef test_get_access_token_prefers_token_info():\n    cred = mock.Mock(spec=[\"get_token_info\"])\n    cred.get_token_info.return_value = AccessTokenInfo(\"tok\", 2000)\n    assert get_access_token(cred, \"https://storage.azure.com/.default\").token == \"tok\"\n    cred.get_token_info.assert_called_once_with(\"https://storage.azure.com/.default\")\n\n\ndef test_get_access_token_falls_back_to_get_token_and_checks_scope():\n    cred = mock.Mock(spec=[\"get_token\"])\n    cred.get_token.return_value = AccessToken(\"old\", 1500)\n    info = get_access_token(cred, \"https://vault.azure.net/.default\")\n    assert (info.token, info.expires_on) == (\"old\", 1500)\n    assert seconds_until_expiry(info, now=1000) == 500\n    assert bearer_header(cred, \"https://vault.azure.net/.default\") == {\"Authorization\": \"Bearer old\"}\n    with pytest.raises(ValueError, match=\".default\"):\n        get_access_token(cred, \"https://vault.azure.net\")\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "環境変数から、ローカルは開発者の DefaultAzureCredential、App Service / Functions / Container Apps はマネージド ID（AZURE_CLIENT_ID があればユーザー割り当て）、AKS はワークロード ID を選び、プロセスで 1 つを使い回す。REST 用のトークン取得と Bearer ヘッダーも作る。",
+    "useCases": [
+      "Azure の Microsoft Entra ID を Python から公式 SDK で使う案件の実装で。",
+      "環境変数から、ローカルは開発者の DefaultAzureCredential、App Service / Functions / Container Apps はマネージド ID（AZURE_CLIENT_ID があればユーザー割り当て）、AKS はワークロード ID を選び、プロセスで 1 つを使い回す。REST 用のトークン取得と Bearer ヘッダーも作る。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azure_credential.py",
+      "Azure",
+      "Microsoft Entra ID",
+      "Python でマネージド ID を使いたい",
+      "DefaultAzureCredential とマネージド ID の切り替え",
+      "ユーザー割り当てマネージド ID を Python で",
+      "Azure のアクセストークンを Python で取る",
+      "azure",
+      "python",
+      "managed-identity",
+      "default-azure-credential",
+      "entra-id",
+      "official-sdk"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "os",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "threading",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "time",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "collections.abc",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "azure.core.credentials",
+        "range": ">=1.31.0",
+        "kind": "runtime",
+        "notes": "pip install azure-core。pip install azure-core（各 Azure SDK の依存として入る）。例外・MatchConditions・資格情報の型。"
+      },
+      {
+        "name": "azure.identity",
+        "range": ">=1.19.0",
+        "kind": "runtime",
+        "notes": "pip install azure-identity。pip install azure-identity。DefaultAzureCredential / ManagedIdentityCredential。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install azure-identity azure-core。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azure_credential.py",
+        "name": "detect_credential_kind",
+        "declaration": "def detect_credential_kind(...)"
+      },
+      {
+        "file": "azure_credential.py",
+        "name": "build_credential",
+        "declaration": "def build_credential(...)"
+      },
+      {
+        "file": "azure_credential.py",
+        "name": "get_credential",
+        "declaration": "def get_credential(...)"
+      },
+      {
+        "file": "azure_credential.py",
+        "name": "close_credential",
+        "declaration": "def close_credential(...)"
+      },
+      {
+        "file": "azure_credential.py",
+        "name": "get_access_token",
+        "declaration": "def get_access_token(...)"
+      },
+      {
+        "file": "azure_credential.py",
+        "name": "bearer_header",
+        "declaration": "def bearer_header(...)"
+      },
+      {
+        "file": "azure_credential.py",
+        "name": "seconds_until_expiry",
+        "declaration": "def seconds_until_expiry(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azure_credential.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_azure_credential.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "Azure VM は IMDS の環境変数が出ないので AZURE_CREDENTIAL_KIND=managed_identity を明示する。ローカルの developer モードはマネージド ID と環境変数の秘密（EnvironmentCredential）を除外する。SDK のクライアントには資格情報をそのまま渡し、トークンは自分で保持しない。",
+      "同梱テスト（環境変数の辞書と unittest.mock）で種類の選択・ユーザー割り当ての client_id・共有と close・get_token_info / get_token のフォールバックを確認。実際の Entra ID からのトークン取得は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_azure_credential.py）を実行する（pip install azure-identity azure-core pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azure_credential.py",
+    "commit": null,
+    "sha256": "34092bc415a79d1130536ff51c5d137b35f2321e4790e4a24d17750315bf2ece",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azure_credential.py",
+      "path": "scripts/catalog/cloud-library/azure/azure_credential.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "3243508fac954db7ecfff2f4f295ab336f4f98dca5c694f7c87966ff45640d62",
+    "checkedAt": "2026-11-28T09:27:02.833Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（10 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.767Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.833Z"
+      }
+    ]
+  }
+}

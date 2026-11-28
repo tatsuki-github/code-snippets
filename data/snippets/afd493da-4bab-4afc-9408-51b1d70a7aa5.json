@@ -1,0 +1,297 @@
+{
+  "schemaVersion": 2,
+  "id": "afd493da-4bab-4afc-9408-51b1d70a7aa5",
+  "title": "Azure Functions の HTTP API（Python v2 プログラミングモデル・Blueprint：JSON の検証・problem+json のエラー・ルートパラメーター・auth_level・ヘルスチェック）",
+  "description": "func.Blueprint に HTTP 関数を定義し、function_app.py で app.register_functions(bp) する。Content-Type・サイズ・JSON 構文・項目の検証、RFC 9457 の application/problem+json でのエラー（422 は項目ごと）、ルートパラメーターの検証、ANONYMOUS のヘルスチェックと FUNCTION の業務 API、想定外の例外の 500 化を含む。\n前提・注意: このファイルでは from __future__ import annotations を使わない（ワーカーが型注釈を実体で検査する）。関数キー（FUNCTION）はアクセス制御として弱いので、本番は Easy Auth や API Management の背後に置く。保存先は既定でメモリ上（サンプル）なので set_order_store で差し替える。\n動作環境: Python 3.10 以上。pip install azure-functions。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テスト（func.HttpRequest を作り、デコレーター後の関数をそのまま呼ぶ）で 201 と Location・415・400・413・422 の項目別エラー・404・ルートパラメーターの検証・500 で詳細を出さないこと、FunctionApp に登録した関数の route / authLevel を確認。Functions ホストでの実行は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "Python",
+    "Azure Functions"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Azure Functions",
+    "azure",
+    "python",
+    "azure-functions",
+    "http",
+    "blueprint",
+    "problem-json",
+    "validation",
+    "serverless",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azure_function_http.py",
+      "language": "python",
+      "code": "\"\"\"Azure Functions（Python v2 プログラミングモデル）の HTTP API を Blueprint で書く。\n\n- ``func.Blueprint`` に関数を定義し、function_app.py 側で ``app.register_functions(bp)`` する（ファイルを分けられる）。\n- JSON の検証（Content-Type・サイズ・形式・項目）と、エラーは RFC 9457 の problem+json で返す。\n- ルートパラメーター（``orders/{order_id}``）は ``req.route_params`` から取り、形式を検証する。\n- auth_level: ヘルスチェックは ANONYMOUS、業務 API は FUNCTION（関数キー）。本番は Easy Auth / APIM の背後に置くとよい。\n- 想定外の例外は 500 の problem にして、スタックトレースは返さずログにだけ出す。\n\n保存先は OrderStore（プロトコル）で差し替える。既定はメモリ上の辞書（サンプル用）。実運用は Cosmos DB などに。\n\"\"\"\nimport json\nimport logging\nimport re\nimport uuid\nfrom collections.abc import Callable\nfrom typing import Any, Optional, Protocol\n\nimport azure.functions as func\n\nlog = logging.getLogger(__name__)\nbp = func.Blueprint()\n\nMAX_BODY_BYTES = 256 * 1024\nMAX_ITEMS = 100\n_ORDER_ID = re.compile(r\"^[0-9a-f]{32}$\")\n_SKU = re.compile(r\"^[A-Z0-9][A-Z0-9-]{0,39}$\")\n\n\nclass OrderStore(Protocol):\n    def get(self, order_id: str) -> Optional[dict[str, Any]]: ...\n    def put(self, order: dict[str, Any]) -> None: ...\n\n\nclass InMemoryOrderStore:\n    def __init__(self) -> None:\n        self._data: dict[str, dict[str, Any]] = {}\n\n    def get(self, order_id: str) -> Optional[dict[str, Any]]:\n        return self._data.get(order_id)\n\n    def put(self, order: dict[str, Any]) -> None:\n        self._data[order[\"id\"]] = order\n\n\n_store: OrderStore = InMemoryOrderStore()\n\n\ndef set_order_store(store: OrderStore) -> None:\n    \"\"\"保存先を差し替える（function_app.py の起動時やテストで呼ぶ）。\"\"\"\n    global _store\n    _store = store\n\n\ndef json_response(body: Any, status_code: int = 200, headers: Optional[dict[str, str]] = None) -> func.HttpResponse:\n    return func.HttpResponse(\n        json.dumps(body, ensure_ascii=False), status_code=status_code, mimetype=\"application/json\",\n        charset=\"utf-8\", headers=headers,\n    )\n\n\ndef problem(status: int, title: str, detail: Optional[str] = None, **extensions: Any) -> func.HttpResponse:\n    \"\"\"application/problem+json（type は about:blank、title は人が読む短い説明）。\"\"\"\n    body: dict[str, Any] = {\"type\": \"about:blank\", \"title\": title, \"status\": status}\n    if detail:\n        body[\"detail\"] = detail\n    body.update(extensions)\n    return func.HttpResponse(\n        json.dumps(body, ensure_ascii=False), status_code=status, mimetype=\"application/problem+json\", charset=\"utf-8\"\n    )\n\n\nclass BadRequest(Exception):\n    def __init__(self, status: int, title: str, detail: Optional[str] = None, errors: Optional[list[dict[str, str]]] = None):\n        super().__init__(title)\n        self.status, self.title, self.detail, self.errors = status, title, detail, errors\n\n\ndef read_json(req: func.HttpRequest) -> Any:\n    \"\"\"本文を JSON として読む。Content-Type・サイズ・構文を確かめ、問題があれば BadRequest。\"\"\"\n    ctype = (req.headers.get(\"content-type\") or \"\").split(\";\")[0].strip().lower()\n    if ctype != \"application/json\" and not ctype.endswith(\"+json\"):\n        raise BadRequest(415, \"Content-Type は application/json にしてください\")\n    body = req.get_body()\n    if len(body) > MAX_BODY_BYTES:\n        raise BadRequest(413, \"本文が大きすぎます\", f\"上限は {MAX_BODY_BYTES} バイトです\")\n    try:\n        return json.loads(body)\n    except (ValueError, UnicodeDecodeError):\n        raise BadRequest(400, \"本文が JSON として読めません\") from None\n\n\ndef validate_order(data: Any) -> dict[str, Any]:\n    \"\"\"注文の入力を検証して正規化する。項目ごとのエラーは 422 にまとめて返す。\"\"\"\n    if not isinstance(data, dict):\n        raise BadRequest(422, \"入力が不正です\", errors=[{\"field\": \"\", \"message\": \"オブジェクトにしてください\"}])\n    errors: list[dict[str, str]] = []\n    customer = data.get(\"customerId\")\n    if not isinstance(customer, str) or not customer.strip() or len(customer) > 64:\n        errors.append({\"field\": \"customerId\", \"message\": \"1〜64 文字の文字列にしてください\"})\n    items = data.get(\"items\")\n    if not isinstance(items, list) or not 1 <= len(items) <= MAX_ITEMS:\n        errors.append({\"field\": \"items\", \"message\": f\"1〜{MAX_ITEMS} 件の配列にしてください\"})\n        items = []\n    clean: list[dict[str, Any]] = []\n    for i, it in enumerate(items):\n        sku = it.get(\"sku\") if isinstance(it, dict) else None\n        qty = it.get(\"quantity\") if isinstance(it, dict) else None\n        if not isinstance(sku, str) or not _SKU.match(sku):\n            errors.append({\"field\": f\"items[{i}].sku\", \"message\": \"英大文字・数字・ハイフンの 1〜40 文字にしてください\"})\n        if not isinstance(qty, int) or isinstance(qty, bool) or not 1 <= qty <= 1000:\n            errors.append({\"field\": f\"items[{i}].quantity\", \"message\": \"1〜1000 の整数にしてください\"})\n        clean.append({\"sku\": sku, \"quantity\": qty})\n    if errors:\n        raise BadRequest(422, \"入力が不正です\", errors=errors)\n    return {\"customerId\": customer.strip(), \"items\": clean}  # type: ignore[union-attr]\n\n\ndef _run(handler: Callable[[func.HttpRequest], func.HttpResponse], req: func.HttpRequest) -> func.HttpResponse:\n    try:\n        return handler(req)\n    except BadRequest as e:\n        extra = {\"errors\": e.errors} if e.errors else {}\n        return problem(e.status, e.title, e.detail, **extra)\n    except Exception:  # noqa: BLE001\n        log.exception(\"想定外のエラー: %s %s\", req.method, req.url)\n        return problem(500, \"サーバーでエラーが発生しました\")\n\n\ndef _create_order(req: func.HttpRequest) -> func.HttpResponse:\n    order = {\"id\": uuid.uuid4().hex, \"status\": \"accepted\", **validate_order(read_json(req))}\n    _store.put(order)\n    return json_response(order, 201, headers={\"Location\": f\"/api/orders/{order['id']}\"})\n\n\ndef _get_order(req: func.HttpRequest) -> func.HttpResponse:\n    order_id = req.route_params.get(\"order_id\", \"\")\n    if not _ORDER_ID.match(order_id):\n        raise BadRequest(400, \"order_id の形式が不正です\")\n    order = _store.get(order_id)\n    if order is None:\n        return problem(404, \"注文が見つかりません\", f\"order_id={order_id}\")\n    return json_response(order)\n\n\n@bp.function_name(\"Health\")\n@bp.route(route=\"health\", methods=[func.HttpMethod.GET], auth_level=func.AuthLevel.ANONYMOUS)\ndef health(req: func.HttpRequest) -> func.HttpResponse:\n    \"\"\"死活監視用（App Service の正常性チェックや APIM から叩く）。依存先は確認しない軽い応答にする。\"\"\"\n    return json_response({\"status\": \"ok\"}, headers={\"Cache-Control\": \"no-store\"})\n\n\n@bp.function_name(\"CreateOrder\")\n@bp.route(route=\"orders\", methods=[func.HttpMethod.POST], auth_level=func.AuthLevel.FUNCTION)\ndef create_order(req: func.HttpRequest) -> func.HttpResponse:\n    return _run(_create_order, req)\n\n\n@bp.function_name(\"GetOrder\")\n@bp.route(route=\"orders/{order_id}\", methods=[func.HttpMethod.GET], auth_level=func.AuthLevel.FUNCTION)\ndef get_order(req: func.HttpRequest) -> func.HttpResponse:\n    return _run(_get_order, req)\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"function_app.py の例: Blueprint を登録する（Python v2 プログラミングモデル）。\n\n構成:\n  function_app.py          ← このファイル（エントリポイント。ファイル名は function_app.py のまま）\n  azure_function_http.py   ← Blueprint（bp）\n  host.json / requirements.txt（azure-functions）\n\nローカル実行: func start → GET http://localhost:7071/api/health\n            POST http://localhost:7071/api/orders?code=<関数キー>（ローカルではキー不要）\n\"\"\"\nimport azure.functions as func\n\nfrom azure_function_http import bp\n\n# 既定の auth_level は FUNCTION。Blueprint 側で関数ごとに指定したものが優先される。\napp = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)\napp.register_functions(bp)\n\n# 保存先を差し替える例（Cosmos DB のリポジトリなどをラップして渡す）:\n# from azure_function_http import set_order_store\n# set_order_store(CosmosOrderStore(...))\n\nif __name__ == \"__main__\":\n    # ローカルで登録内容だけ確かめる（Functions ホストなしで動く）\n    for f in app.get_functions():\n        print(f.get_function_name(), f.get_function_json())\n",
+      "role": "example"
+    },
+    {
+      "name": "test_azure_function_http.py",
+      "language": "python",
+      "code": "import json\n\nimport azure.functions as func\nimport pytest\n\nimport azure_function_http as http_mod\nfrom azure_function_http import InMemoryOrderStore, bp, create_order, get_order, health, set_order_store\n\n\n@pytest.fixture(autouse=True)\ndef fresh_store():\n    set_order_store(InMemoryOrderStore())\n\n\ndef post(body, content_type=\"application/json\"):\n    raw = body if isinstance(body, bytes) else json.dumps(body).encode()\n    return func.HttpRequest(\"POST\", \"http://localhost/api/orders\", headers={\"Content-Type\": content_type}, body=raw)\n\n\ndef get(order_id):\n    return func.HttpRequest(\"GET\", f\"http://localhost/api/orders/{order_id}\", route_params={\"order_id\": order_id}, body=b\"\")\n\n\ndef problem_of(res: func.HttpResponse):\n    assert res.mimetype == \"application/problem+json\"\n    return json.loads(res.get_body())\n\n\nVALID = {\"customerId\": \"c-1\", \"items\": [{\"sku\": \"ABC-1\", \"quantity\": 2}]}\n\n\ndef test_blueprint_registers_routes_and_auth_levels():\n    app = func.FunctionApp()\n    app.register_functions(bp)\n    bindings = {f.get_function_name(): json.loads(f.get_function_json())[\"bindings\"][0] for f in app.get_functions()}\n    assert bindings[\"Health\"][\"authLevel\"] == \"ANONYMOUS\" and bindings[\"Health\"][\"route\"] == \"health\"\n    assert bindings[\"CreateOrder\"][\"authLevel\"] == \"FUNCTION\" and bindings[\"CreateOrder\"][\"methods\"] == [\"POST\"]\n    assert bindings[\"GetOrder\"][\"route\"] == \"orders/{order_id}\"\n\n\ndef test_health():\n    res = health(func.HttpRequest(\"GET\", \"http://localhost/api/health\", body=b\"\"))\n    assert res.status_code == 200 and json.loads(res.get_body()) == {\"status\": \"ok\"}\n\n\ndef test_create_then_get():\n    res = create_order(post(VALID))\n    assert res.status_code == 201\n    order = json.loads(res.get_body())\n    assert res.headers[\"Location\"] == f\"/api/orders/{order['id']}\"\n    got = get_order(get(order[\"id\"]))\n    assert got.status_code == 200 and json.loads(got.get_body())[\"customerId\"] == \"c-1\"\n\n\ndef test_rejects_wrong_content_type_bad_json_and_large_body():\n    assert create_order(post(VALID, content_type=\"text/plain\")).status_code == 415\n    p = problem_of(create_order(post(b\"{bad\")))\n    assert p[\"status\"] == 400 and p[\"type\"] == \"about:blank\"\n    big = post(b\"[\" + b\"1,\" * http_mod.MAX_BODY_BYTES + b\"1]\")\n    assert create_order(big).status_code == 413\n\n\ndef test_validation_errors_are_listed_per_field():\n    res = create_order(post({\"customerId\": \"\", \"items\": [{\"sku\": \"bad sku\", \"quantity\": 0}, {\"sku\": \"OK\", \"quantity\": True}]}))\n    p = problem_of(res)\n    assert res.status_code == 422\n    assert {e[\"field\"] for e in p[\"errors\"]} == {\"customerId\", \"items[0].sku\", \"items[0].quantity\", \"items[1].quantity\"}\n    assert create_order(post([1, 2])).status_code == 422\n\n\ndef test_get_validates_route_param_and_returns_404():\n    assert problem_of(get_order(get(\"../etc\")))[\"status\"] == 400\n    assert problem_of(get_order(get(\"0\" * 32)))[\"status\"] == 404\n\n\ndef test_unexpected_error_is_500_without_details():\n    class Broken(InMemoryOrderStore):\n        def put(self, order):\n            raise RuntimeError(\"secret connection detail\")\n\n    set_order_store(Broken())\n    res = create_order(post(VALID))\n    assert res.status_code == 500 and b\"secret\" not in res.get_body()\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "func.Blueprint に HTTP 関数を定義し、function_app.py で app.register_functions(bp) する。Content-Type・サイズ・JSON 構文・項目の検証、RFC 9457 の application/problem+json でのエラー（422 は項目ごと）、ルートパラメーターの検証、ANONYMOUS のヘルスチェックと FUNCTION の業務 API、想定外の例外の 500 化を含む。",
+    "useCases": [
+      "Azure の Azure Functions を Python から公式 SDK で使う案件の実装で。",
+      "func.Blueprint に HTTP 関数を定義し、function_app.py で app.register_functions(bp) する。Content-Type・サイズ・JSON 構文・項目の検証、RFC 9457 の application/problem+json でのエラー（422 は項目ごと）、ルートパラメーターの検証、ANONYMOUS のヘルスチェックと FUNCTION の業務 API、想定外の例外の 500 化を含む。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azure_function_http.py",
+      "Azure",
+      "Azure Functions",
+      "Python の Azure Functions で HTTP API",
+      "Azure Functions v2 の Blueprint",
+      "Azure Functions で problem+json を返す",
+      "Azure Functions のルートパラメーター",
+      "Azure Functions のヘルスチェック",
+      "azure",
+      "python",
+      "azure-functions",
+      "http",
+      "blueprint",
+      "problem-json",
+      "validation",
+      "serverless"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "json",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "logging",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "uuid",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "collections.abc",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "azure.functions",
+        "range": ">=1.21.0",
+        "kind": "runtime",
+        "notes": "pip install azure-functions。pip install azure-functions。Python v2 プログラミングモデル（Blueprint）。2.4 で検証。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install azure-functions。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azure_function_http.py",
+        "name": "OrderStore",
+        "declaration": "class OrderStore"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "get",
+        "declaration": "def get(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "put",
+        "declaration": "def put(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "InMemoryOrderStore",
+        "declaration": "class InMemoryOrderStore"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "get",
+        "declaration": "def get(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "put",
+        "declaration": "def put(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "set_order_store",
+        "declaration": "def set_order_store(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "json_response",
+        "declaration": "def json_response(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "problem",
+        "declaration": "def problem(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "BadRequest",
+        "declaration": "class BadRequest"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "read_json",
+        "declaration": "def read_json(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "validate_order",
+        "declaration": "def validate_order(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "_run",
+        "declaration": "def _run(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "_create_order",
+        "declaration": "def _create_order(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "_get_order",
+        "declaration": "def _get_order(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "health",
+        "declaration": "def health(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "create_order",
+        "declaration": "def create_order(...)"
+      },
+      {
+        "file": "azure_function_http.py",
+        "name": "get_order",
+        "declaration": "def get_order(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azure_function_http.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_azure_function_http.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "このファイルでは from __future__ import annotations を使わない（ワーカーが型注釈を実体で検査する）。関数キー（FUNCTION）はアクセス制御として弱いので、本番は Easy Auth や API Management の背後に置く。保存先は既定でメモリ上（サンプル）なので set_order_store で差し替える。",
+      "同梱テスト（func.HttpRequest を作り、デコレーター後の関数をそのまま呼ぶ）で 201 と Location・415・400・413・422 の項目別エラー・404・ルートパラメーターの検証・500 で詳細を出さないこと、FunctionApp に登録した関数の route / authLevel を確認。Functions ホストでの実行は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_azure_function_http.py）を実行する（pip install azure-functions pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azure_function_http.py",
+    "commit": null,
+    "sha256": "b601c73d23cf5ba563619f034739a0c19064837599e9a257a2577e1ae013fa43",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azure_function_http.py",
+      "path": "scripts/catalog/cloud-library/azure/azure_function_http.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "ade98aeb748055f4be111510eca3cc9e583b758c3dacc711d156fe1c258ae9d9",
+    "checkedAt": "2026-11-28T09:27:02.857Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（7 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.785Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.857Z"
+      }
+    ]
+  }
+}

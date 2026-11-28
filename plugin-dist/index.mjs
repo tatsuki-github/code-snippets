@@ -248457,7 +248457,7 @@ import { randomUUID } from "node:crypto";
 
 // shared/snippet.ts
 var import_semver = __toESM(require_semver2(), 1);
-var SNIPPET_FILE_EXT = "(?:tsx?|jsx?|css|json|py|sh|ps1|sql|go|ya?ml|toml|md|rs|java|kt|rb|php|cs|swift|c|cpp|h|hpp|html|scss|tf|hcl|conf|service|timer)";
+var SNIPPET_FILE_EXT = "(?:tsx?|jsx?|css|json|py|sh|ps1|sql|go|ya?ml|toml|md|rs|java|kt|rb|php|cs|swift|c|cpp|h|hpp|html|scss|tf|hcl|bicep|conf|service|timer)";
 var snippetFileNameRe = new RegExp(
   `^(?:[\\w.-]+\\.${SNIPPET_FILE_EXT}|Dockerfile(?:\\.[\\w-]+)?)$`
 );

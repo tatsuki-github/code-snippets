@@ -1,0 +1,211 @@
+{
+  "schemaVersion": 2,
+  "id": "1e755ade-7f24-4d89-b770-fd7fceef87f5",
+  "title": "Azure App Service（Linux・Node 22 LTS）用の HTTP サーバーの起動（node:http のみ：PORT・/healthz・SIGTERM の正常終了・X-Forwarded-*・keepAliveTimeout）",
+  "description": "App Service が渡す PORT で待ち受け、正常性チェック用の /healthz（readiness 失敗・終了中は 503）、SIGTERM で新規受付を止めて処理中の要求を待つ正常終了（タイムアウトで強制切断）、X-Forwarded-Proto／For（ポート付き・信頼するプロキシ数）の解釈、フロントエンドの 230 秒より長い keepAliveTimeout、WEBSITE_* 環境変数の読み取りを Node の http だけで実装する。\n前提・注意: SIGTERM から強制終了までの猶予は短いので shutdownTimeoutMs は数秒にする（延ばせる設定は Learn の文書で確認）。X-Forwarded-For の trustedHops は前段のプロキシ構成（Front Door / Application Gateway の有無）に合わせる。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テストで実際にサーバーを 127.0.0.1 の空きポートで起動し、/healthz の 200／503、ハンドラーの例外の 500、処理中の要求を待つ正常終了と猶予超過時の強制切断、ヘッダーの解釈を確認。App Service 上での実行は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "TypeScript",
+    "App Service"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "App Service",
+    "app-service",
+    "nodejs",
+    "graceful-shutdown",
+    "health-check",
+    "http-server",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azureAppServiceServer.ts",
+      "language": "typescript",
+      "code": "/**\n * Azure App Service（Linux・Node 22 LTS の組み込みコンテナー）で動かす Node.js の HTTP サーバーの起動部分。Node の http だけ（express なし）。\n * - process.env.PORT で待ち受ける（App Service が割り当てる。既定 8080。固定の 3000 などでは届かない）。\n * - /healthz: App Service の「正常性チェック」（healthCheckPath）用。終了処理中は 503 を返してロード バランサーから外させる。\n * - SIGTERM（再起動・スケールイン・デプロイ時）で正常終了: 新規受付を止め、処理中の要求を待ち、タイムアウトで強制終了。\n *   ※ 終了までの猶予は短い（Linux の既定で数秒〜。WEBSITES_CONTAINER_STOP_TIME_LIMIT で延ばせるかは Learn の文書で確認）。\n * - 前段（フロントエンド / ARR）が TLS を終端するので、元のスキームと IP は X-Forwarded-Proto / X-Forwarded-For から取る。\n * - keepAliveTimeout をフロントエンドの 230 秒より長くする（短いとフロントが再利用した接続を Node が先に閉じ、断続的に 502 になる）。\n * - WEBSITE_* の環境変数からサイト名・インスタンス ID などを読む（ログの相関用）。\n */\nimport { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';\nimport type { AddressInfo } from 'node:net';\n\nexport interface AppServiceEnv {\n  siteName?: string;\n  hostname?: string;\n  instanceId?: string;\n  resourceGroup?: string;\n  /** App Service 上で動いているか（WEBSITE_INSTANCE_ID の有無）。 */\n  onAppService: boolean;\n}\n\n/** App Service が設定する環境変数を読む（値は秘密ではないが、ログに出すのは必要なものだけに）。 */\nexport function readAppServiceEnv(env: NodeJS.ProcessEnv = process.env): AppServiceEnv {\n  return {\n    siteName: env.WEBSITE_SITE_NAME,\n    hostname: env.WEBSITE_HOSTNAME,\n    instanceId: env.WEBSITE_INSTANCE_ID,\n    resourceGroup: env.WEBSITE_RESOURCE_GROUP,\n    onAppService: !!env.WEBSITE_INSTANCE_ID,\n  };\n}\n\n/** 待ち受けるポート。App Service では PORT（WEBSITES_PORT は独自コンテナー用）。ローカルは既定 8080。 */\nexport function resolvePort(env: NodeJS.ProcessEnv = process.env): number {\n  const raw = env.PORT ?? '8080';\n  const port = Number(raw);\n  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`PORT が不正です: ${raw}`);\n  return port;\n}\n\n/** 元のスキーム（https / http）。X-Forwarded-Proto が複数（a, b）なら最初（クライアント側）を使う。 */\nexport function originalProto(req: IncomingMessage): 'https' | 'http' {\n  const xf = headerOne(req, 'x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();\n  if (xf === 'https' || xf === 'http') return xf;\n  return (req.socket as { encrypted?: boolean }).encrypted ? 'https' : 'http';\n}\n\n/**\n * クライアントの IP。X-Forwarded-For は「client, proxy1, proxy2」の順で、偽装できるのは左側。\n * trustedHops = 自分の前にある信頼できるプロキシの数（App Service だけなら 1、Front Door / App Gateway を挟むなら 2）。右から数えて取る。\n * App Service の値は「1.2.3.4:56789」のようにポート付きなので外す（IPv6 は「[::1]:56789」）。\n */\nexport function clientIp(req: IncomingMessage, trustedHops = 1): string | undefined {\n  const list = (headerOne(req, 'x-forwarded-for') ?? '').split(',').map((s) => s.trim()).filter(Boolean);\n  const picked = list.length >= trustedHops ? list[list.length - trustedHops] : list[0];\n  return picked ? stripPort(picked) : req.socket.remoteAddress ?? undefined;\n}\n\nfunction stripPort(v: string): string {\n  const v6 = /^\\[([^\\]]+)\\](?::\\d+)?$/.exec(v);\n  if (v6) return v6[1]!;\n  const v4 = /^(\\d{1,3}(?:\\.\\d{1,3}){3}):\\d+$/.exec(v);\n  return v4 ? v4[1]! : v;\n}\n\nfunction headerOne(req: IncomingMessage, name: string): string | undefined {\n  const h = req.headers[name];\n  return Array.isArray(h) ? h[0] : h;\n}\n\nexport type Handler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;\n\nexport interface AppServerOptions {\n  handler: Handler;\n  /** 依存先（DB など）の確認。失敗すると /healthz が 503（App Service はそのインスタンスを外し、続けば入れ替える）。 */\n  readiness?: () => Promise<void>;\n  /** SIGTERM から強制終了までの猶予（既定 8 秒）。 */\n  shutdownTimeoutMs?: number;\n  env?: NodeJS.ProcessEnv;\n  log?: Pick<Console, 'info' | 'warn' | 'error'>;\n}\n\nexport interface AppServer {\n  server: Server;\n  /** 待ち受けを始め、実際のポートを返す。 */\n  listen(): Promise<number>;\n  /** 正常終了（何度呼んでも 1 回だけ実行）。猶予内に終われば true。 */\n  shutdown(reason: string): Promise<boolean>;\n  readonly shuttingDown: boolean;\n}\n\nexport function createAppServer(o: AppServerOptions): AppServer {\n  const log = o.log ?? console;\n  const env = o.env ?? process.env;\n  let shuttingDown = false;\n  let shutdownPromise: Promise<boolean> | undefined;\n\n  const server = createServer(async (req, res) => {\n    if (req.url === '/healthz' || req.url?.startsWith('/healthz?')) {\n      let ok = !shuttingDown;\n      if (ok && o.readiness) {\n        try { await withTimeout(o.readiness(), 5000); } catch (e) { ok = false; log.warn('readiness 失敗', e instanceof Error ? e.message : e); }\n      }\n      res.writeHead(ok ? 200 : 503, { 'content-type': 'application/json', 'cache-control': 'no-store' });\n      res.end(JSON.stringify({ status: ok ? 'ok' : shuttingDown ? 'shutting-down' : 'unhealthy', instance: readAppServiceEnv(env).instanceId?.slice(0, 8) }));\n      return;\n    }\n    if (shuttingDown) res.setHeader('connection', 'close'); // 終了中はキープアライブを切って、次の要求を他のインスタンスへ\n    try {\n      await o.handler(req, res);\n    } catch (e) {\n      log.error('未処理の例外', e);\n      if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json' });\n      res.end(JSON.stringify({ title: 'サーバーでエラーが発生しました' }));\n    }\n  });\n  // App Service のフロントエンドはアイドル接続を最大 230 秒保持して再利用する。Node 側を長くして、先に閉じないようにする。\n  server.keepAliveTimeout = 240_000;\n  server.headersTimeout = 241_000; // keepAliveTimeout より長く（短いと keep-alive 中の接続が headersTimeout で切れる）\n  server.requestTimeout = 300_000; // フロントエンドは 230 秒で要求を打ち切る。長い処理は非同期（キュー + 状態確認）にする\n\n  return {\n    server,\n    get shuttingDown() { return shuttingDown; },\n    listen: () => new Promise((resolve, reject) => {\n      server.once('error', reject);\n      server.listen(resolvePort(env), () => {\n        server.off('error', reject);\n        const port = (server.address() as AddressInfo).port;\n        const a = readAppServiceEnv(env);\n        log.info(`待ち受け開始: port=${port} site=${a.siteName ?? '(local)'} host=${a.hostname ?? '-'} node=${process.version}`);\n        resolve(port);\n      });\n    }),\n    shutdown: (reason) => (shutdownPromise ??= (async () => {\n      shuttingDown = true;\n      log.info(`終了処理を開始: ${reason}`);\n      const closed = new Promise<boolean>((r) => server.close(() => r(true)));\n      server.closeIdleConnections(); // 待機中の keep-alive 接続はすぐ閉じる。処理中の接続は応答後に閉じる\n      const ok = await Promise.race([closed, sleep(o.shutdownTimeoutMs ?? 8_000).then(() => false)]);\n      if (!ok) {\n        log.warn('猶予内に終わらなかったため接続を強制的に閉じます');\n        server.closeAllConnections();\n      }\n      return ok;\n    })()),\n  };\n}\n\n/** SIGTERM / SIGINT で shutdown してからプロセスを終える。 */\nexport function installShutdownHandlers(app: AppServer, exit: (code: number) => void = (c) => process.exit(c)): void {\n  for (const sig of ['SIGTERM', 'SIGINT'] as const) {\n    process.once(sig, () => { void app.shutdown(sig).then((ok) => exit(ok ? 0 : 1)); });\n  }\n}\n\nconst sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref());\nfunction withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {\n  return Promise.race([p, sleep(ms).then(() => { throw new Error(`タイムアウト（${ms} ms）`); })]);\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "// server.ts — App Service（Linux・Node 22 LTS）の起動コマンド（appCommandLine）を `node dist/server.js` にする。\n// 正常性チェックのパスは /healthz（Bicep / Terraform の healthCheckPath と合わせる）。\nimport { clientIp, createAppServer, installShutdownHandlers, originalProto } from './azureAppServiceServer';\n\nconst app = createAppServer({\n  readiness: async () => {\n    // 例: DB に軽いクエリ（SELECT 1）。重い処理は置かない（全インスタンスから 1 分ごとに呼ばれる）\n  },\n  shutdownTimeoutMs: 8_000,\n  handler: async (req, res) => {\n    const url = new URL(req.url ?? '/', `${originalProto(req)}://${req.headers.host ?? 'localhost'}`);\n    if (req.method === 'GET' && url.pathname === '/api/hello') {\n      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });\n      res.end(JSON.stringify({ message: 'こんにちは', ip: clientIp(req) }));\n      return;\n    }\n    res.writeHead(404, { 'content-type': 'application/problem+json' });\n    res.end(JSON.stringify({ title: 'Not Found', status: 404 }));\n  },\n});\n\ninstallShutdownHandlers(app);\nawait app.listen(); // App Service が渡す PORT（既定 8080）で待ち受け\n",
+      "role": "example"
+    },
+    {
+      "name": "azureAppServiceServer.test.ts",
+      "language": "typescript",
+      "code": "import { request, type IncomingMessage } from 'node:http';\nimport { afterEach, describe, expect, it } from 'vitest';\nimport { clientIp, createAppServer, originalProto, readAppServiceEnv, resolvePort, type AppServer } from './azureAppServiceServer';\n\nconst quiet = { info: () => {}, warn: () => {}, error: () => {} };\nconst fakeReq = (headers: Record<string, string>, remoteAddress = '10.0.0.5') => ({ headers, socket: { remoteAddress } }) as unknown as IncomingMessage;\nlet current: AppServer | undefined;\nafterEach(async () => { await current?.shutdown('test'); current = undefined; });\n\nfunction get(port: number, path: string, headers: Record<string, string> = {}) {\n  return new Promise<{ status: number; body: string; headers: Record<string, unknown> }>((resolve, reject) => {\n    const req = request({ host: '127.0.0.1', port, path, headers, agent: false }, (res) => {\n      let body = ''; res.setEncoding('utf8');\n      res.on('data', (c) => (body += c)); res.on('end', () => resolve({ status: res.statusCode!, body, headers: res.headers }));\n    });\n    req.on('error', reject); req.end();\n  });\n}\n\ndescribe('環境変数と前段のヘッダー', () => {\n  it('PORT を読む（既定 8080）。不正値は例外', () => {\n    expect(resolvePort({ PORT: '8181' })).toBe(8181);\n    expect(resolvePort({})).toBe(8080);\n    expect(() => resolvePort({ PORT: 'abc' })).toThrow(/PORT/);\n  });\n  it('WEBSITE_* を読む', () => {\n    expect(readAppServiceEnv({ WEBSITE_SITE_NAME: 'app1', WEBSITE_HOSTNAME: 'app1.azurewebsites.net', WEBSITE_INSTANCE_ID: 'abc' })).toEqual({ siteName: 'app1', hostname: 'app1.azurewebsites.net', instanceId: 'abc', resourceGroup: undefined, onAppService: true });\n    expect(readAppServiceEnv({}).onAppService).toBe(false);\n  });\n  it('X-Forwarded-Proto: 最初の値を使う', () => {\n    expect(originalProto(fakeReq({ 'x-forwarded-proto': 'https' }))).toBe('https');\n    expect(originalProto(fakeReq({ 'x-forwarded-proto': 'HTTPS, http' }))).toBe('https');\n    expect(originalProto(fakeReq({}))).toBe('http');\n  });\n  it('X-Forwarded-For: 信頼できるプロキシの数だけ右から数え、ポートを外す', () => {\n    expect(clientIp(fakeReq({ 'x-forwarded-for': '203.0.113.7:51234' }))).toBe('203.0.113.7');\n    expect(clientIp(fakeReq({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7:51234' }))).toBe('203.0.113.7'); // 左の 1.1.1.1 は偽装されうる\n    expect(clientIp(fakeReq({ 'x-forwarded-for': '198.51.100.1, 203.0.113.7:1' }), 2)).toBe('198.51.100.1');\n    expect(clientIp(fakeReq({ 'x-forwarded-for': '[2001:db8::1]:443' }))).toBe('2001:db8::1');\n    expect(clientIp(fakeReq({}))).toBe('10.0.0.5');\n  });\n});\n\ndescribe('createAppServer', () => {\n  it('タイムアウトの設定値（フロントの 230 秒より長い keep-alive）', () => {\n    current = createAppServer({ handler: () => {}, env: { PORT: '0' }, log: quiet });\n    expect(current.server.keepAliveTimeout).toBeGreaterThan(230_000);\n    expect(current.server.headersTimeout).toBeGreaterThan(current.server.keepAliveTimeout);\n  });\n\n  it('/healthz は 200、readiness 失敗は 503、ハンドラーの例外は 500', async () => {\n    let ready = true;\n    current = createAppServer({\n      env: { PORT: '0', WEBSITE_INSTANCE_ID: 'abcdef0123456789' }, log: quiet,\n      readiness: async () => { if (!ready) throw new Error('db down'); },\n      handler: (req, res) => {\n        if (req.url === '/boom') throw new Error('secret detail');\n        res.writeHead(200, { 'content-type': 'text/plain' }); res.end(`proto=${originalProto(req)}`);\n      },\n    });\n    const port = await current.listen();\n    const h = await get(port, '/healthz');\n    expect(h.status).toBe(200);\n    expect(JSON.parse(h.body)).toEqual({ status: 'ok', instance: 'abcdef01' });\n    expect((await get(port, '/', { 'x-forwarded-proto': 'https' })).body).toBe('proto=https');\n    const boom = await get(port, '/boom');\n    expect(boom.status).toBe(500);\n    expect(boom.body).not.toContain('secret detail');\n    ready = false;\n    expect((await get(port, '/healthz')).status).toBe(503);\n  });\n\n  it('shutdown: 処理中の要求を待って閉じる。猶予を過ぎたら強制終了して false', async () => {\n    let release!: () => void;\n    current = createAppServer({\n      env: { PORT: '0' }, log: quiet, shutdownTimeoutMs: 100,\n      handler: async (req, res) => {\n        if (req.url === '/slow') await new Promise<void>((r) => (release = r));\n        res.end('done');\n      },\n    });\n    const port = await current.listen();\n    const slow = get(port, '/slow');\n    await new Promise((r) => setTimeout(r, 30));\n    const shutdown = current.shutdown('SIGTERM');\n    expect(current.shuttingDown).toBe(true);\n    release();\n    expect((await slow).body).toBe('done');\n    expect(await shutdown).toBe(true);\n    expect(await current.shutdown('again')).toBe(true); // 2 回目は同じ結果\n\n    const stuck = createAppServer({ env: { PORT: '0' }, log: quiet, shutdownTimeoutMs: 50, handler: () => new Promise(() => {}) });\n    const p2 = await stuck.listen();\n    const hanging = get(p2, '/hang').catch((e: Error) => e);\n    await new Promise((r) => setTimeout(r, 30));\n    expect(await stuck.shutdown('SIGTERM')).toBe(false);\n    expect(await hanging).toBeInstanceOf(Error); // 強制的に切断された\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:14.398Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "App Service が渡す PORT で待ち受け、正常性チェック用の /healthz（readiness 失敗・終了中は 503）、SIGTERM で新規受付を止めて処理中の要求を待つ正常終了（タイムアウトで強制切断）、X-Forwarded-Proto／For（ポート付き・信頼するプロキシ数）の解釈、フロントエンドの 230 秒より長い keepAliveTimeout、WEBSITE_* 環境変数の読み取りを Node の http だけで実装する。",
+    "useCases": [
+      "Azure の App Service を TypeScript から公式 SDK で使う案件の実装で。",
+      "App Service が渡す PORT で待ち受け、正常性チェック用の /healthz（readiness 失敗・終了中は 503）、SIGTERM で新規受付を止めて処理中の要求を待つ正常終了（タイムアウトで強制切断）、X-Forwarded-Proto／For（ポート付き・信頼するプロキシ数）の解釈、フロントエンドの 230 秒より長い keepAliveTimeout、WEBSITE_* 環境変数の読み取りを Node の http だけで実装する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azureAppServiceServer.ts",
+      "Azure",
+      "App Service",
+      "App Service で Node.js を動かす",
+      "App Service の正常性チェック",
+      "Node の graceful shutdown",
+      "X-Forwarded-For からクライアント IP",
+      "App Service で 502 が出る keepAlive",
+      "app-service",
+      "nodejs",
+      "graceful-shutdown",
+      "health-check",
+      "http-server"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "http",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Node.js の標準モジュール。"
+      },
+      {
+        "name": "net",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Node.js の標準モジュール。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azureAppServiceServer.ts",
+        "name": "AppServiceEnv",
+        "declaration": "export interface AppServiceEnv {\n  siteName?: string;\n  hostname?: string;\n  instanceId?: string;\n  resourceGroup?: string;\n  /** App Service 上で動いているか（WEBSITE_INSTANCE_ID の有無）。 */\n  onAppService: boolean;\n}"
+      },
+      {
+        "file": "azureAppServiceServer.ts",
+        "name": "readAppServiceEnv",
+        "declaration": "export function readAppServiceEnv(env: NodeJS.ProcessEnv = process.env): AppServiceEnv;"
+      },
+      {
+        "file": "azureAppServiceServer.ts",
+        "name": "resolvePort",
+        "declaration": "export function resolvePort(env: NodeJS.ProcessEnv = process.env): number;"
+      },
+      {
+        "file": "azureAppServiceServer.ts",
+        "name": "originalProto",
+        "declaration": "export function originalProto(req: IncomingMessage): 'https' | 'http';"
+      },
+      {
+        "file": "azureAppServiceServer.ts",
+        "name": "clientIp",
+        "declaration": "export function clientIp(req: IncomingMessage, trustedHops = 1): string | undefined;"
+      },
+      {
+        "file": "azureAppServiceServer.ts",
+        "name": "Handler",
+        "declaration": "export type Handler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;"
+      },
+      {
+        "file": "azureAppServiceServer.ts",
+        "name": "AppServerOptions",
+        "declaration": "export interface AppServerOptions {\n  handler: Handler;\n  /** 依存先（DB など）の確認。失敗すると /healthz が 503（App Service はそのインスタンスを外し、続けば入れ替える）。 */\n  readiness?: () => Promise<void>;\n  /** SIGTERM から強制終了までの猶予（既定 8 秒）。 */\n  shutdownTimeoutMs?: number;\n  env?: NodeJS.ProcessEnv;\n  log?: Pick<Console, 'info' | 'warn' | 'error'>;\n}"
+      },
+      {
+        "file": "azureAppServiceServer.ts",
+        "name": "AppServer",
+        "declaration": "export interface AppServer {\n  server: Server;\n  /** 待ち受けを始め、実際のポートを返す。 */\n  listen(): Promise<number>;\n  /** 正常終了（何度呼んでも 1 回だけ実行）。猶予内に終われば true。 */\n  shutdown(reason: string): Promise<boolean>;\n  readonly shuttingDown: boolean;\n}"
+      },
+      {
+        "file": "azureAppServiceServer.ts",
+        "name": "createAppServer",
+        "declaration": "export function createAppServer(o: AppServerOptions): AppServer;"
+      },
+      {
+        "file": "azureAppServiceServer.ts",
+        "name": "installShutdownHandlers",
+        "declaration": "export function installShutdownHandlers(app: AppServer, exit: (code: number) => void = (c) => process.exit(c)): void;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azureAppServiceServer.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（azureAppServiceServer.test.ts）を同じフォルダーに置き、vitest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "SIGTERM から強制終了までの猶予は短いので shutdownTimeoutMs は数秒にする（延ばせる設定は Learn の文書で確認）。X-Forwarded-For の trustedHops は前段のプロキシ構成（Front Door / Application Gateway の有無）に合わせる。",
+      "同梱テストで実際にサーバーを 127.0.0.1 の空きポートで起動し、/healthz の 200／503、ハンドラーの例外の 500、処理中の要求を待つ正常終了と猶予超過時の強制切断、ヘッダーの解釈を確認。App Service 上での実行は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（azureAppServiceServer.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azureAppServiceServer.ts",
+    "commit": null,
+    "sha256": "1766760c397f7286ec647d2a13189f8eadef0ba816085ad431a43485da560a04",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azureAppServiceServer.ts",
+      "path": "scripts/catalog/cloud-library/azure/azureAppServiceServer.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "69ccd9e1b15f7cd0391fec82e253145821084c80717eb08d5fe23f856aeaf66a",
+    "checkedAt": "2026-11-28T09:27:02.823Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v22.23.5; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T09:26:21.290Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.823Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,296 @@
+{
+  "schemaVersion": 2,
+  "id": "eaea6793-fe6a-4df9-9764-416824659d54",
+  "title": "Secret Manager の値の取得（Python 公式 SDK・ADC：access_secret_version・CRC32C の検証・スレッド安全な TTL キャッシュ・NotFound）",
+  "description": "google-cloud-secret-manager の access_secret_version で秘密の値を取り出し、data_crc32c が設定されていれば google_crc32c（なければ標準ライブラリだけの実装）で検証する。スレッド安全な TTL キャッシュ（同時取得の集約・失敗はキャッシュしない）と、NotFound・無効化された版・権限不足を分けた例外を提供する。\n前提・注意: 実行サービスアカウントに roles/secretmanager.secretAccessor を（できればシークレット単位で）付与する。latest は TTL の間は古い版が返るので、ローテーション直後に旧版を無効化しない。値はログや例外のメッセージに出さない。\n動作環境: Python 3.10 以上。pip install google-cloud-secret-manager google-api-core google-crc32c。\n認証: 認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。\n検証: 同梱テスト（本物の AccessSecretVersionResponse を返す偽のクライアント）で CRC32C の既知の値（C 実装と純 Python の両方）、破損の検知、data_crc32c が未設定のときの扱い、NotFound・FailedPrecondition・PermissionDenied の変換、TTL・スレッドでの同時取得の集約・失敗の非キャッシュを確認。実際の GCP への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Google Cloud",
+    "Python",
+    "Secret Manager"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "gcp",
+    "クラウド",
+    "公式SDK",
+    "Secret Manager",
+    "secret-manager",
+    "secrets",
+    "crc32c",
+    "cache",
+    "python",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "gcp_secret_manager.py",
+      "language": "python",
+      "code": "\"\"\"Secret Manager からの秘密の値の取得（公式 SDK google-cloud-secret-manager・ADC）。鍵ファイルは使わない。\n\n認証は ADC: Cloud Run / Functions ではアタッチしたサービスアカウント（roles/secretmanager.secretAccessor）、\nローカルでは ``gcloud auth application-default login``。プロジェクト ID は引数か環境変数で渡す。\n\n提供: access_secret_version（latest か版番号）・CRC32C の検証（payload.data_crc32c がある場合。google_crc32c が\nなければ標準ライブラリだけで計算）・TTL キャッシュ（スレッド安全）・NotFound などの例外の整理。\n値はログに出さない（例外のメッセージにも入れない）。再試行は SDK 既定に任せる。\n\"\"\"\nfrom __future__ import annotations\n\nimport json\nimport re\nimport threading\nimport time\nfrom typing import Any, Callable, Optional\n\nfrom google.api_core import exceptions as gexc\nfrom google.cloud.secretmanager import SecretManagerServiceClient\n\ntry:  # C 実装があれば使う（google-cloud-secret-manager の依存で通常は入っている）\n    import google_crc32c\n\n    def crc32c(data: bytes) -> int:\n        \"\"\"CRC32C（Castagnoli）を計算する。\"\"\"\n        return int(google_crc32c.value(data))\n\nexcept ImportError:  # pragma: no cover - 環境による\n    google_crc32c = None  # type: ignore[assignment]\n\n    def crc32c(data: bytes) -> int:\n        \"\"\"CRC32C（Castagnoli）を計算する。\"\"\"\n        return crc32c_pure(data)\n\n\ndef _make_table() -> list[int]:\n    table = []\n    for n in range(256):\n        c = n\n        for _ in range(8):\n            c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1\n        table.append(c)\n    return table\n\n\n_TABLE = _make_table()\n\n\ndef crc32c_pure(data: bytes) -> int:\n    \"\"\"標準ライブラリだけで CRC32C を計算する（反転多項式 0x82F63B78）。\"\"\"\n    c = 0xFFFFFFFF\n    for b in data:\n        c = _TABLE[(c ^ b) & 0xFF] ^ (c >> 8)\n    return c ^ 0xFFFFFFFF\n\n\nclass SecretAccessError(Exception):\n    \"\"\"シークレットの取得に失敗した。\"\"\"\n\n\nclass SecretNotFoundError(SecretAccessError):\n    \"\"\"シークレットか版が存在しない（NotFound）。\"\"\"\n\n\nclass SecretVersionUnavailableError(SecretAccessError):\n    \"\"\"版が無効化・破棄されている（FailedPrecondition）。\"\"\"\n\n\nclass SecretIntegrityError(SecretAccessError):\n    \"\"\"受け取ったデータの CRC32C が一致しない（転送中の破損）。\"\"\"\n\n\n_SECRET_ID = re.compile(r\"^[A-Za-z0-9_-]{1,255}$\")\n_FULL = re.compile(r\"^projects/([^/]+)/secrets/([^/]+)/versions/([^/]+)$\")\n\n\ndef secret_version_name(project_id: str, secret: str, version: str = \"latest\") -> str:\n    \"\"\"projects/{p}/secrets/{s}/versions/{v} を組み立てる。完全な名前を渡したらそのまま検証して返す。\"\"\"\n    m = _FULL.match(secret)\n    p, s, v = (m.group(1), m.group(2), m.group(3)) if m else (project_id, secret, version)\n    if not p or not re.match(r\"^[A-Za-z0-9.:-]+$\", p):\n        raise ValueError(\"プロジェクト ID が不正です\")\n    if not _SECRET_ID.match(s):\n        raise ValueError(f\"シークレット名が不正です（英数字・_・- で 255 文字まで）: {s}\")\n    if v != \"latest\" and not re.match(r\"^[1-9][0-9]*$\", v):\n        raise ValueError(f\"版は latest か 1 以上の番号にしてください: {v}\")\n    return f\"projects/{p}/secrets/{s}/versions/{v}\"\n\n\ndef _has_crc(payload: Any) -> bool:\n    # proto-plus のメッセージは `in` で「値が設定されているか」を判定できる（未設定でも属性は 0 を返すため）。\n    try:\n        return \"data_crc32c\" in payload\n    except TypeError:\n        return getattr(payload, \"data_crc32c\", None) is not None\n\n\ndef access_secret_bytes(client: SecretManagerServiceClient, name: str, *, timeout: float = 30.0) -> tuple[bytes, str]:\n    \"\"\"1 回取得して CRC32C を検証し、(値, 実際の版の名前) を返す（キャッシュなし）。\"\"\"\n    try:\n        response = client.access_secret_version(request={\"name\": name}, timeout=timeout)\n    except gexc.NotFound as e:\n        raise SecretNotFoundError(f\"{name} が見つかりません（シークレット名・版・プロジェクトを確認してください）\") from e\n    except gexc.FailedPrecondition as e:\n        raise SecretVersionUnavailableError(f\"{name} は無効化または破棄されています\") from e\n    except gexc.PermissionDenied as e:\n        raise SecretAccessError(f\"{name} を読む権限がありません（roles/secretmanager.secretAccessor が必要です）\") from e\n    payload = response.payload\n    data = bytes(payload.data)\n    if _has_crc(payload) and crc32c(data) != int(payload.data_crc32c):\n        raise SecretIntegrityError(f\"{name} の CRC32C が一致しません（転送中に破損した可能性があります）\")\n    return data, response.name or name\n\n\nclass SecretCache:\n    \"\"\"TTL 付きのキャッシュ。プロセスで 1 つ作り、使う時に取得する（ローテーションに追従するため）。\n\n    失敗はキャッシュしない。同じ名前の取得が同時に来ても 1 回の呼び出しにまとめる（名前ごとのロック）。\n    \"\"\"\n\n    def __init__(self, client: SecretManagerServiceClient, project_id: str, *, ttl_seconds: float = 300.0, clock: Callable[[], float] = time.monotonic) -> None:\n        if ttl_seconds < 0:\n            raise ValueError(\"ttl_seconds は 0 以上にしてください\")\n        self._client, self._project_id, self._ttl, self._clock = client, project_id, ttl_seconds, clock\n        self._entries: dict[str, tuple[float, bytes, str]] = {}\n        self._locks: dict[str, threading.Lock] = {}\n        self._guard = threading.Lock()\n\n    def _lock_for(self, name: str) -> threading.Lock:\n        with self._guard:\n            return self._locks.setdefault(name, threading.Lock())\n\n    def get_with_version(self, secret: str, version: str = \"latest\") -> tuple[bytes, str]:\n        \"\"\"(値, 実際の版の名前) を返す。latest がどの版だったかを記録したいときに使う。\"\"\"\n        name = secret_version_name(self._project_id, secret, version)\n        hit = self._entries.get(name)\n        if hit and hit[0] > self._clock():\n            return hit[1], hit[2]\n        with self._lock_for(name):\n            hit = self._entries.get(name)  # 待っている間に他のスレッドが取得したかもしれない\n            if hit and hit[0] > self._clock():\n                return hit[1], hit[2]\n            data, version_name = access_secret_bytes(self._client, name)\n            self._entries[name] = (self._clock() + self._ttl, data, version_name)\n            return data, version_name\n\n    def get_bytes(self, secret: str, version: str = \"latest\") -> bytes:\n        return self.get_with_version(secret, version)[0]\n\n    def get_str(self, secret: str, version: str = \"latest\") -> str:\n        return self.get_bytes(secret, version).decode(\"utf-8\")\n\n    def get_json(self, secret: str, version: str = \"latest\") -> Any:\n        \"\"\"JSON として解析する（失敗しても値はメッセージに含めない）。\"\"\"\n        try:\n            return json.loads(self.get_str(secret, version))\n        except (UnicodeDecodeError, json.JSONDecodeError):\n            raise SecretAccessError(f\"{secret} の値が JSON ではありません\") from None\n\n    def invalidate(self, secret: Optional[str] = None, version: str = \"latest\") -> None:\n        \"\"\"認証エラーなどで値の更新を疑うとき、キャッシュを捨てる（引数なしで全部）。\"\"\"\n        if secret is None:\n            self._entries.clear()\n        else:\n            self._entries.pop(secret_version_name(self._project_id, secret, version), None)\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"gcp_secret_manager の使用例（ADC。実行サービスアカウントに roles/secretmanager.secretAccessor を付与）。\"\"\"\nimport os\n\nimport google.auth\nfrom google.cloud import secretmanager\n\nfrom gcp_secret_manager import SecretCache, SecretNotFoundError\n\nclient = secretmanager.SecretManagerServiceClient()\nproject_id = os.environ.get(\"GOOGLE_CLOUD_PROJECT\") or google.auth.default()[1]\nsecrets = SecretCache(client, project_id, ttl_seconds=300)\n\napi_key = secrets.get_str(\"stripe-api-key\")  # 5 分キャッシュ。ローテーション後は最大 5 分で新しい版へ\nprint(\"API キーの長さ\", len(api_key))  # 値そのものはログに出さない\n\ndata, version_name = secrets.get_with_version(\"db-config\", \"3\")  # 版を固定（ロールバック用など）\nprint(\"使った版\", version_name)\ndb_config = secrets.get_json(\"db-config\", \"3\")\nprint(\"接続先\", db_config[\"host\"])\n\ntry:\n    secrets.get_str(\"does-not-exist\")\nexcept SecretNotFoundError as e:\n    print(e)\n\nsecrets.invalidate(\"stripe-api-key\")  # 外部 API が 401 を返したら取り直す\n",
+      "role": "example"
+    },
+    {
+      "name": "test_gcp_secret_manager.py",
+      "language": "python",
+      "code": "\"\"\"gcp_secret_manager のテスト（ネットワークなし。SecretManagerServiceClient は偽物）。\"\"\"\nfrom __future__ import annotations\n\nimport threading\nimport time\nfrom typing import Any\n\nimport pytest\nfrom google.api_core import exceptions as gexc\nfrom google.cloud import secretmanager\n\nfrom gcp_secret_manager import (\n    SecretAccessError,\n    SecretCache,\n    SecretIntegrityError,\n    SecretNotFoundError,\n    SecretVersionUnavailableError,\n    access_secret_bytes,\n    crc32c,\n    crc32c_pure,\n    secret_version_name,\n)\n\nP = \"projects/p/secrets\"\n\n\nclass FakeClient:\n    \"\"\"版ごとの値を持ち、本物と同じ AccessSecretVersionResponse（proto-plus）を返す。\"\"\"\n\n    def __init__(self, values: dict[str, str], *, corrupt: bool = False, with_crc: bool = True, delay: float = 0.0) -> None:\n        self.values, self.corrupt, self.with_crc, self.delay = values, corrupt, with_crc, delay\n        self.calls: list[str] = []\n        self._lock = threading.Lock()\n\n    def access_secret_version(self, request: dict[str, str], timeout: float) -> secretmanager.AccessSecretVersionResponse:\n        name = request[\"name\"]\n        with self._lock:\n            self.calls.append(name)\n        if self.delay:\n            time.sleep(self.delay)\n        if \"/secrets/disabled/\" in name:\n            raise gexc.FailedPrecondition(\"version is disabled\")\n        if \"/secrets/denied/\" in name:\n            raise gexc.PermissionDenied(\"denied\")\n        key = name\n        if name.endswith(\"/latest\"):\n            prefix = name[: -len(\"latest\")]\n            keys = sorted((k for k in self.values if k.startswith(prefix)), key=lambda k: int(k.rsplit(\"/\", 1)[1]))\n            key = keys[-1] if keys else name\n        if key not in self.values:\n            raise gexc.NotFound(\"Secret not found\")\n        data = self.values[key].encode()\n        payload = secretmanager.SecretPayload(data=data)\n        if self.with_crc:\n            payload.data_crc32c = crc32c(data) ^ (1 if self.corrupt else 0)\n        return secretmanager.AccessSecretVersionResponse(name=key, payload=payload)\n\n\ndef test_crc32c_known_values() -> None:\n    for f in (crc32c, crc32c_pure):\n        assert f(b\"123456789\") == 0xE3069283\n        assert f(b\"\") == 0\n        assert f(bytes(32)) == 0x8A9136AA\n\n\ndef test_secret_version_name() -> None:\n    assert secret_version_name(\"p\", \"api-key\") == f\"{P}/api-key/versions/latest\"\n    assert secret_version_name(\"p\", \"api-key\", \"12\") == f\"{P}/api-key/versions/12\"\n    assert secret_version_name(\"x\", \"projects/q/secrets/s/versions/3\") == \"projects/q/secrets/s/versions/3\"\n    for args in [(\"p\", \"a/b\"), (\"p\", \"s\", \"0\"), (\"\", \"s\")]:\n        with pytest.raises(ValueError):\n            secret_version_name(*args)\n\n\ndef test_access_verifies_crc_and_maps_errors() -> None:\n    ok = FakeClient({f\"{P}/k/versions/1\": \"v1\"})\n    assert access_secret_bytes(ok, f\"{P}/k/versions/1\") == (b\"v1\", f\"{P}/k/versions/1\")\n    assert access_secret_bytes(FakeClient({f\"{P}/k/versions/1\": \"v1\"}, with_crc=False), f\"{P}/k/versions/1\")[0] == b\"v1\"\n    with pytest.raises(SecretIntegrityError) as ei:\n        access_secret_bytes(FakeClient({f\"{P}/k/versions/1\": \"top-secret\"}, corrupt=True), f\"{P}/k/versions/1\")\n    assert \"top-secret\" not in str(ei.value)\n    with pytest.raises(SecretNotFoundError):\n        access_secret_bytes(ok, f\"{P}/none/versions/latest\")\n    with pytest.raises(SecretVersionUnavailableError):\n        access_secret_bytes(ok, f\"{P}/disabled/versions/1\")\n    with pytest.raises(SecretAccessError, match=\"secretAccessor\"):\n        access_secret_bytes(ok, f\"{P}/denied/versions/1\")\n\n\ndef test_cache_ttl_and_latest_rotation() -> None:\n    values = {f\"{P}/k/versions/1\": \"v1\"}\n    c = FakeClient(values)\n    now = [0.0]\n    cache = SecretCache(c, \"p\", ttl_seconds=10, clock=lambda: now[0])\n    assert cache.get_str(\"k\") == \"v1\"\n    values[f\"{P}/k/versions/2\"] = \"v2\"\n    now[0] = 9.9\n    assert cache.get_str(\"k\") == \"v1\"\n    now[0] = 10.0\n    assert cache.get_with_version(\"k\") == (b\"v2\", f\"{P}/k/versions/2\")\n    assert len(c.calls) == 2\n    assert cache.get_str(\"k\", \"1\") == \"v1\"  # 版指定は別のキー\n    cache.invalidate(\"k\")\n    assert cache.get_str(\"k\") == \"v2\"\n    assert len(c.calls) == 4\n    cache.invalidate()\n    with pytest.raises(ValueError):\n        SecretCache(c, \"p\", ttl_seconds=-1)\n\n\ndef test_cache_does_not_store_failures_and_dedupes_concurrent_calls() -> None:\n    values: dict[str, str] = {}\n    c = FakeClient(values, delay=0.05)\n    cache = SecretCache(c, \"p\")\n    with pytest.raises(SecretNotFoundError):\n        cache.get_str(\"k\")\n    values[f\"{P}/k/versions/1\"] = \"ok\"\n    results: list[str] = []\n    threads = [threading.Thread(target=lambda: results.append(cache.get_str(\"k\"))) for _ in range(5)]\n    for t in threads:\n        t.start()\n    for t in threads:\n        t.join()\n    assert results == [\"ok\"] * 5\n    assert len(c.calls) == 2  # 失敗 1 回 + 同時 5 件を 1 回にまとめた\n\n\ndef test_get_json() -> None:\n    cache = SecretCache(FakeClient({f\"{P}/j/versions/1\": '{\"host\": \"db\"}', f\"{P}/bad/versions/1\": \"pw=123\"}), \"p\")\n    assert cache.get_json(\"j\") == {\"host\": \"db\"}\n    with pytest.raises(SecretAccessError) as ei:\n        cache.get_json(\"bad\")\n    assert \"123\" not in str(ei.value) and ei.value.__cause__ is None\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "google-cloud-secret-manager の access_secret_version で秘密の値を取り出し、data_crc32c が設定されていれば google_crc32c（なければ標準ライブラリだけの実装）で検証する。スレッド安全な TTL キャッシュ（同時取得の集約・失敗はキャッシュしない）と、NotFound・無効化された版・権限不足を分けた例外を提供する。",
+    "useCases": [
+      "Google Cloud の Secret Manager を Python から公式 SDK で使う案件の実装で。",
+      "google-cloud-secret-manager の access_secret_version で秘密の値を取り出し、data_crc32c が設定されていれば google_crc32c（なければ標準ライブラリだけの実装）で検証する。スレッド安全な TTL キャッシュ（同時取得の集約・失敗はキャッシュしない）と、NotFound・無効化された版・権限不足を分けた例外を提供する。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "gcp_secret_manager.py",
+      "Google Cloud",
+      "Secret Manager",
+      "Secret Manager から Python で値を読みたい",
+      "Secret Manager の値をキャッシュしたい",
+      "access_secret_version の CRC32C を検証したい",
+      "secret-manager",
+      "secrets",
+      "crc32c",
+      "cache",
+      "python"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "json",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "threading",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "time",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "google.api_core",
+        "range": ">=2.44.0",
+        "kind": "runtime",
+        "notes": "pip install google-api-core。google-cloud-secret-manager の依存。NotFound などの例外に使う。"
+      },
+      {
+        "name": "google.cloud.secretmanager",
+        "range": ">=2.32.0",
+        "kind": "runtime",
+        "notes": "pip install google-cloud-secret-manager。pip install google-cloud-secret-manager。公式 SDK。"
+      },
+      {
+        "name": "google_crc32c",
+        "range": ">=1.9.0",
+        "kind": "runtime",
+        "notes": "pip install google-crc32c。CRC32C の C 実装（任意。無ければ標準ライブラリだけで計算する）。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install google-cloud-secret-manager google-api-core google-crc32c。",
+      "認証は鍵ファイルを使わず、ADC（Cloud Run / Functions にアタッチしたサービスアカウント、ローカルは gcloud auth application-default login）に任せる。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "crc32c",
+        "declaration": "def crc32c(...)"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "crc32c",
+        "declaration": "def crc32c(...)"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "_make_table",
+        "declaration": "def _make_table(...)"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "crc32c_pure",
+        "declaration": "def crc32c_pure(...)"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "SecretAccessError",
+        "declaration": "class SecretAccessError"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "SecretNotFoundError",
+        "declaration": "class SecretNotFoundError"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "SecretVersionUnavailableError",
+        "declaration": "class SecretVersionUnavailableError"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "SecretIntegrityError",
+        "declaration": "class SecretIntegrityError"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "secret_version_name",
+        "declaration": "def secret_version_name(...)"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "_has_crc",
+        "declaration": "def _has_crc(...)"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "access_secret_bytes",
+        "declaration": "def access_secret_bytes(...)"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "SecretCache",
+        "declaration": "class SecretCache"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "_lock_for",
+        "declaration": "def _lock_for(...)"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "get_with_version",
+        "declaration": "def get_with_version(...)"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "get_bytes",
+        "declaration": "def get_bytes(...)"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "get_str",
+        "declaration": "def get_str(...)"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "get_json",
+        "declaration": "def get_json(...)"
+      },
+      {
+        "file": "gcp_secret_manager.py",
+        "name": "invalidate",
+        "declaration": "def invalidate(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル gcp_secret_manager.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_gcp_secret_manager.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "実行サービスアカウントに roles/secretmanager.secretAccessor を（できればシークレット単位で）付与する。latest は TTL の間は古い版が返るので、ローテーション直後に旧版を無効化しない。値はログや例外のメッセージに出さない。",
+      "同梱テスト（本物の AccessSecretVersionResponse を返す偽のクライアント）で CRC32C の既知の値（C 実装と純 Python の両方）、破損の検知、data_crc32c が未設定のときの扱い、NotFound・FailedPrecondition・PermissionDenied の変換、TTL・スレッドでの同時取得の集約・失敗の非キャッシュを確認。実際の GCP への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_gcp_secret_manager.py）を実行する（pip install google-cloud-secret-manager google-api-core google-crc32c pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/gcp/gcp_secret_manager.py",
+    "commit": null,
+    "sha256": "48b7de4bf7fa0c872960e1ecf1daf64bf04ffdbc6a2a2f0d2a8a74752752dc56",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "gcp_secret_manager.py",
+      "path": "scripts/catalog/cloud-library/gcp/gcp_secret_manager.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "8aeec6200582923e6103cfd94c45f482aa50c758d78e7962f0a757d70e910a75",
+    "checkedAt": "2026-11-28T09:27:02.868Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（6 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.797Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.868Z"
+      }
+    ]
+  }
+}

@@ -1,0 +1,288 @@
+{
+  "schemaVersion": 2,
+  "id": "536b8e06-0852-47fe-8ed1-3af1256bf87d",
+  "title": "Azure Key Vault のシークレットを TTL つきでキャッシュ（Python・公式 SDK・マネージド ID：スレッドセーフ・見つからない/無効の例外・一時障害時は前回値）",
+  "description": "SecretClient の get_secret を TTL（既定 5 分）でキャッシュし、同じ名前の同時取得を 1 回にまとめる。見つからないときは SecretNotFoundError、無効化・期限切れ・有効化前は SecretUnavailableError を送出し、ネットワーク障害・429・5xx のときは期限切れのキャッシュを返す。\n前提・注意: RBAC モードのキー コンテナーで「Key Vault シークレット ユーザー」を割り当てる。値は例外メッセージにもログにも出さない。権限不足（401/403）は前回値で隠さずに送出する。Functions / App Service で起動時に読むだけなら Key Vault 参照のアプリ設定でもよい。\n動作環境: Python 3.10 以上。pip install azure-keyvault-secrets azure-core。\n認証: 認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。\n検証: 同梱テスト（偽の SecretClient・時計の差し替え・8 スレッドの同時呼び出し）で TTL・invalidate・404・無効化（属性と 403）・期限切れ・一時障害時の前回値・同時取得の 1 回化を確認。実際の Azure への接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/cloud-library）。",
+  "technologies": [
+    "Azure",
+    "Python",
+    "Key Vault"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "python",
+    "azure",
+    "クラウド",
+    "公式SDK",
+    "Key Vault",
+    "azure",
+    "python",
+    "key-vault",
+    "secrets",
+    "cache",
+    "managed-identity",
+    "official-sdk",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "azure_keyvault_secrets.py",
+      "language": "python",
+      "code": "\"\"\"Key Vault のシークレットを TTL つきでキャッシュして読む（azure-keyvault-secrets + マネージド ID）。\n\n- 毎リクエスト Key Vault を呼ぶとスロットリング（キー コンテナーごとに 10 秒あたりの上限がある）と遅延の元になるので、\n  TTL（既定 5 分）だけメモリに保持する。ローテーション後は TTL 以内に新しい値へ切り替わる。\n- 同じ名前を同時に取りに行くのは 1 スレッドだけ（名前ごとのロック）。他のスレッドはその結果を待つ。\n- 見つからない → SecretNotFoundError、無効化・期限切れ・有効化前 → SecretUnavailableError。どちらもキャッシュしない。\n- 一時的な障害（ネットワーク・5xx）で更新に失敗したら、期限切れのキャッシュがあればそれを返す（stale_if_error）。\n\n値はログに出さないこと（例外メッセージにも名前だけを入れている）。\n必要なロール: 「Key Vault シークレット ユーザー」（RBAC モードのキー コンテナー）。\n\"\"\"\nfrom __future__ import annotations\n\nimport re\nimport threading\nimport time\nfrom collections.abc import Callable\nfrom dataclasses import dataclass\nfrom datetime import datetime, timezone\nfrom typing import Any, Optional\n\nfrom azure.core.exceptions import (\n    AzureError,\n    HttpResponseError,\n    ResourceNotFoundError,\n    ServiceRequestError,\n    ServiceResponseError,\n)\nfrom azure.core.credentials import TokenCredential\nfrom azure.keyvault.secrets import SecretClient\n\n_NAME = re.compile(r\"^[0-9A-Za-z-]{1,127}$\")\n\n\ndef _is_transient(e: AzureError) -> bool:\n    \"\"\"ネットワーク障害・429・5xx だけを一時障害とみなす（権限不足の 401/403 は古い値で隠さない）。\"\"\"\n    if isinstance(e, (ServiceRequestError, ServiceResponseError)):\n        return True\n    status = getattr(e, \"status_code\", None)\n    return isinstance(e, HttpResponseError) and status is not None and (status == 429 or status >= 500)\n\n\nclass SecretNotFoundError(KeyError):\n    \"\"\"シークレット（またはそのバージョン）が存在しない。\"\"\"\n\n\nclass SecretUnavailableError(Exception):\n    \"\"\"シークレットはあるが使えない（無効化・期限切れ・有効化前）。\"\"\"\n\n\n@dataclass\nclass _Entry:\n    value: str\n    version: Optional[str]\n    fetched_at: float\n\n\ndef create_secret_client(vault_name_or_url: str, credential: TokenCredential, **kwargs: Any) -> SecretClient:\n    \"\"\"キー コンテナー名（my-vault）か URL（https://my-vault.vault.azure.net/）から SecretClient を作る。\"\"\"\n    url = vault_name_or_url if vault_name_or_url.startswith(\"https://\") else f\"https://{vault_name_or_url}.vault.azure.net/\"\n    return SecretClient(vault_url=url, credential=credential, **kwargs)\n\n\nclass CachedSecrets:\n    def __init__(\n        self,\n        client: SecretClient,\n        ttl_seconds: float = 300.0,\n        *,\n        stale_if_error: bool = True,\n        clock: Callable[[], float] = time.monotonic,\n        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),\n    ) -> None:\n        if ttl_seconds <= 0:\n            raise ValueError(\"ttl_seconds は 0 より大きくしてください\")\n        self._client = client\n        self._ttl = ttl_seconds\n        self._stale_if_error = stale_if_error\n        self._clock = clock\n        self._now = now\n        self._cache: dict[tuple[str, Optional[str]], _Entry] = {}\n        self._locks: dict[tuple[str, Optional[str]], threading.Lock] = {}\n        self._guard = threading.Lock()\n\n    def get(self, name: str, version: Optional[str] = None) -> str:\n        \"\"\"値を返す（キャッシュが新しければ Key Vault を呼ばない）。\"\"\"\n        if not _NAME.match(name):\n            raise ValueError(f\"シークレット名が不正です（英数字とハイフン 1〜127 文字）: {name}\")\n        key = (name, version)\n        hit = self._fresh(key)\n        if hit is not None:\n            return hit.value\n        with self._lock_for(key):\n            hit = self._fresh(key)  # 待っている間に他のスレッドが取ってきたかもしれない\n            if hit is not None:\n                return hit.value\n            try:\n                entry = self._fetch(name, version)\n            except (SecretNotFoundError, SecretUnavailableError):\n                with self._guard:\n                    self._cache.pop(key, None)\n                raise\n            except AzureError as e:\n                stale = self._cache.get(key)\n                if self._stale_if_error and stale is not None and _is_transient(e):\n                    return stale.value  # 一時障害の間は前回の値で動き続ける\n                raise\n            with self._guard:\n                self._cache[key] = entry\n            return entry.value\n\n    def get_optional(self, name: str, default: Optional[str] = None) -> Optional[str]:\n        \"\"\"無ければ default（任意の設定値向け）。無効化などは例外のまま。\"\"\"\n        try:\n            return self.get(name)\n        except SecretNotFoundError:\n            return default\n\n    def invalidate(self, name: Optional[str] = None) -> None:\n        \"\"\"キャッシュを捨てる（ローテーション直後や 401 を受けたとき）。name 省略で全部。\"\"\"\n        with self._guard:\n            if name is None:\n                self._cache.clear()\n            else:\n                for k in [k for k in self._cache if k[0] == name]:\n                    del self._cache[k]\n\n    def cached_version(self, name: str) -> Optional[str]:\n        \"\"\"いまキャッシュしている最新版のバージョン ID（ローテーション確認用）。\"\"\"\n        with self._guard:\n            e = self._cache.get((name, None))\n            return e.version if e else None\n\n    def _fresh(self, key: tuple[str, Optional[str]]) -> Optional[_Entry]:\n        with self._guard:\n            e = self._cache.get(key)\n        if e is not None and self._clock() - e.fetched_at < self._ttl:\n            return e\n        return None\n\n    def _lock_for(self, key: tuple[str, Optional[str]]) -> threading.Lock:\n        with self._guard:\n            return self._locks.setdefault(key, threading.Lock())\n\n    def _fetch(self, name: str, version: Optional[str]) -> _Entry:\n        try:\n            secret = self._client.get_secret(name, version)\n        except ResourceNotFoundError as e:\n            raise SecretNotFoundError(f\"シークレットが見つかりません: {name}\") from e\n        except HttpResponseError as e:\n            # 無効化されたシークレットは 403（Forbidden / SecretDisabled）で返る。権限不足の 403 とは本文で区別する。\n            if e.status_code == 403 and \"disabled\" in str(e.message or e).lower():\n                raise SecretUnavailableError(f\"シークレットは無効化されています: {name}\") from e\n            raise\n        props = secret.properties\n        now = self._now()\n        if props.enabled is False:\n            raise SecretUnavailableError(f\"シークレットは無効化されています: {name}\")\n        if props.expires_on is not None and props.expires_on <= now:\n            raise SecretUnavailableError(f\"シークレットの有効期限が切れています: {name}\")\n        if props.not_before is not None and props.not_before > now:\n            raise SecretUnavailableError(f\"シークレットはまだ有効になっていません: {name}\")\n        if secret.value is None:\n            raise SecretUnavailableError(f\"シークレットに値がありません: {name}\")\n        return _Entry(secret.value, props.version, self._clock())\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.py",
+      "language": "python",
+      "code": "\"\"\"Key Vault のシークレットをキャッシュつきで読む例（マネージド ID / az login）。\n\n前提: RBAC モードのキー コンテナーで、実行する ID に「Key Vault シークレット ユーザー」を割り当てる。\n環境変数: KEY_VAULT_NAME。Functions / App Service なら Key Vault 参照（@Microsoft.KeyVault(...)）で\nアプリ設定に入れる方法もある。コードで読むのは、ローテーションに再起動なしで追従したいとき。\n\"\"\"\nimport os\n\nfrom azure.identity import DefaultAzureCredential\n\nfrom azure_keyvault_secrets import CachedSecrets, SecretNotFoundError, create_secret_client\n\ncredential = DefaultAzureCredential()\nclient = create_secret_client(os.environ[\"KEY_VAULT_NAME\"], credential)\nsecrets = CachedSecrets(client, ttl_seconds=300)  # プロセスで 1 つ（モジュールの変数などに置く）\n\ntry:\n    api_key = secrets.get(\"partner-api-key\")  # 5 分以内の 2 回目以降は Key Vault を呼ばない\n    print(\"loaded partner-api-key\")  # 値や長さはログに出さない\nexcept SecretNotFoundError:\n    print(\"partner-api-key がありません\")\n\nfeature_flag = secrets.get_optional(\"feature-x-enabled\", default=\"false\")\nprint(\"feature-x-enabled:\", feature_flag)\n\n# 相手先から 401 が返った（ローテーション済みかもしれない）ときは、キャッシュを捨てて取り直す\nsecrets.invalidate(\"partner-api-key\")\n\nclient.close()\ncredential.close()\n",
+      "role": "example"
+    },
+    {
+      "name": "test_azure_keyvault_secrets.py",
+      "language": "python",
+      "code": "import threading\nimport time\nfrom datetime import datetime, timedelta, timezone\nfrom types import SimpleNamespace\nfrom typing import Optional\n\nimport pytest\nfrom azure.core.exceptions import HttpResponseError, ResourceNotFoundError, ServiceRequestError\n\nfrom azure_keyvault_secrets import CachedSecrets, SecretNotFoundError, SecretUnavailableError, create_secret_client\n\nNOW = datetime(2026, 11, 28, tzinfo=timezone.utc)\n\n\ndef secret(value, version=\"v1\", enabled=True, expires_on=None, not_before=None):\n    props = SimpleNamespace(enabled=enabled, expires_on=expires_on, not_before=not_before, version=version)\n    return SimpleNamespace(value=value, properties=props)\n\n\nclass FakeClient:\n    def __init__(self, secrets=None):\n        self.secrets = dict(secrets or {})\n        self.calls: list = []\n        self.error: Optional[Exception] = None\n        self.delay = 0.0\n\n    def get_secret(self, name, version=None):\n        self.calls.append((name, version))\n        if self.delay:\n            time.sleep(self.delay)\n        if self.error:\n            raise self.error\n        if name not in self.secrets:\n            raise ResourceNotFoundError(\"SecretNotFound\")\n        return self.secrets[name]\n\n\ndef make(client, clock):\n    return CachedSecrets(client, ttl_seconds=60, clock=lambda: clock[0], now=lambda: NOW)  # type: ignore[arg-type]\n\n\ndef test_caches_until_ttl_then_refreshes():\n    clock = [0.0]\n    client = FakeClient({\"db-password\": secret(\"one\")})\n    cache = make(client, clock)\n    assert cache.get(\"db-password\") == \"one\"\n    client.secrets[\"db-password\"] = secret(\"two\", version=\"v2\")\n    clock[0] = 59\n    assert cache.get(\"db-password\") == \"one\" and len(client.calls) == 1\n    clock[0] = 61\n    assert cache.get(\"db-password\") == \"two\" and cache.cached_version(\"db-password\") == \"v2\"\n    cache.invalidate(\"db-password\")\n    cache.get(\"db-password\")\n    assert len(client.calls) == 3\n\n\ndef test_not_found_and_optional():\n    clock = [0.0]\n    cache = make(FakeClient(), clock)\n    with pytest.raises(SecretNotFoundError):\n        cache.get(\"missing\")\n    assert cache.get_optional(\"missing\", \"fallback\") == \"fallback\"\n    with pytest.raises(ValueError):\n        cache.get(\"bad_name\")\n\n\ndef test_disabled_expired_not_yet_valid():\n    clock = [0.0]\n    client = FakeClient({\n        \"off\": secret(\"x\", enabled=False),\n        \"old\": secret(\"x\", expires_on=NOW - timedelta(seconds=1)),\n        \"future\": secret(\"x\", not_before=NOW + timedelta(days=1)),\n    })\n    cache = make(client, clock)\n    for name in [\"off\", \"old\", \"future\"]:\n        with pytest.raises(SecretUnavailableError):\n            cache.get(name)\n    err = HttpResponseError(message=\"Operation get is not allowed on a disabled secret.\")\n    err.status_code = 403\n    client.error = err\n    with pytest.raises(SecretUnavailableError, match=\"無効化\"):\n        cache.get(\"any\")\n\n\ndef test_stale_value_on_transient_error_but_not_on_forbidden():\n    clock = [0.0]\n    client = FakeClient({\"k\": secret(\"cached\")})\n    cache = make(client, clock)\n    cache.get(\"k\")\n    clock[0] = 120\n    client.error = ServiceRequestError(\"network down\")\n    assert cache.get(\"k\") == \"cached\"\n    forbidden = HttpResponseError(message=\"Caller is not authorized\")\n    forbidden.status_code = 403\n    client.error = forbidden\n    with pytest.raises(HttpResponseError):\n        cache.get(\"k\")\n\n\ndef test_concurrent_callers_fetch_once():\n    clock = [0.0]\n    client = FakeClient({\"k\": secret(\"v\")})\n    client.delay = 0.05\n    cache = make(client, clock)\n    results: list = []\n    threads = [threading.Thread(target=lambda: results.append(cache.get(\"k\"))) for _ in range(8)]\n    for t in threads:\n        t.start()\n    for t in threads:\n        t.join()\n    assert results == [\"v\"] * 8 and len(client.calls) == 1\n\n\ndef test_create_secret_client_from_name():\n    c = create_secret_client(\"my-vault\", credential=object())  # type: ignore[arg-type]\n    assert c.vault_url == \"https://my-vault.vault.azure.net\"\n    c.close()\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T09:22:14.398Z",
+  "updatedAt": "2026-11-28T09:22:57.811Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "SecretClient の get_secret を TTL（既定 5 分）でキャッシュし、同じ名前の同時取得を 1 回にまとめる。見つからないときは SecretNotFoundError、無効化・期限切れ・有効化前は SecretUnavailableError を送出し、ネットワーク障害・429・5xx のときは期限切れのキャッシュを返す。",
+    "useCases": [
+      "Azure の Key Vault を Python から公式 SDK で使う案件の実装で。",
+      "SecretClient の get_secret を TTL（既定 5 分）でキャッシュし、同じ名前の同時取得を 1 回にまとめる。見つからないときは SecretNotFoundError、無効化・期限切れ・有効化前は SecretUnavailableError を送出し、ネットワーク障害・429・5xx のときは期限切れのキャッシュを返す。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "キーや接続文字列での認証が前提の既存環境に、設定を変えずに入れること（ロールの割り当てが必要）"
+    ],
+    "aliases": [
+      "azure_keyvault_secrets.py",
+      "Azure",
+      "Key Vault",
+      "Python で Key Vault のシークレットを読む",
+      "Key Vault のシークレットをキャッシュしたい",
+      "マネージド ID で Key Vault に接続（Python）",
+      "シークレットのローテーションに追従",
+      "azure",
+      "python",
+      "key-vault",
+      "secrets",
+      "cache",
+      "managed-identity",
+      "official-sdk"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "__future__",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "re",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "threading",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "time",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "collections.abc",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "dataclasses",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "datetime",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "typing",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Python の標準ライブラリ。"
+      },
+      {
+        "name": "azure.core.exceptions",
+        "range": ">=1.31.0",
+        "kind": "runtime",
+        "notes": "pip install azure-core。pip install azure-core（各 Azure SDK の依存として入る）。例外・MatchConditions・資格情報の型。"
+      },
+      {
+        "name": "azure.core.credentials",
+        "range": ">=1.31.0",
+        "kind": "runtime",
+        "notes": "pip install azure-core。pip install azure-core（各 Azure SDK の依存として入る）。例外・MatchConditions・資格情報の型。"
+      },
+      {
+        "name": "azure.keyvault.secrets",
+        "range": ">=4.7.0",
+        "kind": "runtime",
+        "notes": "pip install azure-keyvault-secrets。pip install azure-keyvault-secrets。公式 SDK。4.12 で検証。"
+      }
+    ],
+    "requirements": [
+      "Python 3.10 以上。pip install azure-keyvault-secrets azure-core。",
+      "認証はキーや接続文字列を使わず、Microsoft Entra ID（ローカルは DefaultAzureCredential、Azure 上はマネージド ID）で行う。",
+      "前提・注意に書いたロール・権限を、実行する ID に割り当てる。"
+    ],
+    "exports": [
+      {
+        "file": "azure_keyvault_secrets.py",
+        "name": "_is_transient",
+        "declaration": "def _is_transient(...)"
+      },
+      {
+        "file": "azure_keyvault_secrets.py",
+        "name": "SecretNotFoundError",
+        "declaration": "class SecretNotFoundError"
+      },
+      {
+        "file": "azure_keyvault_secrets.py",
+        "name": "SecretUnavailableError",
+        "declaration": "class SecretUnavailableError"
+      },
+      {
+        "file": "azure_keyvault_secrets.py",
+        "name": "_Entry",
+        "declaration": "class _Entry"
+      },
+      {
+        "file": "azure_keyvault_secrets.py",
+        "name": "create_secret_client",
+        "declaration": "def create_secret_client(...)"
+      },
+      {
+        "file": "azure_keyvault_secrets.py",
+        "name": "CachedSecrets",
+        "declaration": "class CachedSecrets"
+      },
+      {
+        "file": "azure_keyvault_secrets.py",
+        "name": "__init__",
+        "declaration": "def __init__(...)"
+      },
+      {
+        "file": "azure_keyvault_secrets.py",
+        "name": "get",
+        "declaration": "def get(...)"
+      },
+      {
+        "file": "azure_keyvault_secrets.py",
+        "name": "get_optional",
+        "declaration": "def get_optional(...)"
+      },
+      {
+        "file": "azure_keyvault_secrets.py",
+        "name": "invalidate",
+        "declaration": "def invalidate(...)"
+      },
+      {
+        "file": "azure_keyvault_secrets.py",
+        "name": "cached_version",
+        "declaration": "def cached_version(...)"
+      },
+      {
+        "file": "azure_keyvault_secrets.py",
+        "name": "_fresh",
+        "declaration": "def _fresh(...)"
+      },
+      {
+        "file": "azure_keyvault_secrets.py",
+        "name": "_lock_for",
+        "declaration": "def _lock_for(...)"
+      },
+      {
+        "file": "azure_keyvault_secrets.py",
+        "name": "_fetch",
+        "declaration": "def _fetch(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.py"
+    ],
+    "steps": [
+      "対象の案件のリソース名・リージョン・既存の認証方式（マネージド ID / IAM ロール / サービスアカウント）を確認する。",
+      "実装ファイル azure_keyvault_secrets.py を配置する（import のパスを調整する）。",
+      "example.py を参考に組み込む。",
+      "同梱のテスト（test_azure_keyvault_secrets.py）を同じフォルダーに置き、pytest で実行する（偽のクライアントで動き、クラウドへは接続しない）。",
+      "開発環境のクラウドで、ロールの割り当てと実際の読み書きを確認する。"
+    ],
+    "adaptations": [
+      "リソース名・エンドポイント・リージョンを環境変数や設定から渡す。",
+      "ログ出力・エラーの型を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（キー・接続文字列・パスワード）をコードに書かず、キーなしの認証を使う。",
+      "条件付き書き込み（ETag・バージョン・上書き禁止）や、存在しないときの扱い（404 を値なしにする）を弱めない。",
+      "SDK の既定の再試行と、ここで足した再試行を二重にしない。"
+    ],
+    "limitations": [
+      "RBAC モードのキー コンテナーで「Key Vault シークレット ユーザー」を割り当てる。値は例外メッセージにもログにも出さない。権限不足（401/403）は前回値で隠さずに送出する。Functions / App Service で起動時に読むだけなら Key Vault 参照のアプリ設定でもよい。",
+      "同梱テスト（偽の SecretClient・時計の差し替え・8 スレッドの同時呼び出し）で TTL・invalidate・404・無効化（属性と 403）・期限切れ・一時障害時の前回値・同時取得の 1 回化を確認。実際の Azure への接続は未検証。",
+      "実際のクラウドへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・構文チェックを実行する。",
+      "同梱のテスト（test_azure_keyvault_secrets.py）を実行する（pip install azure-keyvault-secrets azure-core pytest）。",
+      "example.py の内容を開発環境で試す。",
+      "権限がない場合・存在しない場合・競合した場合の挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/cloud-library/azure/azure_keyvault_secrets.py",
+    "commit": null,
+    "sha256": "adef91436c6cadb6fc5a841ec56e2e4d4155dac578fea7f6f8a4be49edfeabcd",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "azure_keyvault_secrets.py",
+      "path": "scripts/catalog/cloud-library/azure/azure_keyvault_secrets.py",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "26906be8cd5071df935f9bea516e9fa8527cace3f068f65fc00154eafcb97845",
+    "checkedAt": "2026-11-28T09:27:02.830Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Python 3.13.18; pytest; 同梱テストを実装と同じフォルダーへ展開して実行（6 passed）。クライアントは偽物で、実クラウドへは未接続",
+        "command": "npm run catalog:test-databricks -- --library=cloud-library",
+        "checkedAt": "2026-11-28T09:26:30.772Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v22.23.5; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-28T09:27:02.830Z"
+      }
+    ]
+  }
+}

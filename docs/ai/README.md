@@ -170,6 +170,7 @@ Web画面の「AI向け導入ガイドをコピー」からも同じガイドを
 - 新しいスニペットはdraftで保存可能。readyには用途・環境・手順・使用例・確認項目が必要。
 - `npm run catalog:verify`: 全実装と使用例の型チェックに成功した場合だけ、現在のコード・利用情報のハッシュに検証記録を付ける。
 - `npm run catalog:test-databricks`: Databricks の部品の同梱テスト（pytest）を、部品ごとに 1 つのフォルダーへ展開して実行し、成功した部品に `unit` の検証記録を残す。`pip install -r scripts/catalog/databricks-library/requirements-test.txt` と Java 17 以上が必要。使う Python は環境変数 `DATABRICKS_TEST_PYTHON` で指定できる。`--pure-only` は Spark を使わない部品だけを実行する。
+- `npm run catalog:test-cloud-python`: クラウドの公式 SDK を使う Python の部品（`scripts/catalog/cloud-library`）の同梱テスト（pytest）を、部品ごとに展開して実行する。`pip install -r scripts/catalog/cloud-library/requirements-test.txt` が必要。テストは偽のクライアントで動き、実クラウドへは接続しない。TypeScript の部品の同梱テストは `npm run catalog:test-snippets` が実行する。
 - `npm run check:integration`: MCPで取得した代表6件を新規Vite／Tailwind／Next.js／Nodeアプリに導入してビルド・挙動を確認する。外部パッケージのインストールが必要。
 - `npm run catalog:generate`: 正本からAI向け資料を再生成。
 - `npm run catalog:check`: 生成漏れ・余分な生成物があると失敗。
