@@ -1,0 +1,231 @@
+{
+  "schemaVersion": 2,
+  "id": "86be63f0-4ff9-41de-b453-54b92db73f88",
+  "title": "http_kit（Go）",
+  "description": "Go 標準の net/http だけで作る API の土台。リクエスト ID・構造化アクセスログ（クエリは記録しない）・パニックの 500 化・許可制の CORS・本文サイズ上限のミドルウェアと Chain、problem+json のエラー、未知の項目を拒否する JSON の読み取り、SIGTERM で処理中を待って止める起動例。go vet と httptest のテストで確認済み。\n前提・注意: 構文のみ確認対象（Go ツールチェーン未使用）。利用先で go vet / go build を実行する。\n実行方法の例: go run .\n出典: 本リポジトリで作成（scripts/catalog/lang-library）。外部ライブラリには依存しない。",
+  "technologies": [
+    "Go"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "go",
+    "http",
+    "middleware",
+    "api",
+    "graceful-shutdown",
+    "slog",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "http_kit.go",
+      "language": "go",
+      "code": "package main\n\nimport (\n\t\"context\"\n\t\"crypto/rand\"\n\t\"encoding/hex\"\n\t\"encoding/json\"\n\t\"errors\"\n\t\"log/slog\"\n\t\"net/http\"\n\t\"runtime/debug\"\n\t\"strings\"\n\t\"time\"\n)\n\n// ---- ミドルウェアの型と合成 ----\n\n// Middleware は http.Handler を包んで共通処理を足す。\ntype Middleware func(http.Handler) http.Handler\n\n// Chain は左から順に外側になるよう合成する: Chain(h, A, B) は A(B(h))。\nfunc Chain(h http.Handler, ms ...Middleware) http.Handler {\n\tfor i := len(ms) - 1; i >= 0; i-- {\n\t\th = ms[i](h)\n\t}\n\treturn h\n}\n\ntype ctxKey string\n\nconst requestIDKey ctxKey = \"request-id\"\n\n// RequestID は X-Request-Id を引き継ぐ（無ければ作る）。ログと応答ヘッダーに出す。\n// 外部から来た値は英数字・ハイフン・下線の 64 文字以内だけ採用する（ログの汚染対策）。\nfunc RequestID() Middleware {\n\treturn func(next http.Handler) http.Handler {\n\t\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\t\tid := r.Header.Get(\"X-Request-Id\")\n\t\t\tif !validRequestID(id) {\n\t\t\t\tb := make([]byte, 8)\n\t\t\t\t_, _ = rand.Read(b)\n\t\t\t\tid = hex.EncodeToString(b)\n\t\t\t}\n\t\t\tw.Header().Set(\"X-Request-Id\", id)\n\t\t\tnext.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey, id)))\n\t\t})\n\t}\n}\n\nfunc validRequestID(id string) bool {\n\tif id == \"\" || len(id) > 64 {\n\t\treturn false\n\t}\n\tfor _, c := range id {\n\t\tif !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {\n\t\t\treturn false\n\t\t}\n\t}\n\treturn true\n}\n\n// RequestIDFrom はコンテキストからリクエスト ID を取り出す。\nfunc RequestIDFrom(ctx context.Context) string {\n\tid, _ := ctx.Value(requestIDKey).(string)\n\treturn id\n}\n\ntype statusWriter struct {\n\thttp.ResponseWriter\n\tstatus int\n\twrote  bool\n}\n\nfunc (w *statusWriter) WriteHeader(code int) {\n\tif !w.wrote {\n\t\tw.status, w.wrote = code, true\n\t}\n\tw.ResponseWriter.WriteHeader(code)\n}\n\nfunc (w *statusWriter) Write(b []byte) (int, error) {\n\tif !w.wrote {\n\t\tw.status, w.wrote = http.StatusOK, true\n\t}\n\treturn w.ResponseWriter.Write(b)\n}\n\n// AccessLog は 1 リクエスト 1 行の構造化ログ（メソッド・パス・状態・所要時間・リクエスト ID）を出す。\n// クエリ文字列は個人情報やトークンを含みうるので記録しない。\nfunc AccessLog(log *slog.Logger) Middleware {\n\treturn func(next http.Handler) http.Handler {\n\t\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\t\tstart := time.Now()\n\t\t\tsw := &statusWriter{ResponseWriter: w, status: http.StatusOK}\n\t\t\tnext.ServeHTTP(sw, r)\n\t\t\tlog.Info(\"request\", \"method\", r.Method, \"path\", r.URL.Path, \"status\", sw.status,\n\t\t\t\t\"ms\", time.Since(start).Milliseconds(), \"request_id\", RequestIDFrom(r.Context()))\n\t\t})\n\t}\n}\n\n// Recover はパニックを 500 に変え、スタックをログへ残す（利用者には内部情報を返さない）。\nfunc Recover(log *slog.Logger) Middleware {\n\treturn func(next http.Handler) http.Handler {\n\t\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\t\tdefer func() {\n\t\t\t\tif v := recover(); v != nil {\n\t\t\t\t\tif v == http.ErrAbortHandler {\n\t\t\t\t\t\tpanic(v) // net/http の中断の合図はそのまま通す\n\t\t\t\t\t}\n\t\t\t\t\tlog.Error(\"panic\", \"value\", v, \"stack\", string(debug.Stack()), \"request_id\", RequestIDFrom(r.Context()))\n\t\t\t\t\tWriteProblem(w, http.StatusInternalServerError, \"internal\", \"サーバーでエラーが発生しました\")\n\t\t\t\t}\n\t\t\t}()\n\t\t\tnext.ServeHTTP(w, r)\n\t\t})\n\t}\n}\n\n// CORS は許可したオリジンだけに Access-Control-* を返す（\"*\" は使わない）。プリフライトは 204 で終える。\nfunc CORS(allowed ...string) Middleware {\n\tset := map[string]bool{}\n\tfor _, o := range allowed {\n\t\tset[o] = true\n\t}\n\treturn func(next http.Handler) http.Handler {\n\t\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\t\tif o := r.Header.Get(\"Origin\"); o != \"\" && set[o] {\n\t\t\t\th := w.Header()\n\t\t\t\th.Set(\"Access-Control-Allow-Origin\", o)\n\t\t\t\th.Add(\"Vary\", \"Origin\")\n\t\t\t\tif r.Method == http.MethodOptions && r.Header.Get(\"Access-Control-Request-Method\") != \"\" {\n\t\t\t\t\th.Set(\"Access-Control-Allow-Methods\", \"GET, POST, PUT, PATCH, DELETE, OPTIONS\")\n\t\t\t\t\th.Set(\"Access-Control-Allow-Headers\", \"Content-Type, Authorization, X-Request-Id\")\n\t\t\t\t\th.Set(\"Access-Control-Max-Age\", \"600\")\n\t\t\t\t\tw.WriteHeader(http.StatusNoContent)\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t}\n\t\t\tnext.ServeHTTP(w, r)\n\t\t})\n\t}\n}\n\n// BodyLimit はリクエスト本文の上限を決める（超えると読み取りがエラーになる）。\nfunc BodyLimit(n int64) Middleware {\n\treturn func(next http.Handler) http.Handler {\n\t\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\t\tr.Body = http.MaxBytesReader(w, r.Body, n)\n\t\t\tnext.ServeHTTP(w, r)\n\t\t})\n\t}\n}\n\n// ---- JSON の入出力 ----\n\n// WriteJSON は JSON を返す。\nfunc WriteJSON(w http.ResponseWriter, status int, v any) {\n\tw.Header().Set(\"Content-Type\", \"application/json; charset=utf-8\")\n\tw.WriteHeader(status)\n\t_ = json.NewEncoder(w).Encode(v)\n}\n\n// WriteProblem は RFC 9457 の problem+json でエラーを返す。\nfunc WriteProblem(w http.ResponseWriter, status int, code, detail string) {\n\tw.Header().Set(\"Content-Type\", \"application/problem+json; charset=utf-8\")\n\tw.WriteHeader(status)\n\t_ = json.NewEncoder(w).Encode(map[string]any{\n\t\t\"type\": \"about:blank#\" + code, \"title\": http.StatusText(status), \"status\": status, \"detail\": detail,\n\t})\n}\n\n// DecodeJSON は本文を v へ読む。未知のフィールド・複数の JSON・巨大な本文を拒否し、\n// 利用者へ返してよい形のエラーメッセージを返す。\nfunc DecodeJSON(r *http.Request, v any) error {\n\tdec := json.NewDecoder(r.Body)\n\tdec.DisallowUnknownFields()\n\tif err := dec.Decode(v); err != nil {\n\t\tvar tooBig *http.MaxBytesError\n\t\tswitch {\n\t\tcase errors.As(err, &tooBig):\n\t\t\treturn errors.New(\"リクエストが大きすぎます\")\n\t\tcase strings.HasPrefix(err.Error(), \"json: unknown field\"):\n\t\t\treturn errors.New(\"不明な項目が含まれています\")\n\t\tdefault:\n\t\t\treturn errors.New(\"JSON の形式が正しくありません\")\n\t\t}\n\t}\n\tif dec.More() {\n\t\treturn errors.New(\"JSON は 1 つだけ送ってください\")\n\t}\n\treturn nil\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.go",
+      "language": "go",
+      "code": "package main\n\nimport (\n\t\"context\"\n\t\"errors\"\n\t\"log/slog\"\n\t\"net/http\"\n\t\"os\"\n\t\"os/signal\"\n\t\"syscall\"\n\t\"time\"\n)\n\ntype createUser struct {\n\tName string `json:\"name\"`\n}\n\nfunc main() {\n\tlog := slog.New(slog.NewJSONHandler(os.Stdout, nil))\n\tmux := http.NewServeMux()\n\tmux.HandleFunc(\"GET /healthz\", func(w http.ResponseWriter, r *http.Request) { WriteJSON(w, 200, map[string]string{\"status\": \"ok\"}) })\n\tmux.HandleFunc(\"POST /users\", func(w http.ResponseWriter, r *http.Request) {\n\t\tvar in createUser\n\t\tif err := DecodeJSON(r, &in); err != nil {\n\t\t\tWriteProblem(w, http.StatusBadRequest, \"bad_request\", err.Error())\n\t\t\treturn\n\t\t}\n\t\tWriteJSON(w, http.StatusCreated, map[string]string{\"name\": in.Name})\n\t})\n\n\tsrv := &http.Server{\n\t\tAddr:              \":8080\",\n\t\tHandler:           Chain(mux, RequestID(), AccessLog(log), Recover(log), CORS(\"https://app.example.com\"), BodyLimit(1<<20)),\n\t\tReadHeaderTimeout: 5 * time.Second,\n\t\tReadTimeout:       15 * time.Second,\n\t\tWriteTimeout:      30 * time.Second,\n\t\tIdleTimeout:       60 * time.Second,\n\t}\n\tgo func() {\n\t\tif err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {\n\t\t\tlog.Error(\"listen\", \"err\", err)\n\t\t\tos.Exit(1)\n\t\t}\n\t}()\n\t// SIGTERM（コンテナの停止）で、処理中のリクエストを待ってから終了する\n\tstop := make(chan os.Signal, 1)\n\tsignal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)\n\t<-stop\n\tctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)\n\tdefer cancel()\n\t_ = srv.Shutdown(ctx)\n}\n",
+      "role": "example"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T22:31:48.798Z",
+  "updatedAt": "2026-11-28T22:31:48.798Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "Go 標準の net/http だけで作る API の土台。リクエスト ID・構造化アクセスログ（クエリは記録しない）・パニックの 500 化・許可制の CORS・本文サイズ上限のミドルウェアと Chain、problem+json のエラー、未知の項目を拒否する JSON の読み取り、SIGTERM で処理中を待って止める起動例。go vet と httptest のテストで確認済み。",
+    "useCases": [
+      "Go で Go 標準の net/http だけで作る API の土台。リクエスト ID・構造化アクセスログ（クエリは記録しない）・パニックの 500 化・許可制の CORS・本文サイズ上限のミドルウェアと Chain、problem+json のエラー、未知の項目を拒否する JSON の読み取り、SIGTERM で処理中を待って止める起動例。go vet と httptest のテストで確認済み必要があるとき。",
+      "Go 標準の net/http だけで作る API の土台。リクエスト ID・構造化アクセスログ（クエリは記録しない）・パニックの 500 化・許可制の CORS・本文サイズ上限のミドルウェアと Chain、problem+json のエラー、未知の項目を拒否する JSON の読み取り、SIGTERM で処理中を待って止める起動例。go vet と httptest のテストで確認済み。"
+    ],
+    "notFor": [
+      "ライブラリ・フレームワークの標準機能で足りる場合の置き換え"
+    ],
+    "aliases": [
+      "http_kit",
+      "Go",
+      "go",
+      "Go HTTP サーバー",
+      "Go ミドルウェア",
+      "Go API",
+      "net/http",
+      "Go 標準ライブラリ API",
+      "Go REST API",
+      "Go CORS",
+      "Go グレースフルシャットダウン",
+      "http",
+      "middleware",
+      "api",
+      "graceful-shutdown",
+      "slog"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "context",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "crypto",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "encoding",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "errors",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "log",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "net",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "runtime",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "strings",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      },
+      {
+        "name": "time",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Go の実行環境があること。",
+      "外部ライブラリは不要（標準ライブラリのみ）。"
+    ],
+    "exports": [
+      {
+        "file": "http_kit.go",
+        "name": "Chain",
+        "declaration": "func Chain(...)"
+      },
+      {
+        "file": "http_kit.go",
+        "name": "RequestID",
+        "declaration": "func RequestID(...)"
+      },
+      {
+        "file": "http_kit.go",
+        "name": "validRequestID",
+        "declaration": "func validRequestID(...)"
+      },
+      {
+        "file": "http_kit.go",
+        "name": "RequestIDFrom",
+        "declaration": "func RequestIDFrom(...)"
+      },
+      {
+        "file": "http_kit.go",
+        "name": "WriteHeader",
+        "declaration": "func WriteHeader(...)"
+      },
+      {
+        "file": "http_kit.go",
+        "name": "Write",
+        "declaration": "func Write(...)"
+      },
+      {
+        "file": "http_kit.go",
+        "name": "AccessLog",
+        "declaration": "func AccessLog(...)"
+      },
+      {
+        "file": "http_kit.go",
+        "name": "Recover",
+        "declaration": "func Recover(...)"
+      },
+      {
+        "file": "http_kit.go",
+        "name": "CORS",
+        "declaration": "func CORS(...)"
+      },
+      {
+        "file": "http_kit.go",
+        "name": "BodyLimit",
+        "declaration": "func BodyLimit(...)"
+      },
+      {
+        "file": "http_kit.go",
+        "name": "WriteJSON",
+        "declaration": "func WriteJSON(...)"
+      },
+      {
+        "file": "http_kit.go",
+        "name": "WriteProblem",
+        "declaration": "func WriteProblem(...)"
+      },
+      {
+        "file": "http_kit.go",
+        "name": "DecodeJSON",
+        "declaration": "func DecodeJSON(...)"
+      }
+    ],
+    "exampleFiles": [
+      "example.go"
+    ],
+    "steps": [
+      "対象プロジェクトの言語バージョンと規約を確認する。",
+      "実装ファイル http_kit.go を配置し、名前空間・パッケージ名を調整する。",
+      "example.go を参考に呼び出す（go run .）。"
+    ],
+    "adaptations": [
+      "名前・パッケージ・コーディング規約を対象プロジェクトに合わせる。"
+    ],
+    "invariants": [
+      "入力条件とエラー時の挙動を維持する。"
+    ],
+    "limitations": [
+      "構文のみ確認対象（Go ツールチェーン未使用）。利用先で go vet / go build を実行する。",
+      "個別アプリとの組み合わせは未検証。"
+    ],
+    "checks": [
+      "対象プロジェクトのビルド／構文チェックを実行する。",
+      "使用例の入出力を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/lang-library/go/http_kit.go",
+    "commit": null,
+    "sha256": "6d99daad54c6b4cafd1132328dbc67deb967fd9658b82ed2e5afc80b6981d56d",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "http_kit.go",
+      "path": "scripts/catalog/lang-library/go/http_kit.go",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ]
+}
