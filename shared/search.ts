@@ -97,8 +97,7 @@ function confidenceOf(
   return "low";
 }
 
-/** Deterministic Japanese/English keyword search shared by UI, HTTP and MCP. */
-export function rankSnippets(
+function rankCore(
   snippets: Snippet[],
   query: string,
   prior: (snippet: Snippet) => number = () => 0,
@@ -218,4 +217,41 @@ export function rankSnippets(
         a.snippet.title.localeCompare(b.snippet.title, "ja") ||
         a.snippet.id.localeCompare(b.snippet.id),
     );
+}
+
+const CAMEL = /^[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+$/;
+const GLUE = new Set(["use", "get", "set", "is", "to", "on", "with", "for", "the", "of"]);
+/** useCopyToClipboard → "copy clipboard"（識別子そのままでは当たらないとき、単語に分けて探し直す用） */
+export function splitIdentifiers(query: string): string | null {
+  let changed = false;
+  const out = query
+    .split(/\s+/)
+    .map((token) => {
+      if (!CAMEL.test(token)) return token;
+      changed = true;
+      const words = token.replace(/([A-Z])/g, " $1").toLowerCase().split(" ");
+      const meaningful = words.filter((w) => !GLUE.has(w));
+      return (meaningful.length ? meaningful : words).join(" ");
+    })
+    .join(" ");
+  return changed ? out : null;
+}
+const rankOf = (r: { confidence: MatchConfidence }[]) =>
+  r.length === 0 ? -1 : { low: 0, medium: 1, high: 2 }[r[0]!.confidence];
+
+/**
+ * Deterministic Japanese/English keyword search shared by UI, HTTP and MCP.
+ * camelCase の識別子（useCopyToClipboard など）で確からしい一致が無いときは、単語に分けた検索の結果が良ければそちらを返す。
+ */
+export function rankSnippets(
+  snippets: Snippet[],
+  query: string,
+  prior: (snippet: Snippet) => number = () => 0,
+) {
+  const first = rankCore(snippets, query, prior);
+  if (rankOf(first) >= 1) return first;
+  const split = splitIdentifiers(query);
+  if (!split) return first;
+  const second = rankCore(snippets, split, prior);
+  return rankOf(second) > rankOf(first) ? second : first;
 }

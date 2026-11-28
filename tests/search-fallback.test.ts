@@ -19,3 +19,20 @@ describe('rankSnippets 複数語クエリ',()=>{
   expect(rankSnippets([mention, named], 'TTL Cache')[0].snippet.id).toBe('1');
  });
 });
+
+describe('camelCase の識別子の検索', () => {
+ const hooks = [mk('1', 'useClipboard（クリップボードへコピー）', ['clipboard', 'copy']), mk('2', 'useLockBodyScroll', ['scroll', 'lock']), mk('3', 'useDebounce', ['debounce'])];
+ it('useCopyToClipboard は単語に分けて clipboard を見つける', () => {
+  expect(rankSnippets(hooks, 'useCopyToClipboard')[0]?.snippet.id).toBe('1');
+ });
+ it('useScrollLock も scroll・lock の部品を見つける', () => {
+  expect(rankSnippets(hooks, 'useScrollLock')[0]?.snippet.id).toBe('2');
+ });
+ it('そのままで当たるものは変えない', () => {
+  expect(rankSnippets(hooks, 'useDebounce')[0]?.snippet.id).toBe('3');
+ });
+ it('識別子でないクエリ・無関係な識別子は従来どおり', () => {
+  expect(rankSnippets(hooks, 'zzzUnknownThing')).toEqual([]);
+  expect(rankSnippets(hooks, 'ログイン')).toEqual([]);
+ });
+});

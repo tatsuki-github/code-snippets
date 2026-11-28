@@ -250438,7 +250438,7 @@ function confidenceOf(mode, exact, scores, tokens2) {
     return "medium";
   return "low";
 }
-function rankSnippets(snippets, query, prior = () => 0) {
+function rankCore(snippets, query, prior = () => 0) {
   const phrase = normalize(query).trim().replace(/\s+/g, " ");
   const terms = [...new Set(phrase.split(" ").filter(Boolean))];
   const documents = snippets.map((snippet) => {
@@ -250521,6 +250521,28 @@ function rankSnippets(snippets, query, prior = () => 0) {
   })).sort(
     (a, b) => Number(b.exact) - Number(a.exact) || (useSegments ? b.score - a.score : b.hits - a.hits) || b.score - a.score || b.hits - a.hits || priorOf(b.snippet) - priorOf(a.snippet) || a.snippet.title.localeCompare(b.snippet.title, "ja") || a.snippet.id.localeCompare(b.snippet.id)
   );
+}
+var CAMEL = /^[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+$/;
+var GLUE = /* @__PURE__ */ new Set(["use", "get", "set", "is", "to", "on", "with", "for", "the", "of"]);
+function splitIdentifiers(query) {
+  let changed = false;
+  const out = query.split(/\s+/).map((token) => {
+    if (!CAMEL.test(token)) return token;
+    changed = true;
+    const words2 = token.replace(/([A-Z])/g, " $1").toLowerCase().split(" ");
+    const meaningful = words2.filter((w) => !GLUE.has(w));
+    return (meaningful.length ? meaningful : words2).join(" ");
+  }).join(" ");
+  return changed ? out : null;
+}
+var rankOf = (r) => r.length === 0 ? -1 : { low: 0, medium: 1, high: 2 }[r[0].confidence];
+function rankSnippets(snippets, query, prior = () => 0) {
+  const first = rankCore(snippets, query, prior);
+  if (rankOf(first) >= 1) return first;
+  const split = splitIdentifiers(query);
+  if (!split) return first;
+  const second = rankCore(snippets, split, prior);
+  return rankOf(second) > rankOf(first) ? second : first;
 }
 
 // backend/src/catalog/service.ts
