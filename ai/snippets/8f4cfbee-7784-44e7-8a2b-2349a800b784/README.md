@@ -1,8 +1,8 @@
 # 分割払い・ローン・リボ払いの返済予定表（元利均等・元金均等・残価・定額リボ・実質年率）
 
 ID: 8f4cfbee-7784-44e7-8a2b-2349a800b784
-Revision: 1
-Fingerprint: b61cee9216d99ee0cd13a87e9911fa397b18a0bbbb0b963880688631535018ab
+Revision: 2
+Fingerprint: d8ab8fdef4b5420c1419b0760a04aedeaf14118092e6ce903d56e2ec308259ba
 
 ## 用途
 借入額・年率・回数から、元利均等／元金均等の返済予定表（最終回で端数を調整して残高を 0 に）、残価据置、定額リボ（手数料は残高にかかる）、実質年率（月ごとの内部収益率 × 12）を整数で計算する純粋関数。
@@ -48,7 +48,7 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典

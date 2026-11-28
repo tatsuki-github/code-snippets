@@ -1,8 +1,8 @@
 # 住所・位置情報（都道府県コード・住所正規化・距離計算）
 
 ID: e30d4d68-8f51-4ed9-b1e3-355c8f275118
-Revision: 1
-Fingerprint: 4d2f598e03e23b3b7f72aef0fce1ae20c73c85b86cdf1e4875f224a1bae2c9e3
+Revision: 2
+Fingerprint: 18e785ce0c1b65bbdb4eee6da0f719fc4c90c7c8c1b59ff3c257e5754afe1b2c
 
 ## 用途
 都道府県コード、住所先頭の都道府県分割、住所の表記ゆれ正規化、全国地方公共団体コードの検査数字、2 点間距離・半径内判定・近傍検索。
@@ -48,7 +48,7 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典

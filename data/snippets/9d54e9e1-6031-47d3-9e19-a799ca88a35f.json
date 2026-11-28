@@ -1,0 +1,152 @@
+{
+  "schemaVersion": 2,
+  "id": "9d54e9e1-6031-47d3-9e19-a799ca88a35f",
+  "title": "回数券・チケットの残数管理（購入ごとの有効期限・期限が近い順に消化・まもなく失効・使用の取り消し・振替の期限）",
+  "description": "ジム・サロン・教室・施設の回数券を、購入ごとの有効期限つきで管理する。使うときは期限が近い分から消化し、残数が足りなければ何も消費しない。まもなく失効する残数の一覧、使用の取り消し、欠席日からの振替の受付期限と月の上限の判定を含む。\n前提・注意: 日付は YYYY-MM-DD の文字列。有効期限の延長・払い戻し（資金決済法の前払式支払手段の規制）は含まない。メモリ上の管理なので永続化は利用先で行う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 単体テスト（tests/biz-*.test.ts）で境界値・異常系・攻撃的入力を検証済み。外部サービスへの実接続は未検証。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "日本向け",
+    "回数券",
+    "チケット",
+    "会員",
+    "スクール",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "ticketBook.ts",
+      "language": "typescript",
+      "code": "/**\n * 回数券・チケットの残数管理（ジム・サロン・教室・施設の利用券）。購入ごとに有効期限があり、使うときは期限が近いものから消化する。\n * 残数、まもなく失効する分、使用の取り消し（返却）、欠席した日の振替の期限を扱う。日付は 'YYYY-MM-DD'。外部ライブラリ不要。\n */\nexport type Lot = { id: string; count: number; expiresOn: string; used: number };\nexport class TicketError extends Error {}\n\nconst add = (date: string, days: number) => new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);\nconst check = (d: string) => {\n  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(d) || new Date(`${d}T00:00:00Z`).toISOString().slice(0, 10) !== d) throw new TicketError(`日付は実在する YYYY-MM-DD にしてください: ${d}`);\n  return d;\n};\n\nexport class TicketBook {\n  private readonly lots: Lot[] = [];\n  private readonly usage: { lotId: string; date: string; n: number; ref?: string }[] = [];\n  /** 購入（追加）。expiresOn の当日まで使える */\n  add(id: string, count: number, expiresOn: string): void {\n    if (!Number.isInteger(count) || count < 1) throw new TicketError('枚数は 1 以上の整数にしてください');\n    if (this.lots.some((l) => l.id === id)) throw new TicketError(`購入 ID が重複しています: ${id}`);\n    this.lots.push({ id, count, expiresOn: check(expiresOn), used: 0 });\n  }\n  private valid(date: string) {\n    return this.lots.filter((l) => l.expiresOn >= date && l.count - l.used > 0).sort((a, b) => a.expiresOn.localeCompare(b.expiresOn) || a.id.localeCompare(b.id));\n  }\n  /** date 時点で使える残数 */\n  balance(date: string): number {\n    return this.valid(check(date)).reduce((s, l) => s + (l.count - l.used), 0);\n  }\n  /** 使用。期限が近い購入分から消化する。残数が足りなければ何も消費せず例外 */\n  use(n: number, date: string, ref?: string): { lotId: string; n: number }[] {\n    if (!Number.isInteger(n) || n < 1) throw new TicketError('使用枚数は 1 以上の整数にしてください');\n    if (this.balance(date) < n) throw new TicketError(`残数が足りません（残り ${this.balance(date)} 枚）`);\n    const taken: { lotId: string; n: number }[] = [];\n    let need = n;\n    for (const l of this.valid(date)) {\n      if (need === 0) break;\n      const k = Math.min(need, l.count - l.used);\n      l.used += k;\n      need -= k;\n      taken.push({ lotId: l.id, n: k });\n      this.usage.push({ lotId: l.id, date, n: k, ref });\n    }\n    return taken;\n  }\n  /** 使用の取り消し（ref で指定）。期限が過ぎていても枚数は戻す（期限の延長は呼び出し側で add する） */\n  refund(ref: string): number {\n    let back = 0;\n    for (let i = this.usage.length - 1; i >= 0; i--) {\n      const u = this.usage[i]!;\n      if (u.ref !== ref) continue;\n      this.lots.find((l) => l.id === u.lotId)!.used -= u.n;\n      back += u.n;\n      this.usage.splice(i, 1);\n    }\n    if (!back) throw new TicketError(`その使用記録はありません: ${ref}`);\n    return back;\n  }\n  /** days 日以内に失効する残数（案内メールの対象）。購入ごと */\n  expiringSoon(date: string, days: number): { lotId: string; remaining: number; expiresOn: string }[] {\n    const limit = add(check(date), days);\n    return this.valid(date).filter((l) => l.expiresOn <= limit).map((l) => ({ lotId: l.id, remaining: l.count - l.used, expiresOn: l.expiresOn }));\n  }\n}\n\n/** 欠席の振替: 欠席日から windowDays 日以内に振替を受け付ける。月あたりの上限も判定できる */\nexport function rescheduleAllowed(missedDate: string, requestDate: string, o: { windowDays: number; usedThisMonth?: number; maxPerMonth?: number }): { ok: boolean; deadline: string; reason?: 'window_passed' | 'monthly_limit' } {\n  const deadline = add(check(missedDate), o.windowDays);\n  if (check(requestDate) > deadline) return { ok: false, deadline, reason: 'window_passed' };\n  if (o.maxPerMonth !== undefined && (o.usedThisMonth ?? 0) >= o.maxPerMonth) return { ok: false, deadline, reason: 'monthly_limit' };\n  return { ok: true, deadline };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { TicketBook, rescheduleAllowed } from './ticketBook';\n\nconst book = new TicketBook();\nbook.add('p1', 10, '2026-06-30'); // 10 枚つづり（6/30 まで）\nbook.add('p2', 5, '2026-09-30');\nconsole.log(book.use(3, '2026-05-01', 'booking-1')); // 期限が近い p1 から 3 枚\nconsole.log(book.balance('2026-07-01')); // 6/30 を過ぎると p1 は失効: 5\nconsole.log(book.expiringSoon('2026-06-10', 30)); // p1 の残り 7 枚が 6/30 に失効\nconsole.log(rescheduleAllowed('2026-05-10', '2026-05-20', { windowDays: 14 })); // 振替可（締切 5/24）\n",
+      "role": "example"
+    },
+    {
+      "name": "ticketBook.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { TicketBook, TicketError, rescheduleAllowed } from './ticketBook';\n\nfunction book() {\n  const b = new TicketBook();\n  b.add('p2', 5, '2026-09-30');\n  b.add('p1', 10, '2026-06-30');\n  return b;\n}\n\ndescribe('ticketBook', () => {\n  it('期限が近い購入分から消化する（追加順に依らない）', () => {\n    const b = book();\n    expect(b.use(3, '2026-05-01')).toEqual([{ lotId: 'p1', n: 3 }]);\n    expect(b.balance('2026-05-01')).toBe(12);\n    expect(b.use(9, '2026-05-02')).toEqual([{ lotId: 'p1', n: 7 }, { lotId: 'p2', n: 2 }]);\n  });\n  it('期限当日までは使え、翌日から失効', () => {\n    const b = book();\n    expect(b.balance('2026-06-30')).toBe(15);\n    expect(b.balance('2026-07-01')).toBe(5);\n    expect(() => b.use(6, '2026-07-01')).toThrow(TicketError);\n  });\n  it('残数不足は何も消費せずに例外', () => {\n    const b = book();\n    expect(() => b.use(16, '2026-05-01')).toThrow(TicketError);\n    expect(b.balance('2026-05-01')).toBe(15);\n    expect(() => b.use(0, '2026-05-01')).toThrow(TicketError);\n  });\n  it('使用の取り消し: 同じ参照の分だけ戻る。無い参照は例外', () => {\n    const b = book();\n    b.use(12, '2026-05-01', 'r1');\n    expect(b.balance('2026-05-02')).toBe(3);\n    expect(b.refund('r1')).toBe(12);\n    expect(b.balance('2026-05-02')).toBe(15);\n    expect(() => b.refund('r1')).toThrow(TicketError);\n  });\n  it('まもなく失効する残数', () => {\n    const b = book();\n    b.use(3, '2026-05-01');\n    expect(b.expiringSoon('2026-06-10', 30)).toEqual([{ lotId: 'p1', remaining: 7, expiresOn: '2026-06-30' }]);\n    expect(b.expiringSoon('2026-06-10', 10)).toEqual([]);\n    expect(b.expiringSoon('2026-06-10', 20)).toHaveLength(1); // 6/30 ちょうども含む\n  });\n  it('使い切った購入は一覧に出ない。不正な入力は例外', () => {\n    const b = new TicketBook();\n    b.add('x', 2, '2026-06-30');\n    b.use(2, '2026-06-01');\n    expect(b.expiringSoon('2026-06-02', 60)).toEqual([]);\n    expect(() => b.add('x', 1, '2026-06-30')).toThrow(TicketError);\n    expect(() => b.add('y', 0, '2026-06-30')).toThrow(TicketError);\n    expect(() => b.add('y', 1, '2026-02-30')).toThrow(TicketError);\n    expect(() => b.balance('2026/06/01')).toThrow(TicketError);\n  });\n  it('振替: 欠席日から windowDays 日以内。月の上限', () => {\n    expect(rescheduleAllowed('2026-05-10', '2026-05-24', { windowDays: 14 })).toEqual({ ok: true, deadline: '2026-05-24' });\n    expect(rescheduleAllowed('2026-05-10', '2026-05-25', { windowDays: 14 })).toEqual({ ok: false, deadline: '2026-05-24', reason: 'window_passed' });\n    expect(rescheduleAllowed('2026-05-10', '2026-05-12', { windowDays: 14, usedThisMonth: 2, maxPerMonth: 2 })).toMatchObject({ ok: false, reason: 'monthly_limit' });\n    expect(rescheduleAllowed('2026-05-10', '2026-05-12', { windowDays: 14, usedThisMonth: 1, maxPerMonth: 2 }).ok).toBe(true);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-28T23:30:34.176Z",
+  "updatedAt": "2026-11-28T23:30:34.176Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "ジム・サロン・教室・施設の回数券を、購入ごとの有効期限つきで管理する。使うときは期限が近い分から消化し、残数が足りなければ何も消費しない。まもなく失効する残数の一覧、使用の取り消し、欠席日からの振替の受付期限と月の上限の判定を含む。",
+    "useCases": [
+      "回数券・チケットの残数管理（購入ごとの有効期限・期限が近い順に消化・まもなく失効・使用の取り消し・振替の期限）が必要な案件の実装で。",
+      "ジム・サロン・教室・施設の回数券を、購入ごとの有効期限つきで管理する。使うときは期限が近い分から消化し、残数が足りなければ何も消費しない。まもなく失効する残数の一覧、使用の取り消し、欠席日からの振替の受付期限と月の上限の判定を含む。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "ticketBook",
+      "日本向け",
+      "フィットネス 会員 回数券 有効期限",
+      "レッスン 振替 期限",
+      "回数券",
+      "チケット 残数",
+      "クーポン 有効期限 回数",
+      "振替 レッスン",
+      "有効期限 管理",
+      "プリペイド 回数",
+      "回数券",
+      "チケット",
+      "会員",
+      "スクール"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "ticketBook.ts",
+        "name": "Lot",
+        "declaration": "export type Lot = { id: string; count: number; expiresOn: string; used: number };"
+      },
+      {
+        "file": "ticketBook.ts",
+        "name": "TicketError",
+        "declaration": "export class TicketError"
+      },
+      {
+        "file": "ticketBook.ts",
+        "name": "TicketBook",
+        "declaration": "export class TicketBook"
+      },
+      {
+        "file": "ticketBook.ts",
+        "name": "rescheduleAllowed",
+        "declaration": "export function rescheduleAllowed(missedDate: string, requestDate: string, o: { windowDays: number; usedThisMonth?: number; maxPerMonth?: number }): { ok: boolean; deadline: string; reason?: 'window_passed' | 'monthly_limit' };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル ticketBook.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "日付は YYYY-MM-DD の文字列。有効期限の延長・払い戻し（資金決済法の前払式支払手段の規制）は含まない。メモリ上の管理なので永続化は利用先で行う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（ticketBook.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/ticketBook.ts",
+    "commit": null,
+    "sha256": "9dc0ead68c49188ca5338fb36e5f3ef9c19290df4b12a57cc8efd24e261f89fc",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "ticketBook.ts",
+      "path": "scripts/catalog/biz-library/ticketBook.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "c9d132a1bc32c3abe7f0cd8dd89e494299b8e2a9718bfeefe79879062dc2a134",
+    "checkedAt": "2026-11-28T23:32:16.948Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-28T23:32:16.948Z"
+      }
+    ]
+  }
+}
