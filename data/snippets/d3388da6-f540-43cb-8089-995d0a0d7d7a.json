@@ -1,0 +1,178 @@
+{
+  "schemaVersion": 2,
+  "id": "d3388da6-f540-43cb-8089-995d0a0d7d7a",
+  "title": "アクセス権の棚卸し（退職者・休職者のアカウント・長期未使用・管理者の MFA なし・共有アカウントの管理者権限・人事の名簿にない社員番号・ロールの過多）",
+  "description": "アカウントの一覧と人事の名簿から、退職者・休職者のアカウントが有効なまま、人事の名簿にない社員番号、長期間ログインしていない（管理者は重大）、一度もログインしていない、多要素認証が未設定（管理者は重大）、共有アカウントへの管理者権限、ロールの過多を、重大度（high・medium・low）つきで一覧にし、件数を集計する。無効化済みのアカウントは指摘しない。\n前提・注意: アカウントと人事の名簿は呼び出し側で取得する（IdP・SaaS の API・人事システムの CSV）。ロールの意味（どの権限が過剰か）の判断、承認と是正の記録、特権の一時付与の期限は含まない。最終的な是正は人が確認して行う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 退職・休職・名簿外の検出・無効化済みの除外・未使用と未ログインの境界・管理者の重大度・共有アカウント・ロール過多・並び順と集計・不正入力の拒否を、同梱テストで確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "セキュリティ",
+    "アクセス権",
+    "棚卸し",
+    "内部統制",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "accessReview.ts",
+      "language": "typescript",
+      "code": "// アクセス権の棚卸し（ユーザーとロールの点検）: 退職者・休職者のアカウントが残っていないか、長期間使われていないアカウント、\n// 管理者権限の過剰、多要素認証の未設定、共有アカウント、人事の名簿にいないアカウントを一覧にする。自己完結（外部依存なし）。\n\nexport interface Account {\n  id: string;\n  /** 人事の識別子（社員番号など）。共有・サービスアカウントは null */\n  employeeId: string | null;\n  enabled: boolean;\n  roles: readonly string[];\n  /** 最後にログインした時刻（ミリ秒）。一度も無ければ null */\n  lastLoginAt: number | null;\n  mfa: boolean;\n  /** 共有アカウント・サービスアカウントか */\n  shared?: boolean;\n  /** 作成時刻（ミリ秒） */\n  createdAt?: number;\n}\n\nexport interface HrRecord {\n  employeeId: string;\n  status: \"active\" | \"leave\" | \"terminated\";\n  /** 退職日・休職開始日（ミリ秒） */\n  statusSince?: number;\n}\n\nexport type FindingKind =\n  | \"terminated-enabled\"\n  | \"on-leave-enabled\"\n  | \"not-in-hr\"\n  | \"dormant\"\n  | \"never-logged-in\"\n  | \"admin-no-mfa\"\n  | \"no-mfa\"\n  | \"shared-admin\"\n  | \"too-many-roles\";\n\nexport interface Finding {\n  kind: FindingKind;\n  accountId: string;\n  severity: \"high\" | \"medium\" | \"low\";\n  detail: string;\n}\n\nexport interface ReviewOptions {\n  /** 現在時刻（ミリ秒） */\n  now: number;\n  /** 未使用とみなす日数（既定 90） */\n  dormantDays?: number;\n  /** 管理者とみなすロール（既定 admin / owner） */\n  adminRoles?: readonly string[];\n  /** 1 人あたりのロール数の上限（既定 5） */\n  maxRoles?: number;\n  /** 作成から何日たてば「一度もログインしていない」を指摘するか（既定 30） */\n  neverLoggedInGraceDays?: number;\n}\n\nexport class ReviewError extends Error {}\nconst DAY = 86_400_000;\n\nexport function reviewAccess(\n  accounts: readonly Account[],\n  hr: readonly HrRecord[],\n  opts: ReviewOptions,\n): Finding[] {\n  if (!Number.isFinite(opts.now)) throw new ReviewError(\"now が不正です\");\n  const dormantDays = opts.dormantDays ?? 90;\n  const adminRoles = new Set(opts.adminRoles ?? [\"admin\", \"owner\"]);\n  const maxRoles = opts.maxRoles ?? 5;\n  const grace = opts.neverLoggedInGraceDays ?? 30;\n  const byEmployee = new Map(hr.map((h) => [h.employeeId, h]));\n  const out: Finding[] = [];\n  const add = (\n    kind: FindingKind,\n    a: Account,\n    severity: Finding[\"severity\"],\n    detail: string,\n  ) => out.push({ kind, accountId: a.id, severity, detail });\n  for (const a of accounts) {\n    const isAdmin = a.roles.some((r) => adminRoles.has(r));\n    if (a.enabled) {\n      if (a.employeeId !== null) {\n        const h = byEmployee.get(a.employeeId);\n        if (!h)\n          add(\n            \"not-in-hr\",\n            a,\n            \"high\",\n            `人事の名簿にない社員番号です: ${a.employeeId}`,\n          );\n        else if (h.status === \"terminated\")\n          add(\n            \"terminated-enabled\",\n            a,\n            \"high\",\n            \"退職者のアカウントが有効なままです\",\n          );\n        else if (h.status === \"leave\")\n          add(\n            \"on-leave-enabled\",\n            a,\n            isAdmin ? \"high\" : \"medium\",\n            \"休職中の社員のアカウントが有効です\",\n          );\n      }\n      if (a.lastLoginAt === null) {\n        if (a.createdAt !== undefined && opts.now - a.createdAt > grace * DAY)\n          add(\n            \"never-logged-in\",\n            a,\n            \"low\",\n            `作成から ${grace} 日以上、一度もログインしていません`,\n          );\n      } else if (opts.now - a.lastLoginAt > dormantDays * DAY) {\n        add(\n          \"dormant\",\n          a,\n          isAdmin ? \"high\" : \"medium\",\n          `${Math.floor((opts.now - a.lastLoginAt) / DAY)} 日間ログインしていません`,\n        );\n      }\n      if (!a.mfa)\n        add(\n          isAdmin ? \"admin-no-mfa\" : \"no-mfa\",\n          a,\n          isAdmin ? \"high\" : \"low\",\n          \"多要素認証が未設定です\",\n        );\n      if (a.shared && isAdmin)\n        add(\n          \"shared-admin\",\n          a,\n          \"high\",\n          \"共有アカウントに管理者権限があります（誰の操作か追えません）\",\n        );\n    }\n    if (a.roles.length > maxRoles)\n      add(\n        \"too-many-roles\",\n        a,\n        \"low\",\n        `ロールが ${a.roles.length} 個あります（上限 ${maxRoles}）`,\n      );\n  }\n  const rank = { high: 0, medium: 1, low: 2 } as const;\n  return out.sort(\n    (x, y) =>\n      rank[x.severity] - rank[y.severity] ||\n      x.accountId.localeCompare(y.accountId) ||\n      x.kind.localeCompare(y.kind),\n  );\n}\n\n/** 重大度ごとの件数 */\nexport function summarize(findings: readonly Finding[]): {\n  high: number;\n  medium: number;\n  low: number;\n  accounts: number;\n} {\n  return {\n    high: findings.filter((f) => f.severity === \"high\").length,\n    medium: findings.filter((f) => f.severity === \"medium\").length,\n    low: findings.filter((f) => f.severity === \"low\").length,\n    accounts: new Set(findings.map((f) => f.accountId)).size,\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import {\n  reviewAccess,\n  summarize,\n  type Account,\n  type HrRecord,\n} from \"./accessReview\";\n\nconst DAY = 86_400_000;\nconst now = Date.UTC(2026, 5, 1);\nconst accounts: Account[] = [\n  {\n    id: \"u1\",\n    employeeId: \"E001\",\n    enabled: true,\n    roles: [\"member\"],\n    lastLoginAt: now - DAY,\n    mfa: true,\n  },\n  {\n    id: \"u2\",\n    employeeId: \"E002\",\n    enabled: true,\n    roles: [\"admin\"],\n    lastLoginAt: now - 200 * DAY,\n    mfa: false,\n  }, // 退職者・長期未使用・MFA なし\n  {\n    id: \"svc\",\n    employeeId: null,\n    enabled: true,\n    roles: [\"admin\"],\n    lastLoginAt: now,\n    mfa: false,\n    shared: true,\n  },\n];\nconst hr: HrRecord[] = [\n  { employeeId: \"E001\", status: \"active\" },\n  { employeeId: \"E002\", status: \"terminated\" },\n];\nconst findings = reviewAccess(accounts, hr, { now });\nconsole.log(\n  summarize(findings),\n  findings.map((f) => `${f.accountId}:${f.kind}`),\n);\n",
+      "role": "example"
+    },
+    {
+      "name": "accessReview.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from \"vitest\";\nimport {\n  ReviewError,\n  reviewAccess,\n  summarize,\n  type Account,\n  type HrRecord,\n} from \"./accessReview\";\n\nconst DAY = 86_400_000;\nconst now = Date.UTC(2026, 5, 1);\nconst acc = (over: Partial<Account> & { id: string }): Account => ({\n  employeeId: \"E1\",\n  enabled: true,\n  roles: [\"member\"],\n  lastLoginAt: now - DAY,\n  mfa: true,\n  ...over,\n});\nconst hr: HrRecord[] = [\n  { employeeId: \"E1\", status: \"active\" },\n  { employeeId: \"E2\", status: \"terminated\" },\n  { employeeId: \"E3\", status: \"leave\" },\n];\nconst kinds = (accounts: Account[], o = {}) =>\n  reviewAccess(accounts, hr, { now, ...o }).map(\n    (f) => `${f.accountId}:${f.kind}`,\n  );\n\ndescribe(\"accessReview\", () => {\n  it(\"問題の無いアカウントは指摘なし\", () => {\n    expect(kinds([acc({ id: \"ok\" })])).toEqual([]);\n  });\n  it(\"退職者・休職者・人事の名簿にいないアカウントが有効なら指摘\", () => {\n    expect(kinds([acc({ id: \"a\", employeeId: \"E2\" })])).toEqual([\n      \"a:terminated-enabled\",\n    ]);\n    expect(kinds([acc({ id: \"b\", employeeId: \"E3\" })])).toEqual([\n      \"b:on-leave-enabled\",\n    ]);\n    expect(kinds([acc({ id: \"c\", employeeId: \"E99\" })])).toEqual([\n      \"c:not-in-hr\",\n    ]);\n  });\n  it(\"無効化済みのアカウントは退職者でも指摘しない\", () => {\n    expect(\n      kinds([acc({ id: \"a\", employeeId: \"E2\", enabled: false, mfa: false })]),\n    ).toEqual([]);\n  });\n  it(\"長期間ログインしていない・一度もログインしていない（作成から猶予後）\", () => {\n    expect(kinds([acc({ id: \"a\", lastLoginAt: now - 91 * DAY })])).toEqual([\n      \"a:dormant\",\n    ]);\n    expect(kinds([acc({ id: \"a\", lastLoginAt: now - 90 * DAY })])).toEqual([]);\n    expect(\n      kinds([acc({ id: \"n\", lastLoginAt: null, createdAt: now - 40 * DAY })]),\n    ).toEqual([\"n:never-logged-in\"]);\n    expect(\n      kinds([acc({ id: \"n\", lastLoginAt: null, createdAt: now - 10 * DAY })]),\n    ).toEqual([]);\n  });\n  it(\"管理者は未使用・MFA なしを重大（high）に、一般は軽く扱う\", () => {\n    const f = reviewAccess(\n      [\n        acc({\n          id: \"adm\",\n          roles: [\"admin\"],\n          mfa: false,\n          lastLoginAt: now - 200 * DAY,\n        }),\n        acc({ id: \"usr\", mfa: false }),\n      ],\n      hr,\n      { now },\n    );\n    expect(f.map((x) => [x.accountId, x.kind, x.severity])).toEqual([\n      [\"adm\", \"admin-no-mfa\", \"high\"],\n      [\"adm\", \"dormant\", \"high\"],\n      [\"usr\", \"no-mfa\", \"low\"],\n    ]);\n  });\n  it(\"共有アカウントの管理者権限、ロールの過多\", () => {\n    expect(\n      kinds([\n        acc({ id: \"s\", employeeId: null, roles: [\"admin\"], shared: true }),\n      ]),\n    ).toEqual([\"s:shared-admin\"]);\n    expect(\n      kinds([acc({ id: \"r\", roles: [\"a\", \"b\", \"c\", \"d\", \"e\", \"f\"] })]),\n    ).toEqual([\"r:too-many-roles\"]);\n    expect(\n      kinds([acc({ id: \"r\", roles: [\"a\", \"b\", \"c\"] })], { maxRoles: 2 }),\n    ).toEqual([\"r:too-many-roles\"]);\n  });\n  it(\"重大度順に並べ、件数を集計する。不正な now は拒否\", () => {\n    const f = reviewAccess(\n      [acc({ id: \"x\", employeeId: \"E2\" }), acc({ id: \"y\", mfa: false })],\n      hr,\n      { now },\n    );\n    expect(f.map((x) => x.severity)).toEqual([\"high\", \"low\"]);\n    expect(summarize(f)).toEqual({ high: 1, medium: 0, low: 1, accounts: 2 });\n    expect(() => reviewAccess([], hr, { now: NaN })).toThrow(ReviewError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-29T11:15:39.478Z",
+  "updatedAt": "2026-11-29T11:15:39.478Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "アカウントの一覧と人事の名簿から、退職者・休職者のアカウントが有効なまま、人事の名簿にない社員番号、長期間ログインしていない（管理者は重大）、一度もログインしていない、多要素認証が未設定（管理者は重大）、共有アカウントへの管理者権限、ロールの過多を、重大度（high・medium・low）つきで一覧にし、件数を集計する。無効化済みのアカウントは指摘しない。",
+    "useCases": [
+      "アクセス権の棚卸し（退職者・休職者のアカウント・長期未使用・管理者の MFA なし・共有アカウントの管理者権限・人事の名簿にない社員番号・ロールの過多）が必要な案件の実装で。",
+      "アカウントの一覧と人事の名簿から、退職者・休職者のアカウントが有効なまま、人事の名簿にない社員番号、長期間ログインしていない（管理者は重大）、一度もログインしていない、多要素認証が未設定（管理者は重大）、共有アカウントへの管理者権限、ロールの過多を、重大度（high・medium・low）つきで一覧にし、件数を集計する。無効化済みのアカウントは指摘しない。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "accessReview",
+      "インフラ",
+      "アクセス権 棚卸し 退職 無効化 チェック",
+      "退職者 アカウント 残っている",
+      "権限 棚卸し 四半期",
+      "休眠 アカウント 検出",
+      "MFA 未設定 管理者",
+      "共有アカウント 管理者",
+      "ユーザー 権限 レビュー",
+      "内部統制 アクセス 点検",
+      "セキュリティ",
+      "アクセス権",
+      "棚卸し",
+      "内部統制"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "accessReview.ts",
+        "name": "Account",
+        "declaration": "export interface Account {\n  id: string;\n  /** 人事の識別子（社員番号など）。共有・サービスアカウントは null */\n  employeeId: string | null;\n  enabled: boolean;\n  roles: readonly string[];\n  /** 最後にログインした時刻（ミリ秒）。一度も無ければ null */\n  lastLoginAt: number | null;\n  mfa: boolean;\n  /** 共有アカウント・サービスアカウントか */\n  shared?: boolean;\n  /** 作成時刻（ミリ秒） */\n  createdAt?: number;\n}"
+      },
+      {
+        "file": "accessReview.ts",
+        "name": "HrRecord",
+        "declaration": "export interface HrRecord {\n  employeeId: string;\n  status: \"active\" | \"leave\" | \"terminated\";\n  /** 退職日・休職開始日（ミリ秒） */\n  statusSince?: number;\n}"
+      },
+      {
+        "file": "accessReview.ts",
+        "name": "FindingKind",
+        "declaration": "export type FindingKind =\n  | \"terminated-enabled\"\n  | \"on-leave-enabled\"\n  | \"not-in-hr\"\n  | \"dormant\"\n  | \"never-logged-in\"\n  | \"admin-no-mfa\"\n  | \"no-mfa\"\n  | \"shared-admin\"\n  | \"too-many-roles\";"
+      },
+      {
+        "file": "accessReview.ts",
+        "name": "Finding",
+        "declaration": "export interface Finding {\n  kind: FindingKind;\n  accountId: string;\n  severity: \"high\" | \"medium\" | \"low\";\n  detail: string;\n}"
+      },
+      {
+        "file": "accessReview.ts",
+        "name": "ReviewOptions",
+        "declaration": "export interface ReviewOptions {\n  /** 現在時刻（ミリ秒） */\n  now: number;\n  /** 未使用とみなす日数（既定 90） */\n  dormantDays?: number;\n  /** 管理者とみなすロール（既定 admin / owner） */\n  adminRoles?: readonly string[];\n  /** 1 人あたりのロール数の上限（既定 5） */\n  maxRoles?: number;\n  /** 作成から何日たてば「一度もログインしていない」を指摘するか（既定 30） */\n  neverLoggedInGraceDays?: number;\n}"
+      },
+      {
+        "file": "accessReview.ts",
+        "name": "ReviewError",
+        "declaration": "export class ReviewError"
+      },
+      {
+        "file": "accessReview.ts",
+        "name": "reviewAccess",
+        "declaration": "export function reviewAccess(\n  accounts: readonly Account[],\n  hr: readonly HrRecord[],\n  opts: ReviewOptions,\n): Finding[];"
+      },
+      {
+        "file": "accessReview.ts",
+        "name": "summarize",
+        "declaration": "export function summarize(findings: readonly Finding[]): {\n  high: number;\n  medium: number;\n  low: number;\n  accounts: number;\n};"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル accessReview.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "アカウントと人事の名簿は呼び出し側で取得する（IdP・SaaS の API・人事システムの CSV）。ロールの意味（どの権限が過剰か）の判断、承認と是正の記録、特権の一時付与の期限は含まない。最終的な是正は人が確認して行う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（accessReview.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/accessReview.ts",
+    "commit": null,
+    "sha256": "515dbddbce66f6d2d2b8834453168e48b2db0b70bfee85696f32691063d8debd",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "accessReview.ts",
+      "path": "scripts/catalog/biz-library/accessReview.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "8c0464d574fa057c06d87fca631ee17911f1298ca94ecfdeed54a76f89f272e5",
+    "checkedAt": "2026-11-29T11:16:25.512Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-29T11:16:03.511Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-29T11:16:25.512Z"
+      }
+    ]
+  }
+}
