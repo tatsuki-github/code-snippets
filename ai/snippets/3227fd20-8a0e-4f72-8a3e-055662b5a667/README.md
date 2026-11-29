@@ -1,8 +1,8 @@
 # 注文状況チャットの本人照合と公開項目抽出
 
 ID: 3227fd20-8a0e-4f72-8a3e-055662b5a667
-Revision: 1
-Fingerprint: 8c89b068a0e757f63cc24dc32706a500490861459e6428da94c1b7c921914c86
+Revision: 2
+Fingerprint: a9e2efb7e5503b32a6eedb374b4b8a730726f310dbb0ddbfc92361a37797e6e5
 
 ## 用途
 注文照会で本人・店舗・注文番号のすべてを照合し、応答に必要な項目だけをモデルへ渡します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（orderChatDisclosure.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

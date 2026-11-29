@@ -1,8 +1,8 @@
 # AIワークフローの排他的分岐と曖昧な条件の拒否
 
 ID: 5b905d43-fa0d-4c25-9455-6ee5457d1de0
-Revision: 1
-Fingerprint: e91dd2244d50e91599fc5d6a1304e1bbeaf98de48b2262edb1db0d9d0f0b985e
+Revision: 2
+Fingerprint: 12eca5a583cb975e2bef6c71cb8704ea16a52c8e3cec421fbb13fa7d4d91acf2
 
 ## 用途
 構造化したAI出力から実行する分岐を一つ選び、複数の条件に当てはまる定義を検出します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（workflowExclusiveSwitch.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

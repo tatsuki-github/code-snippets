@@ -1,8 +1,8 @@
 # Slack AIアシスタントのメンションと既存スレッドの振り分け
 
 ID: d1f5f5da-d498-40d7-9a6e-b392916c8162
-Revision: 1
-Fingerprint: c5a061874e2753b32890924d0c12b2559b99ddf56e3af4f2c5d81dd0a6adc168
+Revision: 2
+Fingerprint: c164bb03a53d7d65c93dd5f21af06935464d7516349ff1d6106b4cf18cc85b8e
 
 ## 用途
 認証済みのSlackイベントを、許可したチャンネルでのメンションやボットが担当するスレッドだけへ振り分けます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（slackAiThreadRoute.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
