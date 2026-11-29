@@ -1,8 +1,8 @@
 # RAG向けMarkdown見出し・コードフェンス付き文書分割
 
 ID: 184048d6-1064-4b9c-a9c6-3d91cd78d803
-Revision: 1
-Fingerprint: a9653e0b22491a73ac35bc74444f135cb76c967491503064c6d9d734635b3595
+Revision: 2
+Fingerprint: 556aa829dc3497851cba22580d40d1300d616b56d49cac59c98456a4a42e99b2
 
 ## 用途
 文書を見出しごとに分け、埋め込みと引用に使う見出し階層と元テキストの位置を保持します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（ragMarkdownSections.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

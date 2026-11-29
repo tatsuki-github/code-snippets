@@ -1,8 +1,8 @@
 # 待機ワークフローの完了通知とタイムアウト競合
 
 ID: 8882e9a2-90c6-4a0e-8941-5ad8f0cf12a9
-Revision: 1
-Fingerprint: 1e8c844a04a23f0ec308ad5057224d964ee218c1d109b3be77c8c1c9e08131b3
+Revision: 2
+Fingerprint: caabc2b76ba54e23d771ffe6b2dee64261e3f9c6b7516ca3723bb0574a41f409
 
 ## 用途
 外部完了通知を受信時刻で照合し、遅れて配送された期限内通知を取りこぼさないようにします。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（workflowSignalDeadline.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

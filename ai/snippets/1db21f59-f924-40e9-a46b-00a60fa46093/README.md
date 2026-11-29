@@ -1,8 +1,8 @@
 # SARIF 2.1.0 の既知指摘除外と新規警告ゲート
 
 ID: 1db21f59-f924-40e9-a46b-00a60fa46093
-Revision: 1
-Fingerprint: bbac47b450a78ab7ae79f62e82ba2a0a0e1e5d1ec2918b7def10c0502ccb964a
+Revision: 3
+Fingerprint: 6b4916a9b00c82233dc727433d6693d6d2d11896688baf640cab45ab0b377957
 
 ## 用途
 SARIFのルールID・相対パス・指紋で基準との差分を求め、新規警告をCIへ渡します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（sarifBaselineGate.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

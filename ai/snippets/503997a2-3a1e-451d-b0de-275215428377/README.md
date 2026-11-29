@@ -1,8 +1,8 @@
 # LLMルーティングの必要機能・コンテキスト・費用上限
 
 ID: 503997a2-3a1e-451d-b0de-275215428377
-Revision: 1
-Fingerprint: ebf18459e25b7b844ee008889ac53b1824dbe66de20b2893d8f35af78d9c7bb2
+Revision: 2
+Fingerprint: 901d77a280d9cdffbdd263216f916114ce326a217ebdf39b7c5cb7f1f5233a70
 
 ## 用途
 必要な機能を満たす候補だけを比較し、見積上限に収まるモデルを選びます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（llmBudgetRoute.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
