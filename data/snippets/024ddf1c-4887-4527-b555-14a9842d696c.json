@@ -1,0 +1,188 @@
+{
+  "schemaVersion": 2,
+  "id": "024ddf1c-4887-4527-b555-14a9842d696c",
+  "title": "稼働率（SLA）の計算（稼働率と許容ダウンタイム・9 の数・直列と並列の合成・障害記録からの実績と SLA 達成の判定）",
+  "description": "稼働率の目標から期間内に許される停止時間（99.9% で 30 日なら 43.2 分）を出し、停止時間から稼働率を出す。直列構成（積）と並列の冗長構成の合成稼働率、障害の記録（重なりは和集合・期間外は切り取り・計画メンテナンスは除外）からの実績の停止時間と、SLA を達成したか・残りの許容停止時間（超過なら負）を返す。\n前提・注意: SLA の定義（計測の窓・除外する停止・部分障害の扱い・返金の条件）は契約で決まるので、この部品は計算のみ。部分障害（一部のユーザーだけ）の重み付け、複数サービスの依存の自動展開、SLO のバーンレートのアラートは含まない（アラートは Prometheus の部品を参照）。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 許容ダウンタイム・9 の数・直列と並列・重なる障害の和集合と期間外・除外の停止・達成判定と残りの許容・不正入力の拒否を、同梱テストで確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "SLA",
+    "稼働率",
+    "SRE",
+    "可用性",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "availabilityMath.ts",
+      "language": "typescript",
+      "code": "// 稼働率（SLA）の計算: 稼働率 ⇄ 許容されるダウンタイム、直列・並列構成の合成稼働率、障害の記録からの実績稼働率と SLA 違反の判定。\n// 自己完結（外部依存なし）。時間はミリ秒・分で扱う。\n\nexport class AvailabilityError extends Error {}\n\nconst MIN = 60_000;\n\nfunction checkRatio(a: number, label = \"稼働率\"): void {\n  if (!Number.isFinite(a) || a < 0 || a > 1)\n    throw new AvailabilityError(\n      `${label} は 0〜1 の割合で指定してください（99.9% なら 0.999）: ${a}`,\n    );\n}\n\n/** 期間（分）の中で許される停止時間（分）。例: 0.999 で 30 日 → 43.2 分 */\nexport function allowedDowntimeMinutes(\n  availability: number,\n  periodMinutes: number,\n): number {\n  checkRatio(availability);\n  if (!(periodMinutes > 0)) throw new AvailabilityError(\"期間は正の数（分）\");\n  return Math.round(periodMinutes * (1 - availability) * 1000) / 1000;\n}\n\n/** 停止時間（分）から稼働率の割合 */\nexport function availabilityFromDowntime(\n  downtimeMinutes: number,\n  periodMinutes: number,\n): number {\n  if (!(periodMinutes > 0)) throw new AvailabilityError(\"期間は正の数（分）\");\n  if (!(downtimeMinutes >= 0)) throw new AvailabilityError(\"停止時間は 0 以上\");\n  return Math.max(0, 1 - downtimeMinutes / periodMinutes);\n}\n\n/** 「9 の数」を稼働率に: 3 → 0.999（スリーナイン） */\nexport function nines(n: number): number {\n  if (!Number.isInteger(n) || n < 1 || n > 9)\n    throw new AvailabilityError(\"n は 1〜9 の整数\");\n  return 1 - 10 ** -n;\n}\n\n/** 直列（すべてが動く必要がある）= 積 */\nexport function serial(parts: readonly number[]): number {\n  parts.forEach((p) => checkRatio(p));\n  return parts.reduce((a, p) => a * p, 1);\n}\n\n/** 並列（どれか 1 つ動けばよい）= 1 − 全部が止まる確率 */\nexport function parallel(parts: readonly number[]): number {\n  if (parts.length === 0) throw new AvailabilityError(\"構成要素がありません\");\n  parts.forEach((p) => checkRatio(p));\n  return 1 - parts.reduce((a, p) => a * (1 - p), 1);\n}\n\nexport interface Outage {\n  /** 開始・終了（ミリ秒）。重なる障害は合算せず和集合で数える */\n  start: number;\n  end: number;\n  /** 計画メンテナンスなど、SLA の計算から除く停止 */\n  excluded?: boolean;\n}\n\n/** 障害の記録から、期間内の停止時間（分・重なりは和集合・期間外は切り取り）を出す */\nexport function downtimeMinutes(\n  outages: readonly Outage[],\n  periodStart: number,\n  periodEnd: number,\n): number {\n  if (!(periodEnd > periodStart))\n    throw new AvailabilityError(\"期間の終わりは始まりより後\");\n  const spans = outages\n    .filter((o) => !o.excluded)\n    .map((o) => {\n      if (!(o.end >= o.start))\n        throw new AvailabilityError(\"障害の終了が開始より前\");\n      return [\n        Math.max(o.start, periodStart),\n        Math.min(o.end, periodEnd),\n      ] as const;\n    })\n    .filter(([s, e]) => e > s)\n    .sort((a, b) => a[0] - b[0]);\n  let total = 0;\n  let curS = -Infinity;\n  let curE = -Infinity;\n  for (const [s, e] of spans) {\n    if (s > curE) {\n      if (curE > curS) total += curE - curS;\n      curS = s;\n      curE = e;\n    } else curE = Math.max(curE, e);\n  }\n  if (curE > curS) total += curE - curS;\n  return total / MIN;\n}\n\nexport interface SlaReport {\n  periodMinutes: number;\n  downtimeMinutes: number;\n  availability: number;\n  target: number;\n  /** 目標を満たしたか */\n  met: boolean;\n  /** 残りの許容停止時間（分。負なら超過） */\n  budgetRemainingMinutes: number;\n}\n\nexport function slaReport(\n  outages: readonly Outage[],\n  periodStart: number,\n  periodEnd: number,\n  target: number,\n): SlaReport {\n  checkRatio(target, \"目標\");\n  const periodMinutes = (periodEnd - periodStart) / MIN;\n  const down = downtimeMinutes(outages, periodStart, periodEnd);\n  const availability = availabilityFromDowntime(down, periodMinutes);\n  const allowed = allowedDowntimeMinutes(target, periodMinutes);\n  return {\n    periodMinutes,\n    downtimeMinutes: down,\n    availability,\n    target,\n    met: availability >= target - 1e-12,\n    budgetRemainingMinutes: Math.round((allowed - down) * 1000) / 1000,\n  };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import {\n  allowedDowntimeMinutes,\n  nines,\n  parallel,\n  serial,\n  slaReport,\n} from \"./availabilityMath\";\n\nconst month = 30 * 24 * 60;\nconsole.log(allowedDowntimeMinutes(0.999, month)); // 43.2 分\nconsole.log(allowedDowntimeMinutes(nines(4), month)); // 4.32 分\nconsole.log(serial([0.999, 0.9995])); // Web + DB が両方動く必要がある\nconsole.log(parallel([0.99, 0.99])); // 2 台冗長 → 0.9999\nconst start = Date.UTC(2026, 3, 1);\nconst end = Date.UTC(2026, 4, 1);\nconsole.log(\n  slaReport(\n    [{ start: start + 3_600_000, end: start + 3_600_000 + 30 * 60_000 }],\n    start,\n    end,\n    0.999,\n  ),\n);\n",
+      "role": "example"
+    },
+    {
+      "name": "availabilityMath.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from \"vitest\";\nimport {\n  AvailabilityError,\n  allowedDowntimeMinutes,\n  availabilityFromDowntime,\n  downtimeMinutes,\n  nines,\n  parallel,\n  serial,\n  slaReport,\n} from \"./availabilityMath\";\n\nconst MONTH = 30 * 24 * 60;\nconst MIN = 60_000;\n\ndescribe(\"availabilityMath\", () => {\n  it(\"稼働率と許容ダウンタイム: 99.9% で 30 日 = 43.2 分\", () => {\n    expect(allowedDowntimeMinutes(0.999, MONTH)).toBe(43.2);\n    expect(allowedDowntimeMinutes(0.9999, MONTH)).toBe(4.32);\n    expect(allowedDowntimeMinutes(1, MONTH)).toBe(0);\n    expect(availabilityFromDowntime(43.2, MONTH)).toBeCloseTo(0.999, 10);\n    expect(availabilityFromDowntime(MONTH * 2, MONTH)).toBe(0);\n  });\n  it(\"9 の数\", () => {\n    expect(nines(3)).toBeCloseTo(0.999, 12);\n    expect(nines(5)).toBeCloseTo(0.99999, 12);\n    expect(() => nines(0)).toThrow(AvailabilityError);\n  });\n  it(\"直列は積（下がる）、並列は冗長で上がる\", () => {\n    expect(serial([0.999, 0.9995])).toBeCloseTo(0.9985005, 10);\n    expect(parallel([0.99, 0.99])).toBeCloseTo(0.9999, 10);\n    expect(parallel([0.9])).toBeCloseTo(0.9, 12);\n    expect(() => parallel([])).toThrow(AvailabilityError);\n    expect(() => serial([99.9])).toThrow(\"0〜1\");\n  });\n  it(\"障害の記録: 重なる障害は和集合、期間外は切り取り、除外の停止は数えない\", () => {\n    const ps = 1_000 * MIN;\n    const pe = ps + MONTH * MIN;\n    const outages = [\n      { start: ps + 10 * MIN, end: ps + 30 * MIN }, // 20 分\n      { start: ps + 20 * MIN, end: ps + 40 * MIN }, // 重なり: 合わせて 30 分\n      { start: ps - 100 * MIN, end: ps + 5 * MIN }, // 期間前から: 5 分だけ\n      { start: ps + 100 * MIN, end: ps + 200 * MIN, excluded: true }, // 計画メンテ\n    ];\n    expect(downtimeMinutes(outages, ps, pe)).toBe(35);\n  });\n  it(\"SLA レポート: 達成・残りの許容停止時間（超過なら負）\", () => {\n    const ps = Date.UTC(2026, 3, 1);\n    const pe = ps + MONTH * MIN;\n    const ok = slaReport([{ start: ps, end: ps + 30 * MIN }], ps, pe, 0.999);\n    expect(ok).toMatchObject({\n      met: true,\n      downtimeMinutes: 30,\n      budgetRemainingMinutes: 13.2,\n    });\n    const ng = slaReport([{ start: ps, end: ps + 60 * MIN }], ps, pe, 0.999);\n    expect(ng.met).toBe(false);\n    expect(ng.budgetRemainingMinutes).toBe(-16.8);\n  });\n  it(\"不正な入力は拒否する\", () => {\n    expect(() => allowedDowntimeMinutes(1.5, MONTH)).toThrow(AvailabilityError);\n    expect(() => allowedDowntimeMinutes(0.9, 0)).toThrow(AvailabilityError);\n    expect(() => downtimeMinutes([], 10, 5)).toThrow(AvailabilityError);\n    expect(() => downtimeMinutes([{ start: 5, end: 1 }], 0, 10)).toThrow(\n      AvailabilityError,\n    );\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-29T09:12:29.368Z",
+  "updatedAt": "2026-11-29T09:12:29.368Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "稼働率の目標から期間内に許される停止時間（99.9% で 30 日なら 43.2 分）を出し、停止時間から稼働率を出す。直列構成（積）と並列の冗長構成の合成稼働率、障害の記録（重なりは和集合・期間外は切り取り・計画メンテナンスは除外）からの実績の停止時間と、SLA を達成したか・残りの許容停止時間（超過なら負）を返す。",
+    "useCases": [
+      "稼働率（SLA）の計算（稼働率と許容ダウンタイム・9 の数・直列と並列の合成・障害記録からの実績と SLA 達成の判定）が必要な案件の実装で。",
+      "稼働率の目標から期間内に許される停止時間（99.9% で 30 日なら 43.2 分）を出し、停止時間から稼働率を出す。直列構成（積）と並列の冗長構成の合成稼働率、障害の記録（重なりは和集合・期間外は切り取り・計画メンテナンスは除外）からの実績の停止時間と、SLA を達成したか・残りの許容停止時間（超過なら負）を返す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "availabilityMath",
+      "インフラ",
+      "SLA 稼働率 ダウンタイム 計算 許容",
+      "稼働率 99.9% 停止 時間",
+      "許容 ダウンタイム",
+      "スリーナイン フォーナイン",
+      "直列 並列 可用性",
+      "冗長構成 稼働率",
+      "障害 時間 集計 SLA 違反",
+      "エラーバジェット 残り",
+      "SLA",
+      "稼働率",
+      "SRE",
+      "可用性"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "availabilityMath.ts",
+        "name": "AvailabilityError",
+        "declaration": "export class AvailabilityError"
+      },
+      {
+        "file": "availabilityMath.ts",
+        "name": "allowedDowntimeMinutes",
+        "declaration": "export function allowedDowntimeMinutes(\n  availability: number,\n  periodMinutes: number,\n): number;"
+      },
+      {
+        "file": "availabilityMath.ts",
+        "name": "availabilityFromDowntime",
+        "declaration": "export function availabilityFromDowntime(\n  downtimeMinutes: number,\n  periodMinutes: number,\n): number;"
+      },
+      {
+        "file": "availabilityMath.ts",
+        "name": "nines",
+        "declaration": "export function nines(n: number): number;"
+      },
+      {
+        "file": "availabilityMath.ts",
+        "name": "serial",
+        "declaration": "export function serial(parts: readonly number[]): number;"
+      },
+      {
+        "file": "availabilityMath.ts",
+        "name": "parallel",
+        "declaration": "export function parallel(parts: readonly number[]): number;"
+      },
+      {
+        "file": "availabilityMath.ts",
+        "name": "Outage",
+        "declaration": "export interface Outage {\n  /** 開始・終了（ミリ秒）。重なる障害は合算せず和集合で数える */\n  start: number;\n  end: number;\n  /** 計画メンテナンスなど、SLA の計算から除く停止 */\n  excluded?: boolean;\n}"
+      },
+      {
+        "file": "availabilityMath.ts",
+        "name": "downtimeMinutes",
+        "declaration": "export function downtimeMinutes(\n  outages: readonly Outage[],\n  periodStart: number,\n  periodEnd: number,\n): number;"
+      },
+      {
+        "file": "availabilityMath.ts",
+        "name": "SlaReport",
+        "declaration": "export interface SlaReport {\n  periodMinutes: number;\n  downtimeMinutes: number;\n  availability: number;\n  target: number;\n  /** 目標を満たしたか */\n  met: boolean;\n  /** 残りの許容停止時間（分。負なら超過） */\n  budgetRemainingMinutes: number;\n}"
+      },
+      {
+        "file": "availabilityMath.ts",
+        "name": "slaReport",
+        "declaration": "export function slaReport(\n  outages: readonly Outage[],\n  periodStart: number,\n  periodEnd: number,\n  target: number,\n): SlaReport;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル availabilityMath.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "SLA の定義（計測の窓・除外する停止・部分障害の扱い・返金の条件）は契約で決まるので、この部品は計算のみ。部分障害（一部のユーザーだけ）の重み付け、複数サービスの依存の自動展開、SLO のバーンレートのアラートは含まない（アラートは Prometheus の部品を参照）。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（availabilityMath.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/availabilityMath.ts",
+    "commit": null,
+    "sha256": "6eaba958dd32929b83d27e886bc6d75120187a8d74478159ab42c4c5af65be99",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "availabilityMath.ts",
+      "path": "scripts/catalog/biz-library/availabilityMath.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "c3411bca659732e4699a0d850212d339dd432d4113f7e882bf1bd54250bc49f1",
+    "checkedAt": "2026-11-29T09:13:14.951Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-29T09:12:53.072Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-29T09:13:14.951Z"
+      }
+    ]
+  }
+}
