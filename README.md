@@ -163,8 +163,20 @@ npm run catalog:test-cloud-python -- --no-record                           # Pyt
 - **FastAPI（3 件）:** アプリの土台、Pydantic の CRUD ルーター、JWT 認証
 - **監視（3 件）:** Sentry（Next.js）、Application Insights、OpenTelemetry の Node SDK
 - **Cloudflare Workers（4 件）:** Hono の API、D1 のリポジトリ、Hono RPC のクライアント、Cron と Queues
+- **Express（1 件）:** Express 4 の API の土台（async の例外・リクエスト ID・セキュリティヘッダー・CORS・zod の検証・problem+json・グレースフルシャットダウン）
 - **多言語化（3 件）:** next-intl のルーティングとメッセージ、訳のキーの突き合わせ、日付・数値の書式
 - **テンプレート（2 件）:** 稼働報告書（準委任の時間精算）、業務委託基本契約書（準委任型）。どちらも一般的な雛形で、法的助言ではありません。
+
+案件の穴を埋める部品（依頼文で検索して見つからなかったものから追加。いずれもテスト同梱）は、次のように分野で探せます。
+
+- **経理・人事・税:** 請求の締め日と支払サイト（`billingTerms`）、減価償却（`depreciation`）、予算差異と損益分岐点（`budgetVariance`）、資金繰り予測（`cashflowForecast`）、棚卸資産の原価（`inventoryCosting`）、簡易課税（`simplifiedTax`）、有給休暇（`paidLeave`）、年度・四半期・ISO 週（`fiscalCalendar`）、不動産の利回り（`realEstateYield`）、明細の自動分類（`categorizeTransactions`）
+- **EC・予約・会員:** カート合計（`cartTotals`）、部分返金（`partialRefund`）、キャンセル料とキャンセル待ち（`cancellationPolicy`）、回数券（`ticketBook`）、会員ランク（`memberTier`）、重み付き抽選（`weightedLottery`）、ガチャの天井（`gachaPity`）
+- **認証・権限・運用:** CAPTCHA 検証（`captchaVerify`）、リフレッシュトークンのローテーション（`refreshRotation`）、招待リンク（`inviteLinks`）、期限つき一時権限（`temporaryGrant`）、同意の履歴（`consentLedger`）、メールの正規化（`emailNormalize`）、NG ワード（`ngWordFilter`）
+- **分散処理・基盤:** 分散ロック（`leaseLock`）、冪等なメッセージ消費（`idempotentConsumer`）、順序入れ替わり対策（`sequenceGate`）、再開できるバッチ（`checkpointRunner`）、タグ付きキャッシュ（`taggedCache`）、DataLoader（`dataLoader`）、サガ（`sagaRunner`）、ハッシュリング（`consistentHash`）、並び順キー（`fractionalIndex`）、アラートの重複抑制（`alertDedup`）、オンライン状態（`presenceTracker`）
+- **データ・分析:** A/B テスト（`abExperiment`）、SaaS 指標（`saasMetrics`）、管理図（`controlChart`）、テクニカル指標（`technicalIndicators`）、時系列の集約と間引き（`timeseriesRollup`）、巡回ルート（`routeOptimizer`）、成績の統計（`scoreStats`）、温度の逸脱と積算温度（`temperatureExcursions`）、重複レコードの統合（`recordSurvivorship`）
+- **日本語・出力:** 数値の万・億・漢数字（`jaNumber`）、五十音の並び替え（`jaSort`）、JSON-LD（`jsonLd`）、OGP 画像（`ogpCard`）、リリースノート（`releaseNotes`）、オフライン同期のマージ（`syncMerge`）
+- **言語別:** Python の汎用部品（安全な ZIP 展開・文字コード判定・同時実行数の制限・JSON ログ・原子的な書き込み・和暦・メール・環境変数）、Go の HTTP API の土台（`http_kit`）
+- **文書のひな形:** 議事録・障害報告書・変更管理申請書・WBS とリスク管理表・稟議書・日報と週報・利用規約・プライバシーポリシー・特商法表記・事業計画書・ペルソナとジャーニー（法務の 3 件は骨子で、公開前に専門家の確認が必要）
 
 ```bash
 npm run catalog:test-snippets -- --no-record                               # TypeScript の同梱テスト（vitest）
