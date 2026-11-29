@@ -1,8 +1,8 @@
 # BuildKitの秘密を環境変数参照で渡す計画
 
 ID: 366d0bef-4b75-4774-b879-2c472bc7efae
-Revision: 1
-Fingerprint: c9eb65a4ddc1809925795055e1a7a48c36075af2fdf9555087444d83bde402b1
+Revision: 2
+Fingerprint: 579f0c47a653858ae93fc21e496f273468cefaa48ec29a7f74cae12944454691
 
 ## 用途
 CIの資格情報をBuildKitのシークレット参照に変換し、秘密値を起動引数に含めません。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（buildkitSecretEnvPlan.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

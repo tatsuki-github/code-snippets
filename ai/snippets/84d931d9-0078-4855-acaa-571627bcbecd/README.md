@@ -1,8 +1,8 @@
 # 外部PRと本番ビルドのキャッシュ分離
 
 ID: 84d931d9-0078-4855-acaa-571627bcbecd
-Revision: 1
-Fingerprint: 248706caf6108fa2ce01bba3927c12115f356c904fbcd0a10bbd7d3f652b53b0
+Revision: 2
+Fingerprint: 33b2de5b467182a7a148aacece18d7a52fecdede8d80a2120535cf2b87ec62a2
 
 ## 用途
 CIで検証したリポジトリ・イベント・コミットから、読み書きできるキャッシュ名前空間を分けます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（buildkitCacheTrustScope.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

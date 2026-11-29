@@ -1,8 +1,8 @@
 # 環境間のコンテナイメージ昇格と競合検知
 
 ID: a5a59a05-03d0-4255-9710-db0943ef174f
-Revision: 1
-Fingerprint: e3a63b1ac8cc8237ec27fb1c394d937ff2aab9f22063fdab74acbb71c8432a13
+Revision: 2
+Fingerprint: 5b3bcf7a2315b626cdd8f0ec524e8ea62fcf9dd7af1c6962b36f03faf062fba7
 
 ## 用途
 検証済みのダイジェストを昇格し、現在のタグと期待値の違いや再試行を区別します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（registryImagePromotionCas.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
