@@ -1,0 +1,178 @@
+{
+  "schemaVersion": 2,
+  "id": "b0cec236-7750-45a4-83f7-e0f8aeb0bb8a",
+  "title": "レート制限の判定（トークンバケット・スライディングウィンドウ・状態を渡して返す純粋関数・RateLimit と Retry-After ヘッダー）",
+  "description": "API の呼び出し回数制限の判定を、保存先に依存しない純粋関数で提供する。トークンバケット（バースト許容と毎秒の補充・コスト指定）と、直前の窓の件数を重なり分だけ足すスライディングウィンドウ（窓の境目で倍通さない）を、現在の状態と時刻から「許可か・次の状態・待ち時間・残り」で返す。RateLimit-* と Retry-After のヘッダー値も作る。\n前提・注意: 状態の保存と、複数サーバー間での原子的な更新（Redis の Lua スクリプト・トランザクション）は利用先で行う。キー（ユーザー・IP）の決め方、プロキシ越しの IP の取り方は含まない。スライディングウィンドウは近似で、厳密なログ方式ではない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 容量・補充・巻き戻し・窓の境目の重み・2 窓以上空いた場合・ヘッダーを、同梱テストで確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "レート制限",
+    "API",
+    "Redis",
+    "スロットリング",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "rateLimitWindow.ts",
+      "language": "typescript",
+      "code": "// レート制限の判定ロジック（状態を引数で受け取り、新しい状態を返す純粋関数）。\n// トークンバケットとスライディングウィンドウ（カウンタ近似）。保存先（メモリ・Redis・DB）は利用先で選ぶ。自己完結。\n\nexport interface Decision<S> {\n  allowed: boolean;\n  /** 次の状態（拒否のときも更新されうる） */\n  state: S;\n  /** 拒否のとき、再試行できるまでの目安（ミリ秒）。許可なら 0 */\n  retryAfterMs: number;\n  /** 残り回数（トークン）。小数は切り捨て */\n  remaining: number;\n}\n\n// ---- トークンバケット ----\nexport interface BucketState {\n  tokens: number;\n  /** 最後に補充した時刻（ミリ秒） */\n  at: number;\n}\nexport interface BucketConfig {\n  /** 最大のトークン数（バースト許容量） */\n  capacity: number;\n  /** 1 秒あたりの補充量 */\n  refillPerSec: number;\n}\n\nexport function tokenBucket(\n  state: BucketState | undefined,\n  now: number,\n  cfg: BucketConfig,\n  cost = 1,\n): Decision<BucketState> {\n  if (!(cfg.capacity > 0) || !(cfg.refillPerSec > 0))\n    throw new RangeError(\"capacity と refillPerSec は正の数\");\n  if (!(cost > 0) || cost > cfg.capacity)\n    throw new RangeError(\"cost は 0 より大きく capacity 以下\");\n  const prev = state ?? { tokens: cfg.capacity, at: now };\n  const elapsed = Math.max(0, now - prev.at); // 時計の巻き戻しは補充なし\n  const tokens = Math.min(\n    cfg.capacity,\n    prev.tokens + (elapsed / 1000) * cfg.refillPerSec,\n  );\n  if (tokens >= cost) {\n    const left = tokens - cost;\n    return {\n      allowed: true,\n      state: { tokens: left, at: now },\n      retryAfterMs: 0,\n      remaining: Math.floor(left),\n    };\n  }\n  return {\n    allowed: false,\n    state: { tokens, at: now },\n    retryAfterMs: Math.ceil(((cost - tokens) / cfg.refillPerSec) * 1000),\n    remaining: Math.floor(tokens),\n  };\n}\n\n// ---- スライディングウィンドウ（カウンタ近似）----\nexport interface WindowState {\n  /** 現在の固定窓の開始時刻 */\n  windowStart: number;\n  count: number;\n  /** 直前の固定窓の件数 */\n  prevCount: number;\n}\nexport interface WindowConfig {\n  limit: number;\n  windowMs: number;\n}\n\n/** 直前の窓の件数を、重なっている割合だけ足して数える近似（Cloudflare 方式）。 */\nexport function slidingWindow(\n  state: WindowState | undefined,\n  now: number,\n  cfg: WindowConfig,\n): Decision<WindowState> {\n  if (!Number.isInteger(cfg.limit) || cfg.limit < 1 || !(cfg.windowMs > 0))\n    throw new RangeError(\"limit は 1 以上の整数、windowMs は正の数\");\n  let s = state ?? {\n    windowStart: Math.floor(now / cfg.windowMs) * cfg.windowMs,\n    count: 0,\n    prevCount: 0,\n  };\n  const start = Math.floor(now / cfg.windowMs) * cfg.windowMs;\n  if (start > s.windowStart) {\n    // 1 窓だけ進んだなら今の件数が「直前」、それ以上空いたら直前は 0\n    s = {\n      windowStart: start,\n      prevCount: start - s.windowStart === cfg.windowMs ? s.count : 0,\n      count: 0,\n    };\n  }\n  const overlap = 1 - (now - s.windowStart) / cfg.windowMs;\n  const used = s.prevCount * overlap + s.count;\n  if (used + 1 <= cfg.limit) {\n    const next = { ...s, count: s.count + 1 };\n    return {\n      allowed: true,\n      state: next,\n      retryAfterMs: 0,\n      remaining: Math.max(0, Math.floor(cfg.limit - used - 1)),\n    };\n  }\n  // 窓の終わりまで待てば、直前の窓の重みが減って空く（目安）\n  const retry = Math.max(1, s.windowStart + cfg.windowMs - now);\n  return { allowed: false, state: s, retryAfterMs: retry, remaining: 0 };\n}\n\n/** RateLimit-* / Retry-After ヘッダーの値 */\nexport function rateLimitHeaders(\n  d: Decision<unknown>,\n  limit: number,\n): Record<string, string> {\n  const h: Record<string, string> = {\n    \"RateLimit-Limit\": String(limit),\n    \"RateLimit-Remaining\": String(d.remaining),\n  };\n  if (!d.allowed)\n    h[\"Retry-After\"] = String(Math.max(1, Math.ceil(d.retryAfterMs / 1000)));\n  return h;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import {\n  rateLimitHeaders,\n  slidingWindow,\n  tokenBucket,\n  type BucketState,\n  type WindowState,\n} from \"./rateLimitWindow\";\n\n// 1 人あたり 1 分に 100 回（スライディングウィンドウ）。状態は Redis の hash などに保存する。\nlet w: WindowState | undefined;\nconst d = slidingWindow(w, Date.now(), { limit: 100, windowMs: 60_000 });\nw = d.state;\nconsole.log(d.allowed, rateLimitHeaders(d, 100));\n\n// バーストを 10 回まで許し、毎秒 2 回ずつ回復（トークンバケット）\nlet b: BucketState | undefined;\nconst t = tokenBucket(b, Date.now(), { capacity: 10, refillPerSec: 2 });\nb = t.state;\nconsole.log(t.allowed, t.remaining);\n",
+      "role": "example"
+    },
+    {
+      "name": "rateLimitWindow.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from \"vitest\";\nimport {\n  rateLimitHeaders,\n  slidingWindow,\n  tokenBucket,\n  type BucketState,\n  type WindowState,\n} from \"./rateLimitWindow\";\n\ndescribe(\"rateLimitWindow\", () => {\n  it(\"トークンバケット: 容量まで通し、尽きたら拒否して待ち時間を返す\", () => {\n    const cfg = { capacity: 3, refillPerSec: 1 };\n    let s: BucketState | undefined;\n    for (let i = 0; i < 3; i++) {\n      const d = tokenBucket(s, 0, cfg);\n      expect(d.allowed).toBe(true);\n      s = d.state;\n    }\n    const denied = tokenBucket(s, 0, cfg);\n    expect(denied.allowed).toBe(false);\n    expect(denied.retryAfterMs).toBe(1000);\n  });\n  it(\"トークンバケット: 時間で補充し、容量を超えて貯まらず、時計の巻き戻しでは補充しない\", () => {\n    const cfg = { capacity: 2, refillPerSec: 1 };\n    const empty: BucketState = { tokens: 0, at: 0 };\n    expect(tokenBucket(empty, 500, cfg).allowed).toBe(false);\n    expect(tokenBucket(empty, 1000, cfg).allowed).toBe(true);\n    expect(tokenBucket(empty, 100_000, cfg).remaining).toBe(1); // 2 まで貯まり、1 使って残り 1\n    expect(tokenBucket({ tokens: 0, at: 5000 }, 1000, cfg).allowed).toBe(false);\n  });\n  it(\"トークンバケット: コストを指定でき、不正な設定は拒否する\", () => {\n    expect(\n      tokenBucket(undefined, 0, { capacity: 5, refillPerSec: 1 }, 5).allowed,\n    ).toBe(true);\n    expect(() =>\n      tokenBucket(undefined, 0, { capacity: 5, refillPerSec: 1 }, 6),\n    ).toThrow(RangeError);\n    expect(() =>\n      tokenBucket(undefined, 0, { capacity: 0, refillPerSec: 1 }),\n    ).toThrow(RangeError);\n  });\n  it(\"スライディングウィンドウ: 窓内で上限まで通し、超えたら拒否\", () => {\n    const cfg = { limit: 3, windowMs: 1000 };\n    let s: WindowState | undefined;\n    const results: boolean[] = [];\n    for (let i = 0; i < 5; i++) {\n      const d = slidingWindow(s, 100, cfg);\n      results.push(d.allowed);\n      s = d.state;\n    }\n    expect(results).toEqual([true, true, true, false, false]);\n  });\n  it(\"スライディングウィンドウ: 直前の窓の件数が重なり分だけ効く（窓の境目で一気に倍通さない）\", () => {\n    const cfg = { limit: 10, windowMs: 1000 };\n    const s: WindowState = { windowStart: 0, count: 10, prevCount: 0 };\n    // 次の窓の頭: 直前の 10 件がほぼ丸ごと効くので拒否\n    expect(slidingWindow(s, 1000, cfg).allowed).toBe(false);\n    // 窓の半ば: 直前の 10 件の半分 = 5 が効き、5 件までは通る\n    let cur: WindowState | undefined = s;\n    let ok = 0;\n    for (let i = 0; i < 10; i++) {\n      const d = slidingWindow(cur, 1500, cfg);\n      if (d.allowed) ok++;\n      cur = d.state;\n    }\n    expect(ok).toBe(5);\n  });\n  it(\"スライディングウィンドウ: 2 窓以上空けば直前の件数は 0 になる\", () => {\n    const d = slidingWindow(\n      { windowStart: 0, count: 10, prevCount: 10 },\n      5000,\n      { limit: 10, windowMs: 1000 },\n    );\n    expect(d.allowed).toBe(true);\n    expect(d.state.prevCount).toBe(0);\n  });\n  it(\"ヘッダー: 拒否のときだけ Retry-After（秒に切り上げ）\", () => {\n    expect(\n      rateLimitHeaders(\n        { allowed: true, state: null, retryAfterMs: 0, remaining: 4 },\n        5,\n      ),\n    ).toEqual({ \"RateLimit-Limit\": \"5\", \"RateLimit-Remaining\": \"4\" });\n    expect(\n      rateLimitHeaders(\n        { allowed: false, state: null, retryAfterMs: 1200, remaining: 0 },\n        5,\n      )[\"Retry-After\"],\n    ).toBe(\"2\");\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-29T07:34:31.495Z",
+  "updatedAt": "2026-11-29T07:34:31.495Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "API の呼び出し回数制限の判定を、保存先に依存しない純粋関数で提供する。トークンバケット（バースト許容と毎秒の補充・コスト指定）と、直前の窓の件数を重なり分だけ足すスライディングウィンドウ（窓の境目で倍通さない）を、現在の状態と時刻から「許可か・次の状態・待ち時間・残り」で返す。RateLimit-* と Retry-After のヘッダー値も作る。",
+    "useCases": [
+      "レート制限の判定（トークンバケット・スライディングウィンドウ・状態を渡して返す純粋関数・RateLimit と Retry-After ヘッダー）が必要な案件の実装で。",
+      "API の呼び出し回数制限の判定を、保存先に依存しない純粋関数で提供する。トークンバケット（バースト許容と毎秒の補充・コスト指定）と、直前の窓の件数を重なり分だけ足すスライディングウィンドウ（窓の境目で倍通さない）を、現在の状態と時刻から「許可か・次の状態・待ち時間・残り」で返す。RateLimit-* と Retry-After のヘッダー値も作る。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "rateLimitWindow",
+      "インフラ",
+      "レート制限 スライディングウィンドウ Redis",
+      "API 回数制限",
+      "トークンバケット",
+      "sliding window",
+      "rate limit 判定",
+      "リクエスト 制限 1 分 100 回",
+      "429 Retry-After",
+      "スロットリング",
+      "レート制限",
+      "API",
+      "Redis",
+      "スロットリング"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "rateLimitWindow.ts",
+        "name": "Decision",
+        "declaration": "export interface Decision<S> {\n  allowed: boolean;\n  /** 次の状態（拒否のときも更新されうる） */\n  state: S;\n  /** 拒否のとき、再試行できるまでの目安（ミリ秒）。許可なら 0 */\n  retryAfterMs: number;\n  /** 残り回数（トークン）。小数は切り捨て */\n  remaining: number;\n}"
+      },
+      {
+        "file": "rateLimitWindow.ts",
+        "name": "BucketState",
+        "declaration": "export interface BucketState {\n  tokens: number;\n  /** 最後に補充した時刻（ミリ秒） */\n  at: number;\n}"
+      },
+      {
+        "file": "rateLimitWindow.ts",
+        "name": "BucketConfig",
+        "declaration": "export interface BucketConfig {\n  /** 最大のトークン数（バースト許容量） */\n  capacity: number;\n  /** 1 秒あたりの補充量 */\n  refillPerSec: number;\n}"
+      },
+      {
+        "file": "rateLimitWindow.ts",
+        "name": "tokenBucket",
+        "declaration": "export function tokenBucket(\n  state: BucketState | undefined,\n  now: number,\n  cfg: BucketConfig,\n  cost = 1,\n): Decision<BucketState>;"
+      },
+      {
+        "file": "rateLimitWindow.ts",
+        "name": "WindowState",
+        "declaration": "export interface WindowState {\n  /** 現在の固定窓の開始時刻 */\n  windowStart: number;\n  count: number;\n  /** 直前の固定窓の件数 */\n  prevCount: number;\n}"
+      },
+      {
+        "file": "rateLimitWindow.ts",
+        "name": "WindowConfig",
+        "declaration": "export interface WindowConfig {\n  limit: number;\n  windowMs: number;\n}"
+      },
+      {
+        "file": "rateLimitWindow.ts",
+        "name": "slidingWindow",
+        "declaration": "export function slidingWindow(\n  state: WindowState | undefined,\n  now: number,\n  cfg: WindowConfig,\n): Decision<WindowState>;"
+      },
+      {
+        "file": "rateLimitWindow.ts",
+        "name": "rateLimitHeaders",
+        "declaration": "export function rateLimitHeaders(\n  d: Decision<unknown>,\n  limit: number,\n): Record<string, string>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル rateLimitWindow.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "状態の保存と、複数サーバー間での原子的な更新（Redis の Lua スクリプト・トランザクション）は利用先で行う。キー（ユーザー・IP）の決め方、プロキシ越しの IP の取り方は含まない。スライディングウィンドウは近似で、厳密なログ方式ではない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（rateLimitWindow.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/rateLimitWindow.ts",
+    "commit": null,
+    "sha256": "b907b71c821672ec922731ef021a492efa1477f5fbffe6e2e352d0d241461d97",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "rateLimitWindow.ts",
+      "path": "scripts/catalog/biz-library/rateLimitWindow.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "34dd3cb481066c7d98ea9cbfdca6d73eb64e497d1ed9c1d49203b2c6314d372b",
+    "checkedAt": "2026-11-29T07:35:16.502Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-29T07:34:55.451Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-29T07:35:16.502Z"
+      }
+    ]
+  }
+}
