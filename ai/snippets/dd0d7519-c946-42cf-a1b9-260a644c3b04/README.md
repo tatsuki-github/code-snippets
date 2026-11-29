@@ -1,8 +1,8 @@
 # 定期点検の周期管理（次回の期限・判定による周期の短縮・期限の状態・1 日あたりの上限での作業の平準化。橋・設備・車両）
 
 ID: dd0d7519-c946-42cf-a1b9-260a644c3b04
-Revision: 1
-Fingerprint: 55b6019933bd42a8031bc3165268761829d3adf0619361335f3196d15b299deb
+Revision: 2
+Fingerprint: f1bef3df8b65aa0b514695bc573d24910dc64dc78029505036a7c13746525eba
 
 ## 用途
 前回の期限と実施日から次回の期限を求め（期限内・前倒しの許容内なら前回の期限から数えて周期をずらさず、遅れや早すぎなら実施日から。月末は月末にそろえる）、点検結果の判定（A・B・C・S）で周期を短縮し（C は半分、S は数日後に再点検）、期限までの日数と状態（余裕・近い・超過）を返し、期限の近い順に 1 日あたりの上限に収まるよう稼働日へ割り当てる（入りきらない分は超過として知らせる）純粋関数。
@@ -49,7 +49,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {
