@@ -1574,6 +1574,9 @@ const SPECS: Spec[] = [
       "プロンプトとモデル設定を同じ版として固定し、後から違う内容を同じ版名で公開する操作を拒否します。",
     tags: ["AIプライバシー"],
     aliases: [
+      "プロンプト バージョン 管理 A/B",
+      "プロンプト 版 管理 配布",
+      "プロンプト 変更 履歴 ハッシュ",
       "プロンプト バージョン 管理",
       "プロンプト 版管理",
       "プロンプト 変更履歴",
@@ -3807,7 +3810,15 @@ const SPECS: Spec[] = [
     purpose:
       "LLM 出力から JSON を取り出して JSON Schema 互換の検証を行い、不正なら誤りを伝えて再生成する。",
     tags: ["llm", "json", "schema", "validation"],
-    aliases: ["JSON出力", "情報抽出", "分類", "AI出力検証"],
+    aliases: [
+      "LLM 出力 JSON スキーマ 検証 リトライ",
+      "LLM JSON 出力 zod 検証 再生成",
+      "AI 出力 構造化 型 保証",
+      "JSON出力",
+      "情報抽出",
+      "分類",
+      "AI出力検証",
+    ],
     extra: ["claudeClient"],
     caution:
       "対応するスキーマ機能は主要なものに限る（oneOf/$ref 等は未対応）。ツール利用による強制 JSON 出力の方が堅牢な場合がある。",
@@ -4456,6 +4467,10 @@ const SPECS: Spec[] = [
       "JSON-RPC 2.0 の initialize/ping/tools/list/tools/call を実装し、引数をスキーマ検証、例外は isError で返す。stdio 待受つき。",
     tags: ["mcp", "agent", "tools", "json-rpc"],
     aliases: [
+      "MCP サーバー 自作 ツール 公開",
+      "MCP サーバー TypeScript 雛形",
+      "Claude に ツール を 渡す サーバー",
+      "stdio MCP 最小",
       "MCPサーバー",
       "ツールサーバー",
       "AIエージェント連携",

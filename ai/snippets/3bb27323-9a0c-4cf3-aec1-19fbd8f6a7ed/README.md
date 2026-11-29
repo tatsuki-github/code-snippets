@@ -1,8 +1,8 @@
 # 自作 MCP サーバーの最小テンプレート（stdio）
 
 ID: 3bb27323-9a0c-4cf3-aec1-19fbd8f6a7ed
-Revision: 1
-Fingerprint: 4841c47812795e088f2164c9f62a26484fa387cdd09bcd3ae732013192dbdd3a
+Revision: 2
+Fingerprint: 969f87df5d5a968cb7f847b7b7e6a6fc4f279ca89042ccaf27b886145250c33d
 
 ## 用途
 JSON-RPC 2.0 の initialize/ping/tools/list/tools/call を実装し、引数をスキーマ検証、例外は isError で返す。stdio 待受つき。
@@ -50,7 +50,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # LLM の構造化出力（JSON 抽出・検証・再生成）
 
 ID: b9448f18-a259-4772-86d3-ca89262b74c4
-Revision: 5
-Fingerprint: ef8e1063c9f422249d54327f3f3b28bccdffa0e4fe6c68ee558cd31edb6a5752
+Revision: 6
+Fingerprint: 309c6d51be8349654dc9102d1d21c8d04d7b8dbf608bfde4ab88f7fd1bb4f191
 
 ## 用途
 LLM 出力から JSON を取り出して JSON Schema 互換の検証を行い、不正なら誤りを伝えて再生成する。
@@ -50,7 +50,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {
