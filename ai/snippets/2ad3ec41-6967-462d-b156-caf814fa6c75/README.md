@@ -1,8 +1,8 @@
 # 移行元と移行先の突き合わせ（コレクション + スラッグの照合・足りない/余分・状態と日付の違い・重複。WordPress → EmDash のステータス対応）
 
 ID: 2ad3ec41-6967-462d-b156-caf814fa6c75
-Revision: 1
-Fingerprint: 74cd7775a9ba0a9f9b90ae45fdb7e3c6e26e7f39164aa08823bbea5a4d9fd2b5
+Revision: 2
+Fingerprint: fbe776780acaba32b70a196d3e615de9dc32e01019b432d3b27f80a25b35465c
 
 ## 用途
 移行元（WXR など）と移行先（CMS の一覧）をコレクション + スラッグ（%エンコードのデコード・NFC・小文字で照合）で突き合わせ、足りない・余分・状態の違い・日付の違い（許容差つき。タイムゾーンの取り違えを検出）・移行先の重複・コレクションごとの件数を返す。WordPress のステータスが移行先で何になるか（publish→published、private・pending→draft、未来の future→scheduled）の対応も持つ。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（inventoryDiff.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

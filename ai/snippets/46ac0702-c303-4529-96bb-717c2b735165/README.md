@@ -1,8 +1,8 @@
 # ページネーション（page/limit・カーソル）
 
 ID: 46ac0702-c303-4529-96bb-717c2b735165
-Revision: 2
-Fingerprint: 2ce7f3eb04b4b66315a89ed3745e4b5e47542df205f46b591ef57d4fbef4a660
+Revision: 3
+Fingerprint: e82dff024bd61453b3e55a1822347d8de489052d69353b6fe621bd41f47cde80
 
 ## 用途
 page/limit の安全な解釈と、不透明カーソル（limit+1 方式）による次ページ判定。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（pagination.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # HTTP の単一バイト範囲配信（Range・If-Range・HEAD）
 
 ID: 5a10b94c-c6c4-4f55-aadc-97844e6f019c
-Revision: 1
-Fingerprint: ae0de0c2d5d1d3c455c664d277bc6c76a91427ed726c1612ffd196c3826a05df
+Revision: 2
+Fingerprint: 3c85ab7db7a4879ee526fdfe819ca4acbd98bf36d5ded515e2008eb4cf3a33fd
 
 ## 用途
 選択済みの表現のサイズから、200・206・416 の応答ヘッダーと配信するバイト位置を計算する。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（httpByteRange.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
