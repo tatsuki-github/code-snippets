@@ -1,8 +1,8 @@
 # SCIM 2.0 グループのメンバー差分 PATCH 生成
 
 ID: 51cdcb08-2948-4ed9-a919-e2e3ee133155
-Revision: 1
-Fingerprint: d21037b73de1090d2ebb9f663de9aeb3fd8922389a5cfeceee3735292e340156
+Revision: 2
+Fingerprint: ebe8f552f03c858c0bc183bc6f8778e55ba95a89ec97ab0a3740c17cca2da784
 
 ## 用途
 現在と希望のメンバー ID の集合から SCIM の追加・削除操作を組み立てる。削除フィルター内の ID は JSON 文字列としてエスケープする。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（scimGroupPatch.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # S3 オブジェクト通知のキー復号とsequencer比較
 
 ID: b720b39c-ef60-4453-9bfb-c27b65b1df40
-Revision: 2
-Fingerprint: a2597d635293bcaf155af4a4f4bd8cdda093394ddd6fb1f0307f719122835b61
+Revision: 3
+Fingerprint: 9dc2d2829d14f9c78612c43db8663b9a0b7825bdf79c49cafb4f01d15ad92859
 
 ## 用途
 S3オブジェクト通知のURLエンコードされたキーを復元し、同一キー内の通知順序を比較します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（s3ObjectEvent.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
