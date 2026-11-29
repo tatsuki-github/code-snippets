@@ -1,8 +1,8 @@
 # トークン概算と履歴トリミング
 
 ID: d287ee88-eea1-4b6f-9d3b-c2b903f2f6c2
-Revision: 1
-Fingerprint: 83bf8d26d5e14917f34cfba10f204739a7b8fc6c9efec6d2820cabd563cff698
+Revision: 2
+Fingerprint: ab51dba65d243c5f59821b1685009be0328a875e1716b91584064a33114b5844
 
 ## 用途
 トークン数の概算、会話履歴の予算内トリミング、長文の中央省略。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（tokenBudget.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

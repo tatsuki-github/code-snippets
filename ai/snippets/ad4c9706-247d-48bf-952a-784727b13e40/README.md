@@ -1,8 +1,8 @@
 # 郵便番号の検証と住所検索
 
 ID: ad4c9706-247d-48bf-952a-784727b13e40
-Revision: 1
-Fingerprint: dd76842b12d7835f8370d67a904da3c2d54e848cf79dd0e1f7a237097ded3901
+Revision: 2
+Fingerprint: ee367b6d25dd837e546de6c4964da3cd86724fa124727c0f5c8981af89bd8867
 
 ## 用途
 郵便番号の正規化・検証・整形と、zipcloud API による住所候補の検索。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（postalCode.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

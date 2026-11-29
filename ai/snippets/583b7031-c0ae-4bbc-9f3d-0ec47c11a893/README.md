@@ -1,8 +1,8 @@
 # 動画の固定領域マスキング用 FFmpeg フィルター
 
 ID: 583b7031-c0ae-4bbc-9f3d-0ec47c11a893
-Revision: 1
-Fingerprint: 9a6e23883cd5300e2d9f9cd2288bb6e31e6c06148ae962fdea7037f874834896
+Revision: 2
+Fingerprint: ab3317227d68b07fbe5cf9a441318fcf51fa9af5d0ac9db217c34c846c77403c
 
 ## 用途
 ピクセル矩形とミリ秒区間から FFmpeg の drawbox フィルターを生成する。開始を含み終了を含まない区間で不透明な黒塗りを行う。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（redactionFilter.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

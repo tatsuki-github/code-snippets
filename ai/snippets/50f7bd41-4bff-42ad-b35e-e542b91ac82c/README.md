@@ -1,8 +1,8 @@
 # 電話番号の正規化・種別判定・整形
 
 ID: 50f7bd41-4bff-42ad-b35e-e542b91ac82c
-Revision: 2
-Fingerprint: b9e1ee50603f16199c35ae7a2af60e732b8d33b70632ecb4efdfcbccc9bfce19
+Revision: 3
+Fingerprint: 23e3e811414c46171f1fed42bbfb8a7bf546baafeb4aee59a5a832ea11f8100c
 
 ## 用途
 日本の電話番号を正規化し、携帯/固定/IP/フリーダイヤルの種別判定・整形・E.164 変換を行う。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（jpPhone.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
