@@ -1,8 +1,8 @@
 # AIチャットのトークン予約・実績確定・重複精算
 
 ID: a6180784-f84d-4aa9-ab47-14e64f3cc8c4
-Revision: 2
-Fingerprint: e7901fa9faca94553ba925a528c39ecbb8b1e3b28b07296c7709ff18ed510c8e
+Revision: 3
+Fingerprint: f2484d31144618eadfd4bcebc842226f218edec13d0d372a7a75ae77209f06da
 
 ## 用途
 同時に走る生成のためトークンを先に予約し、実測値で一度だけ精算します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（chatQuotaLease.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

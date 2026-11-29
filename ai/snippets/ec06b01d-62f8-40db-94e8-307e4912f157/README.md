@@ -1,8 +1,8 @@
 # AIレビューの期限順・担当者容量・申請者分離
 
 ID: ec06b01d-62f8-40db-94e8-307e4912f157
-Revision: 1
-Fingerprint: 0fa7ca6d3d5c8c34a096dafa880b3032e3a90580a92e30f554a0e71809cb2bf5
+Revision: 2
+Fingerprint: 0a32576de62d118c302d4b89ea047277c9944190cc417d91298aac18d2f19caa
 
 ## 用途
 レビュー待ちの案件を期限の早い順に、担当可能なレビュアーへ割り当てます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（workflowReviewerCapacity.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

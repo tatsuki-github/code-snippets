@@ -1,8 +1,8 @@
 # ワークフロー再開時の定義版・成果物・依存完了照合
 
 ID: 3c32a21c-469b-4b02-8ebd-0baafe6f05f6
-Revision: 2
-Fingerprint: 07d995e66c35767fceb26d4e5c4ce49a000db8a4e3f9febb0ebe11c012ecfd27
+Revision: 3
+Fingerprint: 737bfc72c7ca61c13e14937a66753e7a35fede95c0a84b3d9cf8af4999be36e3
 
 ## 用途
 中断したワークフローを再開するとき、検証済み成果物のあるステップだけを再利用します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（workflowReplayCheckpoint.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

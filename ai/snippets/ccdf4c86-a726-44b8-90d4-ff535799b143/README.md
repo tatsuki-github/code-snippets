@@ -1,8 +1,8 @@
 # AI会話のコンテキスト上限と不可分なツール履歴
 
 ID: ccdf4c86-a726-44b8-90d4-ff535799b143
-Revision: 1
-Fingerprint: c67dbf204d86f942c8a70f6f527dc6de1166ed369df9e4d15b5b03309fca46a1
+Revision: 2
+Fingerprint: c5b10834aab80b913667fb83dbd0ab70e24a9afe99019bb3e71307a6aa8217aa
 
 ## 用途
 会話の直近履歴を予算内に入れながら、ツール呼び出しと結果の組を途中で切りません。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（chatContextGroups.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
