@@ -1,8 +1,8 @@
 # Modbus RTU 0x03 読み取り応答のCRCとレジスタ復号
 
 ID: c3eb4ab0-22eb-404b-9205-495efb6496c9
-Revision: 1
-Fingerprint: 4c39ec9715e5c2b3b40783930ea652e89c78129ae4c7aa0e5d7c76220930205f
+Revision: 2
+Fingerprint: 987e72fe3bfe34ba7877f510aaf63c4182ddd5d0e4784d3b9b4a226fb4e630ae
 
 ## 用途
 取得済みのModbus RTU応答のCRC・機器アドレス・件数を照合してレジスタを読みます。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（modbusRtuHolding.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

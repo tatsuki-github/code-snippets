@@ -1,8 +1,8 @@
 # JWK 公開鍵のRFC 7638 thumbprintで鍵ローテーション照合
 
 ID: 43c1c957-9767-43ca-9f72-c326c2337a68
-Revision: 1
-Fingerprint: 80516ac6853e944ea3aab06881118004e1f11e9953e5f42bbe8900a12c8a5cce
+Revision: 2
+Fingerprint: 34c4befcdf2a030dda9733264d22ef57a50b30ca3b11f982ac617e3e39816520
 
 ## 用途
 JWKの公開メンバーだけからSHA-256のthumbprintを求め、kidが変わっても同じ鍵を識別します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（jwkPublicThumbprint.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

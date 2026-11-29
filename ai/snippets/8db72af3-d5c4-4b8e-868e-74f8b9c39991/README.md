@@ -1,8 +1,8 @@
 # FASTQ 4行リードのPhred+33品質集計
 
 ID: 8db72af3-d5c4-4b8e-868e-74f8b9c39991
-Revision: 1
-Fingerprint: 6596d20802924f0701522827458dc37e530ecebc5a2d045174be9bbae4483add
+Revision: 2
+Fingerprint: 4047b30551c6d6f761f415bc439ec3f84fd8256f9c46cc2755bdbad6c78f4233
 
 ## 用途
 シーケンサーのFASTQを読み、リードの整合性とQ30以上の塩基割合を集計します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（fastqReadQc.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

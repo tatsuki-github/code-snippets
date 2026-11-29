@@ -1,8 +1,8 @@
 # FASTA 参照配列のストリーム検査とGC集計
 
 ID: 7e6243fc-a3cd-4266-af4d-6a9d94801838
-Revision: 1
-Fingerprint: f45765d4f900b8d0a26cb59716c9f71bcbd7449723abb62a8b9edc9397ccdcdf
+Revision: 2
+Fingerprint: dd3f6a3a319e2fd4536dba2c0e35a04bb7e1e0c02007d93472a4e8fc54df1a97
 
 ## 用途
 参照ゲノムのFASTAを逐次読み、配列ごとの塩基数とGC比を検査します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（fastaReferenceStats.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

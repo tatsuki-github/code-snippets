@@ -1,8 +1,8 @@
 # SRI の最強ハッシュ選択による配信アセット照合
 
 ID: a01d9ca0-4a5b-490b-93a9-26d070c7f27f
-Revision: 1
-Fingerprint: 1cf50e11d30efe9aaa9f86c018d7f06f42714ce9292e61ec5da23a1bfce082be
+Revision: 2
+Fingerprint: 8a3cf8045d94912fb01deb90ceedf40b8961b3ee59a0658097ee15361640776c
 
 ## 用途
 配信前の静的アセットをSRIメタデータと比較し、指定された最強のハッシュだけで判定します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（sriAssetIntegrity.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
