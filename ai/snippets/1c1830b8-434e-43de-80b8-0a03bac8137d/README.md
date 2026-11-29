@@ -1,8 +1,8 @@
 # 文書AIの抽出結果を項目別に照合してレビューへ振り分け
 
 ID: 1c1830b8-434e-43de-80b8-0a03bac8137d
-Revision: 1
-Fingerprint: 8020e89d0c58f28043b05930a94f6f41521438d4317ffb346c032708ad60dd48
+Revision: 2
+Fingerprint: a52176914cd6e9707ee328b64b31d53893c14840406c2b935cfba81787970f3c
 
 ## 用途
 OCRとテキスト抽出が食い違う項目や、根拠が足りない必須項目をレビューへ回します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（docAiFieldReview.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

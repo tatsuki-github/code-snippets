@@ -1,8 +1,8 @@
 # MPEG-DASH SegmentTimeline の負のrepeatと時刻展開
 
 ID: 4fe8282e-cb28-48d8-ba4e-6f4cf721ac56
-Revision: 1
-Fingerprint: 1e745c6118b18bba3f429f7912f8024f94f9d03aeda423c1f3279fdc6bb2806f
+Revision: 2
+Fingerprint: 1a84279b4f6eaf4f7d58182f74cddf87ea19ff48a37e91b93c6565b84a24a3e4
 
 ## 用途
 MPDのSegmentTimelineから、取り出すセグメントの時刻と長さを展開します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（dashSegmentTimeline.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

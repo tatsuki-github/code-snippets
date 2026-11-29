@@ -1,8 +1,8 @@
 # 常駐エージェントの本人向け活動一覧
 
 ID: 14640c39-1da8-4f09-b04a-082ba5809f74
-Revision: 1
-Fingerprint: 7f9cb1048997e36a230314157c875ee8933f685ed970b46024277aca50d75f2b
+Revision: 2
+Fingerprint: bedc8b04f823adf4be1d5e0dac806de94d7f9b41faa2ca78c531c2775ab3d417
 
 ## 用途
 本人の操作履歴を実行・世代単位に絞り、同じ実行の最新状態と確認が必要な操作を返します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（agentActivityView.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

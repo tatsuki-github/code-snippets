@@ -1,8 +1,8 @@
 # 常駐リサーチボットのウォッチリスト差分検知
 
 ID: 452ed445-0181-4a7e-a757-50a0f6edf450
-Revision: 1
-Fingerprint: eaa554de3606b61d364a211a801db1216a0e1d5fee588a5fe97a6742646aa2c8
+Revision: 2
+Fingerprint: bc30c0ba4af6a41b3032ce37a9fca5d25512b93fe09df923cf64e512e239223b
 
 ## 用途
 監視項目ごとに観測履歴を保存し、一時的な欠落を待ってから変更を通知します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（assistantWatchlistChanges.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

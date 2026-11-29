@@ -1,8 +1,8 @@
 # メール下書きと送信承認の内容照合
 
 ID: 7f82abe1-047d-40f6-b5d3-382b3174ca15
-Revision: 1
-Fingerprint: e12ae073c15d93a002391b32ce5dcd82b63b3d3b0e885d887427ac5959e65b1b
+Revision: 2
+Fingerprint: 23c71ce81e070e10b5bfa3970515769f61497568781d29abf3023ad7cd82b2e2
 
 ## 用途
 承認後に宛先や件名、本文が変わっていないことをハッシュと有効期限で確かめ、送信計画を作ります。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（agentDraftApprovalBinding.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

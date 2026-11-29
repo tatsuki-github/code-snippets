@@ -1,8 +1,8 @@
 # リサーチボットの根拠鮮度と矛盾チェック
 
 ID: 8c6fe0c1-4eca-4bdb-97dc-16d31cb72f2d
-Revision: 1
-Fingerprint: 1735a1eb6336739b626f20ccadc9a6a9c2b2b0e23881f478a3c661799e8305eb
+Revision: 2
+Fingerprint: c3208f6ca3d854d411f71416d85f82f1915ee8f37696ec9d1551d4124296667c
 
 ## 用途
 主張ごとに有効な期間内の出典を絞り、賛否が混在する主張を確認待ちに回します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（assistantResearchEvidence.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
