@@ -1,8 +1,8 @@
 # 起動前コンテナのDocker設定照合
 
 ID: cc0fb4f8-69b9-4942-b31f-914a6011841d
-Revision: 1
-Fingerprint: 941c3fc2cdedd2be47ecdaf664d8672737733e338161518fa5cb4832cd63f417
+Revision: 2
+Fingerprint: 1d96237c8802039b7b5bea6a8f6a224ef943cbaeca338bad731ec6c80a613cc3
 
 ## 用途
 Docker inspectの出力を読み、起動前にネットワーク、特権、マウント、制約の設定を照合します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（dockerJobRuntimeInspection.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # Docker隔離コンテナの作成・検査・実行・削除
 
 ID: 3bbb95f3-8372-4204-a9e1-78b84ddb5332
-Revision: 1
-Fingerprint: 0079dbe68d2fcc35dc236068a2fcebaea1705a196bf901cd1ac11b9866f85f05
+Revision: 2
+Fingerprint: bac6fe51f94475577cba8b8eb9b888ed606247c5cd5babb6aa1f762c781a8c90
 
 ## 用途
 作成した不変IDで設定を照合し、制約に合うコンテナだけを実行して、成功・失敗に関係なく削除します。
@@ -46,12 +46,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（dockerVerifiedContainerRun.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

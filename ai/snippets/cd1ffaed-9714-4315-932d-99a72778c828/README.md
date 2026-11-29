@@ -1,8 +1,8 @@
 # 有人引き継ぎ要約の会話引用検証と連絡先マスク
 
 ID: cd1ffaed-9714-4315-932d-99a72778c828
-Revision: 1
-Fingerprint: 9632428618df59da32a3f96fe5b4863f7d4ec76115b367765b67dc34e7ff4fbd
+Revision: 2
+Fingerprint: 0155d6bbd62578db80abd5fbb79f62ef865101fd7668c8dbd81b5b3e0139dc75
 
 ## 用途
 要約が参照する発言を照合し、担当者に渡す抜粋から連絡先をマスクします。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（handoffEvidencePacket.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

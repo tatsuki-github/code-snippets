@@ -1,8 +1,8 @@
 # 多言語チャットの言語交渉と有人キュー振り分け
 
 ID: 27451036-481c-4d97-948d-4dad8794a018
-Revision: 1
-Fingerprint: bd1a3994dbe30da8d09c79f0a6d975726acc88d58391964ccd59a7100b77a2f0
+Revision: 2
+Fingerprint: b88cf798e94eca46ce72148fe1984f22930891538275c494454b1980e728617f
 
 ## 用途
 利用者の言語希望に対応できる有効なキューへ振り分け、該当言語が閉じていれば受付に残します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（chatLocaleQueue.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
