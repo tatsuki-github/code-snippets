@@ -1,8 +1,8 @@
 # IPv4・IPv6 CIDR のアドレス区間と重複検査
 
 ID: bfb4fbd2-90ec-48e2-85d0-f491792b6e0e
-Revision: 2
-Fingerprint: ceaff2f293e62f9a24d99f39d83b085255cab2c9712dd62533029b8343e36043
+Revision: 3
+Fingerprint: 74273d763f73656673eb96c72907c7f3e4fa25d476c9bbfc1dd588eea2cda07d
 
 ## 用途
 アクセス許可リストのIPv4とIPv6のCIDRを正規化して、重なる範囲を確認します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（cidrOverlap.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: stale
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+状態: current
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

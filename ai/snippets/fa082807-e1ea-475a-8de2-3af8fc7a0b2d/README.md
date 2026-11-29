@@ -1,8 +1,8 @@
 # SMPTE ドロップフレームのフレーム番号変換
 
 ID: fa082807-e1ea-475a-8de2-3af8fc7a0b2d
-Revision: 1
-Fingerprint: 0c69ebf29d32527931096da12fe37a4040229e1904b18ff422f61ffcb79c05fe
+Revision: 2
+Fingerprint: bdba157428b81d68a1112c7c78b2325a44672038dff3c6ec2e81d3e9bcfe7f5e
 
 ## 用途
 放送素材の29.97／59.94 fpsタイムコードを、欠番を考慮して連続フレーム番号に変換します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（smpteDropframe.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

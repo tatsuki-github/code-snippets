@@ -1,8 +1,8 @@
 # ISO 6346 コンテナ番号のOCR後チェック
 
 ID: f6bbc47d-701f-4477-bc63-038e93b8e72f
-Revision: 1
-Fingerprint: d272b1a43e352e7f72b2b0a1ef6b0caff39df8d23f379e4b0b9889e6d5f96899
+Revision: 2
+Fingerprint: 6700d8dd5337205801c2b61976113e5f9a29cca0ccf750c46a091e596c05f071
 
 ## 用途
 コンテナ番号を正規化し、OCRで読み取った番号のチェックディジットを照合します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（iso6346Container.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

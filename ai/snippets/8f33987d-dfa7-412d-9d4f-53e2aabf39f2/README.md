@@ -1,8 +1,8 @@
 # RIFF WAVE PCM のチャンク境界とサンプル数検査
 
 ID: 8f33987d-dfa7-412d-9d4f-53e2aabf39f2
-Revision: 2
-Fingerprint: 6cad4484cdcda92e964903b5493ae8b1f1b471c7977359404479d59e23407375
+Revision: 3
+Fingerprint: fddbeb5f592a0b923e7ce36b70e32f755a1c3f13bb585c625b3c04afdfdaee51
 
 ## 用途
 WAVE音源のチャンクをたどり、PCM形式、1フレームの幅、サンプル数を照合します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（wavPcmLayout.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # Unified diff のhunk範囲と変更行数の検査
 
 ID: db3d5aeb-c670-4f1f-beb7-f5e827fb5054
-Revision: 1
-Fingerprint: 620dc645bf38d56ed60115a6065ed1ab35ee74a06ab03493e560cca23a0043b4
+Revision: 2
+Fingerprint: d169a1a960de8a5843ad9b2027a4406ac66485ee59c22b97763329c8c3c82eb6
 
 ## 用途
 単一ファイルのunified diffを読み、hunkヘッダーと実際の変更行数の整合性を確認します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（unifiedDiffHunks.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # Intel HEX のチェックサム・アドレス・重複区間の検査
 
 ID: 487396dc-b0bc-469e-9f41-a2d981d82154
-Revision: 1
-Fingerprint: fbd9f70540d31e53975656a5a778ee8ff73cfbf7c4b757221d9ca9d94b05ce7e
+Revision: 2
+Fingerprint: 0e80b699f7a9334e2c03d990c72e620fc7b9e1da5b630054d36daa141bc5072c
 
 ## 用途
 ファームウェアのIntel HEXを検査し、実機へ書き込む前のアドレス区間を抽出します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（intelHexSegments.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

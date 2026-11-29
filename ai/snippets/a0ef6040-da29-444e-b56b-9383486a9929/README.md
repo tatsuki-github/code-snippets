@@ -1,8 +1,8 @@
 # ISBN-10とISBN-13の照合による書誌キー統一
 
 ID: a0ef6040-da29-444e-b56b-9383486a9929
-Revision: 1
-Fingerprint: 83f04ad0ee31e240052dd353e0136d4774f63c6a6708868294646252f0fa88fa
+Revision: 2
+Fingerprint: 00f806b5dba1ac141def3e23d3bd9ed44425e8cde199f5492abaf6a3f839def3
 
 ## 用途
 書籍カタログでISBNの検査桁を確認し、10桁と13桁で重複する書誌を同じキーにします。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（isbnCatalogKey.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

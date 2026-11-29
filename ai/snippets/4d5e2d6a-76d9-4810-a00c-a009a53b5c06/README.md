@@ -1,8 +1,8 @@
 # DNS SOA シリアルの周回と順序未定義の比較
 
 ID: 4d5e2d6a-76d9-4810-a00c-a009a53b5c06
-Revision: 1
-Fingerprint: ec5076db059d01d6a45a36bb965010a9016ca212a962384724729a747d13e018
+Revision: 2
+Fingerprint: 5d6b3e0302a0656ae1d944584fdabde4fbc67861bc9ea33603606d7907a02dc6
 
 ## 用途
 ゾーン転送のSOAシリアルを、32ビットの周回を考慮して比較します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（dnsSerialArithmetic.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

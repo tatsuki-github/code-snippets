@@ -1,8 +1,8 @@
 # NMEA GGA のチェックサムと緯度経度の復元
 
 ID: dd9fabc7-d145-459a-8e5f-88264f3297c6
-Revision: 1
-Fingerprint: 28dbe33f6619bf7eb0dd488f1e29a4b76880d609fc10661e511f6fbb2d39e184
+Revision: 2
+Fingerprint: a432da89425e4461936d6de0968f8f6bf371633765f79b8de36a9461a972b91d
 
 ## 用途
 GPS受信機のGGA文を検査し、測位できた行から緯度経度と高度を取り出します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（nmeaGgaFix.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
