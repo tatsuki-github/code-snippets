@@ -1,8 +1,8 @@
-# eslintFlatReactConfig
+# ESLint のフラット設定（React + TypeScript）
 
 ID: b430b764-e079-4b1f-8563-47522320bc43
-Revision: 1
-Fingerprint: d8c4d45b69ce5f351c1ed2982ecb12b7b4af2080a2a7d00a306fc17b7aa73228
+Revision: 2
+Fingerprint: f13b2d1aedf74130c57d8bf150bec4aaed4449a1c58f2d32fbf9ee18a5dd1f34
 
 ## 用途
 React・TypeScript 向けの ESLint flat config。
@@ -47,7 +47,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

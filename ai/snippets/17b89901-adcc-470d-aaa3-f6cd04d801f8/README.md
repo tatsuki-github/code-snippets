@@ -1,8 +1,8 @@
-# tailwindExtendedConfig
+# Tailwind CSS の設定（色・フォント・アニメーションの拡張）
 
 ID: 17b89901-adcc-470d-aaa3-f6cd04d801f8
-Revision: 1
-Fingerprint: a67bbfd2b6d2971fac652a178164e33e67a6929c3210a086c387a35567bde8d2
+Revision: 2
+Fingerprint: b95493b642e3c2edbfac40b9518674d24f5965235c6e99c3396d0c8048141bb5
 
 ## 用途
 テーマ拡張を含む Tailwind 設定の雛形。
@@ -43,7 +43,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
-# viteReactConfig
+# Vite + React の設定（vite.config）
 
 ID: 488c5a51-2e28-492c-9c99-817f7f7a8851
-Revision: 1
-Fingerprint: 7691844eb31e4fab00028ead2fce9521c63542ce16e5f6f4e19e7387ce54be79
+Revision: 2
+Fingerprint: 92091ba42f2062c9580c53f16977a1dbb2c5cf58533a230079cdda95c3e27c74
 
 ## 用途
 React + Vite の設定（API プロキシ・ビルド出力）の雛形。
@@ -44,7 +44,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

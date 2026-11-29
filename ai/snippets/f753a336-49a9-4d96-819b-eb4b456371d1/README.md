@@ -1,8 +1,8 @@
-# azureStaticWebAppsRoutes
+# Azure Static Web Apps のルーティング設定（認証・ロール・リダイレクト・ヘッダー）
 
 ID: f753a336-49a9-4d96-819b-eb4b456371d1
-Revision: 1
-Fingerprint: 78bc3ea2939b1ab1766d26368486b5a16238a64d67061fba1bef31df8d16d04c
+Revision: 2
+Fingerprint: 8f3f097d52623bdefb7862b9ce05936bc5664a180c14ecfcb164d459dcb43794
 
 ## 用途
 SPA のフォールバックとヘッダーを定義する Azure Static Web Apps 設定。
@@ -43,7 +43,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

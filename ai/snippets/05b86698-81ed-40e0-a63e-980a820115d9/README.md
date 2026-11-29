@@ -1,8 +1,8 @@
-# publishGuardTrigger
+# 公開できるのは検証済みのバージョンだけにする DB トリガー（PostgreSQL）
 
 ID: 05b86698-81ed-40e0-a63e-980a820115d9
-Revision: 1
-Fingerprint: 3a563b5d9d5f8c92e9004e87f4b7829d4fc8ab609284b3761e5d682dabdfaa85
+Revision: 2
+Fingerprint: 333db7c2aac623f61e6941c1dae3a196a628912b3775dd5de4e0e82a1509f5b4
 
 ## 用途
 検証済みの公開バージョンだけを有効化できるようにするガード用トリガー。
@@ -44,7 +44,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

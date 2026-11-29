@@ -1,8 +1,8 @@
-# dockerComposeBackendFrontend
+# docker compose（バックエンドとフロントエンドの開発環境）
 
 ID: 126f88c2-8c42-403e-87e6-027da813eca4
-Revision: 1
-Fingerprint: 47d75c5f7e1569d285bbf825f2ad9bbd60785d2cc0f14d6607ec378bdd19e1f3
+Revision: 2
+Fingerprint: d0652eec3ee43d378b43b1d93ae96315f45624c2c320e30e1480319695ddfe73
 
 ## 用途
 バックエンドとフロントエンドをまとめて起動する docker-compose。
@@ -46,7 +46,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

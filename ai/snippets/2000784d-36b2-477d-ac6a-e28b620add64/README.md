@@ -1,8 +1,8 @@
-# immutablePublishedRecordsTrigger
+# 公開済みレコードを更新・削除できなくする DB トリガー（PostgreSQL）
 
 ID: 2000784d-36b2-477d-ac6a-e28b620add64
-Revision: 1
-Fingerprint: e305b5729424dbb9f9128909bfe5b16bf0aa5cdbb3e147aaaf5816744b4aa236
+Revision: 2
+Fingerprint: 48778e3a34732f0b215066579eb9370640996e2d06915fc5fd0e2464772991df
 
 ## 用途
 公開済みバージョンのレコードを更新・削除できなくするトリガー関数。
@@ -44,7 +44,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

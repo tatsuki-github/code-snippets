@@ -1,8 +1,8 @@
-# gitPullAll
+# 複数の git リポジトリを一括で最新にするスクリプト（ff-only・ログ付き）
 
 ID: 88f3ed57-ecdd-4ae1-afb5-ce30cee78c06
-Revision: 1
-Fingerprint: 91c529f9dd13a02e68814c4fac6cd3913064c58788082c5e1368a9a7c4b3e4c0
+Revision: 2
+Fingerprint: e7294ac04c1e2aff5af2101511b395507a0c53cfe74e9bcff88f8d4be87796aa
 
 ## 用途
 ホーム配下の全 git リポジトリに ff-only の git pull を行い、ログに残す。
@@ -41,7 +41,7 @@ Runtime: node; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

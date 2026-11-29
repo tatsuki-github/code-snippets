@@ -1,8 +1,8 @@
-# startLocalRedis
+# ローカル開発用の Redis を Docker で起動するスクリプト
 
 ID: 56972eeb-2244-49d5-b0b9-b4a3c25db08d
-Revision: 1
-Fingerprint: cc39045cee435dd62cef0736b6defa6a373ed87ec80d20dcb71f9bf2834aed49
+Revision: 2
+Fingerprint: d4469f28288f2e49333f248b5e0f4ecf9c418bc8498ca668b3e63c1acd8bfd58
 
 ## 用途
 ローカル開発用の Redis を Docker で起動する。
@@ -44,7 +44,7 @@ Runtime: node; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

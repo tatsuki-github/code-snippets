@@ -1,8 +1,8 @@
-# githubActionsCleanupCaches
+# GitHub Actions のキャッシュを定期的に掃除するワークフロー
 
 ID: f7b8f7c7-460c-49c1-9de5-74f7956019a4
-Revision: 1
-Fingerprint: fe8859ee744bb1f1b3e2205d5d679f3d4049e6f41d48a272eca8fb62ec4a65ca
+Revision: 2
+Fingerprint: 6c7958a15ca7bee6002e9b2c4f4cd0da9616a50fa8d75382bf5b5da2c7c38f2d
 
 ## 用途
 GitHub Actions のキャッシュを定期的に掃除するワークフロー。
@@ -43,7 +43,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

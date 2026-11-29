@@ -1,8 +1,8 @@
-# azureFunctionsHostJson
+# Azure Functions の host.json（ログ・タイムアウト・拡張バンドル）
 
 ID: b2fbcaf3-8d82-4a6b-92c4-0bdfbaceab97
-Revision: 1
-Fingerprint: 8dda102dfea867f3c1f4a5abe2782f6e80d49d1b7c51910813be3c17ddfcf65d
+Revision: 2
+Fingerprint: e8ebbbde324be228af496fc33a374b171c7de15bd6a4c20c93fa99a8c9e56acf
 
 ## 用途
 Azure Functions の host.json（ログ・拡張バンドル）。
@@ -43,7 +43,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

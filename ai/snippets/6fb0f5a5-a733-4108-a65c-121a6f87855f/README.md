@@ -1,8 +1,8 @@
-# flushLocalRedis
+# ローカルの Redis の中身を全部消すスクリプト（開発専用）
 
 ID: 6fb0f5a5-a733-4108-a65c-121a6f87855f
-Revision: 1
-Fingerprint: 0844651a8eb559851bf769aa778846e27a6b4d7108c4e49c9aede5b2651773aa
+Revision: 2
+Fingerprint: 0498bb1625bc723cee6bb678c104b9a8caa7fe10486135a0106483c2a01865ee
 
 ## 用途
 ローカルの Docker 上の Redis コンテナを探して FLUSHALL する。
@@ -44,7 +44,7 @@ Runtime: node; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

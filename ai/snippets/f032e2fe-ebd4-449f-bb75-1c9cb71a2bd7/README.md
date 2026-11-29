@@ -1,8 +1,8 @@
-# azureStaticWebAppsSpaFallback
+# Azure Static Web Apps の SPA フォールバック設定（staticwebapp.config.json）
 
 ID: f032e2fe-ebd4-449f-bb75-1c9cb71a2bd7
-Revision: 1
-Fingerprint: 8ee755952df2da52bf4bb309838f3ecd7ffa6f087161016a7b3b3e0d8dc6a3ff
+Revision: 2
+Fingerprint: 78d738e444b5a208da011657e7819760e53ba9fd5d7ed4a2f0b54bcacf04eab3
 
 ## 用途
 SPA フォールバックと静的資産除外の最小設定。
@@ -43,7 +43,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

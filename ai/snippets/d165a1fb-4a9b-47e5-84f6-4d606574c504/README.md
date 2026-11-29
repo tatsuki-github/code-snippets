@@ -1,8 +1,8 @@
-# supabaseStorageSignerPolicy
+# Supabase Storage の読み取りを特定の技術アカウントだけに許可するポリシー
 
 ID: d165a1fb-4a9b-47e5-84f6-4d606574c504
-Revision: 1
-Fingerprint: a5a9cdcf8b3a94581412134197a7c01c7a2951c5b40b962bab1d421d0dcecea2
+Revision: 2
+Fingerprint: 5357d3e19a265d993e4412421bfa5438b3104bf8d06eca6734d8483b0dff81d2
 
 ## 用途
 app_metadata の値を持つ技術アカウントにだけ Storage の読み取りを許可するポリシー。
@@ -44,7 +44,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

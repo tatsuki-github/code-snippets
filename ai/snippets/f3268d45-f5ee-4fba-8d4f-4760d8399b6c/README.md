@@ -1,8 +1,8 @@
-# pgTrgmSearchDocument
+# PostgreSQL の部分一致検索を速くする（pg_trgm と検索用の列・GIN 索引）
 
 ID: f3268d45-f5ee-4fba-8d4f-4760d8399b6c
-Revision: 1
-Fingerprint: 7a712903a9830d1ad84ebea5f47d7f861d73887e372c6781bb68a2e9b695b1e7
+Revision: 2
+Fingerprint: f41f48dc3caad7a0890fa603fb85a05051fa6848933e94ba3bcbfd4586a00e88
 
 ## 用途
 pg_trgm と検索用列で ILIKE 部分一致を DB 側で高速化する。
@@ -41,7 +41,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

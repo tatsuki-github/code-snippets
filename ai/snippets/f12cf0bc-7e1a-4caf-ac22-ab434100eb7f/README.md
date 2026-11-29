@@ -1,8 +1,8 @@
-# githubActionsDataValidation
+# GitHub Actions でデータ（JSON・CSV など）を検証するワークフロー
 
 ID: f12cf0bc-7e1a-4caf-ac22-ab434100eb7f
-Revision: 1
-Fingerprint: 18deb4bd42682cacbc93051d5656d470156ac5104d5d68baffa1d107307c1555
+Revision: 2
+Fingerprint: e826ee7161d059b42daa68c06270bcfd61c8633b7499e83e860a345472730d1d
 
 ## 用途
 データ検証スクリプトを PR で実行するワークフロー。
@@ -43,7 +43,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

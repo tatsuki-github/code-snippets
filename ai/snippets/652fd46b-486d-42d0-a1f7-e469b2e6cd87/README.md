@@ -1,8 +1,8 @@
-# nodeFrontendDockerfile
+# Dockerfile（Node.js のフロントエンド・ビルドして配信）
 
 ID: 652fd46b-486d-42d0-a1f7-e469b2e6cd87
-Revision: 1
-Fingerprint: f52088b7ecbae68183fd46fd587dc7c97e10a05764473aa9127db31001c71756
+Revision: 2
+Fingerprint: 44adb09e551715e36afb5432cca958b1227d1b9568047850b5b16a95931dbccb
 
 ## 用途
 フロントエンドをビルドして配信する Dockerfile。
@@ -43,7 +43,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

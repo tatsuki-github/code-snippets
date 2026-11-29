@@ -1,8 +1,8 @@
-# supabaseRlsAdminPolicies
+# Supabase の RLS ポリシー（公開データは全員が閲覧・変更は管理者だけ）
 
 ID: a897e0ff-ec29-4602-aa65-e2639cdb961a
-Revision: 1
-Fingerprint: b6b6f2b67b7dae8e82ed9f615b1044fcad3af9476fe9d5df8bac64658f94523e
+Revision: 2
+Fingerprint: c862fa38739ec506b63df90b1758f44e7587bc02b492839aab8dca7dd3ab77d4
 
 ## 用途
 Supabase Data API 向けに、公開データは全員が閲覧・管理者のみ変更できる RLS ポリシーを定義する。
@@ -41,7 +41,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

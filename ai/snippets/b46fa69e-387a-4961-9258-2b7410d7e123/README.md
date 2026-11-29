@@ -1,8 +1,8 @@
-# githubActionsClaudeCode
+# GitHub Actions で Claude Code を動かすワークフロー
 
 ID: b46fa69e-387a-4961-9258-2b7410d7e123
-Revision: 1
-Fingerprint: bc02e3166cc7786bb0eeee25ac6ca8a2278025a38e1968a3ea652a5bccdd265b
+Revision: 2
+Fingerprint: 1d4d5b58d2c51b56a1d73a369ae140bc56f6f547cc89c51953dde12c7c0d1618
 
 ## 用途
 Issue・PR のコメントから Claude Code を起動するワークフロー。
@@ -43,7 +43,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
-# pythonNodeBackendDockerfile
+# Dockerfile（Python・Node.js のバックエンド）
 
 ID: 0c61e38d-4f24-463f-bb8a-0afa9c354f48
-Revision: 1
-Fingerprint: ed216199b35d39ccc93678c5f8d3b10d343c82ec9103ed5c1dbc9f1015fb0a61
+Revision: 2
+Fingerprint: cd5f1acb0deb1c7b05f863a5a71db41c2a2906bfe61936060c0662e08805ccae
 
 ## 用途
 Python バックエンドに Node.js も同梱する Dockerfile。
@@ -43,7 +43,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {
