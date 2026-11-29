@@ -1,8 +1,8 @@
 # カンバンボードの状態操作（列の間と列の中の移動・仕掛かり数の上限 WIP リミット・追加と削除・元の盤面を変えない）
 
 ID: 65fc45b1-fb47-49d9-80b6-310fe2f2cb57
-Revision: 1
-Fingerprint: 044a9c232ece03dd064c3cc6c17d06c095057bd431c711fa5f0e4aca9be1925d
+Revision: 2
+Fingerprint: 56bd7ca49941baf5f4ab300448ba9e7cdc08af4ab17a16d17e817eb646cffaff
 
 ## 用途
 カンバン（タスクボード）の盤面を、列の間・同じ列の中でカードを指定位置へ動かす純粋関数で扱う。仕掛かり数の上限（WIP リミット）を超える移動は拒否し（許可して超過の列を返す選択もできる）、列ごとの件数と ok / full / over の状態、カードの追加（重複 ID と WIP 超過は拒否）と削除を提供する。元の盤面は変更しない（React の状態にそのまま使える）。
@@ -50,7 +50,6 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 - typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
