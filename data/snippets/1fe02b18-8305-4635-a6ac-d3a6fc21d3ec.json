@@ -1,0 +1,170 @@
+{
+  "schemaVersion": 2,
+  "id": "1fe02b18-8305-4635-a6ac-d3a6fc21d3ec",
+  "title": "経費精算の規程チェック（費目ごとの 1 件・1 日の上限・領収書が必要な金額・承認が必要な金額・日当の計算）",
+  "description": "経費の明細を、費目ごとの規程（1 件の上限・1 日の上限・領収書が必要になる金額・承認が必要な金額）に照らして、支払える金額（上限で切った額）と、規程に反した理由のコードを返す。1 日の上限は同じ費目・同じ日の明細を日付順に累計して判定する。職位ごとの日額表から日当も出す。\n前提・注意: 規程の内容（上限・領収書や承認の基準・日当の額）は会社ごとに違うため、引数で渡す設計。税務上の判断（交際費の損金算入限度・インボイスの要否・源泉徴収）は含まない。為替換算・消費税の按分は呼び出し側で行う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 1 件・1 日の上限（累計と翌日の分離）・領収書と承認のしきい値の境界・規程にない費目・日当を、手計算と照合する同梱テストで確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "日本向け",
+    "経費精算",
+    "規程",
+    "出張",
+    "日当",
+    "経理",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "expensePolicy.ts",
+      "language": "typescript",
+      "code": "/**\n * 経費精算の規程チェック（費目ごとの 1 件の上限・1 日の上限・領収書が必要な金額・承認が必要な金額）と、日当の計算。外部ライブラリ不要。金額は円の整数。\n * 明細を日付順（同日は ID 順）に処理し、支払える金額（上限で切った額）と、規程に反した理由のコードを返す。\n * 理由: unknown-category（規程にない費目・支払 0）、over-item-limit（1 件の上限超え）、over-daily-limit（1 日の上限超え）、receipt-required（領収書なし）、approval-required（承認が必要な金額）\n * 規程の内容は会社ごとに違うので、規程は引数で渡す。\n */\nexport class ExpensePolicyError extends Error {}\nconst fail = (m: string): never => { throw new ExpensePolicyError(m); };\n\nexport type ExpenseRule = { category: string; perItemLimit?: number; dailyLimit?: number; /** この金額を超える明細は領収書が必要。 */ receiptRequiredOver?: number; /** この金額以上の明細は事前の承認が必要。 */ approvalFrom?: number };\nexport type ExpenseLine = { id: string; date: string; category: string; amount: number; hasReceipt: boolean };\nexport type ExpenseIssue = 'unknown-category' | 'over-item-limit' | 'over-daily-limit' | 'receipt-required' | 'approval-required';\nexport type ExpenseResult = { id: string; amount: number; payable: number; issues: ExpenseIssue[] };\n\nconst nonNeg = (n: number | undefined, what: string) => { if (n !== undefined && (!Number.isSafeInteger(n) || n < 0)) fail(`${what} は 0 以上の整数（円）で指定してください`); };\n\nexport function checkExpenses(lines: readonly ExpenseLine[], rules: readonly ExpenseRule[]) {\n  const byCategory = new Map<string, ExpenseRule>();\n  for (const r of rules) {\n    if (!r.category || byCategory.has(r.category)) fail(`費目が空か重複しています: ${r.category}`);\n    for (const [k, v] of [['1 件の上限', r.perItemLimit], ['1 日の上限', r.dailyLimit], ['領収書の要否の金額', r.receiptRequiredOver], ['承認の金額', r.approvalFrom]] as const) nonNeg(v, `${r.category} の${k}`);\n    byCategory.set(r.category, r);\n  }\n  const ids = new Set<string>();\n  for (const l of lines) {\n    if (!l.id || ids.has(l.id)) fail(`明細 ID が空か重複しています: ${l.id}`);\n    ids.add(l.id);\n    if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(l.date) || Number.isNaN(Date.parse(l.date))) fail(`日付は YYYY-MM-DD で指定してください: ${l.id}`);\n    nonNeg(l.amount, `明細 ${l.id} の金額`);\n    if (typeof l.hasReceipt !== 'boolean') fail(`明細 ${l.id} の領収書の有無が不正です`);\n  }\n  const used = new Map<string, number>();\n  const results = new Map<string, ExpenseResult>();\n  for (const l of [...lines].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.id < b.id ? -1 : 1))) {\n    const rule = byCategory.get(l.category);\n    const issues: ExpenseIssue[] = [];\n    let payable = l.amount;\n    if (!rule) { results.set(l.id, { id: l.id, amount: l.amount, payable: 0, issues: ['unknown-category'] }); continue; }\n    if (rule.perItemLimit !== undefined && payable > rule.perItemLimit) { payable = rule.perItemLimit; issues.push('over-item-limit'); }\n    if (rule.dailyLimit !== undefined) {\n      const key = `${l.category}\\n${l.date}`;\n      const remaining = Math.max(0, rule.dailyLimit - (used.get(key) ?? 0));\n      if (payable > remaining) { payable = remaining; issues.push('over-daily-limit'); }\n      used.set(key, (used.get(key) ?? 0) + payable);\n    }\n    if (rule.receiptRequiredOver !== undefined && l.amount > rule.receiptRequiredOver && !l.hasReceipt) issues.push('receipt-required');\n    if (rule.approvalFrom !== undefined && l.amount >= rule.approvalFrom) issues.push('approval-required');\n    results.set(l.id, { id: l.id, amount: l.amount, payable, issues });\n  }\n  const ordered = lines.map((l) => results.get(l.id)!);\n  return { results: ordered, totalPayable: ordered.reduce((s, r) => s + r.payable, 0), flagged: ordered.filter((r) => r.issues.length).map((r) => r.id) };\n}\n\n/** 日当: 職位ごとの日額 × 日数。宿泊を伴う出張の日数を数えるときは、半日や移動日の扱いを呼び出し側で決めて日数に反映する。 */\nexport function perDiem(table: Readonly<Record<string, number>>, rank: string, days: number): number {\n  if (!Object.hasOwn(table, rank)) fail(`日当の表にない職位です: ${rank}`);\n  const rate = table[rank]!;\n  nonNeg(rate, `${rank} の日額`);\n  if (!Number.isInteger(days) || days < 0) fail('日数は 0 以上の整数で指定してください');\n  return rate * days;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { checkExpenses, perDiem } from './expensePolicy';\n\nconst rules = [\n  { category: '食事', perItemLimit: 3_000, dailyLimit: 5_000 },\n  { category: 'タクシー', receiptRequiredOver: 3_000, approvalFrom: 50_000 },\n];\nconst r = checkExpenses([\n  { id: 'm1', date: '2026-05-01', category: '食事', amount: 2_500, hasReceipt: true },\n  { id: 'm2', date: '2026-05-01', category: '食事', amount: 3_000, hasReceipt: true },\n  { id: 't1', date: '2026-05-01', category: 'タクシー', amount: 4_200, hasReceipt: false },\n  { id: 'x1', date: '2026-05-02', category: '交際費', amount: 10_000, hasReceipt: true },\n], rules);\nconsole.log(r.results.map((x) => `${x.id}: ${x.payable}/${x.amount} ${x.issues.join(',')}`));\nconsole.log(r.totalPayable, r.flagged); // 2500 + 2500 + 4200 = 9200、要確認 ['m2', 't1', 'x1']\n\nconsole.log(perDiem({ 部長: 5_000, 課長: 4_000, 一般: 3_000 }, '課長', 3)); // 12000\n",
+      "role": "example"
+    },
+    {
+      "name": "expensePolicy.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { ExpensePolicyError, checkExpenses, perDiem, type ExpenseLine, type ExpenseRule } from './expensePolicy';\n\nconst line = (id: string, category: string, amount: number, date = '2026-05-01', hasReceipt = true): ExpenseLine => ({ id, date, category, amount, hasReceipt });\nconst rules: ExpenseRule[] = [{ category: '食事', perItemLimit: 3_000, dailyLimit: 5_000 }, { category: 'タクシー', receiptRequiredOver: 3_000, approvalFrom: 50_000 }];\n\ndescribe('expensePolicy', () => {\n  it('規程の範囲内なら全額を支払い、理由なし', () => {\n    const r = checkExpenses([line('a', '食事', 2_500)], rules);\n    expect(r.results[0]).toEqual({ id: 'a', amount: 2_500, payable: 2_500, issues: [] });\n    expect(r.flagged).toEqual([]);\n  });\n  it('1 件の上限を超えたら、上限までを支払う', () => {\n    expect(checkExpenses([line('a', '食事', 4_000)], rules).results[0]).toMatchObject({ payable: 3_000, issues: ['over-item-limit'] });\n  });\n  it('1 日の上限は、同じ費目・同じ日の明細で累計して判定する（日付の順に処理し、残りまで支払う）', () => {\n    const r = checkExpenses([line('m2', '食事', 3_000), line('m1', '食事', 2_500), line('m3', '食事', 3_000), line('n', '食事', 3_000, '2026-05-02')], rules);\n    const by = Object.fromEntries(r.results.map((x) => [x.id, x]));\n    expect(by.m1).toMatchObject({ payable: 2_500, issues: [] });\n    expect(by.m2).toMatchObject({ payable: 2_500, issues: ['over-daily-limit'] });\n    expect(by.m3).toMatchObject({ payable: 0, issues: ['over-daily-limit'] });\n    expect(by.n).toMatchObject({ payable: 3_000, issues: [] }); // 翌日はまた別\n  });\n  it('両方の上限を超える場合は、理由を両方並べる。結果は入力の並び順で返す', () => {\n    const r = checkExpenses([line('a', '食事', 3_000), line('b', '食事', 4_000)], rules);\n    expect(r.results.map((x) => x.id)).toEqual(['a', 'b']);\n    expect(r.results[1]).toMatchObject({ payable: 2_000, issues: ['over-item-limit', 'over-daily-limit'] });\n  });\n  it('領収書: しきい値を「超える」金額で、領収書がなければ要確認（支払の額は変えない）', () => {\n    expect(checkExpenses([line('a', 'タクシー', 3_000, '2026-05-01', false)], rules).results[0]!.issues).toEqual([]);\n    expect(checkExpenses([line('a', 'タクシー', 3_001, '2026-05-01', false)], rules).results[0]).toMatchObject({ payable: 3_001, issues: ['receipt-required'] });\n    expect(checkExpenses([line('a', 'タクシー', 3_001)], rules).results[0]!.issues).toEqual([]);\n  });\n  it('承認: 金額がしきい値以上なら承認が必要の印を付ける（ちょうどを含む）', () => {\n    expect(checkExpenses([line('a', 'タクシー', 49_999)], rules).results[0]!.issues).toEqual([]);\n    expect(checkExpenses([line('a', 'タクシー', 50_000)], rules).results[0]!.issues).toEqual(['approval-required']);\n  });\n  it('規程にない費目は支払 0 で要確認。合計と要確認の一覧を返す', () => {\n    const r = checkExpenses([line('a', '食事', 1_000), line('b', '交際費', 9_999)], rules);\n    expect(r.results[1]).toEqual({ id: 'b', amount: 9_999, payable: 0, issues: ['unknown-category'] });\n    expect(r.totalPayable).toBe(1_000);\n    expect(r.flagged).toEqual(['b']);\n  });\n  it('不正な規程・明細（費目の重複・負の金額・日付の形式・ID の重複）は拒否する', () => {\n    expect(() => checkExpenses([], [rules[0]!, rules[0]!])).toThrow('重複');\n    expect(() => checkExpenses([], [{ category: 'x', perItemLimit: -1 }])).toThrow(ExpensePolicyError);\n    expect(() => checkExpenses([line('a', '食事', -1)], rules)).toThrow(ExpensePolicyError);\n    expect(() => checkExpenses([line('a', '食事', 1, '5/1')], rules)).toThrow('YYYY-MM-DD');\n    expect(() => checkExpenses([line('a', '食事', 1), line('a', '食事', 2)], rules)).toThrow('重複');\n  });\n  it('日当: 職位の日額 × 日数。表にない職位・不正な日数は拒否する', () => {\n    const table = { 部長: 5_000, 一般: 3_000 };\n    expect(perDiem(table, '一般', 3)).toBe(9_000);\n    expect(perDiem(table, '部長', 0)).toBe(0);\n    expect(() => perDiem(table, '役員', 1)).toThrow('職位');\n    expect(() => perDiem(table, '一般', -1)).toThrow(ExpensePolicyError);\n    expect(() => perDiem(table, '一般', 1.5)).toThrow(ExpensePolicyError);\n    expect(() => perDiem(table, 'toString', 1)).toThrow('職位');\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-29T06:08:15.302Z",
+  "updatedAt": "2026-11-29T06:08:15.302Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "経費の明細を、費目ごとの規程（1 件の上限・1 日の上限・領収書が必要になる金額・承認が必要な金額）に照らして、支払える金額（上限で切った額）と、規程に反した理由のコードを返す。1 日の上限は同じ費目・同じ日の明細を日付順に累計して判定する。職位ごとの日額表から日当も出す。",
+    "useCases": [
+      "経費精算の規程チェック（費目ごとの 1 件・1 日の上限・領収書が必要な金額・承認が必要な金額・日当の計算）が必要な案件の実装で。",
+      "経費の明細を、費目ごとの規程（1 件の上限・1 日の上限・領収書が必要になる金額・承認が必要な金額）に照らして、支払える金額（上限で切った額）と、規程に反した理由のコードを返す。1 日の上限は同じ費目・同じ日の明細を日付順に累計して判定する。職位ごとの日額表から日当も出す。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "expensePolicy",
+      "日本向け",
+      "経費精算 立替 上限 規程",
+      "出張 日当 宿泊 規程",
+      "経費 規程 チェック",
+      "交際費 上限",
+      "領収書 必要 金額",
+      "旅費規程",
+      "日当 計算",
+      "経費 承認 金額",
+      "経費精算 自動チェック",
+      "経費精算",
+      "規程",
+      "出張",
+      "日当",
+      "経理"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "expensePolicy.ts",
+        "name": "ExpensePolicyError",
+        "declaration": "export class ExpensePolicyError"
+      },
+      {
+        "file": "expensePolicy.ts",
+        "name": "ExpenseRule",
+        "declaration": "export type ExpenseRule = { category: string; perItemLimit?: number; dailyLimit?: number; /** この金額を超える明細は領収書が必要。 */ receiptRequiredOver?: number; /** この金額以上の明細は事前の承認が必要。 */ approvalFrom?: number };"
+      },
+      {
+        "file": "expensePolicy.ts",
+        "name": "ExpenseLine",
+        "declaration": "export type ExpenseLine = { id: string; date: string; category: string; amount: number; hasReceipt: boolean };"
+      },
+      {
+        "file": "expensePolicy.ts",
+        "name": "ExpenseIssue",
+        "declaration": "export type ExpenseIssue = 'unknown-category' | 'over-item-limit' | 'over-daily-limit' | 'receipt-required' | 'approval-required';"
+      },
+      {
+        "file": "expensePolicy.ts",
+        "name": "ExpenseResult",
+        "declaration": "export type ExpenseResult = { id: string; amount: number; payable: number; issues: ExpenseIssue[] };"
+      },
+      {
+        "file": "expensePolicy.ts",
+        "name": "checkExpenses",
+        "declaration": "export function checkExpenses(lines: readonly ExpenseLine[], rules: readonly ExpenseRule[]);"
+      },
+      {
+        "file": "expensePolicy.ts",
+        "name": "perDiem",
+        "declaration": "export function perDiem(table: Readonly<Record<string, number>>, rank: string, days: number): number;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル expensePolicy.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "規程の内容（上限・領収書や承認の基準・日当の額）は会社ごとに違うため、引数で渡す設計。税務上の判断（交際費の損金算入限度・インボイスの要否・源泉徴収）は含まない。為替換算・消費税の按分は呼び出し側で行う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（expensePolicy.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/expensePolicy.ts",
+    "commit": null,
+    "sha256": "0a4e5855d79a1dcc30efe134beeedf2afb0030ff656bcaed0f374e530e12d8ca",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "expensePolicy.ts",
+      "path": "scripts/catalog/biz-library/expensePolicy.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "388cb33ebb117bfec47cee5d7dc59aabd9e196a70792ef84fd42d0438d29b415",
+    "checkedAt": "2026-11-29T06:08:39.099Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-29T06:08:39.099Z"
+      }
+    ]
+  }
+}
