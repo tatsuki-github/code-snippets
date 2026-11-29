@@ -1,8 +1,8 @@
 # エージェントのコネクタ資格情報を実行側だけに渡す
 
 ID: f8ec3b19-0484-4a1f-a35b-083d589b7171
-Revision: 1
-Fingerprint: a8fb3c63cdfa9afe9f6d1145b82ae476109cf76f3ba8b9835b8f25fcacc1bb03
+Revision: 2
+Fingerprint: 1cdc65151a09227b1f9185a0e952791609f513721904e525e120c124fcd24f09
 
 ## 用途
 実行テナント・コネクタ・アクション・許可された送信先に資格情報の参照を束縛します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（agentConnectorSecretBinding.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

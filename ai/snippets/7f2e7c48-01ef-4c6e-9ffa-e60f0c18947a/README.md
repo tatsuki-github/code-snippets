@@ -1,8 +1,8 @@
 # 隔離実行の作業領域を安全に回収
 
 ID: 7f2e7c48-01ef-4c6e-9ffa-e60f0c18947a
-Revision: 1
-Fingerprint: 4bdd0b0e414518270afd6430ea398ad47556aba37650f4cb7ac87e8f64fc100a
+Revision: 2
+Fingerprint: 53511094d313986030ba8f40fa696e5254efe09a3d560af36c0b67886fdaf89f
 
 ## 用途
 実行基盤の管理ラベルとリース期限を照合し、活動中の領域を除いた削除候補を返します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（sandboxScratchCleanupSelection.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

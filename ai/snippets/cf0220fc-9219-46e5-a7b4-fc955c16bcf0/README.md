@@ -1,8 +1,8 @@
 # DICOM UI値のパディング検査とUUID由来UID生成
 
 ID: cf0220fc-9219-46e5-a7b4-fc955c16bcf0
-Revision: 1
-Fingerprint: fd2b1ea26bb41c56add77e425093f6b60bbcbc658186fdb2f7a5f3b5ab341736
+Revision: 2
+Fingerprint: f2a544593c3aba33e0748c03811f6bde78711046d27f4264045dd10a54fdfbe9
 
 ## 用途
 DICOM UIの数値成分と終端パディングを検査し、UUIDを2.25形式へ変換します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（dicomUid.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

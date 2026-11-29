@@ -1,8 +1,8 @@
 # A2A成果物のappend・lastChunkと分割テキスト復元
 
 ID: 1b7fc960-5156-4ca9-979e-3f91c3b9f71e
-Revision: 1
-Fingerprint: 248a806a32ee74a6bff6979fd9bced7ed3e4146a5420bb333cf0bc5ea78fca9f
+Revision: 2
+Fingerprint: 14568c936c48a994b92557a60336b31b14101d744794293f373e85cf5ff022b9
 
 ## 用途
 エージェントから届く分割成果物を、appendとlastChunkを照合して確定します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（a2aArtifactAssembly.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
