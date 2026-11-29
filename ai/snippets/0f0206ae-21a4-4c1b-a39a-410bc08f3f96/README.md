@@ -1,8 +1,8 @@
 # Grok Botのツール実行前ポリシー
 
 ID: 0f0206ae-21a4-4c1b-a39a-410bc08f3f96
-Revision: 1
-Fingerprint: 92395fb7826c52fd5c600f031568d6bce299f8f93833a20b7a7acbedf141fa64
+Revision: 2
+Fingerprint: 28895b06d37d0ecd293fc9d5ee2221bf8392b6acc9fe444b09bf6df4162d3047
 
 ## 用途
 同じ応答から生じたすべてのツール呼び出しを検査し、外部ツールの名前・ツールセット・検証済みオリジン・対象を照合します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（grokHookToolBatchPolicy.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

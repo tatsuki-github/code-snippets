@@ -1,8 +1,8 @@
 # Discord AI長文返信の安全な分割とメンション通知抑止
 
 ID: e36c2ddb-ebf8-4b9d-b086-2470833dd0bc
-Revision: 1
-Fingerprint: b879684b1fded03c7a7d7b0b75484a375ac5e03794971221c3148bda89a7d4ee
+Revision: 2
+Fingerprint: e2e8b221b4a876452884062b6e81a81f637f825dc246b4042d44609353c25e0f
 
 ## 用途
 生成した長文を文字上限内に分割し、モデルが出したメンションで通知を発生させない投稿データを作ります。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（discordAiReply.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
