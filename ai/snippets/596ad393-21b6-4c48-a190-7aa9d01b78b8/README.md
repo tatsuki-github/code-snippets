@@ -1,8 +1,8 @@
 # API エラー型・レスポンス変換・Result 型
 
 ID: 596ad393-21b6-4c48-a190-7aa9d01b78b8
-Revision: 1
-Fingerprint: 1ac3f02f11a29ca8fb2d54183944150a1a2753668d72545c44a171eaa2d69910
+Revision: 2
+Fingerprint: 9170234fbfa5652866f093731dd2ce125685a4a1d72eec2a1d015ca6194be2e5
 
 ## 用途
 HTTP ステータス付き AppError と、内部情報を隠したエラーレスポンス変換、Result 型。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（errors.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # 短い暗証番号（PIN）の発行・HMAC 保存・照合・ロック判定
 
 ID: fb083af0-1160-4c0b-bd1c-1674500db22b
-Revision: 1
-Fingerprint: 67ed8d7f2dd91aea4198c989002a00c03c5e04a437b59b0d2ae1bd42a98d5b4f
+Revision: 2
+Fingerprint: 6ac1c3dc8b383f7623ef02c8ec2d4ac51af0ac53301bbba8d46bcae5c0aa602b
 
 ## 用途
 推測されにくい PIN の生成、サーバー秘密（pepper）を使った HMAC での保存と定数時間照合、連続失敗のロック判定。
@@ -44,12 +44,13 @@ Runtime: node; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（pin.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
