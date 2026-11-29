@@ -1,8 +1,8 @@
 # 生成AI回答のブラインドA/B評価と対応表の分離
 
 ID: 07f226f6-44cd-4578-b2be-2336042ab68d
-Revision: 2
-Fingerprint: 67bebf72fd6cfb82ba51c7707129c84201f9258a30e11112b7cc0697293c8ed9
+Revision: 3
+Fingerprint: 0abd0b5b2b95295d052004f37e482c8b24adeebc6cbac130c19cb563b9f62edb
 
 ## 用途
 同じ設問の回答をモデル名を伏せてA/Bに並べ、評価者ごとに再現可能な割り当てを作ります。
@@ -51,6 +51,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 - unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
