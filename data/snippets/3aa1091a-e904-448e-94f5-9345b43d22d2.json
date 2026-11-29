@@ -1,0 +1,159 @@
+{
+  "schemaVersion": 2,
+  "id": "3aa1091a-e904-448e-94f5-9345b43d22d2",
+  "title": "モノレポの CI で影響を受けるパッケージだけを選ぶ（変更ファイルから依存先まで・ビルド順・ルート設定の変更は全体）",
+  "description": "git diff --name-only の変更ファイル一覧から、変更を含むパッケージと、それに依存するパッケージ（推移的）を、依存される側が先の順（ビルド順）で返す。ロックファイル・共通の tsconfig・CI の定義が変わったときは全パッケージを対象にし、ドキュメントなどは無視する。依存の循環・存在しない依存先は拒否する。\n前提・注意: パッケージの一覧と依存（package.json の dependencies から作る）は呼び出し側で用意する。ファイル単位の細かい依存（ルートの設定ファイルを読むパッケージなど）は globalPatterns で全体扱いにして安全側に倒す。Turborepo・Nx を使っているなら、その affected 機能のほうが精密。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 依存の推移・ビルド順・ルート設定の全体扱い・無視するファイル・ディレクトリの前方一致の落とし穴・循環の拒否を、同梱テストで確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "モノレポ",
+    "CI",
+    "ビルド",
+    "変更検知",
+    "GitHub Actions",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "affectedPackages.ts",
+      "language": "typescript",
+      "code": "/**\n * モノレポの CI で「変更の影響を受けるパッケージだけ」をビルド・テストするための計算。外部ライブラリ不要。\n * 変更されたファイルの一覧（git diff --name-only の出力）から、(1) そのファイルを含むパッケージ、(2) それに依存しているパッケージ（推移的に）、\n * (3) ルートの設定（ロックファイル・共通の tsconfig・CI の定義など）が変わったときは全パッケージ、を求める。無視するファイル（ドキュメントなど）は影響なしとする。\n * 結果は依存される側が先の順（ビルド順）で返す。依存の循環は拒否する。\n */\nexport class MonorepoError extends Error {}\nconst fail = (m: string): never => { throw new MonorepoError(m); };\n\nexport type Pkg = { name: string; /** リポジトリのルートからのディレクトリ（例: packages/ui）。 */ dir: string; /** 依存している内部パッケージの名前。 */ dependsOn: readonly string[] };\nexport type AffectedReason = 'changed' | 'dependency' | 'global';\nexport type AffectedResult = { affected: { name: string; dir: string; reason: AffectedReason }[]; all: boolean; ignored: string[]; unmatched: string[] };\n\n/** * は / を含まない任意の文字列、** は / を含む任意の文字列。 */\nfunction globToRegExp(glob: string): RegExp {\n  let re = '';\n  for (let i = 0; i < glob.length; i++) {\n    const c = glob[i]!;\n    if (c === '*') { if (glob[i + 1] === '*') { re += glob[i + 2] === '/' ? '(?:.*/)?' : '.*'; i += glob[i + 2] === '/' ? 2 : 1; } else re += '[^/]*'; }\n    else re += c.replace(/[.+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  }\n  return new RegExp(`^${re}$`);\n}\n\nconst clean = (p: string) => p.replace(/^\\.\\//, '').replace(/\\\\/g, '/');\n\nexport function affectedPackages(packages: readonly Pkg[], changedFiles: readonly string[], o: { globalPatterns?: readonly string[]; ignorePatterns?: readonly string[] } = {}): AffectedResult {\n  const names = new Set<string>(), dirs = new Set<string>();\n  for (const p of packages) {\n    const dir = clean(p.dir).replace(/\\/+$/, '');\n    if (!p.name || !dir || names.has(p.name) || dirs.has(dir)) fail(`パッケージ名またはディレクトリが空か重複しています: ${p.name}`);\n    names.add(p.name); dirs.add(dir);\n  }\n  for (const p of packages) for (const d of p.dependsOn) if (!names.has(d)) fail(`${p.name} の依存先が見つかりません: ${d}`);\n  // 依存の循環の検査と、依存される側が先の並び（ビルド順）\n  const order: string[] = [];\n  const state = new Map<string, 1 | 2>();\n  const byName = new Map(packages.map((p) => [p.name, p]));\n  const visit = (n: string, trail: string[]) => {\n    if (state.get(n) === 2) return;\n    if (state.get(n) === 1) fail(`依存が循環しています: ${[...trail, n].join(' → ')}`);\n    state.set(n, 1);\n    for (const d of [...byName.get(n)!.dependsOn].sort()) visit(d, [...trail, n]);\n    state.set(n, 2); order.push(n);\n  };\n  for (const n of [...names].sort()) visit(n, []);\n\n  const globals = (o.globalPatterns ?? ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'package.json', 'tsconfig.base.json', 'tsconfig.json', '.github/workflows/**']).map(globToRegExp);\n  const ignores = (o.ignorePatterns ?? ['**/*.md', 'docs/**', '.gitignore']).map(globToRegExp);\n  const dirList = [...packages].map((p) => ({ name: p.name, dir: clean(p.dir).replace(/\\/+$/, '') })).sort((a, b) => b.dir.length - a.dir.length);\n\n  const reasons = new Map<string, AffectedReason>();\n  const ignored: string[] = [], unmatched: string[] = [];\n  let all = false;\n  for (const raw of changedFiles) {\n    const f = clean(raw);\n    if (!f || f.startsWith('/') || f.split('/').includes('..')) fail(`ファイルのパスが不正です: ${raw}`);\n    if (globals.some((g) => g.test(f))) { all = true; continue; }\n    if (ignores.some((g) => g.test(f))) { ignored.push(f); continue; }\n    const owner = dirList.find((p) => f === p.dir || f.startsWith(p.dir + '/'));\n    if (owner) reasons.set(owner.name, 'changed'); else unmatched.push(f);\n  }\n  if (all) for (const n of names) reasons.set(n, 'global');\n  else {\n    const dependents = new Map<string, string[]>();\n    for (const p of packages) for (const d of p.dependsOn) (dependents.get(d) ?? dependents.set(d, []).get(d)!).push(p.name);\n    const queue = [...reasons.keys()];\n    while (queue.length) for (const dep of dependents.get(queue.shift()!) ?? []) if (!reasons.has(dep)) { reasons.set(dep, 'dependency'); queue.push(dep); }\n  }\n  return { affected: order.filter((n) => reasons.has(n)).map((n) => ({ name: n, dir: clean(byName.get(n)!.dir).replace(/\\/+$/, ''), reason: reasons.get(n)! })), all, ignored, unmatched };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { affectedPackages } from './affectedPackages';\n\nconst packages = [\n  { name: '@app/core', dir: 'packages/core', dependsOn: [] },\n  { name: '@app/ui', dir: 'packages/ui', dependsOn: ['@app/core'] },\n  { name: '@app/web', dir: 'apps/web', dependsOn: ['@app/ui', '@app/core'] },\n  { name: '@app/admin', dir: 'apps/admin', dependsOn: ['@app/core'] },\n];\n// git diff --name-only origin/main...HEAD の出力\nconst changed = ['packages/ui/src/Button.tsx', 'docs/readme.md'];\nconst r = affectedPackages(packages, changed);\nconsole.log(r.affected.map((p) => `${p.name}(${p.reason})`)); // [ '@app/ui(changed)', '@app/web(dependency)' ]  ← ビルド順\nconsole.log(r.ignored); // [ 'docs/readme.md' ]\n",
+      "role": "example"
+    },
+    {
+      "name": "affectedPackages.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { MonorepoError, affectedPackages, type Pkg } from './affectedPackages';\n\nconst packages: Pkg[] = [\n  { name: '@app/core', dir: 'packages/core', dependsOn: [] },\n  { name: '@app/ui', dir: 'packages/ui', dependsOn: ['@app/core'] },\n  { name: '@app/web', dir: 'apps/web', dependsOn: ['@app/ui', '@app/core'] },\n  { name: '@app/admin', dir: 'apps/admin', dependsOn: ['@app/core'] },\n];\nconst names = (r: ReturnType<typeof affectedPackages>) => r.affected.map((p) => p.name);\n\ndescribe('affectedPackages', () => {\n  it('変更を含むパッケージと、それに依存するパッケージ（推移的）を、依存される側が先の順で返す', () => {\n    const r = affectedPackages(packages, ['packages/core/src/index.ts']);\n    expect(new Set(names(r))).toEqual(new Set(['@app/core', '@app/ui', '@app/web', '@app/admin']));\n    expect(names(r).indexOf('@app/core')).toBeLessThan(names(r).indexOf('@app/ui'));\n    expect(names(r).indexOf('@app/ui')).toBeLessThan(names(r).indexOf('@app/web'));\n  });\n  it('末端のアプリだけの変更なら、そのアプリだけ。理由は changed と dependency を区別する', () => {\n    const r = affectedPackages(packages, ['apps/admin/page.tsx']);\n    expect(r.affected).toEqual([{ name: '@app/admin', dir: 'apps/admin', reason: 'changed' }]);\n    const ui = affectedPackages(packages, ['packages/ui/Button.tsx']);\n    expect(ui.affected.map((p) => [p.name, p.reason])).toEqual([['@app/ui', 'changed'], ['@app/web', 'dependency']]);\n  });\n  it('ルートの設定（ロックファイル・共通の tsconfig・CI の定義）が変わったら、全パッケージを対象にする', () => {\n    for (const f of ['package-lock.json', 'tsconfig.base.json', '.github/workflows/ci.yml']) {\n      const r = affectedPackages(packages, [f]);\n      expect(r.all, f).toBe(true);\n      expect(r.affected).toHaveLength(4);\n      expect(r.affected.every((p) => p.reason === 'global')).toBe(true);\n    }\n  });\n  it('ドキュメントなどの無視するファイルは影響なし。どのパッケージにも属さないファイルは unmatched に分ける', () => {\n    const r = affectedPackages(packages, ['docs/guide.md', 'packages/ui/README.md', 'scripts/release.sh']);\n    expect(r.affected).toEqual([]);\n    expect(r.ignored).toEqual(['docs/guide.md', 'packages/ui/README.md']);\n    expect(r.unmatched).toEqual(['scripts/release.sh']);\n  });\n  it('ディレクトリの前方一致だけでは属さない（packages/ui と packages/ui-kit は別）。入れ子は長いほうのパッケージ', () => {\n    const pk: Pkg[] = [{ name: 'a', dir: 'packages/ui', dependsOn: [] }, { name: 'b', dir: 'packages/ui-kit', dependsOn: [] }, { name: 'c', dir: 'packages/ui/legacy', dependsOn: [] }];\n    expect(names(affectedPackages(pk, ['packages/ui-kit/x.ts']))).toEqual(['b']);\n    expect(names(affectedPackages(pk, ['packages/ui/legacy/x.ts']))).toEqual(['c']);\n    expect(names(affectedPackages(pk, ['packages/ui/x.ts']))).toEqual(['a']);\n  });\n  it('パターンは差し替えできる。./ や \\\\ 区切りのパスも読む', () => {\n    const r = affectedPackages(packages, ['./apps/web/a.ts', 'infra\\\\main.tf'], { globalPatterns: ['infra/**'] });\n    expect(r.all).toBe(true);\n    expect(affectedPackages(packages, ['apps/web/x.md'], { ignorePatterns: [] }).affected.map((p) => p.name)).toEqual(['@app/web']);\n  });\n  it('依存の循環・存在しない依存先・名前やディレクトリの重複は拒否する', () => {\n    expect(() => affectedPackages([{ name: 'a', dir: 'a', dependsOn: ['b'] }, { name: 'b', dir: 'b', dependsOn: ['a'] }], [])).toThrow('循環');\n    expect(() => affectedPackages([{ name: 'a', dir: 'a', dependsOn: ['zzz'] }], [])).toThrow('見つかりません');\n    expect(() => affectedPackages([{ name: 'a', dir: 'a', dependsOn: [] }, { name: 'a', dir: 'b', dependsOn: [] }], [])).toThrow(MonorepoError);\n    expect(() => affectedPackages([{ name: 'a', dir: 'x', dependsOn: [] }, { name: 'b', dir: 'x/', dependsOn: [] }], [])).toThrow(MonorepoError);\n  });\n  it('親ディレクトリ参照・絶対パスのファイルは拒否する。変更なしなら空', () => {\n    expect(() => affectedPackages(packages, ['../outside.ts'])).toThrow('不正');\n    expect(() => affectedPackages(packages, ['/etc/passwd'])).toThrow('不正');\n    expect(affectedPackages(packages, [])).toEqual({ affected: [], all: false, ignored: [], unmatched: [] });\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-29T07:13:45.394Z",
+  "updatedAt": "2026-11-29T07:13:45.394Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "git diff --name-only の変更ファイル一覧から、変更を含むパッケージと、それに依存するパッケージ（推移的）を、依存される側が先の順（ビルド順）で返す。ロックファイル・共通の tsconfig・CI の定義が変わったときは全パッケージを対象にし、ドキュメントなどは無視する。依存の循環・存在しない依存先は拒否する。",
+    "useCases": [
+      "モノレポの CI で影響を受けるパッケージだけを選ぶ（変更ファイルから依存先まで・ビルド順・ルート設定の変更は全体）が必要な案件の実装で。",
+      "git diff --name-only の変更ファイル一覧から、変更を含むパッケージと、それに依存するパッケージ（推移的）を、依存される側が先の順（ビルド順）で返す。ロックファイル・共通の tsconfig・CI の定義が変わったときは全パッケージを対象にし、ドキュメントなどは無視する。依存の循環・存在しない依存先は拒否する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "affectedPackages",
+      "インフラ",
+      "GitHub Actions キャッシュ モノレポ 変更 検知",
+      "モノレポ 変更 パッケージ 検知",
+      "影響範囲 ビルド",
+      "変更 あった パッケージ だけ テスト",
+      "turbo affected",
+      "nx affected 代わり",
+      "CI 高速化 モノレポ",
+      "paths-filter 代わり",
+      "モノレポ",
+      "CI",
+      "ビルド",
+      "変更検知",
+      "GitHub Actions"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "affectedPackages.ts",
+        "name": "MonorepoError",
+        "declaration": "export class MonorepoError"
+      },
+      {
+        "file": "affectedPackages.ts",
+        "name": "Pkg",
+        "declaration": "export type Pkg = { name: string; /** リポジトリのルートからのディレクトリ（例: packages/ui）。 */ dir: string; /** 依存している内部パッケージの名前。 */ dependsOn: readonly string[] };"
+      },
+      {
+        "file": "affectedPackages.ts",
+        "name": "AffectedReason",
+        "declaration": "export type AffectedReason = 'changed' | 'dependency' | 'global';"
+      },
+      {
+        "file": "affectedPackages.ts",
+        "name": "AffectedResult",
+        "declaration": "export type AffectedResult = { affected: { name: string; dir: string; reason: AffectedReason }[]; all: boolean; ignored: string[]; unmatched: string[] };"
+      },
+      {
+        "file": "affectedPackages.ts",
+        "name": "affectedPackages",
+        "declaration": "export function affectedPackages(packages: readonly Pkg[], changedFiles: readonly string[], o: { globalPatterns?: readonly string[]; ignorePatterns?: readonly string[] } = {}): AffectedResult;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル affectedPackages.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "パッケージの一覧と依存（package.json の dependencies から作る）は呼び出し側で用意する。ファイル単位の細かい依存（ルートの設定ファイルを読むパッケージなど）は globalPatterns で全体扱いにして安全側に倒す。Turborepo・Nx を使っているなら、その affected 機能のほうが精密。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（affectedPackages.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/affectedPackages.ts",
+    "commit": null,
+    "sha256": "4a97f407403456c60f12e890c3f4ccb5c866578ebbe5734619367d67901f4aa6",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "affectedPackages.ts",
+      "path": "scripts/catalog/biz-library/affectedPackages.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "eb414ad102d65842bec162954b1a21e0a353be00482fd38ec8f82469017eb253",
+    "checkedAt": "2026-11-29T07:14:09.419Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-29T07:14:09.419Z"
+      }
+    ]
+  }
+}
