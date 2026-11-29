@@ -1,8 +1,8 @@
 # 利用者負担の月額上限と上限額管理（障害福祉サービスの 1 割負担・世帯区分の上限・複数事業所の割り振り・単位×単価）
 
 ID: 42ad5bff-8ae2-4d35-b8b7-01ef3f2d0bcb
-Revision: 1
-Fingerprint: b1f3ee3e0e66314de6f646db6fdf35ab56f89d288da29231b8442f037d784765
+Revision: 2
+Fingerprint: 0b6d4730e96ad524e73570ba2d34efcd426c27f9c960daf4ef2b7ca92d946f47
 
 ## 用途
 単位数×地域区分の単価（小数 2 桁）で総費用を出し（端数切り捨て）、利用者負担を負担割合（既定 1 割）と世帯の区分ごとの月額上限の小さいほうにして、給付費（公費）と上限で減らした額を返す。複数の事業所を使う利用者は、事業所ごとの負担額の合計が上限を超える場合に、指定の順に上限の残りまで負担させる上限額管理の結果を返す純粋関数。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（copayCap.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

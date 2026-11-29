@@ -1,8 +1,8 @@
 # RAG 用テキスト分割（日本語対応）
 
 ID: c88f08e0-fc7e-426a-adda-a4acff8606bb
-Revision: 2
-Fingerprint: adbac6bc20475357daa7c8528d2b6a3eff5586dd428fa62bb34642e12f2d9ccd
+Revision: 3
+Fingerprint: 8e5805a5bdf263dddcb48bfff10954c405544294db5f3c316b0b16441f14cb96
 
 ## 用途
 段落・文末（。！？）を尊重し、上限文字数とオーバーラップを守るテキスト分割。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（chunkText.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

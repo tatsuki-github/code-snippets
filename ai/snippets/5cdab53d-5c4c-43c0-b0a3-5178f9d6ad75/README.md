@@ -1,8 +1,8 @@
 # LLM 費用計算と予算管理
 
 ID: 5cdab53d-5c4c-43c0-b0a3-5178f9d6ad75
-Revision: 2
-Fingerprint: e60e1b0242de71e5313f8e4925b4af7960ab1c4874750ece68f48c066be1c019
+Revision: 3
+Fingerprint: 4324816fcbf2cedfb2a12e59642f33bfd4b4edd0a32541e553558360b9bc4386
 
 ## 用途
 トークン使用量から費用を計算し、キー別・全体の予算超過を検知する。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（llmCost.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
