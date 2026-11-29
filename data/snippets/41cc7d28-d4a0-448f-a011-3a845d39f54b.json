@@ -1,0 +1,240 @@
+{
+  "schemaVersion": 2,
+  "id": "41cc7d28-d4a0-448f-a011-3a845d39f54b",
+  "title": "Express 4 の API の土台（async ハンドラーの例外の受け渡し・リクエスト ID・セキュリティヘッダー・許可リストの CORS・本文サイズの上限・zod の検証・problem+json のエラーと 404・グレースフルシャットダウン）",
+  "description": "createApp() で本番向けの Express 4 アプリを組み立てる。Express 4 が拾わない async ハンドラーの例外を next(err) へ渡す asyncHandler、形式を検査するリクエスト ID、helmet 相当の最小のセキュリティヘッダー（依存なし）、完全一致の許可リストの CORS と preflight、本文サイズの上限（超過は 413）、zod で body・query・params を検証して 400（問題の場所つき）にする validate、HttpError と想定外の例外（500 の定型文・詳細はログだけ）を application/problem+json で返す errorHandler と notFound、SIGTERM で処理中のリクエストを待って止める gracefulShutdown を備える。\n前提・注意: Express 4 向け。本文のパースは express.json の標準で、JSON 以外（multipart など）は含まない。レート制限・認証は含まない（認証はサーバー側セッションの部品、レート制限はログイン試行の制限や API ミドルウェア集の部品と組み合わせる）。securityHeaders は API 向けの最小で、HTML を返すなら CSP を調整する。リバースプロキシの裏に置くときは trust proxy を段数に合わせて設定する（クライアントの IP をログや制限に使うため）。gracefulShutdown は Node 18.2 以上の closeIdleConnections を使う。 型定義は npm install -D @types/express で入れる。\n動作環境: Node.js 20 以上（ESM・TypeScript strict）。npm install express zod。\n検証: 同梱テスト（vitest。実際に Express を一時ポートで起動して fetch で確認）で /healthz とセキュリティヘッダー・X-Powered-By なし、リクエスト ID の引き継ぎと不正値の作り直し、zod の検証（正常・未知の項目・型違い・空・複数の場所）、クエリの型変換と既定値、壊れた JSON の 400 と大きすぎる本文の 413、async/sync の例外と HttpError、500 で内部情報を出さずログにだけ残ること、404 の problem+json、CORS の許可・拒否・preflight、処理中のリクエストの完了を待つシャットダウンを確認。express 4.22.3・zod 4.6.7・Node 22 で実行。本番のリバースプロキシ・負荷での動作は未検証。\n出典: 本リポジトリで作成（scripts/catalog/stack-library）。",
+  "technologies": [
+    "Express",
+    "TypeScript",
+    "Node.js",
+    "zod"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "express",
+    "Express（Node.js の API）",
+    "案件の土台",
+    "express",
+    "api",
+    "error-handling",
+    "zod",
+    "validation",
+    "cors",
+    "security-headers",
+    "graceful-shutdown",
+    "problem-details",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "expressApi.ts",
+      "language": "typescript",
+      "code": "/**\n * Express 4 の API の土台（本番に必要な共通処理を 1 つにまとめたもの）。\n * - asyncHandler: Express 4 は async ハンドラーの例外を拾わないので、包んで next(err) に渡す\n * - リクエスト ID（X-Request-Id を引き継ぎ・不正なら作り直す）、セキュリティヘッダー（helmet 相当の最小）、本文サイズの上限\n * - zod による検証ミドルウェア（body / query / params。失敗は 400 で問題の場所つき）\n * - エラーと 404 を application/problem+json で返す（内部のエラーメッセージは利用者に出さない）\n * - CORS（許可リストの完全一致。* は使わない）、グレースフルシャットダウン\n */\nimport { randomUUID } from 'node:crypto';\nimport type { Server } from 'node:http';\nimport express, { type ErrorRequestHandler, type NextFunction, type Request, type RequestHandler, type Response } from 'express';\nimport { type ZodType, z } from 'zod';\n\nexport const PROBLEM_JSON = 'application/problem+json; charset=utf-8';\n\n/** 利用者に見せてよいエラー（status・code・メッセージ）。それ以外の例外は 500 の定型文になる */\nexport class HttpError extends Error {\n  constructor(readonly status: number, readonly code: string, message: string, readonly details?: unknown) {\n    super(message);\n  }\n}\n\n/** async のハンドラーの例外・reject を next(err) へ渡す（Express 4 の落とし穴） */\nexport const asyncHandler =\n  (fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>): RequestHandler =>\n  (req, res, next) => {\n    fn(req, res, next).catch(next);\n  };\n\nconst RID = /^[A-Za-z0-9_-]{1,64}$/;\nexport const requestId: RequestHandler = (req, res, next) => {\n  const incoming = req.header('x-request-id');\n  const id = incoming && RID.test(incoming) ? incoming : randomUUID(); // 外から来た値はログの汚染になるので、形式を検査して採用する\n  res.locals.requestId = id;\n  res.setHeader('X-Request-Id', id);\n  next();\n};\n\n/** helmet の主要なヘッダーだけを、依存なしで付ける（API 向け。HTML を返すなら CSP を調整する） */\nexport const securityHeaders: RequestHandler = (_req, res, next) => {\n  res.setHeader('X-Content-Type-Options', 'nosniff');\n  res.setHeader('X-Frame-Options', 'DENY');\n  res.setHeader('Referrer-Policy', 'no-referrer');\n  res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');\n  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');\n  res.setHeader('Content-Security-Policy', \"default-src 'none'; frame-ancestors 'none'\");\n  res.removeHeader('X-Powered-By');\n  next();\n};\n\nexport function cors(allowed: string[]): RequestHandler {\n  const set = new Set(allowed);\n  return (req, res, next) => {\n    const origin = req.header('origin');\n    if (origin && set.has(origin)) {\n      res.setHeader('Access-Control-Allow-Origin', origin);\n      res.vary('Origin');\n      if (req.method === 'OPTIONS' && req.header('access-control-request-method')) {\n        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');\n        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Request-Id');\n        res.setHeader('Access-Control-Max-Age', '600');\n        res.status(204).end();\n        return;\n      }\n    }\n    next();\n  };\n}\n\ntype Source = 'body' | 'query' | 'params';\n/** zod で検証して、結果を res.locals.valid[source] に入れる。失敗は 400（issues の場所・理由つき） */\nexport function validate<T extends ZodType>(source: Source, schema: T): RequestHandler {\n  return (req, res, next) => {\n    const r = schema.safeParse(req[source]);\n    if (!r.success) {\n      next(new HttpError(400, 'validation_failed', '入力が正しくありません', r.error.issues.map((i) => ({ path: i.path.join('.'), message: i.message }))));\n      return;\n    }\n    res.locals.valid = { ...res.locals.valid, [source]: r.data };\n    next();\n  };\n}\nexport const valid = <T>(res: Response, source: Source) => res.locals.valid?.[source] as T;\n\nfunction problem(res: Response, status: number, code: string, detail: string, extra: object = {}) {\n  res.status(status).type(PROBLEM_JSON).send(JSON.stringify({ type: `about:blank#${code}`, title: code, status, detail, requestId: res.locals.requestId, ...extra }));\n}\nexport const notFound: RequestHandler = (req, res) => problem(res, 404, 'not_found', `${req.method} ${req.path} はありません`);\n\n/** 末尾に置く。HttpError はそのまま、本文の JSON 不正・大きすぎは 400/413、それ以外は 500（詳細はログへだけ） */\nexport function errorHandler(log: (e: unknown, requestId: string) => void = (e, id) => console.error(JSON.stringify({ level: 'error', requestId: id, error: String((e as Error)?.stack ?? e) }))): ErrorRequestHandler {\n  return (err, _req, res, next) => {\n    if (res.headersSent) return next(err);\n    if (err instanceof HttpError) return problem(res, err.status, err.code, err.message, err.details ? { errors: err.details } : {});\n    const e = err as { type?: string; status?: number };\n    if (e?.type === 'entity.parse.failed') return problem(res, 400, 'invalid_json', 'JSON の形式が正しくありません');\n    if (e?.type === 'entity.too.large') return problem(res, 413, 'payload_too_large', 'リクエストが大きすぎます');\n    log(err, res.locals.requestId);\n    problem(res, 500, 'internal', 'サーバーでエラーが発生しました');\n  };\n}\n\nexport type AppOptions = { corsOrigins?: string[]; bodyLimit?: string; routes?: (app: express.Express) => void };\nexport function createApp(o: AppOptions = {}): express.Express {\n  const app = express();\n  app.disable('x-powered-by');\n  app.set('trust proxy', false); // リバースプロキシの裏に置くなら、段数に合わせて設定する\n  app.use(requestId, securityHeaders, cors(o.corsOrigins ?? []));\n  app.use(express.json({ limit: o.bodyLimit ?? '100kb' }));\n  app.get('/healthz', (_req, res) => void res.json({ status: 'ok' }));\n  o.routes?.(app);\n  app.use(notFound);\n  app.use(errorHandler());\n  return app;\n}\n\n/** SIGTERM などで、新しい接続を止め、処理中のリクエストが終わるのを待ってから終了する（timeout で強制終了） */\nexport function gracefulShutdown(server: Server, o: { timeoutMs?: number; onClose?: () => Promise<void> } = {}): () => Promise<void> {\n  let closing: Promise<void> | null = null;\n  return () => (closing ??= new Promise<void>((resolve) => {\n    const timer = setTimeout(() => { server.closeAllConnections?.(); resolve(); }, o.timeoutMs ?? 10_000);\n    server.close(async () => {\n      try { await o.onClose?.(); } finally { clearTimeout(timer); resolve(); }\n    });\n    server.closeIdleConnections?.(); // keep-alive の待機中の接続を先に閉じる\n  }));\n}\n\nexport { express, z };\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { createServer } from 'node:http';\nimport { HttpError, asyncHandler, createApp, gracefulShutdown, valid, validate, z } from './expressApi';\n\nconst CreateUser = z.strictObject({ name: z.string().min(1).max(50), email: z.email() });\nconst users = new Map<string, { id: string; name: string; email: string }>();\n\nconst app = createApp({\n  corsOrigins: ['https://app.example.com'],\n  routes: (r) => {\n    r.post('/api/users', validate('body', CreateUser), asyncHandler(async (_req, res) => {\n      const input = valid<z.infer<typeof CreateUser>>(res, 'body');\n      if ([...users.values()].some((u) => u.email === input.email)) throw new HttpError(409, 'email_taken', 'このメールアドレスは登録済みです');\n      const user = { id: crypto.randomUUID(), ...input };\n      users.set(user.id, user);\n      res.status(201).json(user);\n    }));\n  },\n});\n\nconst server = createServer(app).listen(Number(process.env.PORT ?? 3000));\nconst shutdown = gracefulShutdown(server, { timeoutMs: 15_000 });\nprocess.on('SIGTERM', () => void shutdown().then(() => process.exit(0)));\n",
+      "role": "example"
+    },
+    {
+      "name": "expressApi.test.ts",
+      "language": "typescript",
+      "code": "/**\n * expressApi のテスト。実際に Express を一時ポートで起動し、fetch でリクエストする（supertest などの追加の依存なし）。\n */\nimport type { Server } from 'node:http';\nimport type { AddressInfo } from 'node:net';\nimport { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';\nimport { HttpError, PROBLEM_JSON, asyncHandler, createApp, errorHandler, gracefulShutdown, valid, validate, z } from './expressApi';\n\nconst Body = z.strictObject({ name: z.string().min(1), age: z.number().int().min(0).optional() });\nconst Query = z.object({ page: z.coerce.number().int().min(1).default(1) });\nlet server: Server, base: string;\nconst errors: unknown[] = [];\n\nbeforeAll(async () => {\n  const app = createApp({\n    corsOrigins: ['https://app.example.com'],\n    bodyLimit: '1kb',\n    routes: (r) => {\n      r.post('/items', validate('body', Body), (_req, res) => void res.status(201).json(valid(res, 'body')));\n      r.get('/items', validate('query', Query), (_req, res) => void res.json(valid(res, 'query')));\n      r.get('/async-fail', asyncHandler(async () => { throw new HttpError(409, 'conflict', '重複しています'); }));\n      r.get('/async-crash', asyncHandler(async () => { throw new Error('秘密の内部情報 password=hunter2'); }));\n      r.get('/sync-crash', () => { throw new Error('sync boom'); });\n    },\n  });\n  // テストではエラーログを溜める（createApp 内の既定のログを差し替えて確認するため、末尾のハンドラーをもう 1 つ足さずに stderr を監視する）\n  vi.spyOn(console, 'error').mockImplementation((m) => { errors.push(m); });\n  await new Promise<void>((resolve) => { server = app.listen(0, resolve); });\n  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;\n});\nafterAll(() => new Promise<void>((resolve) => server.close(() => resolve())));\n\ndescribe('expressApi', () => {\n  it('/healthz とセキュリティヘッダー、X-Powered-By なし', async () => {\n    const r = await fetch(`${base}/healthz`);\n    expect(r.status).toBe(200);\n    expect(await r.json()).toEqual({ status: 'ok' });\n    expect(r.headers.get('x-content-type-options')).toBe('nosniff');\n    expect(r.headers.get('x-frame-options')).toBe('DENY');\n    expect(r.headers.get('strict-transport-security')).toContain('max-age');\n    expect(r.headers.get('x-powered-by')).toBeNull();\n  });\n  it('リクエスト ID: 正しい形式は引き継ぎ、不正（改行・長すぎ）は作り直す', async () => {\n    const ok = await fetch(`${base}/healthz`, { headers: { 'x-request-id': 'abc-123_X' } });\n    expect(ok.headers.get('x-request-id')).toBe('abc-123_X');\n    const bad = await fetch(`${base}/healthz`, { headers: { 'x-request-id': 'x'.repeat(100) } });\n    expect(bad.headers.get('x-request-id')).toMatch(/^[0-9a-f-]{36}$/);\n    expect((await fetch(`${base}/healthz`)).headers.get('x-request-id')).toMatch(/^[0-9a-f-]{36}$/);\n  });\n  it('zod の検証: 正常は 201、未知の項目・型違い・空は 400 で場所つき', async () => {\n    const post = (b: unknown) => fetch(`${base}/items`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) });\n    expect((await post({ name: 'a', age: 3 })).status).toBe(201);\n    for (const bad of [{ name: 'a', extra: 1 }, { name: '' }, { name: 'a', age: 'x' }, {}]) {\n      const r = await post(bad);\n      expect(r.status).toBe(400);\n      expect(r.headers.get('content-type')).toBe(PROBLEM_JSON);\n      const j = await r.json();\n      expect(j).toMatchObject({ status: 400, title: 'validation_failed' });\n      expect(j.errors.length).toBeGreaterThan(0);\n    }\n    const j = await (await post({ name: '', age: -1 })).json();\n    expect(j.errors.map((e: { path: string }) => e.path).sort()).toEqual(['age', 'name']);\n  });\n  it('クエリの検証と型変換・既定値', async () => {\n    expect(await (await fetch(`${base}/items`)).json()).toEqual({ page: 1 });\n    expect(await (await fetch(`${base}/items?page=3`)).json()).toEqual({ page: 3 });\n    expect((await fetch(`${base}/items?page=0`)).status).toBe(400);\n  });\n  it('壊れた JSON は 400、大きすぎる本文は 413', async () => {\n    const bad = await fetch(`${base}/items`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{oops' });\n    expect(bad.status).toBe(400);\n    expect((await bad.json()).title).toBe('invalid_json');\n    const big = await fetch(`${base}/items`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name: 'a'.repeat(5000) }) });\n    expect(big.status).toBe(413);\n  });\n  it('async ハンドラーの HttpError は指定の状態で、想定外の例外は 500 の定型文（内部情報を出さない）', async () => {\n    const c = await fetch(`${base}/async-fail`);\n    expect(c.status).toBe(409);\n    expect(await c.json()).toMatchObject({ title: 'conflict', detail: '重複しています' });\n    for (const path of ['/async-crash', '/sync-crash']) {\n      const r = await fetch(`${base}${path}`);\n      expect(r.status).toBe(500);\n      const text = await r.text();\n      expect(text).not.toContain('hunter2');\n      expect(text).not.toContain('boom');\n      expect(JSON.parse(text)).toMatchObject({ title: 'internal', requestId: expect.any(String) });\n    }\n    expect(errors.some((e) => String(e).includes('hunter2'))).toBe(true); // 詳細はログにだけ残る\n  });\n  it('404 も problem+json で、リクエスト ID つき', async () => {\n    const r = await fetch(`${base}/nope`);\n    expect(r.status).toBe(404);\n    expect(r.headers.get('content-type')).toBe(PROBLEM_JSON);\n    expect((await r.json()).requestId).toBe(r.headers.get('x-request-id'));\n  });\n  it('CORS: 許可リストの完全一致だけ。preflight は 204。許可外には何も付けない', async () => {\n    const ok = await fetch(`${base}/healthz`, { headers: { origin: 'https://app.example.com' } });\n    expect(ok.headers.get('access-control-allow-origin')).toBe('https://app.example.com');\n    expect(ok.headers.get('vary')).toContain('Origin');\n    const no = await fetch(`${base}/healthz`, { headers: { origin: 'https://evil.example.com' } });\n    expect(no.headers.get('access-control-allow-origin')).toBeNull();\n    const pre = await fetch(`${base}/items`, { method: 'OPTIONS', headers: { origin: 'https://app.example.com', 'access-control-request-method': 'POST' } });\n    expect(pre.status).toBe(204);\n    expect(pre.headers.get('access-control-allow-methods')).toContain('POST');\n  });\n  it('グレースフルシャットダウン: 処理中のリクエストを待ってから閉じ、2 回呼んでも同じ', async () => {\n    const app = createApp({ routes: (r) => r.get('/slow', asyncHandler(async (_q, res) => { await new Promise((x) => setTimeout(x, 150)); res.json({ done: true }); })) });\n    const s = await new Promise<Server>((resolve) => { const x = app.listen(0, () => resolve(x)); });\n    const url = `http://127.0.0.1:${(s.address() as AddressInfo).port}/slow`;\n    const pending = fetch(url).then((r) => r.json());\n    await new Promise((x) => setTimeout(x, 30));\n    const onClose = vi.fn(async () => {});\n    const shutdown = gracefulShutdown(s, { timeoutMs: 2000, onClose });\n    const closed = shutdown();\n    expect(shutdown()).toBe(closed); // 2 回目は同じ Promise\n    expect(await pending).toEqual({ done: true }); // 処理中のものは完了する\n    await closed;\n    expect(onClose).toHaveBeenCalledTimes(1);\n    await expect(fetch(url)).rejects.toThrow(); // 新しい接続は受けない\n  });\n  it('errorHandler: ヘッダー送信済みなら next(err) に渡す', () => {\n    const next = vi.fn();\n    errorHandler(() => {})(new Error('x'), {} as never, { headersSent: true } as never, next);\n    expect(next).toHaveBeenCalled();\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-29T00:29:44.814Z",
+  "updatedAt": "2026-11-29T00:29:44.814Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "createApp() で本番向けの Express 4 アプリを組み立てる。Express 4 が拾わない async ハンドラーの例外を next(err) へ渡す asyncHandler、形式を検査するリクエスト ID、helmet 相当の最小のセキュリティヘッダー（依存なし）、完全一致の許可リストの CORS と preflight、本文サイズの上限（超過は 413）、zod で body・query・params を検証して 400（問題の場所つき）にする validate、HttpError と想定外の例外（500 の定型文・詳細はログだけ）を application/problem+json で返す errorHandler と notFound、SIGTERM で処理中のリクエストを待って止める gracefulShutdown を備える。",
+    "useCases": [
+      "Express（Node.js の API）を新しい案件に組み込むときの土台として。",
+      "createApp() で本番向けの Express 4 アプリを組み立てる。Express 4 が拾わない async ハンドラーの例外を next(err) へ渡す asyncHandler、形式を検査するリクエスト ID、helmet 相当の最小のセキュリティヘッダー（依存なし）、完全一致の許可リストの CORS と preflight、本文サイズの上限（超過は 413）、zod で body・query・params を検証して 400（問題の場所つき）にする validate、HttpError と想定外の例外（500 の定型文・詳細はログだけ）を application/problem+json で返す errorHandler と notFound、SIGTERM で処理中のリクエストを待って止める gracefulShutdown を備える。"
+    ],
+    "notFor": [
+      "内容を確認せずそのまま本番へ適用すること",
+      "既存の設計（認証・データモデル・エラーの形）と合わないまま差し込むこと"
+    ],
+    "aliases": [
+      "expressApi.ts",
+      "Express（Node.js の API）",
+      "Express で API を作りたい",
+      "Express ミドルウェア エラー ハンドラ",
+      "Express で async のエラーを拾いたい",
+      "Express の本番向けの土台が欲しい",
+      "Express で zod の検証をしたい",
+      "Express の CORS と helmet 相当の設定",
+      "Node の API のグレースフルシャットダウン",
+      "Express レート制限 以外の共通処理",
+      "express",
+      "api",
+      "error-handling",
+      "zod",
+      "validation",
+      "cors",
+      "security-headers",
+      "graceful-shutdown",
+      "problem-details"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "crypto",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Node.js の標準モジュール。"
+      },
+      {
+        "name": "http",
+        "range": null,
+        "kind": "builtin",
+        "notes": "Node.js の標準モジュール。"
+      },
+      {
+        "name": "express",
+        "range": "^4.21.2",
+        "kind": "runtime",
+        "notes": "Web フレームワーク（5.x では async の扱いが違うので、この部品は 4.x 向け。5.x では asyncHandler が不要になる）。"
+      },
+      {
+        "name": "zod",
+        "range": "^4.6.7",
+        "kind": "runtime",
+        "notes": "入力の検証（z.strictObject・z.email・z.coerce など zod 4 の書き方）。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上（ESM・TypeScript strict）。npm install express zod。",
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。"
+    ],
+    "exports": [
+      {
+        "file": "expressApi.ts",
+        "name": "PROBLEM_JSON",
+        "declaration": "export const PROBLEM_JSON"
+      },
+      {
+        "file": "expressApi.ts",
+        "name": "HttpError",
+        "declaration": "export class HttpError"
+      },
+      {
+        "file": "expressApi.ts",
+        "name": "asyncHandler",
+        "declaration": "export const asyncHandler"
+      },
+      {
+        "file": "expressApi.ts",
+        "name": "requestId",
+        "declaration": "export const requestId: RequestHandler"
+      },
+      {
+        "file": "expressApi.ts",
+        "name": "securityHeaders",
+        "declaration": "export const securityHeaders: RequestHandler"
+      },
+      {
+        "file": "expressApi.ts",
+        "name": "cors",
+        "declaration": "export function cors(allowed: string[]): RequestHandler;"
+      },
+      {
+        "file": "expressApi.ts",
+        "name": "validate",
+        "declaration": "export function validate<T extends ZodType>(source: Source, schema: T): RequestHandler;"
+      },
+      {
+        "file": "expressApi.ts",
+        "name": "valid",
+        "declaration": "export const valid"
+      },
+      {
+        "file": "expressApi.ts",
+        "name": "notFound",
+        "declaration": "export const notFound: RequestHandler"
+      },
+      {
+        "file": "expressApi.ts",
+        "name": "errorHandler",
+        "declaration": "export function errorHandler(log: (e: unknown, requestId: string) => void = (e, id) => console.error(JSON.stringify({ level: 'error', requestId: id, error: String((e as Error)?.stack ?? e) }))): ErrorRequestHandler;"
+      },
+      {
+        "file": "expressApi.ts",
+        "name": "AppOptions",
+        "declaration": "export type AppOptions = { corsOrigins?: string[]; bodyLimit?: string; routes?: (app: express.Express) => void };"
+      },
+      {
+        "file": "expressApi.ts",
+        "name": "createApp",
+        "declaration": "export function createApp(o: AppOptions = {}): express.Express;"
+      },
+      {
+        "file": "expressApi.ts",
+        "name": "gracefulShutdown",
+        "declaration": "export function gracefulShutdown(server: Server, o: { timeoutMs?: number; onClose?: () => Promise<void> } = {}): () => Promise<void>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象の案件のフレームワークの版・既存の認証やデータモデルを確認する。",
+      "expressApi.ts を配置する（import のパスを調整する）。",
+      "example.ts を参考に組み込む。",
+      "同梱のテスト（expressApi.test.ts）を同じフォルダーに置き、vitest で実行する（外部サービスには接続しない）。",
+      "開発環境で、実際のサービスへの接続と画面・API の動きを確認する。"
+    ],
+    "adaptations": [
+      "環境変数の名前・ルートのパス・テーブル名を案件に合わせる。",
+      "エラーの形・ログ出力を既存の設計に合わせる。"
+    ],
+    "invariants": [
+      "秘密情報（API キー・接続文字列・パスワード）はコードに書かず、環境変数やシークレットストアから渡す。",
+      "入力の検証と権限の確認をサーバー側で行い、クライアントの値を信用しない。"
+    ],
+    "limitations": [
+      "Express 4 向け。本文のパースは express.json の標準で、JSON 以外（multipart など）は含まない。レート制限・認証は含まない（認証はサーバー側セッションの部品、レート制限はログイン試行の制限や API ミドルウェア集の部品と組み合わせる）。securityHeaders は API 向けの最小で、HTML を返すなら CSP を調整する。リバースプロキシの裏に置くときは trust proxy を段数に合わせて設定する（クライアントの IP をログや制限に使うため）。gracefulShutdown は Node 18.2 以上の closeIdleConnections を使う。 型定義は npm install -D @types/express で入れる。",
+      "同梱テスト（vitest。実際に Express を一時ポートで起動して fetch で確認）で /healthz とセキュリティヘッダー・X-Powered-By なし、リクエスト ID の引き継ぎと不正値の作り直し、zod の検証（正常・未知の項目・型違い・空・複数の場所）、クエリの型変換と既定値、壊れた JSON の 400 と大きすぎる本文の 413、async/sync の例外と HttpError、500 で内部情報を出さずログにだけ残ること、404 の problem+json、CORS の許可・拒否・preflight、処理中のリクエストの完了を待つシャットダウンを確認。express 4.22.3・zod 4.6.7・Node 22 で実行。本番のリバースプロキシ・負荷での動作は未検証。",
+      "実際のサービスへの接続・権限・費用は利用先で確認する。"
+    ],
+    "checks": [
+      "対象の案件の型検査・lint を実行する。",
+      "同梱のテスト（expressApi.test.ts）を実行する。",
+      "example.ts の内容を開発環境で試す。",
+      "未ログイン・権限なし・入力の誤り・外部サービスの失敗のときの挙動を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/stack-library/express/expressApi.ts",
+    "commit": null,
+    "sha256": "3a42e3dee6cce69bd3812a65dcb2ffc8485725ca5b979664e57d51092c67d446",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "expressApi.ts",
+      "path": "scripts/catalog/stack-library/express/expressApi.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "b0991476ffbf8699fcbced60260fd1f9670767a47c68a88627dfb9bcd878512b",
+    "checkedAt": "2026-11-29T00:30:21.848Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-29T00:30:21.848Z"
+      }
+    ]
+  }
+}

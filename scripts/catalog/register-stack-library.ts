@@ -34,6 +34,7 @@ const AREAS = {
   fastapi: { label: 'FastAPI', tag: 'fastapi' },
   observability: { label: '監視（Sentry / Application Insights / OpenTelemetry）', tag: 'observability' },
   workers: { label: 'Cloudflare Workers（Hono / D1）', tag: 'cloudflare-workers' },
+  express: { label: 'Express（Node.js の API）', tag: 'express' },
   i18n: { label: '多言語化（next-intl）', tag: 'i18n' },
   templates: { label: '案件運営のテンプレート', tag: '納品・案件運営' },
 } as const;

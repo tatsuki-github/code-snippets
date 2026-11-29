@@ -6,7 +6,7 @@ import { CatalogStore, projectRoot } from '../backend/src/catalog/store';
 // 案件の土台（scripts/catalog/stack-library）: 各分野に部品があり、置いたファイルはすべて登録され、コードには同梱テストがあり、
 // 秘密情報をコードに書いておらず、テンプレートには法的助言ではない旨と〔 〕の空欄だけがあること。
 const root = join(projectRoot, 'scripts/catalog/stack-library');
-const areas = ['nextjs', 'ai-chat', 'rag', 'postgres', 'supabase', 'auth', 'fastapi', 'observability', 'workers', 'i18n', 'templates'] as const;
+const areas = ['nextjs', 'ai-chat', 'rag', 'postgres', 'supabase', 'auth', 'fastapi', 'observability', 'workers', 'express', 'i18n', 'templates'] as const;
 const snippets = (await new CatalogStore().list()).filter((s) => String(s.source?.path ?? '').startsWith('scripts/catalog/stack-library/'));
 const inArea = (area: string) => snippets.filter((s) => String(s.source?.path).startsWith(`scripts/catalog/stack-library/${area}/`));
 
