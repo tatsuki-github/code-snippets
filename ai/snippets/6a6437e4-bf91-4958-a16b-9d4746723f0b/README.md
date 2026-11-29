@@ -1,8 +1,8 @@
 # ISO BMFF のトップレベルboxとfast-start配置検査
 
 ID: 6a6437e4-bf91-4958-a16b-9d4746723f0b
-Revision: 2
-Fingerprint: fec166b3be376a31d70c231f96f6cebc14c75670a04ae0c91c0e7446971e3add
+Revision: 3
+Fingerprint: d574b920d14b9e81d43f37cfa6a2fbdfdd24327849f512e9a8f9a9bd3b8defec
 
 ## 用途
 MP4のトップレベルboxを読み、moovとmdatの位置を確認します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（mp4BoxIndex.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # LAS 1.2 LiDAR 点群の範囲とファイル長の検査
 
 ID: 83522cc5-587b-47d2-9e30-e927f8e38fae
-Revision: 1
-Fingerprint: 5a00cfc5228db8ccfec2ebeed0e5070274846691c1f8072b103eafd385e8b55b
+Revision: 2
+Fingerprint: d4f63003b22ca1aa0efe302e0a5fcb6e805bf1c02217b044fa292ee6a7a3f366
 
 ## 用途
 LASのヘッダーだけで点数、XYZ範囲、点レコードに必要なファイル長を照合します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（las12Header.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

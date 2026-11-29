@@ -1,8 +1,8 @@
 # VCF のPASS済みSNVを指定領域から抽出
 
 ID: 750a6ded-74cc-45a7-b6af-183a9cf0138a
-Revision: 1
-Fingerprint: 5cee6e9960f647e1f6c07565116eca42985dbe3f23ac78c3b5847a7270c8b131
+Revision: 2
+Fingerprint: 1bbd27337939ad9f6585d020d0b5017eaedcf05d6cd1b17eee06c07fbd455e9f
 
 ## 用途
 VCFの1始まりの座標とFILTERを確認し、対象領域の一塩基変異を抽出します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（vcfTargetSnv.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
