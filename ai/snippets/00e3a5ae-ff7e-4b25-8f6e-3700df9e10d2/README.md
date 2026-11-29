@@ -1,8 +1,8 @@
 # W3C Trace Context の traceparent 検証と子スパン伝搬
 
 ID: 00e3a5ae-ff7e-4b25-8f6e-3700df9e10d2
-Revision: 1
-Fingerprint: c5865294ccdbf00853c8b54a6672d9cc378164239540fff89a3638e3594bc7b0
+Revision: 2
+Fingerprint: 9cb49a29cb856d3af4337dcc0681b5d932c0bf1b0f31b37a8b9e3b748a0449a1
 
 ## 用途
 version 00 の traceparent を検証し、信頼済みの親を引き継ぐか、別のトレースとして開始する。送出する予約ビットはゼロにする。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（traceContext.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

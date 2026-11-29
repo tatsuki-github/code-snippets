@@ -1,8 +1,8 @@
 # AIワークフローの役割別承認・否決・提案版照合
 
 ID: 65b33226-48a7-4fce-8fe1-1cf702f1ce29
-Revision: 1
-Fingerprint: 1137116b7f8c874017236c2fe84c3209330190cb7e8f7bbd8c4ace292fd385b7
+Revision: 2
+Fingerprint: 02fe8ae078febddabdf1f455fd7fd1ee8963b4a5bf9d1279b2e7d7410cd71748
 
 ## 用途
 同じ提案版に対する承認を役割別に数え、担当者の二重投票と自分の申請の承認を防ぎます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（workflowApprovalQuorum.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

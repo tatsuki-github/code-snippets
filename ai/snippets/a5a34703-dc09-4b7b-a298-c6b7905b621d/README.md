@@ -1,8 +1,8 @@
 # AWS SQS Lambda の部分バッチ再試行
 
 ID: a5a34703-dc09-4b7b-a298-c6b7905b621d
-Revision: 1
-Fingerprint: 0e1d693eb934390a3aae4d15304606fff849eced7083be2d530314b8acd5fc81
+Revision: 2
+Fingerprint: fb6ffdd09983c7a0da99c6a4ecd63d95c3dc7970faf3be6f12b7ca8f80eb37b0
 
 ## 用途
 レコード単位の失敗を Lambda の batchItemFailures に変換する。標準キューは残りを処理し、FIFO キューは最初の失敗以降を未処理で返す。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（sqsBatch.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

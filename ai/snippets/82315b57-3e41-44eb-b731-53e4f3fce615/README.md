@@ -1,8 +1,8 @@
 # LLM評価の言語・用途別の最低件数と合格率ゲート
 
 ID: 82315b57-3e41-44eb-b731-53e4f3fce615
-Revision: 1
-Fingerprint: abd8839e2e80624ac371e8bdf7bd196501f73607255485ffc1ef08eb8bf6816e
+Revision: 2
+Fingerprint: 464d05c44235bc39c5c431595d37319a676bfadbdc893be84bfd8895aaef3101
 
 ## 用途
 全体平均で見落としやすい言語・用途ごとに、評価件数と合格率の基準を確認します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（llmEvalSliceGate.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

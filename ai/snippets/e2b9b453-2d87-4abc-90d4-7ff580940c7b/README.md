@@ -1,8 +1,8 @@
 # プロンプト組み立てとインジェクション対策
 
 ID: e2b9b453-2d87-4abc-90d4-7ff580940c7b
-Revision: 1
-Fingerprint: df4156a45e542d8a9184d04b65617bf423f37d6b315010914f0c0ed0915b7fe6
+Revision: 2
+Fingerprint: e59447fd69a316f7b4766569cf8be770d90a23632d0913454346d13a9e39c635
 
 ## 用途
 変数埋め込みと、信頼できない入力の区切り・閉じタグ偽装の無効化。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（promptTemplate.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
