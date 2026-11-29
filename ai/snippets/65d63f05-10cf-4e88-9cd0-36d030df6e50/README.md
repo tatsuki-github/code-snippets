@@ -1,8 +1,8 @@
 # コンテナジョブの終了原因分類
 
 ID: 65d63f05-10cf-4e88-9cd0-36d030df6e50
-Revision: 1
-Fingerprint: 788ecd486ff38346a1d2b1eeebca9e5e49e217089f248d1b6c7ba885d9e9e725
+Revision: 2
+Fingerprint: 53ead2ec98cde9dd668ea74278456feeb33d4491ba67df431f841eb19ff867b6
 
 ## 用途
 Dockerの状態を使って、ジョブ自身の終了コード、OOM、起動エラー、キャンセルを区別します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（dockerJobExitOutcome.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

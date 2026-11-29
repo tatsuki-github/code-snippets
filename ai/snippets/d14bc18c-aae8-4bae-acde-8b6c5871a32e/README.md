@@ -1,8 +1,8 @@
 # 隔離ジョブの再試行と副作用の境界
 
 ID: d14bc18c-aae8-4bae-acde-8b6c5871a32e
-Revision: 1
-Fingerprint: 00fd0f0b8a4bb2825e87f08e5e46b4054df7ad4f1c34a53a09c8143afd36d607
+Revision: 2
+Fingerprint: 452aaa04df4001d00c762b764b778f5b128c030a1b7210ce7ff6287b8d7236e6
 
 ## 用途
 コンテナの起動失敗と処理中断を区別し、書き込みの結果が不明な場合は照会に回します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（sandboxJobRetryBoundary.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # 一時VMの送信先を承認済みHTTPSホストに限定
 
 ID: 2fc55e96-8a7e-490c-a8a1-27fda5c18ed0
-Revision: 1
-Fingerprint: 6f73371071e8bdaaf345a825250090ae7c2d2b5a269697bab030c7e43dadd793
+Revision: 2
+Fingerprint: 12f2fc7b1a0a8a7c9dad98c36e8d41cd8cee4865c000d47a25b1ab1a07a181ae
 
 ## 用途
 必要な送信先だけをVercel Sandboxの許可ホストに変換し、ワイルドカードや未承認ホストを拒否します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（microvmNetworkAllowlist.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

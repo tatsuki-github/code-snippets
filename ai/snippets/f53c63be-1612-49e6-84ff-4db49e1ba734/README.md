@@ -1,8 +1,8 @@
 # Kubernetes Jobの終了条件と成果物回収待ち
 
 ID: f53c63be-1612-49e6-84ff-4db49e1ba734
-Revision: 1
-Fingerprint: f496d547a7638da170c733816872a88674be3a6b680d4ce80fbf50d2b29b84e7
+Revision: 2
+Fingerprint: cc726da2da35e7d958f47c68cf2a2ed96887ee133b2acdf76afb44133496cf56
 
 ## 用途
 Jobの早期判定と全Pod停止後の終了条件を分け、成果物回収に進める時点を判定します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（kubernetesJobTerminalConditions.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
