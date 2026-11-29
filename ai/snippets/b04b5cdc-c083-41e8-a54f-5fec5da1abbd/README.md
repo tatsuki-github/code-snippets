@@ -1,8 +1,8 @@
 # エージェント副作用の実行リースと結果不明の隔離
 
 ID: b04b5cdc-c083-41e8-a54f-5fec5da1abbd
-Revision: 2
-Fingerprint: 584e880b1399cafccdf872c9b9658c43b0e796def75d0f74a67aa1996b284db2
+Revision: 3
+Fingerprint: 82a1dc61e3f93e598504223584384cb6753c2bbb92a380ed9f2f0e280e9ea539
 
 ## 用途
 同じ操作の再実行を防ぎ、通信途絶で結果が不明な処理を照会待ちにします。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（agentEffectLedger.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # 画面操作エージェントの古いスクリーンショットによるクリック防止
 
 ID: 6a794bca-e33c-4dba-89db-24fa22d711de
-Revision: 1
-Fingerprint: ccda9ec6f6b45af09de4912e43c8c0f7a6308be4fb30bf4b207024b6448ceed9
+Revision: 2
+Fingerprint: 6f481b8944ae8de50d9a07def43d66066e93fbb8153789632d7b3fea27d83581
 
 ## 用途
 画面認識時のタブ・文書・表示領域が一致する場合だけ、領域内の座標を実行計画に含めます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（agentBrowserViewportGuard.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

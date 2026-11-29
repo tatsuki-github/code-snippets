@@ -1,8 +1,8 @@
 # CloudEvents 1.0 構造化JSONの受信ルーティング
 
 ID: 1ec5ad36-7b0e-4613-8c15-9216b2bd91ae
-Revision: 2
-Fingerprint: 67a2b133cd28f3b4e18635b99176f0ea1ef023ff13f07e0b1addd16f1a1d4ec6
+Revision: 3
+Fingerprint: b3d33649552ca7f595bc408bd80ca64619bd70905048c83800d588b524ae6913
 
 ## 用途
 CloudEventsの構造化JSONから、許可された送信元と種類のイベントをルーティングします。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（cloudEventRoute.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

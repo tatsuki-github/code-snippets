@@ -1,8 +1,8 @@
 # World File の回転付きアフィン変換と画像フットプリント
 
 ID: 51de86c7-ef4a-47ac-ae57-efa590f0a636
-Revision: 1
-Fingerprint: e8c1e1857dc18f5e5a1fdc94bd4bb0f577e83b6c487499e7b2ebf0c63e4df2e9
+Revision: 2
+Fingerprint: b82c0832469193816f088cd76c71b0ed50ceb86add10b3b73e50727c47f2b5a6
 
 ## 用途
 World Fileの6係数を読み、ピクセル中心と画像外周の違いを考慮して四隅を求めます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（worldFileFootprint.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

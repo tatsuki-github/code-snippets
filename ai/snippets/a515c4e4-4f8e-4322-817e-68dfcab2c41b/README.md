@@ -1,8 +1,8 @@
 # レコード変更トリガーの連続版・対象項目・重複受付
 
 ID: a515c4e4-4f8e-4322-817e-68dfcab2c41b
-Revision: 1
-Fingerprint: c72a6cfea295a9bb81fba260fffc9a359b846bf3710d7e947545a0a3ce894d31
+Revision: 2
+Fingerprint: 10cc653ded153e230505423ac841e8820a4313654e8d8e196e57f5d8070762ed
 
 ## 用途
 CRMなどの更新で、指定項目が変わった場合だけワークフローを開始します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（workflowRecordTrigger.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
