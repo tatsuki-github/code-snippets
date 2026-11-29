@@ -1,8 +1,8 @@
 # CAN DBC Intel順の信号抽出と符号復元
 
 ID: bafa7ce0-0e3c-4d02-a346-0c6ec16b3bd2
-Revision: 1
-Fingerprint: 0aef78c5dcf2390aeafab94ac966af631e4ba930a9c29746ea1b3107883af001
+Revision: 2
+Fingerprint: c7cd3d8d9e2af98dd566c8b8dfeb131ea72b541992a88014b7a803637f763d73
 
 ## 用途
 CANフレームからビット位置と長さで信号を切り出し、符号と係数を適用します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（canIntelSignal.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

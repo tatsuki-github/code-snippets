@@ -1,8 +1,8 @@
 # エージェントの前提変更で下流だけを再計画
 
 ID: d18f3f19-26a1-440e-af26-5a0235b2c1f0
-Revision: 1
-Fingerprint: fb98adffa59b82cd917869d2ceceaa59ad6c4f7d70da6f34352a2cc762618372
+Revision: 2
+Fingerprint: dcd21ab5fc12392c447d1f23d06128868ce42e4c9c972cf3f4def0d015ffe2a2
 
 ## 用途
 参照データの版が変わったとき、影響のあるステップだけを失効させ、無関係な結果を再利用します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（agentReplanDependencies.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

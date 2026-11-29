@@ -1,8 +1,8 @@
 # CAP 1.2 災害通知の更新・取消参照の抽出
 
 ID: 110977e2-7aa7-41cc-b8ac-b5930e371e8a
-Revision: 2
-Fingerprint: 6a51cb44e12ecffd07985a5e2253afe35b6f331f9d7711a0d11caf2049e14372
+Revision: 3
+Fingerprint: 270764f5a42f58643a2db667b9df68cc5722ca84be455b8cd04b0a567251ac8a
 
 ## 用途
 CAP XMLの識別子と参照を取り出し、更新・取消を元の通知と結び付けます。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（capAlertRevision.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

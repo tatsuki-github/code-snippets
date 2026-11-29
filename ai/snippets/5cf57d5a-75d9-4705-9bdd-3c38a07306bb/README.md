@@ -1,8 +1,8 @@
 # A2A Agent Cardのスキル・バインディング・接続先選択
 
 ID: 5cf57d5a-75d9-4705-9bdd-3c38a07306bb
-Revision: 1
-Fingerprint: e19224ce22f82f36df92bf94d74543916a60d2cf4e91c31c0fbfa7f73623b39d
+Revision: 2
+Fingerprint: 6bca86ced3a95d66bb8d9253a45932bb7736f9b4a149c0c4d50528db683e2e20
 
 ## 用途
 外部エージェントのカードから、要求スキルを持つ許可済みのHTTPS接続先を選びます。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（a2aSkillEndpoint.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

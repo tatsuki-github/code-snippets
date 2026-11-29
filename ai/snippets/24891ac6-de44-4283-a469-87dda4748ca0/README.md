@@ -1,8 +1,8 @@
 # エージェント取得ツールの公開HTTPS・パス許可リスト
 
 ID: 24891ac6-de44-4283-a469-87dda4748ca0
-Revision: 1
-Fingerprint: f64c2ca1b1ff6974fa672ea163c926af56921fa789da655cfc69c845af2add74
+Revision: 2
+Fingerprint: 2c859d927f37f5b318f6d8275ca82332fc131dc0cddb295cacfb7aaf626cfa3a
 
 ## 用途
 モデルが指定したURLを、信頼済みの公開オリジンと許可パスに限定します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（agentFetchRoute.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
