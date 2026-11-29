@@ -46,8 +46,8 @@ Runtime: universal; SSR: compatible
 - 使用例の入出力を確認する。
 
 ## 検証記録
-状態: unverified
-未確認
+状態: current
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {
