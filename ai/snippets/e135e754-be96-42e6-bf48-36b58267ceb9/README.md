@@ -1,8 +1,8 @@
 # 文書AIのOCRブロックを列・行・位置から読み順へ復元
 
 ID: e135e754-be96-42e6-bf48-36b58267ceb9
-Revision: 1
-Fingerprint: 763a99605596e26196e70e48703a5463d523033983fb1cb5c54e97aa028b239f
+Revision: 2
+Fingerprint: e6e719c0466e7693d3fa00d45070d290364180ad6cbbb52952c22065befe3958
 
 ## 用途
 順不同のOCRブロックを、ページ、列、行、横位置の順で並べてモデルへ渡します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（ocrReadingOrder.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # HLS ライブ配信のMedia Sequence差分と欠落検出
 
 ID: 538b54e5-6d5f-40c8-8ce2-23abd6c5989b
-Revision: 1
-Fingerprint: 09feda2a86fd4360f7e884411a062455861548457f5b40e8eca2f1cc6d0f2e3c
+Revision: 2
+Fingerprint: 8aa92eab3cc7a6a3a9061fac1cdbeb7e2fc13523f36124db4793263948cbebe3
 
 ## 用途
 ライブプレイリストの更新で、再取得済みの区間、新規区間、取り逃したシーケンス数を区別します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（hlsLiveWindow.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
