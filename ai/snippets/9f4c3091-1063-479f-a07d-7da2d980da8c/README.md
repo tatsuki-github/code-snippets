@@ -1,8 +1,8 @@
 # エージェント間委任の再委任上限と引き渡しデータ最小化
 
 ID: 9f4c3091-1063-479f-a07d-7da2d980da8c
-Revision: 1
-Fingerprint: cbb7178b524bad92100c23fca763100ada8f4eff6e975ecf89456a389823d14a
+Revision: 2
+Fingerprint: 55aa664be3e134f977554d73f1d39f008027bc7fa917202f2ee94459ccb1790d
 
 ## 用途
 別のエージェントに渡す項目を明示的に選び、同じ担当へ戻る循環や再委任の増えすぎを防ぎます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（a2aDelegationScope.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

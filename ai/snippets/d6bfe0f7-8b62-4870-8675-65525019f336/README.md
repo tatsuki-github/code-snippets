@@ -1,8 +1,8 @@
 # Stripe 自動入金と残高取引の整数照合
 
 ID: d6bfe0f7-8b62-4870-8675-65525019f336
-Revision: 1
-Fingerprint: 3e5d6b3f070f0036681696cb12269b054c9460646f8419371542a4bf6f8880d7
+Revision: 2
+Fingerprint: fa44e750077b53f358c3f2842f7d06f6f01f89cb74b7fd1b60ce57dee439bd41
 
 ## 用途
 Stripeの自動入金額と、その入金に割り当てられた残高取引の純額を照合します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（stripePayoutBalance.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

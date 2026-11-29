@@ -1,8 +1,8 @@
 # JSON Merge Patch のnull削除と配列置換
 
 ID: b32b86b7-51b2-4d6b-8f9b-1271f03d1b96
-Revision: 1
-Fingerprint: 80dbc8ea9d7f163620c2d1f5ca5ab040604fd407077ae43180934d4eedf0215d
+Revision: 2
+Fingerprint: 15e10712985a2465d92fc2a578b389e9966b3997ff4e9a384ca7b671a648abc1
 
 ## 用途
 RFC 7396に従い、設定の部分更新でオブジェクトをマージし、nullによる削除と配列の置換を扱います。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（jsonMergePatch.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # SAM CIGAR の参照区間とリード長の計算
 
 ID: 23a2c7c7-d259-4ba8-b8bd-c0637d9236c0
-Revision: 1
-Fingerprint: 5f3d5defdce1e4252927a0e29d2ff84327c5fd1801e117a5254afe05b9a297ce
+Revision: 2
+Fingerprint: cc1371cfcb8353a71f959c5951040c5a23a4ac961a2e55366a78abb7c9cdcaaf
 
 ## 用途
 SAMのPOSとCIGARから、参照座標とクエリ配列の消費長を求めます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（samCigarSpan.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

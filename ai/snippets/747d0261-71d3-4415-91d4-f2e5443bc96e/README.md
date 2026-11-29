@@ -1,8 +1,8 @@
 # RAG資料の版と閲覧権限の評価順序
 
 ID: 747d0261-71d3-4415-91d4-f2e5443bc96e
-Revision: 1
-Fingerprint: d622ebd812c54587a8c9e11908bdc402f9af474169d458e0a6ad500a66acc6dc
+Revision: 2
+Fingerprint: 5248a065658cf29830b86ecd02074d4e8c2a973459cc0887ce0779c05b7ce3a5
 
 ## 用途
 資料の有効版を先に確定し、新版で閲覧権限が外れた利用者に旧版が出ないようにします。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（ragRevisionAcl.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
