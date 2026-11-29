@@ -1,8 +1,8 @@
 # 契約文書AIの抽出候補とページ原文の照合
 
 ID: 5678c2bf-025f-46bd-a4bc-106d84e1142d
-Revision: 1
-Fingerprint: 267e66a6536e5bf60e3e248e527cfd3231f57ad13fc9265c49f4ca2618a790c4
+Revision: 2
+Fingerprint: 79074e557818e48c0783fa9075bc17158569bc7df2e69b4cc5f9c27fc5748e6e
 
 ## 用途
 契約書などの抽出候補を、ページ原文と項目別の形式に照らして確認します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（docFieldEvidence.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

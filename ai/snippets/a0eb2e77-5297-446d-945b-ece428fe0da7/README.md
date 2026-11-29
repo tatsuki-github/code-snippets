@@ -1,8 +1,8 @@
 # リサーチボットの独立出典数チェック
 
 ID: a0eb2e77-5297-446d-945b-ece428fe0da7
-Revision: 1
-Fingerprint: e2ae002de62d313b0ea5b94ec87b0b37082e9c84ac61a53a533f983a99862d24
+Revision: 2
+Fingerprint: 9870e216fee4262c03864ecface78c15ba3640cdf16f86aec1a08a217a73c19b
 
 ## 用途
 登録済みの配信元と編集主体を照合し、同じ主体による転載を1票にまとめます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（assistantSourceIndependence.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

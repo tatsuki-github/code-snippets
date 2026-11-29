@@ -1,8 +1,8 @@
 # 隔離ジョブのアーカイブ展開前検査
 
 ID: d7787fe3-464b-4afd-8cd3-5890c43c4c00
-Revision: 1
-Fingerprint: 207bae29110bf763b448df8a506103739492df24196dda4cc79a2d9cf7ba238d
+Revision: 2
+Fingerprint: c452863ed61845752c7afa32a110fb628d544bff81c2b06a66d7d256e62924e5
 
 ## 用途
 アーカイブの相対パス、ファイル型、重複、展開サイズを検査し、展開可能な項目だけを計画します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（sandboxArchiveExtractionManifest.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

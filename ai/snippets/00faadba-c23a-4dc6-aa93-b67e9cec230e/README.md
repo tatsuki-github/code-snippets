@@ -1,8 +1,8 @@
 # Docker隔離ジョブの制約付き起動
 
 ID: 00faadba-c23a-4dc6-aa93-b67e9cec230e
-Revision: 1
-Fingerprint: 3a19a8128f4a24cf77d3136ccdb314e1e33d81a7f9c9ad9777e2bbfda21b17f0
+Revision: 2
+Fingerprint: 427394b4d294ce2ed18462e790691a2d90aa69ba8682e9e2d2ac7ca09d111d99
 
 ## 用途
 固定ダイジェストの許可済みイメージを、ネットワークなし・非root・読み取り専用・リソース上限付きで起動する引数を作ります。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（dockerIsolatedJobArgv.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

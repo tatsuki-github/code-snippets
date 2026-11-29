@@ -1,8 +1,8 @@
 # 同じ資源を操作するエージェントツールの競合直列化
 
 ID: 87a2cf0f-4675-44a7-ac25-806e43838104
-Revision: 1
-Fingerprint: 89e4b97a33a2e0c770dc42cd25a92bc0402909b12543870cd2bea6efe9423de5
+Revision: 2
+Fingerprint: cd78ce8016de78b18f86d580a2be2a37932748ba618f4175f9c3c846b484ee50
 
 ## 用途
 モデルが提案した並列操作から、同じ資源を変更する操作だけを順番に並べます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（agentToolConflictLayers.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

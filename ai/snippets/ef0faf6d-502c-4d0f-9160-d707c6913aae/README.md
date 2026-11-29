@@ -1,8 +1,8 @@
 # RAGインデックスの再埋め込み・権限更新・削除計画
 
 ID: ef0faf6d-502c-4d0f-9160-d707c6913aae
-Revision: 1
-Fingerprint: 30e8c9bd3b5880622aecb05274fc67e1d6ace765a3b8e5054981c807bb0c7993
+Revision: 2
+Fingerprint: 267fdd356c287f1bf7c8d41d8c55a6bf819da6739e14b03c7598913560f82161
 
 ## 用途
 資料スナップショットを比較し、本文変更と権限変更を別の更新として扱います。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（ragIndexReconcile.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
