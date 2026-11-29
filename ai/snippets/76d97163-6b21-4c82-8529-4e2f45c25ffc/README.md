@@ -1,8 +1,8 @@
 # Grok Bot推論フックの署名検証と重複検出
 
 ID: 76d97163-6b21-4c82-8529-4e2f45c25ffc
-Revision: 1
-Fingerprint: 9de0d54cd7e59a0cdd92dd4b7e7181c30c003b4bf82e9061f38a438f37d7aa10
+Revision: 2
+Fingerprint: 744c2d441f1628cd7e6e9a3750c847e25a8e5dd9069c47f4de76204dcb85871f
 
 ## 用途
 署名済みの生ボディを照合し、テナントとリクエストIDで再配信を判定します。
@@ -46,12 +46,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（grokHookSignedIntake.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

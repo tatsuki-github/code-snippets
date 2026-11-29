@@ -1,8 +1,8 @@
 # AIエージェントの承認を操作・担当者・引数へ暗号的に束縛
 
 ID: 739209cd-cc89-490e-a954-0518bf4a1802
-Revision: 1
-Fingerprint: fbf9664e1bec71a4c604fc458a0037292b488e8dedb96863eac1854c84ab6053
+Revision: 2
+Fingerprint: 2242a1d01bc2cf0ae534a58e125e0025d6b03c0b45173c1004245d2ccb1c3771
 
 ## 用途
 人が承認した操作を署名し、操作実行時に担当者・期限・変更されていない引数を照合します。
@@ -46,12 +46,13 @@ Runtime: node; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（agentActionGrant.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

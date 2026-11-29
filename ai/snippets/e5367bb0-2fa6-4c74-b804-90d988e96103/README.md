@@ -1,8 +1,8 @@
 # モデル提案のツール引数検証と内部エラーの非公開化
 
 ID: e5367bb0-2fa6-4c74-b804-90d988e96103
-Revision: 2
-Fingerprint: a1f24e6bdb77e32da2bb953974ce8bf901b7dd03ee0bd820db321d4fb5f0407a
+Revision: 3
+Fingerprint: bbff2e881ad1b3109020f46086c1e4e0b978254a1c6ba170de51e92a301a293b
 
 ## 用途
 モデルから届くツール引数をスキーマで検査してから実行し、内部エラーの詳細をモデルへ返さないようにします。
@@ -47,12 +47,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（agentValidatedTools.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
