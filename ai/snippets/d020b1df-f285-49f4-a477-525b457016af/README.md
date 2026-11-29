@@ -1,8 +1,8 @@
 # Playwright E2E 設定とログインテスト例
 
 ID: d020b1df-f285-49f4-a477-525b457016af
-Revision: 1
-Fingerprint: 5c06f8fabaad0ea01cec3259b12492a6bb9c82ec6168840fa7f47abf9aca96a6
+Revision: 2
+Fingerprint: f1b692bd906cb6c7dc27445351e0d9d526809939d73e17045dd881a36cc2aed6
 
 ## 用途
 CI で再試行・トレース保存・test.only 検出を行う Playwright 設定と、ログイン/誤パスワード/保護ページの E2E 例。
@@ -49,7 +49,7 @@ Runtime: node; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # 冪等なメッセージ消費（受信箱パターン・重複配信の排除・処理中のリース・失敗時の再処理）
 
 ID: df69297d-43da-4d25-9df3-3937fdd243c5
-Revision: 1
-Fingerprint: 7bb0ebeae74976c73b48d6ed890ac8a9d858072988e7c719aceba3f6acc5a16b
+Revision: 2
+Fingerprint: 61c4f945a3982b95211d1f940470e51761a997357f1e97273bc9056efea162d4
 
 ## 用途
 Kafka・RabbitMQ・SQS・Pub/Sub など少なくとも 1 回届く配信で、同じメッセージ ID の二重処理を防ぐ。処理中・完了を記録し、失敗したら記録を消して再配信でやり直せる。保存先は InboxStore を実装して差し替える。
@@ -50,7 +50,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {
