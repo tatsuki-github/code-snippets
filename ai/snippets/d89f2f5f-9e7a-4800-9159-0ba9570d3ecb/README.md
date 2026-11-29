@@ -1,8 +1,8 @@
 # アプリ接続失効時の常駐ルーチン一時停止
 
 ID: d89f2f5f-9e7a-4800-9159-0ba9570d3ecb
-Revision: 1
-Fingerprint: 2193bc0781b2ea7156763ef99973a435d045b99d3e9d56d0786f8f1dee3459c9
+Revision: 2
+Fingerprint: d9a0ecc4413818f7b6f07345de3c2cf2c7f2ab69b8059a6e9a14d9162be9372b
 
 ## 用途
 定期タスクが登録されたときの権限と現在の接続状態を比較し、失効や接続の変更で一時停止します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（agentRoutineRevocation.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

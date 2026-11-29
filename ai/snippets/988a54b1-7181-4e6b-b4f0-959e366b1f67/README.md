@@ -1,8 +1,8 @@
 # 会話履歴の正規化（Messages API 用）
 
 ID: 988a54b1-7181-4e6b-b4f0-959e366b1f67
-Revision: 1
-Fingerprint: 0320ff20d3371700525adca9e9c102573ede814aadbf7e284b68751e3ec99c23
+Revision: 2
+Fingerprint: 433f42336d9f685d5118c5064fe7d456a6bc0539f0449881f2941553509077ac
 
 ## 用途
 空メッセージ除去・同ロール結合・user 始まりに整え、API の 400 エラーを避ける。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（conversation.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # エージェントの完了報告を外部操作の確認票と照合
 
 ID: e1dfda91-555d-4a33-b379-46189a443d0c
-Revision: 1
-Fingerprint: 4948236532cf9ed3233dc77dea1dad867ee47f553f003c42b5e3f086efb71dd1
+Revision: 2
+Fingerprint: 6aea6cac4f1b411902532695278a230b5e89a25f66bf1883e6aa148d8e13e50e
 
 ## 用途
 エージェントの報告前に、必要な操作が対象ワークスペースと同じ提案内容で確定したことを確認します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（agentCompletionReceipts.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

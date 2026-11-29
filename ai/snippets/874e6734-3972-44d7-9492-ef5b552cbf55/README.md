@@ -1,8 +1,8 @@
 # GenAIトレースの入力・出力トークンと機密本文の除外
 
 ID: 874e6734-3972-44d7-9492-ef5b552cbf55
-Revision: 1
-Fingerprint: c6ab39d8ef2f2e403b5ec2c9535a20088bb3199b646dd5afec562c615b52e00d
+Revision: 2
+Fingerprint: 59270ad0dab4779175802edf0e83e36acf9421494a6b68c1ed1903bb51e69fd9
 
 ## 用途
 モデル呼び出しの属性とトークン数を、プロンプトや回答本文を含めずに計測基盤へ渡します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（genAiTelemetry.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

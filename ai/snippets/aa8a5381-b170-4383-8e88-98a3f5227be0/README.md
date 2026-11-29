@@ -1,8 +1,8 @@
 # AI回答保存のリビジョン照合と同一リクエスト再送
 
 ID: aa8a5381-b170-4383-8e88-98a3f5227be0
-Revision: 1
-Fingerprint: e043a3ed426e54f76443e86e8cfbf10ec413bfc16dee497498d25e59feb4af50
+Revision: 2
+Fingerprint: bcff2bb95ad4b95ef3908b1ff97bd83a06ccc306eba05a2a07191f0111a84676
 
 ## 用途
 生成中に履歴が更新されても別のターンに回答を書き込まないよう、リビジョンとリクエストIDを照合します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（chatReplyCommit.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

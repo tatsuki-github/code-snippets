@@ -1,8 +1,8 @@
 # 複数チャネルのボット添付ルーティング
 
 ID: 45a16b40-c760-4332-a8b3-1b9662cc72c3
-Revision: 1
-Fingerprint: edc91fa2c8b7d83e46603a75364619d8c6fee25fce229b8850ff59390ef04e7a
+Revision: 2
+Fingerprint: 99573e1053cf82017534e26ac6a6c5eda5b43cdb0c60ed4b42bf45107d4cd4e6
 
 ## 用途
 チャネルのMIME・サイズ・件数制約で添付を分け、共有リンクが許可されない場合は手動確認に回します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（botChannelAttachmentRouting.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
