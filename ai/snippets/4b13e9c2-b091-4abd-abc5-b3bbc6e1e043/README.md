@@ -1,8 +1,8 @@
 # データテーブル（並び替え・ページング・選択）
 
 ID: 4b13e9c2-b091-4abd-abc5-b3bbc6e1e043
-Revision: 2
-Fingerprint: d81a1dd8e5ccdfc7cb53147d7ac1b7e7184813b585c6eb3b7c5235e00b26d144
+Revision: 3
+Fingerprint: 7bc4a341590f7eb850bcf9b4176b2f352456147e6341ef7590e43d5071c71620
 
 ## 用途
 並び替え・ページング（クライアント側/サーバー側）・行選択・読み込み/空表示に対応したアクセシブルなデータテーブル。
@@ -50,7 +50,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

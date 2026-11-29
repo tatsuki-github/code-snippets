@@ -1,8 +1,8 @@
 # ツリービュー
 
 ID: b5c015b8-0444-497b-9477-414ac92ab4de
-Revision: 2
-Fingerprint: b16808c1e7a5d232aed94a6d9aac40971e9293f95f1e74ee81d02ef7d3e7b862
+Revision: 3
+Fingerprint: 7ee782b06332db9cb1292491e25ffb3ad399ea5fb4c050cb7d730b9ad4178326
 
 ## 用途
 矢印キー操作と選択に対応した展開式ツリー。
@@ -50,7 +50,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

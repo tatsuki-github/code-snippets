@@ -1,8 +1,8 @@
 # トースト通知
 
 ID: 2f37a194-8435-4ff9-9912-ee103153fc1e
-Revision: 1
-Fingerprint: e81ad69aa13dd6cbdf1dd147dad2bfe5a1dc0d4cca86dcff11d28400e5f2dc9d
+Revision: 2
+Fingerprint: db62caf92f9b96c5b606195bc8032af68770252b1cc8c16ccf43609989fd75e2
 
 ## 用途
 ToastProvider と useToast による一時通知（スタック・自動消去・アクション付き）。
@@ -51,7 +51,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # オートコンプリート選択
 
 ID: 0918f64b-5bff-4cd7-9fb5-f84c699e02ec
-Revision: 3
-Fingerprint: 861216bf4ee8ad4a4872da8c781033d9ef309eb372620562cdd16446318905f6
+Revision: 4
+Fingerprint: 87a496d9c7a5d5b1f443ca0d7a227796b48a8cbe3b2f4a9d40fe1d9dad9fa19b
 
 ## 用途
 入力で絞り込める ARIA combobox 準拠の選択コンポーネント。
@@ -50,7 +50,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # リッチテキストエディター（簡易）
 
 ID: 31395285-56b8-43b8-8895-d96adec26484
-Revision: 1
-Fingerprint: 2ae329b53783117c6b9b7f766d75c3f4473e338d47fd6ff683e91284ebaf296e
+Revision: 2
+Fingerprint: a6ed14b58e2b041d2f9a8cda11fd943c3be194d98c6112b4053fba92d76c8141
 
 ## 用途
 contentEditable とツールバーで太字・見出し・リスト・引用・リンクを付け、サニタイズした HTML を返す簡易エディター。

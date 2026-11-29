@@ -1,8 +1,8 @@
 # useForm（フォーム状態管理）
 
 ID: 0cfe3e32-af6f-4874-a684-72b86579f3d8
-Revision: 1
-Fingerprint: 6177a9cd1b9af07cefe1760b922a6d23c449ef3d0158dfeb82cc3333d7e0a88e
+Revision: 2
+Fingerprint: da2d6e6ff0c2604705981a457d46d2403ea5fb5e4954a0d6f74bcf3c60843ea2
 
 ## 用途
 値・エラー・touched・二重送信防止・送信エラー・リセットを管理する軽量フォームフック。
@@ -48,7 +48,7 @@ Runtime: browser; SSR: client-only
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {
