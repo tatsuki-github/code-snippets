@@ -148,3 +148,38 @@ describe('文書テンプレートの構成（議事録・障害報告書・変�
     for (const file of Object.keys(need)) expect(read(file)).not.toMatch(/TODO|XXX/);
   });
 });
+
+describe('法務・事業の文書テンプレート（利用規約・プライバシーポリシー・特商法・事業計画・ペルソナ）', () => {
+  const need: Record<string, string[]> = {
+    'terms-of-service-template.md': ['第 5 条（禁止事項）', '第 9 条（免責', '第 11 条（規約の変更）', '専門家'],
+    'privacy-policy-template.md': ['## 3. 利用目的', '## 4. 第三者への提供', '## 7. 保有期間', '## 8. 本人の権利', '外国にある第三者'],
+    'tokushoho-template.md': ['販売事業者', '返品・交換', '定期購入', '支払方法', 'クーリング・オフはなく'],
+    'business-plan-template.md': ['## 3. 売上の計画', '損益分岐点', '## 5. 資金計画', '感度'],
+    'persona-journey-template.md': ['## 1. ペルソナ', '## 2. カスタマージャーニー', '## 3. 改善の優先順位', '根拠'],
+  };
+  for (const [file, parts] of Object.entries(need)) {
+    it(`${file}: 必須の項目がある。使い方の例ファイルも対になっている`, () => {
+      const t = read(file);
+      for (const part of parts) expect(t, part).toContain(part);
+      expect(read(file.replace('.md', '.example.md')).length).toBeGreaterThan(100);
+    });
+  }
+  it('法務の骨子には、法的助言ではない旨と専門家の確認を求める注意がある', () => {
+    for (const f of ['terms-of-service-template.md', 'privacy-policy-template.md', 'tokushoho-template.md']) expect(read(f)).toMatch(/骨子|専門家|確認/);
+    expect(read('terms-of-service-template.md')).toContain('弁護士');
+  });
+  it('事業計画の例の数字: 売上 = 新規顧客数 × 客単価、営業利益 = 売上 - 費用の合計（3 年分）', () => {
+    const t = read('business-plan-template.md');
+    const row = (label: string) => t.split('\n').find((l) => l.startsWith(`| ${label}`))!.split('|').slice(2, 5).map((x) => Number(x.replace(/,/g, '').trim()));
+    const cust = row('新規顧客数'), price = row('客単価（年）'), sales = row('売上高');
+    const cost = ['売上原価', '人件費', '広告宣伝費', '家賃・システム費・その他'].map((l) => t.split('\n').find((x) => x.startsWith(`| ${l}`))!.split('|').slice(3, 6).map((v) => Number(v.replace(/,/g, '').trim())));
+    const profit = t.split('\n').find((l) => l.startsWith('| 営業利益'))!.split('|').slice(3, 6).map((v) => Number(v.replace(/,/g, '').trim()));
+    for (let y = 0; y < 3; y++) {
+      expect(cust[y]! * price[y]!, `売上 ${y + 1} 年目`).toBe(sales[y]);
+      expect(sales[y]! - cost.reduce((s, c) => s + c[y]!, 0), `営業利益 ${y + 1} 年目`).toBe(profit[y]);
+    }
+  });
+  it('どのテンプレートも TODO・XXX を残していない', () => {
+    for (const file of Object.keys(need)) expect(read(file)).not.toMatch(/TODO|XXX/);
+  });
+});
