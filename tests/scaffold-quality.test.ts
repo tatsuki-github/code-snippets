@@ -121,3 +121,30 @@ describe('Markdown テンプレート', () => {
     }
   });
 });
+
+describe('文書テンプレートの構成（議事録・障害報告書・変更管理・WBS・稟議書・日報週報）', () => {
+  const need: Record<string, string[]> = {
+    'meeting-minutes-template.md': ['## 2. 決定事項', '## 3. 宿題', '## 4. 未決事項', '| 担当 | 期限 |'],
+    'incident-report-template.md': ['## 3. 時系列', '## 4. 原因', '## 6. 再発防止策', '根本原因'],
+    'change-request-template.md': ['## 5. 切り戻し計画', '## 4. 事前確認', '## 7. 承認と結果', '標準（定型・事前承認済み）'],
+    'wbs-risk-register-template.md': ['## 1. WBS', '## 2. 課題管理表', '## 3. リスク管理表', '先行作業'],
+    'ringi-request-template.md': ['## 1. 申請の要点', '現状維持', '## 6. 決裁ルート', '投資回収期間'],
+    'daily-weekly-report-template.md': ['## 日報', '## 週報', '困っていること', '進捗の状況'],
+  };
+  for (const [file, parts] of Object.entries(need)) {
+    it(`${file}: 必須の見出しと列がある。使い方の例ファイルも対になっている`, () => {
+      const t = read(file);
+      for (const part of parts) expect(t, part).toContain(part);
+      expect(read(file.replace('.md', '.example.md')).length).toBeGreaterThan(100);
+    });
+  }
+  it('リスク管理表の例: 点数 = 発生確率 × 影響度（2 × 3 = 6）で、6 以上は対策必須と書いてある', () => {
+    const t = read('wbs-risk-register-template.md');
+    const row = /\| R-1 \|[^|]*\| (\d) \| (\d) \| (\d+) \|/.exec(t)!;
+    expect(Number(row[1]) * Number(row[2])).toBe(Number(row[3]));
+    expect(t).toContain('6 以上は対策を必須');
+  });
+  it('どのテンプレートも未記入の記号（TODO・XXX）を残していない', () => {
+    for (const file of Object.keys(need)) expect(read(file)).not.toMatch(/TODO|XXX/);
+  });
+});
