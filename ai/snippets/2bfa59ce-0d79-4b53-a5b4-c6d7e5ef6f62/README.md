@@ -1,8 +1,8 @@
 # X12 850 発注EDIの制御番号とセグメント数検査
 
 ID: 2bfa59ce-0d79-4b53-a5b4-c6d7e5ef6f62
-Revision: 2
-Fingerprint: 0756b750e75448655c1970020771b7bf6e9e58b4227197faafa0d972271f2555
+Revision: 3
+Fingerprint: 632005e5291f95bf7856510bf828f7edceeecc28bc18780a6eb1fd9907d8654d
 
 ## 用途
 EDIで受け取った850発注のISA・GS・STの制御番号、件数、発注番号を検査します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（x12OrderEnvelope.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

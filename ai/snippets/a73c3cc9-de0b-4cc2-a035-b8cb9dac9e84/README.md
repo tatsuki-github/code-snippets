@@ -1,8 +1,8 @@
 # Discord Interaction の Ed25519 署名検証と PING 応答
 
 ID: a73c3cc9-de0b-4cc2-a035-b8cb9dac9e84
-Revision: 2
-Fingerprint: 087a95e5feca81fb3e750bd294b60656e38bdae9d952383b8238c2bb7c98acc2
+Revision: 3
+Fingerprint: a2d0fec22f57a26584dbd4783a27e031b487fbe2a492cfedaf7c7e8b387eb2bb
 
 ## 用途
 生ボディと時刻の Ed25519 署名を検証し、PING の応答またはチャット入力コマンドの識別子を返す。
@@ -44,12 +44,13 @@ Runtime: node; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（discordInteraction.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # EDIFACT DESADV 出荷通知のエスケープとUNT検査
 
 ID: d8db26a8-2223-4caf-9967-b3540f47cfa6
-Revision: 1
-Fingerprint: bc7d9f85a685a62947fb68e829cbb55435d80561cde064ad2263ed6024b46b3b
+Revision: 2
+Fingerprint: b8068fad570a5ca49f73689e7e37fdf7a9dfa20362b8775fd649ffd2b2f33e1b
 
 ## 用途
 EDIFACTの区切りとリリース文字を解釈し、出荷通知のメッセージ参照と件数を照合します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（edifactDesadv.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
