@@ -1,8 +1,8 @@
 # ワークフローワーカーの期限付きリースと古い書き込みの防止
 
 ID: 66e3e1db-ca00-4d8e-b011-78061e1dbb6d
-Revision: 2
-Fingerprint: a5829bb2cf437392b85c28a8c958f5f51b0ac032635c2f46839b22d06c4eaef8
+Revision: 3
+Fingerprint: 57d719ec9edd567208289f147c573181be0a7c32a6fcabafa3a2e988c8de61fc
 
 ## 用途
 ワーカー交代時にフェンシング番号を進め、前のワーカーの遅延した完了を拒否します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（workflowWorkerLease.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

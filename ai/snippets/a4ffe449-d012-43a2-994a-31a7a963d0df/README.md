@@ -1,8 +1,8 @@
 # 個人アシスタントの不足条件を聞き返すタスク受付
 
 ID: a4ffe449-d012-43a2-994a-31a7a963d0df
-Revision: 1
-Fingerprint: ef1e91c3f3fedb41d1370fadb2ef2d06b1e9db6746b0c1bd3130b05a4eb1845b
+Revision: 2
+Fingerprint: d0c5e0d5dcc328e802ea013ddd723e1e1b5249a91b930afd18c7f1f9e4ce7cfd
 
 ## 用途
 信頼できる条件定義から入力候補を検査し、不足や曖昧さがある項目の質問だけを返します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（assistantClarificationSlots.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

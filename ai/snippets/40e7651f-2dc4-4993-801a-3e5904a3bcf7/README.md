@@ -1,8 +1,8 @@
 # MQTT 3.1.1 センサートピックのワイルドカード照合
 
 ID: 40e7651f-2dc4-4993-801a-3e5904a3bcf7
-Revision: 1
-Fingerprint: e39d765df9d62edf4624f27a10c8978d54e4665b1ed3ad42aa44222d54f9d639
+Revision: 2
+Fingerprint: 0bc4bb5403c8b75cb4280c677cff5a1109a5f0d0ae84886524b72be212ca8834
 
 ## 用途
 MQTTトピックを購読フィルターと照合し、階層ワイルドカードとシステムトピックを扱います。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（mqttTopicFilter.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

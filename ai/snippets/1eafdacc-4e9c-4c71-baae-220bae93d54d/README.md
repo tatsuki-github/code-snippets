@@ -1,8 +1,8 @@
 # BED 区間の重複を除いたターゲット被覆集計
 
 ID: 1eafdacc-4e9c-4c71-baae-220bae93d54d
-Revision: 1
-Fingerprint: 27e03aa191b5468cd28db30c70c6090e704e7b96e6122a58b2372b735ea42127
+Revision: 2
+Fingerprint: d58246b7a6d8359de0260702ce6b112ba0b46304839c6ed5c020c81d305714c5
 
 ## 用途
 BED3の0始まり半開区間を重ね、指定領域に含まれる塩基数を二重計上せずに求めます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（bedIntervalCoverage.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
