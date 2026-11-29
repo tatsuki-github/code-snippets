@@ -1,8 +1,8 @@
 # RAG ハイブリッド検索のReciprocal Rank Fusion
 
 ID: 515ab20a-be43-4ba5-b862-dab94201338a
-Revision: 1
-Fingerprint: d1eb31b747dfae5fdd592d8075ac64891937fcef29145a176c23c106705531bd
+Revision: 2
+Fingerprint: c56aa9aa8bcb1811766b4949c8f1abb8f1891c5854fb63f4564448f8201b018c
 
 ## 用途
 キーワード検索とベクトル検索を順位で統合し、尺度が異なるスコアを直接比較せずに再ランクします。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（ragRankFusion.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # AI抽出の人手訂正を許可項目だけ反映して再開
 
 ID: f9f90751-db16-461b-8ef1-32033eecdf2c
-Revision: 1
-Fingerprint: 4077a4ef4d498cb7bf3a8509c4ec8d250c120afb0036eead4d5af08856d8928a
+Revision: 3
+Fingerprint: ff8c8eb6c4c1840921b4951ec52e1a4a9239f1b82163b435cb56a1f59b61d2f0
 
 ## 用途
 レビュー担当者が訂正できる項目を絞り、古い版への訂正で新しい結果を上書きしないようにします。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（workflowHumanCorrection.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

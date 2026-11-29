@@ -1,8 +1,8 @@
 # AIワークフローの書き込み前プレビューと対象環境の照合
 
 ID: d86825a1-6a00-45b9-b681-4ca5c8b9f0bc
-Revision: 1
-Fingerprint: 916b153057fa45bd2c71cd4ef69d1c7f25586b449890a639f7ccf2bcbbc6d1df
+Revision: 2
+Fingerprint: c98e39c7e149d013b54b6c9e4c4b1248daed98279547ccfb1de058eaf8e9d252
 
 ## 用途
 提案された変更を実行前に確認し、対象環境と許可された操作の範囲から外れた変更を止めます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（workflowChangePreview.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

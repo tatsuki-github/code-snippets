@@ -1,8 +1,8 @@
 # 常時動作ワークフローのcron取り逃し回収と実行キー
 
 ID: b7a505d4-ec18-4f48-a23b-c36deea2b4ee
-Revision: 1
-Fingerprint: 03f0f5ff88c0e001bc6654d147f91965ed32aa92c17a71134bd241fb73360207
+Revision: 2
+Fingerprint: d31a4aab830d7ea00656d9331ed75395b8284e9744411b8a6ef58d5397020e8d
 
 ## 用途
 停止中に予定されていた実行を、チェックポイントから上限つきで回収します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（workflowCronCatchup.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
