@@ -1,8 +1,8 @@
 # あいまい一致と名寄せ（編集距離・Jaro-Winkler・日本語の正規化・近い候補の検索・似たものどうしのグループ化）
 
 ID: 545ee492-042b-4cb7-9df0-a16ec9c28647
-Revision: 1
-Fingerprint: 5150842f2578517f02e5ff75cecb68617057aafc61bd7093449af1ec338145dc
+Revision: 2
+Fingerprint: c91b33a640b0f1e12a10f07c2a2b44c20268aae3f007adbd6f3ddf809522146e
 
 ## 用途
 レーベンシュタイン距離（早期の打ち切り）・Damerau（入れ替え）・Jaro / Jaro-Winkler、日本語向けの正規化（NFKC・全角半角・カタカナ → ひらがな・長音と記号の除去・法人格の除去）、候補の中から近い順に探す bestMatches、似たものどうしを連結してまとめる groupSimilar（名寄せ・重複候補の検出）を備える。サロゲートペア（𠮷・絵文字）を 1 文字として数える。
@@ -50,7 +50,8 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- unit: Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
