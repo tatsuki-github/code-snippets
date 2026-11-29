@@ -1,8 +1,8 @@
 # 個体バーコードの入出荷照合（不足・重複・再送）
 
 ID: 0930d0dc-c712-472f-b5be-a92454b5b7b7
-Revision: 1
-Fingerprint: 7b42f0110edd10ce24150e74c556d0d0f2f2356799962936b198f0844ea57887
+Revision: 2
+Fingerprint: b2730618f6256f75fd31dcb87e2b8db3aae035547c4e979ff27862096b01e06a
 
 ## 用途
 個体ラベルを予定リストと照合し、不足・予定外・二重読み取りを返す。イベント ID が同じ再送は一度だけ数える。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（scanAudit.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

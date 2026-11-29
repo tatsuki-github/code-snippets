@@ -1,8 +1,8 @@
 # LLM 評価ハーネス（品質退行の検知）
 
 ID: f20bf021-38d3-40a3-9b56-7f87043dbdf7
-Revision: 1
-Fingerprint: f95699a650b8be4557631c28aa03b6de4130f7f528fe9ed15be044557596ed2f
+Revision: 2
+Fingerprint: 653c8f77b851f6911ce258afcd3cd78e7680a70eff081511f02165fdfafe8ab0
 
 ## 用途
 テストケース×チェック関数を並列実行して合否と合格率を集計する。CI での品質ゲート用。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（llmEval.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # アップロード検証とファイル名の無害化
 
 ID: 1156b252-e267-4c52-b4b3-845bce3db5e7
-Revision: 4
-Fingerprint: 8ee8b548afe1c00eea89ec2b3f6f48f5b63042e3c3ebe20859d5388ead5d109f
+Revision: 5
+Fingerprint: 407fbb384d504a283875badaa2870d291fe7232bf158e40ac40447c5f63145d7
 
 ## 用途
 マジックバイトによる種別判定・サイズ上限・拡張子偽装検出と、安全なファイル名/保存キー生成。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（fileValidation.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
