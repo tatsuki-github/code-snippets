@@ -1,8 +1,8 @@
 # パスワードのハッシュ化と検証（scrypt）
 
 ID: a83de4a1-0329-4637-a235-fcc333a5a84c
-Revision: 2
-Fingerprint: 8efbc3690115ca111765da0c68e0f027a9e148a14557e5a320e450069be242ae
+Revision: 3
+Fingerprint: 1590ad9f1fba55e579db5d8923ebbb0eaf8f8fc97ca49eb215342cc15c41b1ee
 
 ## 用途
 scrypt でパスワードをハッシュ化し、定数時間で検証する。再ハッシュ判定付き。
@@ -50,8 +50,8 @@ Runtime: node; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
-- unit: Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
