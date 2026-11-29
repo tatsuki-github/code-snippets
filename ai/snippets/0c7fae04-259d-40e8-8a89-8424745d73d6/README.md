@@ -1,8 +1,8 @@
 # 複数チャネルのボットから本人のワークフロー進捗だけ照会
 
 ID: 0c7fae04-259d-40e8-8a89-8424745d73d6
-Revision: 1
-Fingerprint: 0c4ebcc5e651b8b906771ce71c52b387a614eec5e1ae4ea85bbdeffa0ee07332
+Revision: 2
+Fingerprint: dd134c692bbc617e610ba9318a1bda1ff26adce222107363bd88248ab11c38bb
 
 ## 用途
 同じ進捗照会ハンドラーを複数チャネルで使い、本人に許可された状態だけを返信します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（botWorkflowStatusReply.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

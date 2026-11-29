@@ -1,8 +1,8 @@
 # 常駐エージェントの組織・利用者ポリシー合成
 
 ID: a01944c1-f279-450d-89a4-d7fb69772196
-Revision: 1
-Fingerprint: fb2a5fde8a27f069630ab4f67c9572c0cf615cb0a30a545159d263d438d483dc
+Revision: 2
+Fingerprint: 03909f6c99c8820d7f3b6e23e66e2b5b2fefeb8c6a50b24b4f3ebaf62f02214c
 
 ## 用途
 接続済みアプリの操作権限に組織と利用者の制約を重ね、現在のポリシー版で判定します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（agentPermissionLayers.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

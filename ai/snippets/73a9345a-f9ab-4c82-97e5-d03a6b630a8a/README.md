@@ -1,8 +1,8 @@
 # 送信結果不明のボット返信をチャネル側で照合
 
 ID: 73a9345a-f9ab-4c82-97e5-d03a6b630a8a
-Revision: 1
-Fingerprint: 7e69d2996800ca4eb704c568c7422510ff74081bba4aa9ecbbf28d2402e9e16b
+Revision: 2
+Fingerprint: c1cc679dfd4243d88ef5ee8e2814cc878e0e96c7a7c31b863c25d3582fe92475
 
 ## 用途
 ボット返信の送信結果が不明なとき、チャネルの記録で確認できるまで二重送信を保留します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（botOutboxReconcile.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
