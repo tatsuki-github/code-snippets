@@ -78,6 +78,8 @@ const SPECS: Spec[] = [
   { lang: 'sql', title: 'keyset_pagination', purpose: 'OFFSET を使わず深いページでも高速なキーセットページネーション。', impl: ['keyset_pagination.sql'], tags: ['postgres', 'pagination', 'index'], aliases: ['ページネーション', 'カーソル'] },
   { lang: 'sql', title: 'soft_delete', purpose: '論理削除・部分ユニーク制約・削除済み除外ビューのパターン。', impl: ['soft_delete.sql'], tags: ['postgres', 'soft-delete', 'unique'], aliases: ['論理削除'] },
   { lang: 'sql', title: 'upsert_counter', purpose: 'INSERT ... ON CONFLICT で原子的にカウンターを加算する。', impl: ['upsert_counter.sql'], tags: ['postgres', 'upsert', 'counter'], aliases: ['アップサート', 'カウンター'] },
+  { lang: 'sql', title: 'dedupe_keep_latest', purpose: '重複行の整理（同じキーで最新の 1 行だけ残す・消える行を先に確認・トランザクション・再発防止のユニークインデックス）。', impl: ['dedupe_keep_latest.sql'], tags: ['postgres', 'dedupe', 'window-function'], aliases: ['SQL 重複 削除 最新だけ残す', '重複データ 削除', 'ROW_NUMBER 重複 行', '重複 レコード 整理', 'メールアドレス 重複'] },
+  { lang: 'sql', title: 'recursive_hierarchy', purpose: '再帰 CTE で階層（組織図・カテゴリ・スレッド）をたどる（配下すべて・祖先・深さとパス・循環の防止・配下の人数の集計）。', impl: ['recursive_hierarchy.sql'], tags: ['postgres', 'recursive-cte', 'tree'], aliases: ['SQL 再帰 CTE 階層 組織図', '組織図 SQL', 'ツリー 構造 SQL', 'カテゴリ 階層 取得', 'WITH RECURSIVE', '親子 テーブル 配下 すべて'] },
 ];
 
 // Imports detected by analyzeFiles (stdlib included) must be declared; they are all standard-library here.
