@@ -220,7 +220,18 @@ function rankCore(
 }
 
 const CAMEL = /^[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+$/;
-const GLUE = new Set(["use", "get", "set", "is", "to", "on", "with", "for", "the", "of"]);
+const GLUE = new Set([
+  "use",
+  "get",
+  "set",
+  "is",
+  "to",
+  "on",
+  "with",
+  "for",
+  "the",
+  "of",
+]);
 /** useCopyToClipboard → "copy clipboard"（識別子そのままでは当たらないとき、単語に分けて探し直す用） */
 export function splitIdentifiers(query: string): string | null {
   let changed = false;
@@ -229,7 +240,10 @@ export function splitIdentifiers(query: string): string | null {
     .map((token) => {
       if (!CAMEL.test(token)) return token;
       changed = true;
-      const words = token.replace(/([A-Z])/g, " $1").toLowerCase().split(" ");
+      const words = token
+        .replace(/([A-Z])/g, " $1")
+        .toLowerCase()
+        .split(" ");
       const meaningful = words.filter((w) => !GLUE.has(w));
       return (meaningful.length ? meaningful : words).join(" ");
     })

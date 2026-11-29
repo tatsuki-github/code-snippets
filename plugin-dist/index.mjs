@@ -250523,7 +250523,18 @@ function rankCore(snippets, query, prior = () => 0) {
   );
 }
 var CAMEL = /^[a-z][a-z0-9]*(?:[A-Z][a-z0-9]*)+$/;
-var GLUE = /* @__PURE__ */ new Set(["use", "get", "set", "is", "to", "on", "with", "for", "the", "of"]);
+var GLUE = /* @__PURE__ */ new Set([
+  "use",
+  "get",
+  "set",
+  "is",
+  "to",
+  "on",
+  "with",
+  "for",
+  "the",
+  "of"
+]);
 function splitIdentifiers(query) {
   let changed = false;
   const out = query.split(/\s+/).map((token) => {
