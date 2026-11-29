@@ -1,8 +1,8 @@
 # A2Aタスクの状態遷移と終端からの巻き戻り防止
 
 ID: 470bf273-cc1e-47df-b4b7-d05d3ba5d39e
-Revision: 1
-Fingerprint: 587e65ee6aeb16aa99da69cb7092bf428005a693aa6c066a42823f1525c04dd0
+Revision: 2
+Fingerprint: 09b52a9ad6725ebe9ba1b08798d5fe8d457ea9eac7c62e884cd971f0c4226732
 
 ## 用途
 エージェント間タスクを状態通知から更新し、別タスクの通知や終了後の巻き戻りを拒否します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（a2aTaskLifecycle.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

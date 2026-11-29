@@ -1,8 +1,8 @@
 # RAGの資料版とUnicode範囲を照合する逐語引用
 
 ID: 66faa9a1-c072-4cdf-bb49-b51daf52bb20
-Revision: 1
-Fingerprint: dbf35b188675c1caa63ffb35affe57fa93cec1ec9efb9c31ab61f57f0f8c3c3e
+Revision: 2
+Fingerprint: 70df98232a13299137fa6217cbfac85187bc421956bdbf265838c5a53f53b468
 
 ## 用途
 生成AIの引用が資料の版・位置・原文に一致するかを検証し、再現可能な引用を返します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（ragEvidenceSpans.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

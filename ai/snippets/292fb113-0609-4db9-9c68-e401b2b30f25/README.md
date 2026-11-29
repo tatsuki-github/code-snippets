@@ -1,8 +1,8 @@
 # RAG検索のRecall@KとMRR@Kのオフライン評価
 
 ID: 292fb113-0609-4db9-9c68-e401b2b30f25
-Revision: 1
-Fingerprint: ae19c781a3de6123597bba5aed5fd2f888a7381edd17c13c03a2ab108dcb265b
+Revision: 2
+Fingerprint: c3af591fab783a72a1a7be70eec461b0d7f5aa9ca014a534629cf84be4b689b5
 
 ## 用途
 既知の正解資料で、上位K件の取りこぼしと最初の正解順位を測ります。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（ragRetrievalMetrics.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

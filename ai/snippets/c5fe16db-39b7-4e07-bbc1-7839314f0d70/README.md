@@ -1,8 +1,8 @@
 # 失敗したAIワークフローの逆順補償と未確定時の保留
 
 ID: c5fe16db-39b7-4e07-bbc1-7839314f0d70
-Revision: 1
-Fingerprint: 4d19c8ab70694c036dcdce20c22fdf1aeda3085cf4284a6ed6a64687d1067830
+Revision: 2
+Fingerprint: 9b8593b2c6c47addc90a5246d6c56cd788be664001ca35ac28919b240142e688
 
 ## 用途
 書き込みに成功したステップだけを逆順で取り消し、結果が不明な補償は先に照合します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（workflowSagaRollback.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
