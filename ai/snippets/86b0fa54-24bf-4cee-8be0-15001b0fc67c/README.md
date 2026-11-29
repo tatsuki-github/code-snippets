@@ -1,8 +1,8 @@
 # SLSA Provenance v1 の成果物・ビルダー・SHA256照合
 
 ID: 86b0fa54-24bf-4cee-8be0-15001b0fc67c
-Revision: 1
-Fingerprint: 8653095572921f3372d657037eb9b375cb962cd5e8b014405e4c85d9ce2fe4f9
+Revision: 2
+Fingerprint: 04812eae2b6e4d2ee393fb36b57f593b8a30d87fec356178c80e0f226008f286
 
 ## 用途
 署名検証後のprovenanceに記録されたビルダーと成果物SHA256を、配布ファイルに照合します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（slsaSubjectMatch.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

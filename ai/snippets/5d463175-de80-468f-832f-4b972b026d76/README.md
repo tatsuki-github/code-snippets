@@ -1,8 +1,8 @@
 # Kubernetes隔離バッチJobのマニフェスト生成
 
 ID: 5d463175-de80-468f-832f-4b972b026d76
-Revision: 1
-Fingerprint: 70d9657e25d3d81e6ca33d48f05748e2eecf59f5ca45239201195a7a2760af91
+Revision: 2
+Fingerprint: 2f8b149514f3f31619fa954376d790cdd4bd2391fa99b48b08995c3427ef7b7b
 
 ## 用途
 許可済みイメージとRuntimeClassを固定し、Podの特権、ホストとの共有、リソースを制限したJobを生成します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（kubernetesSandboxJobManifest.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

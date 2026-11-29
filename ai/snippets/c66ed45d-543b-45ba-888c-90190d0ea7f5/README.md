@@ -1,8 +1,8 @@
 # HL7 v2.5.1 元メッセージ制御ID付きACK生成
 
 ID: c66ed45d-543b-45ba-888c-90190d0ea7f5
-Revision: 1
-Fingerprint: 502f8cbf4f6f6d0d69c98825b496c93efef7ed326e284921a11eb06ecc8308c8
+Revision: 2
+Fingerprint: b3ecbbc3c34baf1ac82115a68b172f72c0c092e20496c7973727e456047ad115
 
 ## 用途
 受信済みのHL7 v2メッセージからMSHを読み、送受信先を反転したアプリケーションACKを組み立てます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（hl7v2OriginalAck.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

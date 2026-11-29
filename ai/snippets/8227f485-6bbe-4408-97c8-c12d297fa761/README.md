@@ -1,8 +1,8 @@
 # 音声文字起こしの訂正版・部分結果・確定結果の統合
 
 ID: 8227f485-6bbe-4408-97c8-c12d297fa761
-Revision: 1
-Fingerprint: 4fc156f699257b521d8ef551b709bc8f29545cdb2e39dd99e97c73b5f29ce123
+Revision: 2
+Fingerprint: a7c972c05f5ef39aa4b98d488cc28820229ba99374502c34e2847bc9bd593d52
 
 ## 用途
 順不同の文字起こしイベントから、最新の確定セグメントだけを時刻順にまとめます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（voiceTranscriptRevisions.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
