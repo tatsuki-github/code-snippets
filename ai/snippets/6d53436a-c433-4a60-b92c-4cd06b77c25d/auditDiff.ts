@@ -3,14 +3,21 @@ export type Change = { path: string; before: unknown; after: unknown };
 const REDACTED = '[REDACTED]';
 
 const isPlain = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v) && !(v instanceof Date);
-const same = (a: unknown, b: unknown): boolean => {
+// 循環参照のある同じ形のオブジェクト同士でも止まるよう、比較中の組を覚えておく（すでに比較中の組は「同じ」とみなして先へ進む）
+const same = (a: unknown, b: unknown, active: WeakMap<object, WeakSet<object>> = new WeakMap()): boolean => {
   if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
-  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((x, i) => same(x, b[i]));
+  const pair = (typeof a === 'object' && a !== null && typeof b === 'object' && b !== null) && (Array.isArray(a) || isPlain(a)) && (Array.isArray(b) || isPlain(b));
+  if (!pair) return Object.is(a, b);
+  const left = a as object, right = b as object;
+  const seenRight = active.get(left) ?? active.set(left, new WeakSet()).get(left)!;
+  if (seenRight.has(right)) return true;
+  seenRight.add(right);
+  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((x, i) => same(x, b[i], active));
   if (isPlain(a) && isPlain(b)) {
     const ka = Object.keys(a), kb = Object.keys(b);
-    return ka.length === kb.length && ka.every((k) => k in b && same(a[k], b[k]));
+    return ka.length === kb.length && ka.every((k) => k in b && same(a[k], b[k], active));
   }
-  return Object.is(a, b);
+  return false;
 };
 
 export function diffObjects(before: unknown, after: unknown, o: { redactKeys?: readonly string[]; ignoreKeys?: readonly string[]; maxChanges?: number } = {}): Change[] {

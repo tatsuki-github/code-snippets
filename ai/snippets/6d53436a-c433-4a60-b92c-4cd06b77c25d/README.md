@@ -1,8 +1,8 @@
 # 監査ログ用のオブジェクト差分
 
 ID: 6d53436a-c433-4a60-b92c-4cd06b77c25d
-Revision: 2
-Fingerprint: 37025951100f756268f738ae246c66cfa230566dd5ae8a65b22d90a46f37b625
+Revision: 3
+Fingerprint: e5a953a0a80128e92b04f94eb9a23d1662d77dbef67047ed01aa93a0799754c2
 
 ## 用途
 更新前後のオブジェクト差分を変更点の一覧にし、機密キーを伏せ字にする。
@@ -44,19 +44,20 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（auditDiff.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
   "source": {
     "path": "scripts/catalog/biz-library/auditDiff.ts",
     "commit": null,
-    "sha256": "3f8f721cf335e64db9483bbd294d243d99dff30e4c1b8a8f8cc778710798eca2",
+    "sha256": "8be6c78a1bb8876a9ebb8680eec29090bfe77d6db8fcac9b1d7e3f080df8399b",
     "modified": false
   },
   "provenance": [

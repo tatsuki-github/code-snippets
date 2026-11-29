@@ -1,8 +1,8 @@
 # マジックリンク（メールのログインリンク）
 
 ID: 1dd9b618-7198-4f7c-afbb-be04d74c1576
-Revision: 2
-Fingerprint: d2df4b8cc8682d370223e154c97444a427482a779a1c65442e8475991602236d
+Revision: 3
+Fingerprint: 83e16bf4811565d24c4c780f0997c2efad633862978ccceb3fff92846a2f0851
 
 ## 用途
 推測不能なトークンの発行（保存はハッシュのみ）、有効期限、1 回限りの消費、メールとの紐付け、リダイレクト先の検証。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（magicLink.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

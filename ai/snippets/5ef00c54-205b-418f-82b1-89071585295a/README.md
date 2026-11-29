@@ -1,8 +1,8 @@
 # WordPress のスラッグの整形（%エンコードされた日本語スラッグのデコード・NFC・不正な文字・空・コレクション内の重複）
 
 ID: 5ef00c54-205b-418f-82b1-89071585295a
-Revision: 1
-Fingerprint: 56d1d43c2c63656225ff82447e8c13d4b109d973754ecbd159b15ee3d92de03b
+Revision: 2
+Fingerprint: 72aa5a58c2f8bda325cf3eb83f4b0466f7576322b834878c5e459dd79a087ba0
 
 ## 用途
 WXR の post_name（日本語は %e6%97%a5… のようにエンコードされている）をデコードして NFC に正規化し、URL として問題のある文字（空白・/ ? # % & = +）を - にし、ASCII の英大文字は小文字にする。空なら 種類-ID、同じコレクションで重複したら（階層のある固定ページは親のスラッグを先頭に付けて）サフィックスを付ける。変更の理由つきで全件の計画を返す。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（wpSlugs.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
