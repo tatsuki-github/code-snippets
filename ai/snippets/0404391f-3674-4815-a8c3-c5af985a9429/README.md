@@ -1,8 +1,8 @@
 # チャット起点CRMチケットの依頼単位重複排除
 
 ID: 0404391f-3674-4815-a8c3-c5af985a9429
-Revision: 1
-Fingerprint: ec0f9efc4ad17ab5ae85d06da4f3d06b8285aca980fe54dc9d0b4255331abfab
+Revision: 2
+Fingerprint: 7fafdf29a28b7fad4c703058fd62ddf1196fb7833b65877091d084590e306040
 
 ## 用途
 同じチャットターンから繰り返し起票された依頼を識別し、別の問い合わせと混ぜずにまとめます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（chatTicketDedupe.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

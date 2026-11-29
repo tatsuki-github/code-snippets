@@ -1,8 +1,8 @@
 # ワークフローのRetry-Afterと期限を守る再試行計画
 
 ID: 4ba060e3-53df-4ac7-8572-ccacc811a6e7
-Revision: 1
-Fingerprint: be018aa87b8b3a41bca3f50eff3b2df1113661dad42a7af57c6274a593917017
+Revision: 2
+Fingerprint: cc1648d44ddf6430393bf8b02a0b2dabe7deed690bb46f92ec59c4c3ff897591
 
 ## 用途
 一時障害で、外部サービスの再試行指定と実行全体の期限を両方守る時刻を求めます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（workflowDeadlineRetry.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # 複数ボット間で転送が循環する場合の停止と履歴付与
 
 ID: 5a45cc75-91e8-4407-a101-eecf708907f6
-Revision: 1
-Fingerprint: ecedd928942225d572d9bd47d5f9964c38cde3e623ebd0c9c86fcce0e02939cb
+Revision: 2
+Fingerprint: 220433d990ccb63b184792d1bce2e3bdc40613730cb002438b354872f1627180
 
 ## 用途
 メッセージの転送履歴からボット間のループを検出し、許可した接続先へだけ転送します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（botBridgeLoopGuard.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

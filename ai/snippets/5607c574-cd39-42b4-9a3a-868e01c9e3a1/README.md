@@ -1,8 +1,8 @@
 # AI応答の出力前だけフェイルオーバーする判定
 
 ID: 5607c574-cd39-42b4-9a3a-868e01c9e3a1
-Revision: 1
-Fingerprint: 50ec2516e28dc73dbdeea57d16d9164593436dfb0937d95c3c4e005e587f8328
+Revision: 2
+Fingerprint: 2a9181a7f33efc17d2c07d78b11c127617b24bf0b822fdf497a67fb0d8af3c7b
 
 ## 用途
 モデル接続が失敗したとき、既に受理・配信した応答の二重生成を避けて再試行を判断します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（chatProviderFailover.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
