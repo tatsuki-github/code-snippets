@@ -1,0 +1,175 @@
+{
+  "schemaVersion": 2,
+  "id": "98154e6c-6348-461c-a7ec-0460005a7f05",
+  "title": "契約の自動更新と解約通知の期限（更新期間・月末の丸め・N 日前までの通知・期限切れの判定）",
+  "description": "契約の開始日・期間・自動更新・通知日数から、各更新期間の開始日・終了日・解約通知の期限を出す。今日の時点で、通知期限までの日数・状態（余裕あり・期限が近い・期限を過ぎて自動更新される・更新なしで終了）を返す。月末開始でも更新を重ねて日付がずれない。\n前提・注意: 契約書の定め（通知の到達日か発信日か・営業日の扱い・初回期間の特則）は案件ごとに違うため、通知日数と期限の数え方は契約書に合わせて確認する。暦の日付だけを扱い、時刻と時差は扱わない。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 月末の丸め・更新を重ねた日付・通知期限の当日と翌日・更新なしの契約・開始前を、手計算と照合する同梱テストで確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "日本向け",
+    "契約",
+    "自動更新",
+    "解約",
+    "期限管理",
+    "リマインド",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "contractRenewal.ts",
+      "language": "typescript",
+      "code": "/**\n * 契約の自動更新と解約通知の期限の計算。外部ライブラリ不要。日付は YYYY-MM-DD（暦の日付）で扱い、時刻・時差の影響を受けない。\n * 契約期間は「開始日から N か月後の前日まで」。次の更新は期間の翌日から。月の加算は月末に丸める（1/31 の 1 か月後は 2/28 または 2/29）が、\n * 更新ごとにずれないよう、常に最初の開始日から数える。解約の通知期限は「契約終了日の noticeDays 日前まで（その日を含む）」。\n */\nexport class ContractError extends Error {}\nconst fail = (m: string): never => { throw new ContractError(m); };\n\nconst toUtc = (iso: string): number => {\n  const m = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(iso);\n  if (!m) return fail(`日付は YYYY-MM-DD で指定してください: ${iso}`);\n  const t = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));\n  if (new Date(t).toISOString().slice(0, 10) !== iso) fail(`存在しない日付です: ${iso}`);\n  return t;\n};\nconst toIso = (t: number) => new Date(t).toISOString().slice(0, 10);\nconst DAY = 86_400_000;\n\n/** iso の months か月後（月末に丸める）。 */\nexport function addMonths(iso: string, months: number): string {\n  const t = new Date(toUtc(iso));\n  const day = t.getUTCDate();\n  const target = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + months, 1));\n  const lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();\n  return toIso(Date.UTC(target.getUTCFullYear(), target.getUTCMonth(), Math.min(day, lastDay)));\n}\n\nexport type Contract = { start: string; termMonths: number; /** 自動更新。false なら最初の期間で終わる。 */ autoRenew: boolean; renewalTermMonths?: number; /** 解約の通知は、契約終了日の何日前までか。 */ noticeDays: number };\nexport type ContractPeriod = { index: number; start: string; end: string; noticeDeadline: string };\n\nfunction check(c: Contract) {\n  toUtc(c.start);\n  const positive = (n: number) => Number.isInteger(n) && n >= 1;\n  if (!positive(c.termMonths) || (c.renewalTermMonths !== undefined && !positive(c.renewalTermMonths)) || !Number.isInteger(c.noticeDays) || c.noticeDays < 0) fail('期間は 1 以上、通知日数は 0 以上の整数で指定してください');\n}\n\n/** index 番目（0 始まり）の契約期間。 */\nexport function periodAt(c: Contract, index: number): ContractPeriod {\n  check(c);\n  const renew = c.renewalTermMonths ?? c.termMonths;\n  const offset = (i: number) => (i === 0 ? 0 : c.termMonths + renew * (i - 1));\n  const start = addMonths(c.start, offset(index));\n  const end = toIso(toUtc(addMonths(c.start, offset(index + 1))) - DAY);\n  return { index, start, end, noticeDeadline: toIso(toUtc(end) - c.noticeDays * DAY) };\n}\n\nexport type RenewalStatus = 'ok' | 'due-soon' | 'notice-passed' | 'expired' | 'not-started';\nexport type RenewalCheck = ContractPeriod & { status: RenewalStatus; daysUntilDeadline: number; /** 通知期限を過ぎて自動更新される場合の次の期間。 */ renewsInto: ContractPeriod | null };\n\n/** 今日の時点で、いまの契約期間・通知期限までの日数・状態を返す。remindDays 以内なら due-soon。 */\nexport function checkRenewal(c: Contract, today: string, o: { remindDays?: number } = {}): RenewalCheck {\n  check(c);\n  const now = toUtc(today);\n  if (now < toUtc(c.start)) return { ...periodAt(c, 0), status: 'not-started', daysUntilDeadline: Math.round((toUtc(periodAt(c, 0).noticeDeadline) - now) / DAY), renewsInto: null };\n  let period = periodAt(c, 0);\n  while (toUtc(period.end) < now) {\n    if (!c.autoRenew) return { ...period, status: 'expired', daysUntilDeadline: Math.round((toUtc(period.noticeDeadline) - now) / DAY), renewsInto: null };\n    period = periodAt(c, period.index + 1);\n  }\n  const days = Math.round((toUtc(period.noticeDeadline) - now) / DAY);\n  const remind = o.remindDays ?? 30;\n  if (days < 0) return { ...period, status: 'notice-passed', daysUntilDeadline: days, renewsInto: c.autoRenew ? periodAt(c, period.index + 1) : null };\n  return { ...period, status: days <= remind ? 'due-soon' : 'ok', daysUntilDeadline: days, renewsInto: null };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { checkRenewal, periodAt } from './contractRenewal';\n\n// 2026-04-01 開始・12 か月・自動更新・終了の 30 日前までに通知\nconst contract = { start: '2026-04-01', termMonths: 12, autoRenew: true, noticeDays: 30 };\nconsole.log(periodAt(contract, 0)); // { index: 0, start: '2026-04-01', end: '2027-03-31', noticeDeadline: '2027-03-01' }\nconsole.log(checkRenewal(contract, '2027-02-10').status); // 'due-soon'（通知期限の 2027-03-01 まで 19 日。既定では 30 日前から知らせる）\nconsole.log(checkRenewal(contract, '2027-03-02').renewsInto); // 通知期限を過ぎた → 次の期間（2027-04-01〜2028-03-31）に自動更新\n",
+      "role": "example"
+    },
+    {
+      "name": "contractRenewal.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { ContractError, addMonths, checkRenewal, periodAt, type Contract } from './contractRenewal';\n\nconst c = (over: Partial<Contract> = {}): Contract => ({ start: '2026-04-01', termMonths: 12, autoRenew: true, noticeDays: 30, ...over });\n\ndescribe('contractRenewal', () => {\n  it('月の加算は月末に丸める（閏年も）', () => {\n    expect(addMonths('2026-01-31', 1)).toBe('2026-02-28');\n    expect(addMonths('2024-01-31', 1)).toBe('2024-02-29');\n    expect(addMonths('2026-11-30', 3)).toBe('2027-02-28');\n    expect(addMonths('2026-12-15', 1)).toBe('2027-01-15');\n    expect(addMonths('2026-05-31', -3)).toBe('2026-02-28');\n  });\n  it('契約期間は開始日から N か月後の前日まで。通知期限は終了日の N 日前（その日を含む）', () => {\n    expect(periodAt(c(), 0)).toEqual({ index: 0, start: '2026-04-01', end: '2027-03-31', noticeDeadline: '2027-03-01' });\n    expect(periodAt(c(), 1)).toEqual({ index: 1, start: '2027-04-01', end: '2028-03-31', noticeDeadline: '2028-03-01' });\n  });\n  it('更新期間が初回と違う契約（初回 24 か月・以後 12 か月）', () => {\n    const x = c({ termMonths: 24, renewalTermMonths: 12 });\n    expect(periodAt(x, 0).end).toBe('2028-03-31');\n    expect(periodAt(x, 1)).toMatchObject({ start: '2028-04-01', end: '2029-03-31' });\n    expect(periodAt(x, 2)).toMatchObject({ start: '2029-04-01', end: '2030-03-31' });\n  });\n  it('月末開始でも、更新を重ねても日付がずれない（常に最初の開始日から数える）', () => {\n    const x = c({ start: '2026-01-31', termMonths: 1 });\n    expect(periodAt(x, 0)).toMatchObject({ start: '2026-01-31', end: '2026-02-27' });\n    expect(periodAt(x, 1)).toMatchObject({ start: '2026-02-28', end: '2026-03-30' });\n    expect(periodAt(x, 2)).toMatchObject({ start: '2026-03-31', end: '2026-04-29' });\n  });\n  it('通知期限までの日数と状態: 余裕があれば ok、30 日以内なら due-soon、期限当日はまだ間に合う', () => {\n    expect(checkRenewal(c(), '2026-12-01')).toMatchObject({ status: 'ok', daysUntilDeadline: 90, renewsInto: null });\n    expect(checkRenewal(c(), '2027-01-15')).toMatchObject({ status: 'ok', daysUntilDeadline: 45 }); // 既定の知らせは 30 日前から\n    expect(checkRenewal(c(), '2027-01-30')).toMatchObject({ status: 'due-soon', daysUntilDeadline: 30 });\n    expect(checkRenewal(c(), '2027-01-15', { remindDays: 60 }).status).toBe('due-soon');\n    expect(checkRenewal(c(), '2026-12-01', { remindDays: 60 }).status).toBe('ok');\n    expect(checkRenewal(c(), '2027-03-01')).toMatchObject({ status: 'due-soon', daysUntilDeadline: 0 });\n  });\n  it('通知期限を過ぎたら notice-passed。自動更新なら次の期間に更新されることを示す', () => {\n    const r = checkRenewal(c(), '2027-03-02');\n    expect(r).toMatchObject({ status: 'notice-passed', daysUntilDeadline: -1, index: 0 });\n    expect(r.renewsInto).toMatchObject({ start: '2027-04-01', end: '2028-03-31' });\n  });\n  it('終了日を過ぎたら、自動更新ならその次の期間として判定する。更新なしの契約は expired', () => {\n    expect(checkRenewal(c(), '2027-04-01')).toMatchObject({ index: 1, start: '2027-04-01', status: 'ok' });\n    expect(checkRenewal(c({ autoRenew: false }), '2027-04-01')).toMatchObject({ status: 'expired', renewsInto: null });\n    expect(checkRenewal(c({ autoRenew: false }), '2027-03-02')).toMatchObject({ status: 'notice-passed', renewsInto: null });\n  });\n  it('開始前は not-started', () => {\n    expect(checkRenewal(c(), '2026-03-01').status).toBe('not-started');\n  });\n  it('不正な日付・期間・通知日数は拒否する', () => {\n    expect(() => periodAt(c({ start: '2026-02-30' }), 0)).toThrow('存在しない日付');\n    expect(() => periodAt(c({ start: '2026/04/01' }), 0)).toThrow(ContractError);\n    expect(() => periodAt(c({ termMonths: 0 }), 0)).toThrow(ContractError);\n    expect(() => periodAt(c({ noticeDays: -1 }), 0)).toThrow(ContractError);\n    expect(() => checkRenewal(c(), 'tomorrow')).toThrow(ContractError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-29T06:02:09.320Z",
+  "updatedAt": "2026-11-29T06:02:09.320Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "契約の開始日・期間・自動更新・通知日数から、各更新期間の開始日・終了日・解約通知の期限を出す。今日の時点で、通知期限までの日数・状態（余裕あり・期限が近い・期限を過ぎて自動更新される・更新なしで終了）を返す。月末開始でも更新を重ねて日付がずれない。",
+    "useCases": [
+      "契約の自動更新と解約通知の期限（更新期間・月末の丸め・N 日前までの通知・期限切れの判定）が必要な案件の実装で。",
+      "契約の開始日・期間・自動更新・通知日数から、各更新期間の開始日・終了日・解約通知の期限を出す。今日の時点で、通知期限までの日数・状態（余裕あり・期限が近い・期限を過ぎて自動更新される・更新なしで終了）を返す。月末開始でも更新を重ねて日付がずれない。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "contractRenewal",
+      "日本向け",
+      "契約 自動更新 解約 期限 通知",
+      "契約 更新日 管理",
+      "解約 通知期限",
+      "自動更新 解約期限",
+      "契約期間 更新",
+      "サブスク 解約予告",
+      "賃貸 更新 通知",
+      "契約管理",
+      "更新通知 リマインド",
+      "契約",
+      "自動更新",
+      "解約",
+      "期限管理",
+      "リマインド"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "contractRenewal.ts",
+        "name": "ContractError",
+        "declaration": "export class ContractError"
+      },
+      {
+        "file": "contractRenewal.ts",
+        "name": "addMonths",
+        "declaration": "export function addMonths(iso: string, months: number): string;"
+      },
+      {
+        "file": "contractRenewal.ts",
+        "name": "Contract",
+        "declaration": "export type Contract = { start: string; termMonths: number; /** 自動更新。false なら最初の期間で終わる。 */ autoRenew: boolean; renewalTermMonths?: number; /** 解約の通知は、契約終了日の何日前までか。 */ noticeDays: number };"
+      },
+      {
+        "file": "contractRenewal.ts",
+        "name": "ContractPeriod",
+        "declaration": "export type ContractPeriod = { index: number; start: string; end: string; noticeDeadline: string };"
+      },
+      {
+        "file": "contractRenewal.ts",
+        "name": "periodAt",
+        "declaration": "export function periodAt(c: Contract, index: number): ContractPeriod;"
+      },
+      {
+        "file": "contractRenewal.ts",
+        "name": "RenewalStatus",
+        "declaration": "export type RenewalStatus = 'ok' | 'due-soon' | 'notice-passed' | 'expired' | 'not-started';"
+      },
+      {
+        "file": "contractRenewal.ts",
+        "name": "RenewalCheck",
+        "declaration": "export type RenewalCheck = ContractPeriod & { status: RenewalStatus; daysUntilDeadline: number; /** 通知期限を過ぎて自動更新される場合の次の期間。 */ renewsInto: ContractPeriod | null };"
+      },
+      {
+        "file": "contractRenewal.ts",
+        "name": "checkRenewal",
+        "declaration": "export function checkRenewal(c: Contract, today: string, o: { remindDays?: number } = {}): RenewalCheck;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル contractRenewal.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "契約書の定め（通知の到達日か発信日か・営業日の扱い・初回期間の特則）は案件ごとに違うため、通知日数と期限の数え方は契約書に合わせて確認する。暦の日付だけを扱い、時刻と時差は扱わない。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（contractRenewal.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/contractRenewal.ts",
+    "commit": null,
+    "sha256": "20da8eb3c5651523b609ca8382dc7f7182b0d4f1e1255821b5a6bbbab8f92807",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "contractRenewal.ts",
+      "path": "scripts/catalog/biz-library/contractRenewal.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "3590776bc96ec2eb6bea75c185f1f94a208a2321321e7c53afe3b53d43cef946",
+    "checkedAt": "2026-11-29T06:02:33.151Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-29T06:02:33.151Z"
+      }
+    ]
+  }
+}

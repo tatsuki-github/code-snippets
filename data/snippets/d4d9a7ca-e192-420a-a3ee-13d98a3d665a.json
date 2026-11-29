@@ -1,0 +1,163 @@
+{
+  "schemaVersion": 2,
+  "id": "d4d9a7ca-e192-420a-a3ee-13d98a3d665a",
+  "title": "予約の重複（ダブルブッキング）の検出（会議室・教室・座席・機材。後片付けの時間・同時利用数・新規予約の可否）",
+  "description": "資源ごとに予約の時間帯の重なりを検出する。終了と次の開始が同時刻なら重ならない。利用後の清掃や移動の時間（buffer）を占有に含め、同時に使える数（capacity）を超えた期間と関わった予約 ID を返す。新しい予約を入れられるかは、その予約が関わる重複だけで判定する。\n前提・注意: 計算だけで、同時に 2 人が予約を確定する競合は防げない。確定はデータベースの排他制約（範囲の排他・行ロック）または一意制約と併用する。時刻の単位（ミリ秒・分）と時差は呼び出し側でそろえる。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 重なり・隣接・buffer・capacity・複数期間・新規予約の判定を、手計算と照合する同梱テストで確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "データ・API",
+    "予約",
+    "ダブルブッキング",
+    "スケジュール",
+    "重複",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "bookingConflicts.ts",
+      "language": "typescript",
+      "code": "/**\n * 予約の重複（ダブルブッキング）の検出。会議室・教室・座席・機材・車両などの資源ごとに、時間帯の重なりと同時利用数を検査する。外部ライブラリ不要。\n * 時刻は数値（ミリ秒・分など、単位は呼び出し側で統一）。時間帯は「開始以上・終了未満」で、終了と次の開始が同じなら重ならない。\n * 後片付けや移動の時間（buffer）は、終了の後ろに足して占有とみなす。資源ごとに同時に使える数（capacity、既定 1）を超えた期間と、その関わった予約を返す。\n */\nexport class BookingError extends Error {}\nconst fail = (m: string): never => { throw new BookingError(m); };\n\nexport type Booking = { id: string; resource: string; start: number; end: number };\nexport type Overbooked = { resource: string; start: number; end: number; ids: string[] };\nexport type ConflictOptions = { /** 終了後に占有とみなす時間（後片付け・移動）。既定 0。 */ buffer?: number; /** 資源ごとの同時利用数。数値なら全資源共通。既定 1。 */ capacity?: number | Readonly<Record<string, number>> };\n\nfunction validate(bookings: readonly Booking[], o: ConflictOptions) {\n  const buffer = o.buffer ?? 0;\n  if (!Number.isFinite(buffer) || buffer < 0) fail('buffer は 0 以上の数で指定してください');\n  const ids = new Set<string>();\n  for (const b of bookings) {\n    if (!b.id || ids.has(b.id)) fail(`予約 ID が空か重複しています: ${b.id}`);\n    ids.add(b.id);\n    if (!b.resource || !Number.isFinite(b.start) || !Number.isFinite(b.end) || b.end <= b.start) fail(`予約 ${b.id} の資源または時間帯が不正です（終了は開始より後）`);\n  }\n  const capacityOf = (resource: string) => {\n    const c = typeof o.capacity === 'number' ? o.capacity : (o.capacity?.[resource] ?? 1);\n    return Number.isInteger(c) && c >= 1 ? c : fail(`同時利用数は 1 以上の整数で指定してください: ${resource}`);\n  };\n  return { buffer, capacityOf };\n}\n\n/** 同時利用数を超えている期間を、資源ごと・期間ごとに返す（開始順）。 */\nexport function findOverbooked(bookings: readonly Booking[], o: ConflictOptions = {}): Overbooked[] {\n  const { buffer, capacityOf } = validate(bookings, o);\n  const byResource = new Map<string, Booking[]>();\n  for (const b of bookings) (byResource.get(b.resource) ?? byResource.set(b.resource, []).get(b.resource)!).push(b);\n  const out: Overbooked[] = [];\n  for (const [resource, list] of byResource) {\n    const capacity = capacityOf(resource);\n    const events = list.flatMap((b) => [{ t: b.start, delta: 1, id: b.id }, { t: b.end + buffer, delta: -1, id: b.id }])\n      .sort((a, b) => a.t - b.t || a.delta - b.delta); // 同時刻は終了（-1）を先に処理する\n    const active = new Set<string>();\n    let current: Overbooked | null = null;\n    for (const e of events) {\n      if (e.delta === 1) active.add(e.id); else active.delete(e.id);\n      if (active.size > capacity) {\n        if (!current) current = { resource, start: e.t, end: e.t, ids: [] };\n        for (const id of active) if (!current.ids.includes(id)) current.ids.push(id);\n      } else if (current) {\n        current.end = e.t;\n        current.ids.sort();\n        out.push(current);\n        current = null;\n      }\n    }\n  }\n  return out.sort((a, b) => a.start - b.start || a.resource.localeCompare(b.resource));\n}\n\n/** 新しい予約を入れられるか。既存の予約どうしの重複は無視し、新しい予約が関わる重複だけを見る。 */\nexport function canBook(existing: readonly Booking[], candidate: Booking, o: ConflictOptions = {}): { ok: boolean; conflictsWith: string[] } {\n  const hit = findOverbooked([...existing, candidate], o).filter((p) => p.ids.includes(candidate.id));\n  const conflictsWith = [...new Set(hit.flatMap((p) => p.ids).filter((id) => id !== candidate.id))].sort();\n  return { ok: hit.length === 0, conflictsWith };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { canBook, findOverbooked } from './bookingConflicts';\n\nconst rooms = [\n  { id: 'a', resource: '会議室A', start: 9 * 60, end: 10 * 60 }, // 分単位\n  { id: 'b', resource: '会議室A', start: 9 * 60 + 30, end: 11 * 60 },\n  { id: 'c', resource: '会議室B', start: 9 * 60, end: 10 * 60 },\n];\nconsole.log(findOverbooked(rooms)); // 会議室A の 9:30〜10:00 に a と b が重なる\n\n// 利用後 15 分の清掃を入れる: 10:00 終了の次は 10:15 以降から\nconsole.log(canBook(rooms, { id: 'd', resource: '会議室B', start: 10 * 60 + 5, end: 11 * 60 }, { buffer: 15 })); // { ok: false, conflictsWith: ['c'] }\n",
+      "role": "example"
+    },
+    {
+      "name": "bookingConflicts.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from 'vitest';\nimport { BookingError, canBook, findOverbooked, type Booking } from './bookingConflicts';\n\nconst b = (id: string, start: number, end: number, resource = 'R1'): Booking => ({ id, resource, start, end });\n\ndescribe('bookingConflicts', () => {\n  it('同じ資源で時間帯が重なる予約を、重なった期間と予約 ID で返す', () => {\n    expect(findOverbooked([b('a', 0, 60), b('b', 30, 90)])).toEqual([{ resource: 'R1', start: 30, end: 60, ids: ['a', 'b'] }]);\n  });\n  it('終了と次の開始が同時刻なら重ならない（開始以上・終了未満）', () => {\n    expect(findOverbooked([b('a', 0, 60), b('b', 60, 120)])).toEqual([]);\n  });\n  it('別の資源は重なっても問題ない', () => {\n    expect(findOverbooked([b('a', 0, 60, 'R1'), b('b', 0, 60, 'R2')])).toEqual([]);\n  });\n  it('後片付けの時間（buffer）を終了の後ろに足して占有とみなす', () => {\n    expect(findOverbooked([b('a', 0, 60), b('b', 70, 120)], { buffer: 15 })).toEqual([{ resource: 'R1', start: 70, end: 75, ids: ['a', 'b'] }]);\n    expect(findOverbooked([b('a', 0, 60), b('b', 75, 120)], { buffer: 15 })).toEqual([]);\n  });\n  it('同時利用数（capacity）まで重なるのは許し、超えた期間だけ返す', () => {\n    const three = [b('a', 0, 100), b('b', 10, 100), b('c', 50, 100)];\n    expect(findOverbooked(three, { capacity: 2 })).toEqual([{ resource: 'R1', start: 50, end: 100, ids: ['a', 'b', 'c'] }]);\n    expect(findOverbooked([b('a', 0, 100), b('b', 10, 100)], { capacity: 2 })).toEqual([]);\n    expect(findOverbooked(three, { capacity: { R1: 3 } })).toEqual([]);\n    expect(findOverbooked(three, { capacity: { R2: 3 } }).length).toBe(1); // R1 は既定の 1\n  });\n  it('離れた複数の重なりは、別の期間として返す', () => {\n    const r = findOverbooked([b('a', 0, 50), b('b', 40, 80), b('c', 200, 300), b('d', 250, 260)]);\n    expect(r.map((p) => [p.start, p.end, p.ids])).toEqual([[40, 50, ['a', 'b']], [250, 260, ['c', 'd']]]);\n  });\n  it('新しい予約を入れられるか: 関わる重複だけを見て、重なる相手の ID を返す（既存どうしの重複は無視）', () => {\n    const existing = [b('x', 0, 100), b('y', 50, 150), b('z', 300, 400)];\n    expect(canBook(existing, b('n', 200, 250))).toEqual({ ok: true, conflictsWith: [] });\n    expect(canBook(existing, b('n', 90, 120))).toEqual({ ok: false, conflictsWith: ['x', 'y'] });\n    expect(canBook(existing, b('n', 350, 360))).toEqual({ ok: false, conflictsWith: ['z'] });\n  });\n  it('不正な入力（時間帯が逆・ID の重複・同時利用数 0・負の buffer）は拒否する', () => {\n    expect(() => findOverbooked([b('a', 10, 10)])).toThrow(BookingError);\n    expect(() => findOverbooked([b('a', 10, 5)])).toThrow('時間帯');\n    expect(() => findOverbooked([b('a', 0, 1), b('a', 2, 3)])).toThrow('重複');\n    expect(() => findOverbooked([b('a', 0, 1)], { capacity: 0 })).toThrow('同時利用数');\n    expect(() => findOverbooked([b('a', 0, 1)], { buffer: -1 })).toThrow(BookingError);\n    expect(() => findOverbooked([{ id: 'a', resource: '', start: 0, end: 1 }])).toThrow(BookingError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-29T06:02:09.320Z",
+  "updatedAt": "2026-11-29T06:02:09.320Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "資源ごとに予約の時間帯の重なりを検出する。終了と次の開始が同時刻なら重ならない。利用後の清掃や移動の時間（buffer）を占有に含め、同時に使える数（capacity）を超えた期間と関わった予約 ID を返す。新しい予約を入れられるかは、その予約が関わる重複だけで判定する。",
+    "useCases": [
+      "予約の重複（ダブルブッキング）の検出（会議室・教室・座席・機材。後片付けの時間・同時利用数・新規予約の可否）が必要な案件の実装で。",
+      "資源ごとに予約の時間帯の重なりを検出する。終了と次の開始が同時刻なら重ならない。利用後の清掃や移動の時間（buffer）を占有に含め、同時に使える数（capacity）を超えた期間と関わった予約 ID を返す。新しい予約を入れられるかは、その予約が関わる重複だけで判定する。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "bookingConflicts",
+      "データ・API",
+      "ダブルブッキング",
+      "予約 重複 チェック",
+      "会議室 予約 重複",
+      "教室 割り当て 重複",
+      "座席 予約 競合",
+      "時間帯 重なり",
+      "予約 衝突",
+      "リソース予約",
+      "機材 貸出 重複",
+      "予約",
+      "ダブルブッキング",
+      "スケジュール",
+      "重複"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "bookingConflicts.ts",
+        "name": "BookingError",
+        "declaration": "export class BookingError"
+      },
+      {
+        "file": "bookingConflicts.ts",
+        "name": "Booking",
+        "declaration": "export type Booking = { id: string; resource: string; start: number; end: number };"
+      },
+      {
+        "file": "bookingConflicts.ts",
+        "name": "Overbooked",
+        "declaration": "export type Overbooked = { resource: string; start: number; end: number; ids: string[] };"
+      },
+      {
+        "file": "bookingConflicts.ts",
+        "name": "ConflictOptions",
+        "declaration": "export type ConflictOptions = { /** 終了後に占有とみなす時間（後片付け・移動）。既定 0。 */ buffer?: number; /** 資源ごとの同時利用数。数値なら全資源共通。既定 1。 */ capacity?: number | Readonly<Record<string, number>> };"
+      },
+      {
+        "file": "bookingConflicts.ts",
+        "name": "findOverbooked",
+        "declaration": "export function findOverbooked(bookings: readonly Booking[], o: ConflictOptions = {}): Overbooked[];"
+      },
+      {
+        "file": "bookingConflicts.ts",
+        "name": "canBook",
+        "declaration": "export function canBook(existing: readonly Booking[], candidate: Booking, o: ConflictOptions = {}): { ok: boolean; conflictsWith: string[] };"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル bookingConflicts.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "計算だけで、同時に 2 人が予約を確定する競合は防げない。確定はデータベースの排他制約（範囲の排他・行ロック）または一意制約と併用する。時刻の単位（ミリ秒・分）と時差は呼び出し側でそろえる。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（bookingConflicts.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/bookingConflicts.ts",
+    "commit": null,
+    "sha256": "01fab494ef2c32adc602b65dad56727b9e0d8156eed26d6e3c7739542c3cf98a",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "bookingConflicts.ts",
+      "path": "scripts/catalog/biz-library/bookingConflicts.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "c3c4f5dbdedab69dca036722ebb4ec03db53e6308e4e7b403b74aadd915e518b",
+    "checkedAt": "2026-11-29T06:02:33.152Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-29T06:02:33.152Z"
+      }
+    ]
+  }
+}
