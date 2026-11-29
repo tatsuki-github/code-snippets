@@ -1,8 +1,8 @@
 # AIチャット再生成で古いストリームの到着を隔離
 
 ID: cb2e484b-fb1e-47f6-8cef-6e3fd5660167
-Revision: 1
-Fingerprint: 39927a0f3efe48769f16aecdf5f8ab0384c83e54791d0b51387b54fc3007080f
+Revision: 2
+Fingerprint: 0b248d0b7fffdd7bde2f234f4156a79a4a049fecad7b2c2d16e9949b66350a50
 
 ## 用途
 再生成の後で届いた古い応答やキャンセル済みイベントをUIの状態に反映しないようにします。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（chatGenerationReducer.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

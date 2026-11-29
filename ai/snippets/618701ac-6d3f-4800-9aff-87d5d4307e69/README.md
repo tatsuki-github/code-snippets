@@ -1,8 +1,8 @@
 # AI会話のリクエスト別マスク参照と偽プレースホルダー拒否
 
 ID: 618701ac-6d3f-4800-9aff-87d5d4307e69
-Revision: 1
-Fingerprint: f17f59f350dd9cb0f7def7ae47ebe8dd83c00bc5e189b545489d8da1759de350
+Revision: 2
+Fingerprint: 4049db0eb12c0b26b16a82b3c7b837a0145d9f52e3f2d461fd7d1b6e9f6e98d8
 
 ## 用途
 個人情報をリクエスト専用のプレースホルダーに置き換え、回答中の未発行参照を拒否します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（chatMaskReferences.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
