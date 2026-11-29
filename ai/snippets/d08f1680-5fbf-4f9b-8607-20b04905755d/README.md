@@ -1,8 +1,8 @@
 # parallel_map（Go）
 
 ID: d08f1680-5fbf-4f9b-8607-20b04905755d
-Revision: 2
-Fingerprint: 6011c89091ed44ff42473106dc05b23c1c6af43fb2cbb55ae80d9dc756377f24
+Revision: 3
+Fingerprint: 2a834819cee0aed62468cfbc48d39e4ba67eae878cc3b831e09330bb6a12ca56
 
 ## 用途
 同時実行数を制限しつつ入力順を保つジェネリックな並列 Map。
@@ -45,7 +45,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

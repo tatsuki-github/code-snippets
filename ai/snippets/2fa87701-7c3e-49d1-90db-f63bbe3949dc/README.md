@@ -1,8 +1,8 @@
 # retry（Shell）
 
 ID: 2fa87701-7c3e-49d1-90db-f63bbe3949dc
-Revision: 2
-Fingerprint: 5fc17bbeae0b216d7f4ee41cda6fbca6d5247a28823c342019d116fa531ee420
+Revision: 3
+Fingerprint: 4a6de81015df07d7038a74b66e337a9bf365007e1633fc32e4e9575cbda35855
 
 ## 用途
 指数バックオフでコマンドを再試行する bash 関数。
@@ -45,7 +45,7 @@ Runtime: node; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

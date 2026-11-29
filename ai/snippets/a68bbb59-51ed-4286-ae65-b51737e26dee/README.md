@@ -1,7 +1,7 @@
 # retry（Rust）
 
 ID: a68bbb59-51ed-4286-ae65-b51737e26dee
-Revision: 1
+Revision: 3
 Fingerprint: d6228454caf905179bb5d786ffa1958076a598477053dc818c54f8fc446ed658
 
 ## 用途
@@ -45,7 +45,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {
