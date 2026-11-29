@@ -1,8 +1,8 @@
 # ポイントの付与・利用・失効・返品の戻し（ロットごとの有効期限）
 
 ID: b1fc453b-9a12-47bc-8324-5e98d55c1f69
-Revision: 1
-Fingerprint: ef262f36047e6c05c040a341e485d4a34e71e8c4f4b3ac0a19cb3aa0bb6256ee
+Revision: 2
+Fingerprint: 19837897b26221fe61625dc835efa5f5978f9f24dff018696422fa0552a973d9
 
 ## 用途
 付与ごと（ロット）に有効期限（付与から n か月後の月末など）を持ち、利用は期限の近いロットから先に使い、期限の翌日に失効させ、近く失効する額を日ごとに集計し、返品では元のロットがまだ有効なら元へ、失効済みなら新しい有効期限で戻す（または戻さない）純粋関数。
@@ -48,7 +48,7 @@ Runtime: universal; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
