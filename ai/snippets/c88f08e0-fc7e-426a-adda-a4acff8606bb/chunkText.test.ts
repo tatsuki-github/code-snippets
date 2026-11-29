@@ -36,7 +36,8 @@ describe('chunkText', () => {
   it('サロゲートペア（絵文字）の途中では切らない', () => {
     const chunks = chunkText('😀'.repeat(40), { maxChars: 11, overlap: 3 });
     expect(chunks.length).toBeGreaterThan(1);
-    for (const c of chunks) expect(c.text.isWellFormed()).toBe(true);
+    // 対にならない上位・下位サロゲートが無い
+    for (const c of chunks) expect(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(c.text)).toBe(false);
   });
   it('不正な最大文字数・オーバーラップは拒否する', () => {
     expect(() => chunkText('x', { maxChars: 5 })).toThrow(RangeError);

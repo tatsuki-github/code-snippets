@@ -1,8 +1,8 @@
 # RAG 用テキスト分割（日本語対応）
 
 ID: c88f08e0-fc7e-426a-adda-a4acff8606bb
-Revision: 3
-Fingerprint: 8e5805a5bdf263dddcb48bfff10954c405544294db5f3c316b0b16441f14cb96
+Revision: 4
+Fingerprint: 13e4e85c4b0da59ede7614236a07e5dca913584b85df7ddaa53aaf22601cbc91
 
 ## 用途
 段落・文末（。！？）を尊重し、上限文字数とオーバーラップを守るテキスト分割。
