@@ -1,8 +1,8 @@
 # 住所・位置情報（都道府県コード・住所正規化・距離計算）
 
 ID: e30d4d68-8f51-4ed9-b1e3-355c8f275118
-Revision: 2
-Fingerprint: 18e785ce0c1b65bbdb4eee6da0f719fc4c90c7c8c1b59ff3c257e5754afe1b2c
+Revision: 3
+Fingerprint: 24ebf43c801910a554959938cd7937b30cdb91d908d145e5c7d07b93096becd6
 
 ## 用途
 都道府県コード、住所先頭の都道府県分割、住所の表記ゆれ正規化、全国地方公共団体コードの検査数字、2 点間距離・半径内判定・近傍検索。

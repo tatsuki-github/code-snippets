@@ -1,0 +1,198 @@
+{
+  "schemaVersion": 2,
+  "id": "c9ceb2b1-ed7a-4b53-b4a1-b3a78b8e6b00",
+  "title": "メンテナンス時間帯の管理（単発と毎週の予定・実施中と予告中の判定・お知らせバナーの文面と残り時間・予定の重なり・時差つき）",
+  "description": "単発と毎週のメンテナンスの予定（毎週は現地時間の曜日と時刻で指定）から、指定期間の実施を展開し、現在が「実施中」「予告中（告知期間内の次の予定）」「なし」のどれかを返す。お知らせバナーの文面（「6/10 02:00 〜 03:00 にメンテナンスを行います。開始まであと 30 分」）、残り時間の表示、予定どうしの重なりの検出を含む。\n前提・注意: サマータイムのある地域では、時差（分）の固定ではなくタイムゾーンの扱いが必要（日本は固定の +540）。メンテナンス中のアクセス制限（503 の返却）、通知の配信、繰り返しの例外（祝日を飛ばす）は含まない。ステータスページへの反映は別途。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 毎週の予定の曜日と時刻（時差）・単発の重なり・実施中と予告中と告知期間・残り時間の表示・バナーの文面・予定の重なり・不正な予定の拒否を、同梱テストで確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "メンテナンス",
+    "運用",
+    "お知らせ",
+    "SRE",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "maintenanceWindow.ts",
+      "language": "typescript",
+      "code": "// メンテナンス時間帯の管理: 予定された（単発・毎週）メンテナンスから、現在の状態（なし・予告中・実施中）、\n// 次の予定、お知らせバナーの文面（残り時間つき）、予定どうしの重なりを求める。自己完結（外部依存なし）。時刻はミリ秒。\n\nexport interface OneTimeWindow {\n  kind: \"once\";\n  id: string;\n  title: string;\n  start: number;\n  end: number;\n}\n\nexport interface WeeklyWindow {\n  kind: \"weekly\";\n  id: string;\n  title: string;\n  /** 曜日（0=日 … 6=土）。timezoneOffsetMinutes で指定した時刻での曜日 */\n  weekday: number;\n  /** 開始時刻（0〜1439 分。その曜日の 0 時からの分） */\n  startMinute: number;\n  durationMinutes: number;\n}\n\nexport type MaintenanceWindow = OneTimeWindow | WeeklyWindow;\n\nexport interface Occurrence {\n  id: string;\n  title: string;\n  start: number;\n  end: number;\n}\n\nexport interface StatusOptions {\n  /** 現在時刻（ミリ秒） */\n  now: number;\n  /** UTC からの時差（分。日本は 540）。毎週の予定の曜日と時刻の基準 */\n  timezoneOffsetMinutes?: number;\n  /** 事前に告知を始める時間（ミリ秒。既定 24 時間） */\n  noticeBeforeMs?: number;\n}\n\nexport type Status =\n  | { state: \"none\" }\n  | { state: \"upcoming\"; next: Occurrence; startsInMs: number }\n  | { state: \"active\"; current: Occurrence; endsInMs: number };\n\nexport class MaintenanceError extends Error {}\n\nconst MIN = 60_000;\nconst DAY = 86_400_000;\n\nfunction validate(w: MaintenanceWindow): void {\n  if (w.kind === \"once\") {\n    if (!(w.end > w.start))\n      throw new MaintenanceError(`終了は開始より後にしてください: ${w.id}`);\n  } else {\n    if (!Number.isInteger(w.weekday) || w.weekday < 0 || w.weekday > 6)\n      throw new MaintenanceError(`weekday は 0〜6: ${w.id}`);\n    if (\n      !(w.startMinute >= 0 && w.startMinute < 1440) ||\n      !(w.durationMinutes > 0)\n    )\n      throw new MaintenanceError(`時刻・長さが不正です: ${w.id}`);\n  }\n}\n\n/** [from, to) の間に始まる（または重なる）実施を、開始が早い順に展開する */\nexport function occurrences(\n  windows: readonly MaintenanceWindow[],\n  from: number,\n  to: number,\n  timezoneOffsetMinutes = 0,\n): Occurrence[] {\n  if (!(to > from)) throw new MaintenanceError(\"to は from より後\");\n  const out: Occurrence[] = [];\n  for (const w of windows) {\n    validate(w);\n    if (w.kind === \"once\") {\n      if (w.end > from && w.start < to)\n        out.push({ id: w.id, title: w.title, start: w.start, end: w.end });\n    } else {\n      const off = timezoneOffsetMinutes * MIN;\n      // 現地の日付に直し、from の 1 日前から to までの各日を調べる\n      const firstLocalDay = Math.floor((from + off) / DAY) - 1;\n      const lastLocalDay = Math.floor((to + off) / DAY);\n      for (let d = firstLocalDay; d <= lastLocalDay; d++) {\n        const weekday = (((d + 4) % 7) + 7) % 7; // 1970-01-01 は木曜（4）\n        if (weekday !== w.weekday) continue;\n        const start = d * DAY + w.startMinute * MIN - off;\n        const end = start + w.durationMinutes * MIN;\n        if (end > from && start < to)\n          out.push({ id: w.id, title: w.title, start, end });\n      }\n    }\n  }\n  return out.sort((a, b) => a.start - b.start || a.id.localeCompare(b.id));\n}\n\n/** 現在の状態: 実施中 → 告知期間内の次の予定（予告中） → なし */\nexport function maintenanceStatus(\n  windows: readonly MaintenanceWindow[],\n  opts: StatusOptions,\n): Status {\n  const notice = opts.noticeBeforeMs ?? DAY;\n  const horizon = opts.now + Math.max(notice, 8 * DAY);\n  const occ = occurrences(\n    windows,\n    opts.now,\n    horizon,\n    opts.timezoneOffsetMinutes ?? 0,\n  );\n  const current = occ.find((o) => o.start <= opts.now && opts.now < o.end);\n  if (current)\n    return { state: \"active\", current, endsInMs: current.end - opts.now };\n  const next = occ.find((o) => o.start > opts.now);\n  if (next && next.start - opts.now <= notice)\n    return { state: \"upcoming\", next, startsInMs: next.start - opts.now };\n  return { state: \"none\" };\n}\n\n/** 残り時間の表示（例: 「2 時間 5 分」「45 分」「1 日 3 時間」） */\nexport function formatDuration(ms: number): string {\n  const minutes = Math.max(0, Math.ceil(ms / MIN));\n  const d = Math.floor(minutes / 1440);\n  const h = Math.floor((minutes % 1440) / 60);\n  const m = minutes % 60;\n  const parts: string[] = [];\n  if (d) parts.push(`${d} 日`);\n  if (h) parts.push(`${h} 時間`);\n  if (m && !d) parts.push(`${m} 分`);\n  return parts.length ? parts.join(\" \") : \"1 分未満\";\n}\n\n/** お知らせバナーの文面（なければ null） */\nexport function bannerText(\n  status: Status,\n  timezoneOffsetMinutes = 0,\n): string | null {\n  const fmt = (t: number) => {\n    const d = new Date(t + timezoneOffsetMinutes * MIN);\n    return `${d.getUTCMonth() + 1}/${d.getUTCDate()} ${String(d.getUTCHours()).padStart(2, \"0\")}:${String(d.getUTCMinutes()).padStart(2, \"0\")}`;\n  };\n  if (status.state === \"active\")\n    return `メンテナンス中です（${status.current.title}）。あと ${formatDuration(status.endsInMs)} で終了予定です。`;\n  if (status.state === \"upcoming\")\n    return `${fmt(status.next.start)} 〜 ${fmt(status.next.end)} にメンテナンスを行います（${status.next.title}）。開始まであと ${formatDuration(status.startsInMs)}。`;\n  return null;\n}\n\n/** 重なっている予定の組（開始が早い順に隣り合うものだけでなく、全組合せ）を返す */\nexport function findOverlaps(\n  occ: readonly Occurrence[],\n): [Occurrence, Occurrence][] {\n  const sorted = [...occ].sort((a, b) => a.start - b.start);\n  const out: [Occurrence, Occurrence][] = [];\n  for (let i = 0; i < sorted.length; i++)\n    for (\n      let j = i + 1;\n      j < sorted.length && sorted[j]!.start < sorted[i]!.end;\n      j++\n    )\n      out.push([sorted[i]!, sorted[j]!]);\n  return out;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import {\n  bannerText,\n  maintenanceStatus,\n  type MaintenanceWindow,\n} from \"./maintenanceWindow\";\n\nconst JST = 540;\nconst windows: MaintenanceWindow[] = [\n  {\n    kind: \"weekly\",\n    id: \"weekly-db\",\n    title: \"定期メンテナンス\",\n    weekday: 3,\n    startMinute: 2 * 60,\n    durationMinutes: 60,\n  }, // 毎週水曜 2:00〜3:00（日本時間）\n  {\n    kind: \"once\",\n    id: \"upgrade\",\n    title: \"基盤の更新\",\n    start: Date.UTC(2026, 5, 14, 15, 0),\n    end: Date.UTC(2026, 5, 14, 18, 0),\n  },\n];\nconst now = Date.UTC(2026, 5, 9, 16, 30); // 日本時間 6/10（水）1:30\nconst status = maintenanceStatus(windows, { now, timezoneOffsetMinutes: JST });\nconsole.log(status.state, bannerText(status, JST)); // upcoming: 6/10 02:00 〜 …\n",
+      "role": "example"
+    },
+    {
+      "name": "maintenanceWindow.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from \"vitest\";\nimport {\n  MaintenanceError,\n  bannerText,\n  findOverlaps,\n  formatDuration,\n  maintenanceStatus,\n  occurrences,\n  type MaintenanceWindow,\n} from \"./maintenanceWindow\";\n\nconst JST = 540;\nconst H = 3_600_000;\nconst weekly: MaintenanceWindow = {\n  kind: \"weekly\",\n  id: \"w\",\n  title: \"定期\",\n  weekday: 3,\n  startMinute: 120,\n  durationMinutes: 60,\n}; // 毎週水曜 2:00〜3:00（現地）\nconst once: MaintenanceWindow = {\n  kind: \"once\",\n  id: \"o\",\n  title: \"更新\",\n  start: Date.UTC(2026, 5, 14, 15, 0),\n  end: Date.UTC(2026, 5, 14, 18, 0),\n};\n\ndescribe(\"maintenanceWindow\", () => {\n  it(\"毎週の予定を現地時間の曜日・時刻で展開する（日本時間の水曜 2:00 = UTC 火曜 17:00）\", () => {\n    const occ = occurrences(\n      [weekly],\n      Date.UTC(2026, 5, 8),\n      Date.UTC(2026, 5, 15),\n      JST,\n    );\n    expect(occ.map((o) => new Date(o.start).toISOString())).toEqual([\n      \"2026-06-09T17:00:00.000Z\",\n    ]);\n    expect(occ[0]!.end - occ[0]!.start).toBe(H);\n  });\n  it(\"単発の予定は期間に重なるものだけ\", () => {\n    expect(\n      occurrences(\n        [once],\n        Date.UTC(2026, 5, 14, 17, 0),\n        Date.UTC(2026, 5, 15),\n      ).map((o) => o.id),\n    ).toEqual([\"o\"]);\n    expect(\n      occurrences([once], Date.UTC(2026, 5, 14, 18, 0), Date.UTC(2026, 5, 15)),\n    ).toEqual([]);\n  });\n  it(\"状態: 実施中 → 予告中（告知期間内）→ なし\", () => {\n    const at = (iso: string) =>\n      maintenanceStatus([weekly], {\n        now: Date.parse(iso),\n        timezoneOffsetMinutes: JST,\n      });\n    expect(at(\"2026-06-09T17:30:00Z\")).toMatchObject({\n      state: \"active\",\n      endsInMs: 30 * 60_000,\n    });\n    expect(at(\"2026-06-09T16:30:00Z\")).toMatchObject({\n      state: \"upcoming\",\n      startsInMs: 30 * 60_000,\n    });\n    expect(at(\"2026-06-08T00:00:00Z\").state).toBe(\"none\"); // 告知期間（24 時間）の外\n    expect(at(\"2026-06-09T18:00:00Z\").state).toBe(\"none\"); // 終了ちょうど\n  });\n  it(\"告知期間は変えられる\", () => {\n    const s = maintenanceStatus([weekly], {\n      now: Date.parse(\"2026-06-08T00:00:00Z\"),\n      timezoneOffsetMinutes: JST,\n      noticeBeforeMs: 48 * H,\n    });\n    expect(s.state).toBe(\"upcoming\");\n  });\n  it(\"残り時間の表示\", () => {\n    expect(formatDuration(45 * 60_000)).toBe(\"45 分\");\n    expect(formatDuration(125 * 60_000)).toBe(\"2 時間 5 分\");\n    expect(formatDuration(27 * H)).toBe(\"1 日 3 時間\");\n    expect(formatDuration(10_000)).toBe(\"1 分\");\n    expect(formatDuration(0)).toBe(\"1 分未満\");\n  });\n  it(\"バナーの文面: 予告・実施中・なし\", () => {\n    const up = maintenanceStatus([weekly], {\n      now: Date.parse(\"2026-06-09T16:30:00Z\"),\n      timezoneOffsetMinutes: JST,\n    });\n    expect(bannerText(up, JST)).toBe(\n      \"6/10 02:00 〜 6/10 03:00 にメンテナンスを行います（定期）。開始まであと 30 分。\",\n    );\n    const act = maintenanceStatus([weekly], {\n      now: Date.parse(\"2026-06-09T17:30:00Z\"),\n      timezoneOffsetMinutes: JST,\n    });\n    expect(bannerText(act, JST)).toBe(\n      \"メンテナンス中です（定期）。あと 30 分 で終了予定です。\",\n    );\n    expect(bannerText({ state: \"none\" })).toBeNull();\n  });\n  it(\"予定どうしの重なりを検出する\", () => {\n    const a = { id: \"a\", title: \"A\", start: 0, end: 10 };\n    const b = { id: \"b\", title: \"B\", start: 5, end: 15 };\n    const c = { id: \"c\", title: \"C\", start: 10, end: 20 };\n    expect(findOverlaps([a, b, c]).map(([x, y]) => x.id + y.id)).toEqual([\n      \"ab\",\n      \"bc\",\n    ]);\n  });\n  it(\"不正な予定は拒否する\", () => {\n    expect(() => occurrences([{ ...once, end: once.start }], 0, 1)).toThrow(\n      MaintenanceError,\n    );\n    expect(() =>\n      occurrences([{ ...weekly, weekday: 7 } as MaintenanceWindow], 0, 1),\n    ).toThrow(MaintenanceError);\n    expect(() => occurrences([weekly], 5, 5)).toThrow(MaintenanceError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-29T11:27:48.288Z",
+  "updatedAt": "2026-11-29T11:27:48.288Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "単発と毎週のメンテナンスの予定（毎週は現地時間の曜日と時刻で指定）から、指定期間の実施を展開し、現在が「実施中」「予告中（告知期間内の次の予定）」「なし」のどれかを返す。お知らせバナーの文面（「6/10 02:00 〜 03:00 にメンテナンスを行います。開始まであと 30 分」）、残り時間の表示、予定どうしの重なりの検出を含む。",
+    "useCases": [
+      "メンテナンス時間帯の管理（単発と毎週の予定・実施中と予告中の判定・お知らせバナーの文面と残り時間・予定の重なり・時差つき）が必要な案件の実装で。",
+      "単発と毎週のメンテナンスの予定（毎週は現地時間の曜日と時刻で指定）から、指定期間の実施を展開し、現在が「実施中」「予告中（告知期間内の次の予定）」「なし」のどれかを返す。お知らせバナーの文面（「6/10 02:00 〜 03:00 にメンテナンスを行います。開始まであと 30 分」）、残り時間の表示、予定どうしの重なりの検出を含む。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "maintenanceWindow",
+      "インフラ",
+      "メンテナンス 時間 告知 バナー 予定",
+      "メンテナンス 予告 バナー 表示",
+      "計画停止 お知らせ",
+      "毎週 水曜 メンテ",
+      "メンテ 中 画面 判定",
+      "メンテナンス モード 自動 切替",
+      "ステータスページ 予定 メンテナンス",
+      "定期メンテ 時間帯",
+      "メンテナンス",
+      "運用",
+      "お知らせ",
+      "SRE"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "maintenanceWindow.ts",
+        "name": "OneTimeWindow",
+        "declaration": "export interface OneTimeWindow {\n  kind: \"once\";\n  id: string;\n  title: string;\n  start: number;\n  end: number;\n}"
+      },
+      {
+        "file": "maintenanceWindow.ts",
+        "name": "WeeklyWindow",
+        "declaration": "export interface WeeklyWindow {\n  kind: \"weekly\";\n  id: string;\n  title: string;\n  /** 曜日（0=日 … 6=土）。timezoneOffsetMinutes で指定した時刻での曜日 */\n  weekday: number;\n  /** 開始時刻（0〜1439 分。その曜日の 0 時からの分） */\n  startMinute: number;\n  durationMinutes: number;\n}"
+      },
+      {
+        "file": "maintenanceWindow.ts",
+        "name": "MaintenanceWindow",
+        "declaration": "export type MaintenanceWindow = OneTimeWindow | WeeklyWindow;"
+      },
+      {
+        "file": "maintenanceWindow.ts",
+        "name": "Occurrence",
+        "declaration": "export interface Occurrence {\n  id: string;\n  title: string;\n  start: number;\n  end: number;\n}"
+      },
+      {
+        "file": "maintenanceWindow.ts",
+        "name": "StatusOptions",
+        "declaration": "export interface StatusOptions {\n  /** 現在時刻（ミリ秒） */\n  now: number;\n  /** UTC からの時差（分。日本は 540）。毎週の予定の曜日と時刻の基準 */\n  timezoneOffsetMinutes?: number;\n  /** 事前に告知を始める時間（ミリ秒。既定 24 時間） */\n  noticeBeforeMs?: number;\n}"
+      },
+      {
+        "file": "maintenanceWindow.ts",
+        "name": "Status",
+        "declaration": "export type Status =\n  | { state: \"none\" }\n  | { state: \"upcoming\"; next: Occurrence; startsInMs: number }\n  | { state: \"active\"; current: Occurrence; endsInMs: number };"
+      },
+      {
+        "file": "maintenanceWindow.ts",
+        "name": "MaintenanceError",
+        "declaration": "export class MaintenanceError"
+      },
+      {
+        "file": "maintenanceWindow.ts",
+        "name": "occurrences",
+        "declaration": "export function occurrences(\n  windows: readonly MaintenanceWindow[],\n  from: number,\n  to: number,\n  timezoneOffsetMinutes = 0,\n): Occurrence[];"
+      },
+      {
+        "file": "maintenanceWindow.ts",
+        "name": "maintenanceStatus",
+        "declaration": "export function maintenanceStatus(\n  windows: readonly MaintenanceWindow[],\n  opts: StatusOptions,\n): Status;"
+      },
+      {
+        "file": "maintenanceWindow.ts",
+        "name": "formatDuration",
+        "declaration": "export function formatDuration(ms: number): string;"
+      },
+      {
+        "file": "maintenanceWindow.ts",
+        "name": "bannerText",
+        "declaration": "export function bannerText(\n  status: Status,\n  timezoneOffsetMinutes = 0,\n): string | null;"
+      },
+      {
+        "file": "maintenanceWindow.ts",
+        "name": "findOverlaps",
+        "declaration": "export function findOverlaps(\n  occ: readonly Occurrence[],\n): [Occurrence, Occurrence][];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル maintenanceWindow.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "サマータイムのある地域では、時差（分）の固定ではなくタイムゾーンの扱いが必要（日本は固定の +540）。メンテナンス中のアクセス制限（503 の返却）、通知の配信、繰り返しの例外（祝日を飛ばす）は含まない。ステータスページへの反映は別途。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（maintenanceWindow.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/maintenanceWindow.ts",
+    "commit": null,
+    "sha256": "73902003ac771ad2ecd8d3ab089a1f4d79c6de2ea04f79f185c3027e06834f55",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "maintenanceWindow.ts",
+      "path": "scripts/catalog/biz-library/maintenanceWindow.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "bd2f2a11d6bd552f45f523b50d7b95541502b080f4782fa97c467e5e892d5edb",
+    "checkedAt": "2026-11-29T11:28:34.812Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-29T11:28:12.171Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-29T11:28:34.812Z"
+      }
+    ]
+  }
+}

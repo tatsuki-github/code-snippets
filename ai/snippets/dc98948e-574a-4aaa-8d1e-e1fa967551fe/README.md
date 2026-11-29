@@ -1,8 +1,8 @@
 # 多言語メッセージ JSON の突き合わせ（next-intl / ICU 形式：キーの不足・余分・取り違え、{name}・plural / select のプレースホルダーとタグの食い違い、構文の誤りを CI で検出）
 
 ID: dc98948e-574a-4aaa-8d1e-e1fa967551fe
-Revision: 1
-Fingerprint: 8214b89f8fd952e350b497ec57ebb9c98a3b25f800d771ae0340a8ab7cb0f244
+Revision: 2
+Fingerprint: de8dd8d50d9d3520299c1708abea963679eca1c7e5a9e41c10ad13b111a536ef
 
 ## 用途
 言語ごとのメッセージ JSON を基準の言語と比べ、キーの不足・余分・文字列と名前空間の取り違え、ICU の引数（{name}・{count, plural, …}・{d, date} など分岐の中も含む）の名前と種類の違い、リッチテキストのタグの違い、構文の誤り（括弧・タグの対応・other のない plural）、'.' を含むキー、空文字を一覧にする。plural の分岐は言語ごとに違ってよいので比べない。CI 用に整形と終了判定の関数を含む。
