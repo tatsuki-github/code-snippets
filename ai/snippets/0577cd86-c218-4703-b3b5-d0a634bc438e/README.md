@@ -1,8 +1,8 @@
 # SRT 字幕の WebVTT 変換とタイミング補正
 
 ID: 0577cd86-c218-4703-b3b5-d0a634bc438e
-Revision: 1
-Fingerprint: 199b57095b6675b96e33dbfb8ee54f97d7e47057409f80701921fe119759e62a
+Revision: 2
+Fingerprint: 29d605cbaa07e788ac1633d3cccabeafb5131ede106ba551f072ec9239a01e30
 
 ## 用途
 番号付きの SRT 字幕を HTML の track 要素で使える WebVTT に変換する。ミリ秒単位で遅延・前倒しし、開始時刻順に整列する。重なりと複数行の本文を保持し、除外・切り詰めの件数を返す。
@@ -49,7 +49,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

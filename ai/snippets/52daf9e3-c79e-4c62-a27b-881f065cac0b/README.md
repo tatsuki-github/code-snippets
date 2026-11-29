@@ -1,8 +1,8 @@
 # 秘密情報の検出と伏せ字（API キー・トークン・秘密鍵・接続文字列・差分の追加行だけの検査）
 
 ID: 52daf9e3-c79e-4c62-a27b-881f065cac0b
-Revision: 2
-Fingerprint: b4bbd64141d716a9a01b28808f8fe113ac06739193647783b05c165ae6006b8f
+Revision: 3
+Fingerprint: 788620c173daff1cc1fcbc2a4643c0e5c5c4c4ddf15a27bfc750023926bf223e
 
 ## 用途
 ログ・エラー報告・利用者が貼った設定・LLM へ渡す文章から、AWS / GitHub / Slack / Stripe / Google / Anthropic などのキー、JWT、秘密鍵、接続文字列のパスワード、秘密らしい設定値（エントロピーで判定）を見つけて伏せる。値そのものは返さず指紋だけを返し、CI では差分の追加行だけを調べる。
@@ -50,7 +50,6 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 - typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典

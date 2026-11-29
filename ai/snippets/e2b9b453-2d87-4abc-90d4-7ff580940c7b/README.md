@@ -1,8 +1,8 @@
 # プロンプト組み立てとインジェクション対策
 
 ID: e2b9b453-2d87-4abc-90d4-7ff580940c7b
-Revision: 2
-Fingerprint: e59447fd69a316f7b4766569cf8be770d90a23632d0913454346d13a9e39c635
+Revision: 3
+Fingerprint: 4c064bc9652b812d66740056f47df64f50c938482e8501ea265f6f37cd53cd4e
 
 ## 用途
 変数埋め込みと、信頼できない入力の区切り・閉じタグ偽装の無効化。
@@ -50,7 +50,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

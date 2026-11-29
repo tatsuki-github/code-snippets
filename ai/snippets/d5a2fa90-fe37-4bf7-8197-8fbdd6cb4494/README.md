@@ -1,8 +1,8 @@
 # 生成 AI のモデル切り替え（429・5xx・タイムアウトで次のモデルへ・続けて失敗したモデルのクールダウン）
 
 ID: d5a2fa90-fe37-4bf7-8197-8fbdd6cb4494
-Revision: 1
-Fingerprint: e6e8c918442e3130d7e35b8a3fec001cfbe189d9d7db8e61018d10f1134c2e0c
+Revision: 2
+Fingerprint: 1a5a32e72d1a430385b061b6be0613a192942c54c6db4b794510f210570deb6c
 
 ## 用途
 主モデルが過負荷・障害のとき、優先順に次のモデルへ回す。入力の誤り（400・401 など）は打ち切り、続けて失敗したモデルは一定時間後回しにする。呼び出しは関数で渡すので SDK に依存しない。
@@ -50,7 +50,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

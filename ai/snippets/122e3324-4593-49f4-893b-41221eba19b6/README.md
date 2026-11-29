@@ -1,8 +1,8 @@
 # Claude ストリーミング応答（テキスト差分）
 
 ID: 122e3324-4593-49f4-893b-41221eba19b6
-Revision: 4
-Fingerprint: 07a085e8824157d47aa5d35481fdc3d1cc6830a112ed4bd42ba06fa83842a54d
+Revision: 5
+Fingerprint: 460386357209890f2e1f4802a26f3dcb02b2be92ff43ce892814ae68ae36ad69
 
 ## 用途
 Claude のストリーミング応答をテキスト差分の非同期イテレーターで受け取り、最後に usage と stop_reason を返す。
@@ -51,7 +51,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {

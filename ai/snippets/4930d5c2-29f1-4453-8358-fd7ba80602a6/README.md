@@ -1,8 +1,8 @@
 # LLM 呼び出しキャッシュ
 
 ID: 4930d5c2-29f1-4453-8358-fd7ba80602a6
-Revision: 3
-Fingerprint: 36ecc9fef60b808312cf21ce5fba883fb48594b181ac64502544049ad3ac2bc3
+Revision: 4
+Fingerprint: 540bbb088d5941237b1ef8888c60dc868e850f973969681bbb1f77024adb38db
 
 ## 用途
 リクエストの正規化ハッシュによる結果キャッシュと、同時実行の統合（TTL・LRU）。
@@ -50,7 +50,7 @@ Runtime: universal; SSR: compatible
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- typecheck: Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
 
 ## 出典
 {
