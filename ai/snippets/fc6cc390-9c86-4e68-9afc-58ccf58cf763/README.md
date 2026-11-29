@@ -1,8 +1,8 @@
 # EPCIS 2.0 出荷観測のeventID重複排除
 
 ID: fc6cc390-9c86-4e68-9afc-58ccf58cf763
-Revision: 1
-Fingerprint: bb3b40c225bbcfad0196db665a69ed5bb2afbb3a01d93cc1876e8d51ce237293
+Revision: 2
+Fingerprint: fb834eddf95053833ef8935a0010a441e95a2b71fdfe2efcd9a9f513abd51ec0
 
 ## 用途
 EPCISの出荷ObjectEventを選び、同じeventIDの再送と内容の衝突を区別します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（epcisShippingEvents.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

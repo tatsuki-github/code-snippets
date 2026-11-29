@@ -1,8 +1,8 @@
 # IIIF Image API 3 のページ切り抜きURL作成
 
 ID: 06aadb1f-d50b-4d5d-943a-65aa4a42133f
-Revision: 1
-Fingerprint: e9134a23ed0cc84a97be3bed160c98c5667cb5f862f5a7c4246ba3d44f69cbca
+Revision: 2
+Fingerprint: 3c20d51f185a3d64b25f42a3c1e70c6b46efc8f9848a47377c7e7f6a16498f9a
 
 ## 用途
 デジタルアーカイブの画像で、元画像の範囲に収まるIIIF切り抜きURLを作ります。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（iiifImageCrop.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

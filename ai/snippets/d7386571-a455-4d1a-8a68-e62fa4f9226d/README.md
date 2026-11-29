@@ -1,8 +1,8 @@
 # Search Console Search Analytics の行オフセット取得
 
 ID: d7386571-a455-4d1a-8a68-e62fa4f9226d
-Revision: 1
-Fingerprint: 584823409e06d909963dd1723b8981c642b2343e8d3ac9e439ee8294ab218e01
+Revision: 2
+Fingerprint: 5d2479df3b134d352f68e36b5c8a857568c2dd1f33305d9698223a1178b285cf
 
 ## 用途
 Search ConsoleのSearch Analyticsを行オフセットで取得し、APIから得られる行をまとめます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（searchConsoleRows.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

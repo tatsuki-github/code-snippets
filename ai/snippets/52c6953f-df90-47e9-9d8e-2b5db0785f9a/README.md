@@ -1,8 +1,8 @@
 # COCO バウンディングボックスのクリップとYOLO出力
 
 ID: 52c6953f-df90-47e9-9d8e-2b5db0785f9a
-Revision: 1
-Fingerprint: 97845a42d9fbde1eff7bf2acb50b4fb4572a26dc07679a90c02861641d4deeba
+Revision: 2
+Fingerprint: f368e63272322a35131035762ad99f3977592c6feda2c7ec81d17026fdcc5cb4
 
 ## 用途
 COCOのxywh注釈を画像境界で切り取り、YOLO形式の正規化座標へ変換します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（cocoYoloBoxes.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
