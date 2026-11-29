@@ -1,0 +1,178 @@
+{
+  "schemaVersion": 2,
+  "id": "ade7ae6b-1c49-497c-b767-3680ea8833c2",
+  "title": "メール配信の停止リスト（ハードバウンス・ソフトバウンスの回数・苦情・配信停止から送ってはいけない宛先を判定）",
+  "description": "メールのイベント（ハードバウンス・ソフトバウンス・苦情・配信停止・配信成功）を時刻順に処理し、停止すべきアドレスと理由を返す。ハードバウンス・苦情・配信停止は 1 回で、ソフトバウンスは期間内に規定回数で停止し、配信成功で回数は戻る。送信前の宛先一覧から停止対象・重複・形式不正を除く。\n前提・注意: メールサービス（SES・SendGrid など）の通知の受信と署名検証、停止リストの保存は利用先で行う。配信停止リンクの署名付きトークンや、同意の記録は含まない。特定電子メール法などの法令対応は別途確認する。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 即停止の種類・ソフトバウンスの期間と回数・配信成功での回復・時刻順の処理・宛先の絞り込み・不正入力の拒否を、同梱テストで確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "外部連携",
+    "メール",
+    "バウンス",
+    "配信停止",
+    "送信リスト",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "emailSuppression.ts",
+      "language": "typescript",
+      "code": "// メール配信の停止リスト: バウンス・苦情・配信停止のイベントから、送ってはいけないアドレスを判定する。\n// ハードバウンス・苦情・配信停止は即停止、ソフトバウンスは期間内に規定回数で停止。自己完結（外部依存なし）。\n\nexport type MailEventType =\n  \"hard_bounce\" | \"soft_bounce\" | \"complaint\" | \"unsubscribe\" | \"delivered\";\n\nexport interface MailEvent {\n  email: string;\n  type: MailEventType;\n  /** 発生時刻（ミリ秒） */\n  at: number;\n}\n\nexport type SuppressReason =\n  \"hard_bounce\" | \"soft_bounce_limit\" | \"complaint\" | \"unsubscribe\";\n\nexport interface Suppression {\n  email: string;\n  reason: SuppressReason;\n  since: number;\n}\n\nexport interface SuppressionOptions {\n  /** ソフトバウンスで停止するまでの回数（既定 3） */\n  softBounceLimit?: number;\n  /** ソフトバウンスを数える期間（ミリ秒・既定 7 日） */\n  softBounceWindowMs?: number;\n}\n\n/** メールアドレスの正規化（前後空白除去・小文字化）。Gmail のドット・+ タグは別物として扱う。 */\nexport function normalizeEmail(email: string): string {\n  const e = email.trim().toLowerCase();\n  if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(e))\n    throw new TypeError(`メールアドレスの形式が不正です: ${email}`);\n  return e;\n}\n\n/** イベントを時刻順に処理し、停止対象の一覧を返す。配信成功が来るとソフトバウンスの回数は 0 に戻る。 */\nexport function buildSuppressions(\n  events: readonly MailEvent[],\n  opts: SuppressionOptions = {},\n): Suppression[] {\n  const limit = opts.softBounceLimit ?? 3;\n  const windowMs = opts.softBounceWindowMs ?? 7 * 24 * 3600 * 1000;\n  if (!Number.isInteger(limit) || limit < 1)\n    throw new RangeError(\"softBounceLimit は 1 以上の整数\");\n  if (!(windowMs > 0)) throw new RangeError(\"softBounceWindowMs は正の数\");\n  const sorted = [...events].sort((a, b) => a.at - b.at);\n  const result = new Map<string, Suppression>();\n  const soft = new Map<string, number[]>();\n  for (const ev of sorted) {\n    const email = normalizeEmail(ev.email);\n    if (result.has(email)) continue; // 最初の停止理由を保つ\n    if (ev.type === \"delivered\") {\n      soft.delete(email);\n    } else if (ev.type === \"soft_bounce\") {\n      const times = (soft.get(email) ?? []).filter(\n        (t) => ev.at - t <= windowMs,\n      );\n      times.push(ev.at);\n      soft.set(email, times);\n      if (times.length >= limit)\n        result.set(email, { email, reason: \"soft_bounce_limit\", since: ev.at });\n    } else {\n      result.set(email, { email, reason: ev.type, since: ev.at });\n    }\n  }\n  return [...result.values()].sort(\n    (a, b) => a.since - b.since || a.email.localeCompare(b.email),\n  );\n}\n\n/** 宛先一覧から停止対象を除く。重複と形式不正も除き、除いた理由を返す。 */\nexport function filterRecipients(\n  recipients: readonly string[],\n  suppressions: readonly Suppression[],\n): {\n  send: string[];\n  skipped: {\n    email: string;\n    reason: SuppressReason | \"duplicate\" | \"invalid\";\n  }[];\n} {\n  const blocked = new Map(\n    suppressions.map((s) => [normalizeEmail(s.email), s.reason]),\n  );\n  const seen = new Set<string>();\n  const send: string[] = [];\n  const skipped: {\n    email: string;\n    reason: SuppressReason | \"duplicate\" | \"invalid\";\n  }[] = [];\n  for (const raw of recipients) {\n    let email: string;\n    try {\n      email = normalizeEmail(raw);\n    } catch {\n      skipped.push({ email: raw, reason: \"invalid\" });\n      continue;\n    }\n    if (seen.has(email)) {\n      skipped.push({ email, reason: \"duplicate\" });\n      continue;\n    }\n    seen.add(email);\n    const reason = blocked.get(email);\n    if (reason) skipped.push({ email, reason });\n    else send.push(email);\n  }\n  return { send, skipped };\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import {\n  buildSuppressions,\n  filterRecipients,\n  type MailEvent,\n} from \"./emailSuppression\";\n\nconst DAY = 24 * 3600 * 1000;\nconst events: MailEvent[] = [\n  { email: \"a@example.com\", type: \"hard_bounce\", at: 1 * DAY },\n  { email: \"b@example.com\", type: \"soft_bounce\", at: 1 * DAY },\n  { email: \"b@example.com\", type: \"soft_bounce\", at: 2 * DAY },\n  { email: \"b@example.com\", type: \"soft_bounce\", at: 3 * DAY },\n  { email: \"c@example.com\", type: \"unsubscribe\", at: 4 * DAY },\n];\nconst list = buildSuppressions(events);\nconsole.log(list.map((s) => `${s.email}:${s.reason}`)); // a:hard_bounce, b:soft_bounce_limit, c:unsubscribe\nconsole.log(\n  filterRecipients(\n    [\"A@example.com\", \"d@example.com\", \"d@example.com\", \"bad\"],\n    list,\n  ),\n);\n",
+      "role": "example"
+    },
+    {
+      "name": "emailSuppression.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from \"vitest\";\nimport {\n  buildSuppressions,\n  filterRecipients,\n  normalizeEmail,\n  type MailEvent,\n} from \"./emailSuppression\";\n\nconst D = 24 * 3600 * 1000;\nconst ev = (\n  email: string,\n  type: MailEvent[\"type\"],\n  day: number,\n): MailEvent => ({ email, type, at: day * D });\n\ndescribe(\"emailSuppression\", () => {\n  it(\"ハードバウンス・苦情・配信停止は 1 回で停止\", () => {\n    const r = buildSuppressions([\n      ev(\"a@x.com\", \"hard_bounce\", 1),\n      ev(\"b@x.com\", \"complaint\", 2),\n      ev(\"c@x.com\", \"unsubscribe\", 3),\n    ]);\n    expect(r.map((s) => s.reason)).toEqual([\n      \"hard_bounce\",\n      \"complaint\",\n      \"unsubscribe\",\n    ]);\n  });\n  it(\"ソフトバウンスは期間内に 3 回で停止、期間外は数えない\", () => {\n    expect(\n      buildSuppressions([\n        ev(\"a@x.com\", \"soft_bounce\", 1),\n        ev(\"a@x.com\", \"soft_bounce\", 2),\n      ]),\n    ).toEqual([]);\n    expect(\n      buildSuppressions([\n        ev(\"a@x.com\", \"soft_bounce\", 1),\n        ev(\"a@x.com\", \"soft_bounce\", 2),\n        ev(\"a@x.com\", \"soft_bounce\", 3),\n      ])[0],\n    ).toMatchObject({ reason: \"soft_bounce_limit\", since: 3 * D });\n    expect(\n      buildSuppressions([\n        ev(\"a@x.com\", \"soft_bounce\", 1),\n        ev(\"a@x.com\", \"soft_bounce\", 5),\n        ev(\"a@x.com\", \"soft_bounce\", 10),\n      ]),\n    ).toEqual([]);\n  });\n  it(\"配信成功でソフトバウンスの回数は戻る\", () => {\n    expect(\n      buildSuppressions([\n        ev(\"a@x.com\", \"soft_bounce\", 1),\n        ev(\"a@x.com\", \"soft_bounce\", 2),\n        ev(\"a@x.com\", \"delivered\", 3),\n        ev(\"a@x.com\", \"soft_bounce\", 4),\n      ]),\n    ).toEqual([]);\n  });\n  it(\"入力の順序に関わらず時刻順に処理し、最初の理由を保つ\", () => {\n    const r = buildSuppressions([\n      ev(\"a@x.com\", \"complaint\", 5),\n      ev(\"A@X.com\", \"hard_bounce\", 2),\n    ]);\n    expect(r).toEqual([\n      { email: \"a@x.com\", reason: \"hard_bounce\", since: 2 * D },\n    ]);\n  });\n  it(\"宛先から停止対象・重複・不正を除く\", () => {\n    const list = buildSuppressions([ev(\"a@x.com\", \"hard_bounce\", 1)]);\n    expect(\n      filterRecipients([\" A@x.com\", \"b@x.com\", \"B@x.com\", \"bad\"], list),\n    ).toEqual({\n      send: [\"b@x.com\"],\n      skipped: [\n        { email: \"a@x.com\", reason: \"hard_bounce\" },\n        { email: \"b@x.com\", reason: \"duplicate\" },\n        { email: \"bad\", reason: \"invalid\" },\n      ],\n    });\n  });\n  it(\"不正な設定・アドレスは拒否する\", () => {\n    expect(() => buildSuppressions([], { softBounceLimit: 0 })).toThrow(\n      RangeError,\n    );\n    expect(() => buildSuppressions([], { softBounceWindowMs: 0 })).toThrow(\n      RangeError,\n    );\n    expect(() => normalizeEmail(\"nope\")).toThrow(TypeError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-29T07:28:35.601Z",
+  "updatedAt": "2026-11-29T07:28:35.601Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "メールのイベント（ハードバウンス・ソフトバウンス・苦情・配信停止・配信成功）を時刻順に処理し、停止すべきアドレスと理由を返す。ハードバウンス・苦情・配信停止は 1 回で、ソフトバウンスは期間内に規定回数で停止し、配信成功で回数は戻る。送信前の宛先一覧から停止対象・重複・形式不正を除く。",
+    "useCases": [
+      "メール配信の停止リスト（ハードバウンス・ソフトバウンスの回数・苦情・配信停止から送ってはいけない宛先を判定）が必要な案件の実装で。",
+      "メールのイベント（ハードバウンス・ソフトバウンス・苦情・配信停止・配信成功）を時刻順に処理し、停止すべきアドレスと理由を返す。ハードバウンス・苦情・配信停止は 1 回で、ソフトバウンスは期間内に規定回数で停止し、配信成功で回数は戻る。送信前の宛先一覧から停止対象・重複・形式不正を除く。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "emailSuppression",
+      "外部連携",
+      "バウンス メール 送信停止 リスト",
+      "メール 配信停止 リスト unsubscribe",
+      "bounce 処理",
+      "苦情 complaint メール",
+      "suppression list",
+      "配信停止 管理",
+      "SES バウンス 処理",
+      "宛先 除外",
+      "メール",
+      "バウンス",
+      "配信停止",
+      "送信リスト"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "emailSuppression.ts",
+        "name": "MailEventType",
+        "declaration": "export type MailEventType =\n  \"hard_bounce\" | \"soft_bounce\" | \"complaint\" | \"unsubscribe\" | \"delivered\";"
+      },
+      {
+        "file": "emailSuppression.ts",
+        "name": "MailEvent",
+        "declaration": "export interface MailEvent {\n  email: string;\n  type: MailEventType;\n  /** 発生時刻（ミリ秒） */\n  at: number;\n}"
+      },
+      {
+        "file": "emailSuppression.ts",
+        "name": "SuppressReason",
+        "declaration": "export type SuppressReason =\n  \"hard_bounce\" | \"soft_bounce_limit\" | \"complaint\" | \"unsubscribe\";"
+      },
+      {
+        "file": "emailSuppression.ts",
+        "name": "Suppression",
+        "declaration": "export interface Suppression {\n  email: string;\n  reason: SuppressReason;\n  since: number;\n}"
+      },
+      {
+        "file": "emailSuppression.ts",
+        "name": "SuppressionOptions",
+        "declaration": "export interface SuppressionOptions {\n  /** ソフトバウンスで停止するまでの回数（既定 3） */\n  softBounceLimit?: number;\n  /** ソフトバウンスを数える期間（ミリ秒・既定 7 日） */\n  softBounceWindowMs?: number;\n}"
+      },
+      {
+        "file": "emailSuppression.ts",
+        "name": "normalizeEmail",
+        "declaration": "export function normalizeEmail(email: string): string;"
+      },
+      {
+        "file": "emailSuppression.ts",
+        "name": "buildSuppressions",
+        "declaration": "export function buildSuppressions(\n  events: readonly MailEvent[],\n  opts: SuppressionOptions = {},\n): Suppression[];"
+      },
+      {
+        "file": "emailSuppression.ts",
+        "name": "filterRecipients",
+        "declaration": "export function filterRecipients(\n  recipients: readonly string[],\n  suppressions: readonly Suppression[],\n): {\n  send: string[];\n  skipped: {\n    email: string;\n    reason: SuppressReason | \"duplicate\" | \"invalid\";\n  }[];\n};"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル emailSuppression.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "メールサービス（SES・SendGrid など）の通知の受信と署名検証、停止リストの保存は利用先で行う。配信停止リンクの署名付きトークンや、同意の記録は含まない。特定電子メール法などの法令対応は別途確認する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（emailSuppression.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/emailSuppression.ts",
+    "commit": null,
+    "sha256": "036a5ba5c307e76330eee56c8fc9ec3290bbed064b8da29a826a4fd2a93af16b",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "emailSuppression.ts",
+      "path": "scripts/catalog/biz-library/emailSuppression.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "10a11c530fc1e82bf31047a8bd50ac442bb5644f903c25202529e90b98c8eac3",
+    "checkedAt": "2026-11-29T07:29:16.969Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-29T07:28:59.695Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-29T07:29:16.969Z"
+      }
+    ]
+  }
+}
