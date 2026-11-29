@@ -1,8 +1,8 @@
 # 電話AI予約の仮押さえと期限切れ競合検査
 
 ID: 35985e4b-4d2a-4a90-ac2a-cd0016e8acf8
-Revision: 1
-Fingerprint: 19680206092f6fe23f845cfb57bbd1f78a599640adf6e4b7359370ea89fa2cb4
+Revision: 2
+Fingerprint: f6c28d7162c7f8ee489352917f373e98b6fccd7131797949a45f37a08d4f2e84
 
 ## 用途
 同じ枠を複数の通話が予約しないよう、確定枠と有効な仮押さえを照合します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（voiceBookingHold.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

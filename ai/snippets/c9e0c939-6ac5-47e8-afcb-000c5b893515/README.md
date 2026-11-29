@@ -1,8 +1,8 @@
 # 音声AIの割り込み時に再生済み位置だけを保持
 
 ID: c9e0c939-6ac5-47e8-afcb-000c5b893515
-Revision: 1
-Fingerprint: 979a94d55e84d42c6af38b65ddf4e2a1479f1426747d411dc400fdb19611a630
+Revision: 2
+Fingerprint: 0b1a6026306989c84fd94329c1e3be0a45bbc99a12e9f316f59e9373694509ea
 
 ## 用途
 利用者が話し始めたとき、現在の応答を停止し、実際に再生された位置で会話履歴を切り詰めます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（voiceBargeIn.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

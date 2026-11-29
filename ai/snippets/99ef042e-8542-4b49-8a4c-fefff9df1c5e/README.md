@@ -1,8 +1,8 @@
 # 音声AIのVADヒステリシスと発話区間
 
 ID: 99ef042e-8542-4b49-8a4c-fefff9df1c5e
-Revision: 1
-Fingerprint: 32a091b5b7709d85d071f531fb63e36202a8e54e9ef81a89d83d21f1e8364260
+Revision: 2
+Fingerprint: 12847e42e0f5b21705b377f245601770355bddfdaba4c73de5b5b1db074e923c
 
 ## 用途
 短いノイズで応答を開始しないよう、連続フレームのVADスコアから発話の開始・終了を求めます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（voiceVadHysteresis.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
