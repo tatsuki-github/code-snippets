@@ -1,8 +1,8 @@
 # プロンプト変更の対応あり回帰比較と重要ケースの停止
 
 ID: b63c5c8f-d264-48ff-b93f-88afe3d78f59
-Revision: 1
-Fingerprint: 5bc740c6474d95ebcbedcdd87ef85fcbbf7217ca597e61aced4b5a96912cc89a
+Revision: 2
+Fingerprint: 2b5a4aa23812512b666d29ad5698eead57a23d8a56aab05a3a1448fe4585d2a6
 
 ## 用途
 同じケースの旧・新の結果を照合し、合計が改善しても重要なケースが失敗した変更を止めます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（promptPairedRegression.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

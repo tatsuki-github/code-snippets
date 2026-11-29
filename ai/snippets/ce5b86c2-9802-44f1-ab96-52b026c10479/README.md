@@ -1,8 +1,8 @@
 # MCPツール一覧の説明・スキーマ変更と再承認対象
 
 ID: ce5b86c2-9802-44f1-ab96-52b026c10479
-Revision: 1
-Fingerprint: 06188b1fb96e8bc4564b7a01c8a73cbe87cf6390e1fc0bb43c3321da892c797d
+Revision: 2
+Fingerprint: bc45afd4ce6b6d71e681a9205f9733ac207c38d7aa835aa92e095e690e565f88
 
 ## 用途
 ツール一覧の前後差分から、追加・削除と説明やスキーマが変わったツールを検出します。
@@ -45,12 +45,13 @@ Runtime: node; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（mcpToolContractDiff.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # 隔離ジョブ成果物の内容と提出先照合
 
 ID: 998ba578-d048-4371-8a04-61f43ded4e92
-Revision: 1
-Fingerprint: ce321927b365f9457a0ccf378e065701d3aaabb8fb6ecd4bd9c62c77c9d8dbe6
+Revision: 2
+Fingerprint: 37166f7fd53a9949d9489fb887cb021cd7f0f5519825c85b9e2b9e1e1eacda06
 
 ## 用途
 実行ID・成果物名・MIME・バイト列を許可された出力宣言と照合します。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（sandboxOutputContentVerification.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

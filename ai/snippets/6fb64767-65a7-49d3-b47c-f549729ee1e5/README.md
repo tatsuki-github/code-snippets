@@ -1,8 +1,8 @@
 # OAI-PMH ListRecords の削除とresumptionToken保持
 
 ID: 6fb64767-65a7-49d3-b47c-f549729ee1e5
-Revision: 2
-Fingerprint: 65e4ec5510dcc68b883b3315b385e6fbf43848f89ea7f89b3767b126537e07c6
+Revision: 3
+Fingerprint: 7addbbe2ab0365f13d8c75a8eb0f55aa41d42e8d72cec60ad149be53a2e31c2a
 
 ## 用途
 リポジトリのOAI-PMH応答から更新と削除を分け、継続トークンをそのまま次の取得に使います。
@@ -45,12 +45,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（oaiPmhHarvest.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
