@@ -1,0 +1,173 @@
+{
+  "schemaVersion": 2,
+  "id": "6c3d8597-7a7c-4a29-9bc2-852d4fe4f3c0",
+  "title": "倉庫のピッキング順序（ゾーンごと・通路を蛇行する S 字・同じ間口は段の低い順・歩行距離の目安・同じ場所の行の統合）",
+  "description": "ピッキングの行（SKU・数量・ゾーン・通路・間口・段）を、ゾーンごとに分け、通路を番号順に奇数番目は手前から奥・偶数番目は奥から手前へ蛇行（S 字）して回る順に並べ替える。通路内の移動と、通路をまたぐときの近い端への移動から歩行距離の目安を出し、同じ場所・同じ SKU の行を数量合算でまとめる。\n前提・注意: S 字の巡回は単純で、実際の倉庫（一方通行・横通路・複数のカート・混雑・重量物の優先・冷凍の時間制限）の最適解ではない。距離の目安は通路が平行な長方形の倉庫を想定。複数の注文のバッチ分け（ウェーブ）や在庫の引当は別の部品（在庫引当）で行う。\n動作環境: Node.js 20 以上 / Cloudflare Workers / Deno / ブラウザ（Web 標準 API のみ使用）。外部ライブラリ不要。\n検証: 蛇行の方向・段の順・ゾーン分け・歩行距離の手計算との一致・同じ場所の統合・不正入力の拒否を、同梱テストで確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "倉庫",
+    "ピッキング",
+    "WMS",
+    "物流",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "pickingRoute.ts",
+      "language": "typescript",
+      "code": "// 倉庫のピッキング順序: 棚の位置（ゾーン・通路・間口・段）から、通路を蛇行（S 字）して回る順に並べ替え、\n// 歩く距離の目安を出す。ゾーンごとのバッチ分けにも対応。自己完結（外部依存なし）。\n\nexport interface PickLine {\n  sku: string;\n  qty: number;\n  /** ゾーン（\"A\" など。ゾーン順に回る） */\n  zone: string;\n  /** 通路の番号（小さい方から） */\n  aisle: number;\n  /** 通路内の位置（入口からの間口の番号。小さいほど手前） */\n  bay: number;\n  /** 段（低い順に取る・重い物は下の段にあるとして先に取るのは呼び出し側で並べる） */\n  level?: number;\n}\n\nexport interface RouteOptions {\n  /** 通路の間隔（メートル。既定 3） */\n  aisleWidthM?: number;\n  /** 間口 1 つの幅（メートル。既定 1） */\n  bayWidthM?: number;\n  /** 通路の長さ（間口の数。反対側へ抜ける移動に使う。既定は最大の bay） */\n  aisleLengthBays?: number;\n}\n\nexport interface PickRoute {\n  zone: string;\n  order: PickLine[];\n  /** 歩行距離の目安（メートル。通路間の移動 + 通路内の移動） */\n  distanceM: number;\n}\n\nexport class PickingError extends Error {}\n\n/** 蛇行（S 字）の順序: 通路を番号順に、奇数番目の通路は手前から奥へ、偶数番目は奥から手前へ。同じ場所は段の低い順。 */\nexport function sShapeOrder(lines: readonly PickLine[]): PickLine[] {\n  const aisles = [...new Set(lines.map((l) => l.aisle))].sort((a, b) => a - b);\n  const out: PickLine[] = [];\n  aisles.forEach((a, i) => {\n    const inAisle = lines\n      .filter((l) => l.aisle === a)\n      .sort((x, y) => x.bay - y.bay || (x.level ?? 0) - (y.level ?? 0));\n    out.push(...(i % 2 === 0 ? inAisle : inAisle.reverse()));\n  });\n  return out;\n}\n\nfunction distance(\n  order: readonly PickLine[],\n  opt: Required<Pick<RouteOptions, \"aisleWidthM\" | \"bayWidthM\">> & {\n    aisleLengthBays: number;\n  },\n): number {\n  let d = 0;\n  let pos = { aisle: order[0]?.aisle ?? 0, bay: 0 }; // 通路の入口（手前）から出発\n  if (order.length > 0) d += order[0]!.bay * opt.bayWidthM;\n  pos = { aisle: order[0]?.aisle ?? 0, bay: order[0]?.bay ?? 0 };\n  for (let i = 1; i < order.length; i++) {\n    const n = order[i]!;\n    if (n.aisle === pos.aisle) d += Math.abs(n.bay - pos.bay) * opt.bayWidthM;\n    else {\n      // 通路をまたぐ: 現在の通路の端（手前か奥のうち近い方）まで行って、次の通路へ渡る\n      const toFront = pos.bay;\n      const toBack = opt.aisleLengthBays - pos.bay;\n      const exit = Math.min(toFront, toBack);\n      const exitBay = toFront <= toBack ? 0 : opt.aisleLengthBays;\n      d +=\n        exit * opt.bayWidthM +\n        Math.abs(n.aisle - pos.aisle) * opt.aisleWidthM +\n        Math.abs(n.bay - exitBay) * opt.bayWidthM;\n    }\n    pos = { aisle: n.aisle, bay: n.bay };\n  }\n  return Math.round(d * 10) / 10;\n}\n\n/** ゾーンごとに分け、ゾーン名の順に、それぞれ蛇行の順序と距離の目安を返す。 */\nexport function planPicking(\n  lines: readonly PickLine[],\n  options: RouteOptions = {},\n): PickRoute[] {\n  for (const l of lines) {\n    if (\n      !(l.qty > 0) ||\n      !Number.isInteger(l.aisle) ||\n      !Number.isInteger(l.bay) ||\n      l.aisle < 0 ||\n      l.bay < 0\n    )\n      throw new PickingError(`数量・通路・間口が不正です: ${l.sku}`);\n  }\n  const aisleWidthM = options.aisleWidthM ?? 3;\n  const bayWidthM = options.bayWidthM ?? 1;\n  if (!(aisleWidthM > 0) || !(bayWidthM > 0))\n    throw new PickingError(\"通路の間隔・間口の幅は正の数\");\n  const zones = [...new Set(lines.map((l) => l.zone))].sort();\n  return zones.map((zone) => {\n    const inZone = lines.filter((l) => l.zone === zone);\n    const order = sShapeOrder(inZone);\n    const aisleLengthBays =\n      options.aisleLengthBays ?? Math.max(...inZone.map((l) => l.bay));\n    return {\n      zone,\n      order,\n      distanceM: distance(order, { aisleWidthM, bayWidthM, aisleLengthBays }),\n    };\n  });\n}\n\n/** 同じ SKU と場所の行をまとめる（数量を合算）。 */\nexport function mergeLines(lines: readonly PickLine[]): PickLine[] {\n  const map = new Map<string, PickLine>();\n  for (const l of lines) {\n    const k = [l.zone, l.aisle, l.bay, l.level ?? 0, l.sku].join(\"|\");\n    const cur = map.get(k);\n    map.set(k, cur ? { ...cur, qty: cur.qty + l.qty } : { ...l });\n  }\n  return [...map.values()];\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { mergeLines, planPicking, type PickLine } from \"./pickingRoute\";\n\nconst lines: PickLine[] = [\n  { sku: \"A-001\", qty: 2, zone: \"A\", aisle: 1, bay: 8 },\n  { sku: \"A-002\", qty: 1, zone: \"A\", aisle: 3, bay: 2 },\n  { sku: \"A-003\", qty: 5, zone: \"A\", aisle: 2, bay: 5 },\n  { sku: \"B-010\", qty: 1, zone: \"B\", aisle: 1, bay: 1 },\n  { sku: \"A-001\", qty: 1, zone: \"A\", aisle: 1, bay: 8 }, // 同じ場所は mergeLines でまとめる\n];\nfor (const r of planPicking(mergeLines(lines)))\n  console.log(\n    r.zone,\n    r.order.map((l) => `${l.sku}@${l.aisle}-${l.bay}`),\n    r.distanceM,\n  );\n",
+      "role": "example"
+    },
+    {
+      "name": "pickingRoute.test.ts",
+      "language": "typescript",
+      "code": "import { describe, expect, it } from \"vitest\";\nimport {\n  PickingError,\n  mergeLines,\n  planPicking,\n  sShapeOrder,\n  type PickLine,\n} from \"./pickingRoute\";\n\nconst L = (\n  sku: string,\n  aisle: number,\n  bay: number,\n  zone = \"A\",\n  qty = 1,\n  level?: number,\n): PickLine => ({ sku, qty, zone, aisle, bay, level });\n\ndescribe(\"pickingRoute\", () => {\n  it(\"蛇行: 1 本目は手前から奥、2 本目は奥から手前、3 本目は手前から奥\", () => {\n    const order = sShapeOrder([\n      L(\"a\", 1, 8),\n      L(\"b\", 1, 2),\n      L(\"c\", 2, 3),\n      L(\"d\", 2, 9),\n      L(\"e\", 3, 5),\n    ]);\n    expect(order.map((l) => l.sku)).toEqual([\"b\", \"a\", \"d\", \"c\", \"e\"]);\n  });\n  it(\"同じ間口は段の低い順\", () => {\n    const order = sShapeOrder([\n      L(\"hi\", 1, 4, \"A\", 1, 3),\n      L(\"lo\", 1, 4, \"A\", 1, 1),\n    ]);\n    expect(order.map((l) => l.sku)).toEqual([\"lo\", \"hi\"]);\n  });\n  it(\"ゾーンごとに分けて名前順に返す\", () => {\n    const r = planPicking([L(\"a\", 1, 1, \"B\"), L(\"b\", 1, 2, \"A\")]);\n    expect(r.map((x) => x.zone)).toEqual([\"A\", \"B\"]);\n  });\n  it(\"歩行距離: 通路内は間口の差、通路をまたぐときは近い端まで行って渡る\", () => {\n    // 通路 1 の bay 8 まで 8m、続けて通路 2 の bay 9: 端（奥）まで aisleLength(10) − 8 = 2m、渡って 3m、奥から bay 9 へ 1m\n    const r = planPicking([L(\"a\", 1, 8), L(\"b\", 2, 9), L(\"pad\", 3, 10)]);\n    expect(r[0]!.order.map((l) => l.sku)).toEqual([\"a\", \"b\", \"pad\"]);\n    expect(r[0]!.distanceM).toBe(\n      8 +\n        (2 + 3 + 1) +\n        /* 2→3: 奥(9)から手前の bay10 は奥側なので 1 + 3 + 0 */ (1 + 3 + 0),\n    );\n  });\n  it(\"同じ通路の中だけなら間口の差を足し、行が無ければ距離 0\", () => {\n    expect(planPicking([L(\"a\", 1, 2), L(\"b\", 1, 7)])[0]!.distanceM).toBe(2 + 5);\n    expect(planPicking([])).toEqual([]);\n  });\n  it(\"同じ場所・同じ SKU の行をまとめ、不正な入力は拒否する\", () => {\n    const merged = mergeLines([\n      L(\"a\", 1, 1, \"A\", 2),\n      L(\"a\", 1, 1, \"A\", 3),\n      L(\"b\", 1, 1, \"A\", 1),\n    ]);\n    expect(merged.map((l) => [l.sku, l.qty])).toEqual([\n      [\"a\", 5],\n      [\"b\", 1],\n    ]);\n    expect(() => planPicking([L(\"a\", 1, 1, \"A\", 0)])).toThrow(PickingError);\n    expect(() => planPicking([L(\"a\", -1, 1)])).toThrow(PickingError);\n    expect(() => planPicking([L(\"a\", 1, 1)], { aisleWidthM: 0 })).toThrow(\n      PickingError,\n    );\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-29T09:36:44.101Z",
+  "updatedAt": "2026-11-29T09:36:44.101Z",
+  "revision": 1,
+  "reuse": {
+    "status": "ready",
+    "purpose": "ピッキングの行（SKU・数量・ゾーン・通路・間口・段）を、ゾーンごとに分け、通路を番号順に奇数番目は手前から奥・偶数番目は奥から手前へ蛇行（S 字）して回る順に並べ替える。通路内の移動と、通路をまたぐときの近い端への移動から歩行距離の目安を出し、同じ場所・同じ SKU の行を数量合算でまとめる。",
+    "useCases": [
+      "倉庫のピッキング順序（ゾーンごと・通路を蛇行する S 字・同じ間口は段の低い順・歩行距離の目安・同じ場所の行の統合）が必要な案件の実装で。",
+      "ピッキングの行（SKU・数量・ゾーン・通路・間口・段）を、ゾーンごとに分け、通路を番号順に奇数番目は手前から奥・偶数番目は奥から手前へ蛇行（S 字）して回る順に並べ替える。通路内の移動と、通路をまたぐときの近い端への移動から歩行距離の目安を出し、同じ場所・同じ SKU の行を数量合算でまとめる。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "pickingRoute",
+      "インフラ",
+      "倉庫 ピッキング 経路 ゾーン",
+      "ピッキング 順序 最短",
+      "S字 ピッキング",
+      "通路 蛇行 ピッキング",
+      "倉庫 歩行距離",
+      "ピッキングリスト 並べ替え",
+      "ロケーション 順 ソート",
+      "ゾーン ピッキング",
+      "倉庫",
+      "ピッキング",
+      "WMS",
+      "物流"
+    ],
+    "runtime": "universal",
+    "ssr": "compatible",
+    "dependencies": [],
+    "requirements": [
+      "Web 標準 API（fetch / crypto.subtle / URL）が使える環境（Node.js 20 以上など）。"
+    ],
+    "exports": [
+      {
+        "file": "pickingRoute.ts",
+        "name": "PickLine",
+        "declaration": "export interface PickLine {\n  sku: string;\n  qty: number;\n  /** ゾーン（\"A\" など。ゾーン順に回る） */\n  zone: string;\n  /** 通路の番号（小さい方から） */\n  aisle: number;\n  /** 通路内の位置（入口からの間口の番号。小さいほど手前） */\n  bay: number;\n  /** 段（低い順に取る・重い物は下の段にあるとして先に取るのは呼び出し側で並べる） */\n  level?: number;\n}"
+      },
+      {
+        "file": "pickingRoute.ts",
+        "name": "RouteOptions",
+        "declaration": "export interface RouteOptions {\n  /** 通路の間隔（メートル。既定 3） */\n  aisleWidthM?: number;\n  /** 間口 1 つの幅（メートル。既定 1） */\n  bayWidthM?: number;\n  /** 通路の長さ（間口の数。反対側へ抜ける移動に使う。既定は最大の bay） */\n  aisleLengthBays?: number;\n}"
+      },
+      {
+        "file": "pickingRoute.ts",
+        "name": "PickRoute",
+        "declaration": "export interface PickRoute {\n  zone: string;\n  order: PickLine[];\n  /** 歩行距離の目安（メートル。通路間の移動 + 通路内の移動） */\n  distanceM: number;\n}"
+      },
+      {
+        "file": "pickingRoute.ts",
+        "name": "PickingError",
+        "declaration": "export class PickingError"
+      },
+      {
+        "file": "pickingRoute.ts",
+        "name": "sShapeOrder",
+        "declaration": "export function sShapeOrder(lines: readonly PickLine[]): PickLine[];"
+      },
+      {
+        "file": "pickingRoute.ts",
+        "name": "planPicking",
+        "declaration": "export function planPicking(\n  lines: readonly PickLine[],\n  options: RouteOptions = {},\n): PickRoute[];"
+      },
+      {
+        "file": "pickingRoute.ts",
+        "name": "mergeLines",
+        "declaration": "export function mergeLines(lines: readonly PickLine[]): PickLine[];"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル pickingRoute.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "S 字の巡回は単純で、実際の倉庫（一方通行・横通路・複数のカート・混雑・重量物の優先・冷凍の時間制限）の最適解ではない。距離の目安は通路が平行な長方形の倉庫を想定。複数の注文のバッチ分け（ウェーブ）や在庫の引当は別の部品（在庫引当）で行う。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（pickingRoute.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/pickingRoute.ts",
+    "commit": null,
+    "sha256": "66ef58374da0ddea13d3ea748fa88143001a8907a4f80148ea1bddaa63e3525b",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "pickingRoute.ts",
+      "path": "scripts/catalog/biz-library/pickingRoute.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "c9b23e791ab089e6398cd1503802479139505f5135a4c463b99832a3378da5c1",
+    "checkedAt": "2026-11-29T09:37:24.545Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-29T09:37:07.630Z"
+      },
+      {
+        "kind": "typecheck",
+        "environment": "Node v24.12.0; TypeScript 5.9; React 19.2 types; all implementation and example files",
+        "command": "npm run check:snippets",
+        "checkedAt": "2026-11-29T09:37:24.545Z"
+      }
+    ]
+  }
+}
