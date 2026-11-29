@@ -1,8 +1,8 @@
 # フォルダの監視（書き込みが終わるまで待つ・一時ファイルの無視・まとめて通知・順番に処理・サブフォルダ・起動前のファイル）
 
 ID: 1bb6ec80-6c15-4c96-9cbe-54fb2054ecce
-Revision: 1
-Fingerprint: 70916eb864fc363c20f4f524e66c7d7b8bdcd8f6ebd02422ecd731b87e91768f
+Revision: 2
+Fingerprint: 3ac44f884277d9f24a1e04c2cb47537a38357ca3d2e57a188208c2c1db396e62
 
 ## 用途
 フォルダに置かれた・更新されたファイルを、コピーやダウンロードが終わってから（サイズと更新日時が一定時間変わらなくなってから）通知する。fs.watch のイベントと定期的な確認の両方を使うので取りこぼしにくい。一時ファイル（.tmp・.part・.crdownload・~$・.DS_Store）は無視し、同時にできたファイルは 1 回のまとめで渡し、処理は 1 つずつ順番に呼ぶ。サブフォルダ（あとから作られたもの）・起動前からあるファイル（initialScan）・include / ignore・停止時に実行中の処理を待つ close を備える。
@@ -51,7 +51,7 @@ Runtime: node; SSR: compatible
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
-状態: current
+状態: stale
 - unit: Node v22.23.4; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典

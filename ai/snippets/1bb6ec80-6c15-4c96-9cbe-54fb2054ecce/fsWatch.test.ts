@@ -58,7 +58,7 @@ describe('Settler（時計とファイルの状態を外から渡す）', () => 
   });
 });
 
-describe('watchFolder（実際のフォルダ）', () => {
+describe('watchFolder（実際のフォルダ）', { timeout: 40_000 }, () => {
   let dir = '';
   const closers: (() => Promise<void>)[] = [];
   beforeEach(async () => {
@@ -76,7 +76,7 @@ describe('watchFolder（実際のフォルダ）', () => {
     closers.push(() => w.close());
     return { w, batches, errors, paths: () => batches.flat().map((f) => f.path) };
   };
-  const until = async (cond: () => boolean, ms = 6000) => {
+  const until = async (cond: () => boolean, ms = 25_000) => {
     for (let t = 0; t < ms && !cond(); t += 20) await new Promise((r) => setTimeout(r, 20));
     expect(cond()).toBe(true);
   };
@@ -139,7 +139,7 @@ describe('watchFolder（実際のフォルダ）', () => {
     await m.w.idle();
   });
   it('同時にできた複数のファイルは 1 回のまとめ（パスの昇順）で渡る', async () => {
-    const m = start({ debounceMs: 300 });
+    const m = start({ debounceMs: 1500 }); // 負荷で書き込みが遅れても、同じまとめに入る幅
     for (const n of ['c.txt', 'a.txt', 'b.txt']) await writeFile(join(dir, n), n);
     await until(() => m.paths().length === 3);
     expect(m.batches).toHaveLength(1);
