@@ -1,8 +1,8 @@
 # OCI取得データのサイズとダイジェスト検証
 
 ID: 5ef7ed3f-8780-4033-b99b-c60da45c0917
-Revision: 1
-Fingerprint: 461948c68f4952aaab6f6498a4743b4249033cf16ea15471ff4d14b2b8bc631b
+Revision: 2
+Fingerprint: d6d8df94a7af416f939b0e206568db2abc9f4b871a9068ee87f48b28d005112e
 
 ## 用途
 展開前の実バイトをOCI descriptorのサイズとSHA-256に照合します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（ociBlobDescriptorVerify.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

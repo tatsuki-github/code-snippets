@@ -1,8 +1,8 @@
 # コンテナジョブ停止の猶予と強制終了
 
 ID: 1d216362-4644-48c5-9ccb-ffc553006c6b
-Revision: 1
-Fingerprint: 81c4f1f0028b8bc0154e8a050086d17102d395425f30f34ca274e87c023a7bc1
+Revision: 2
+Fingerprint: b177ccebbafb00ef1111fa813b8fccee9034e97e28b3a5c0e1e53e403660f3b4
 
 ## 用途
 期限・キャンセルで停止要求を送り、同じ試行が停止猶予を超えた場合だけ強制終了を選びます。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（dockerJobDeadlineSignal.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

@@ -1,8 +1,8 @@
 # 一時VMスナップショットの再利用判定
 
 ID: e48cd49d-7fc9-4c0a-abda-707ebe490608
-Revision: 1
-Fingerprint: 6a736438af82226f3ecb13f6cddebdf9b612c7045f6c6c2a236a4fba62644bb4
+Revision: 2
+Fingerprint: e6966d589c6838c2be431ee15e108afd7e558d5bf4027013f2b7bfdf9ca9b8fb
 
 ## 用途
 利用者、固定イメージ、ポリシー版、期限が一致する場合に限りスナップショットを再利用します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（microvmSnapshotRestoreApproval.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

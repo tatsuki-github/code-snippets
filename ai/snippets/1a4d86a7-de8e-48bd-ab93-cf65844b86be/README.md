@@ -1,8 +1,8 @@
 # コンテナ用入力ディレクトリの読み取り専用割り当て
 
 ID: 1a4d86a7-de8e-48bd-ab93-cf65844b86be
-Revision: 1
-Fingerprint: 486298dd255cacfb952e65047c02dc3aa87bcccdb6237d180c14e7194e2ff19d
+Revision: 2
+Fingerprint: d4ea6147b73bbb4075b16fcdd373ec695bbf3b7f9fb65f11b146eacbb11a30d3
 
 ## 用途
 解決済みの入力パスがジョブ専用ディレクトリ配下にあるときだけ、読み取り専用マウントを計画します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（dockerWorkspaceBindApproval.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {

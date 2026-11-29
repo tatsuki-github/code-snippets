@@ -1,8 +1,8 @@
 # Jobの成果物回収とTTL削除の調整
 
 ID: b2bdb91b-e789-46ad-bfa7-da143f65d386
-Revision: 1
-Fingerprint: c0f41d16f7899b8400e5ba78457150393c7f6bc05fc3270025fcf0e127ff2309
+Revision: 2
+Fingerprint: 00e20fe77d7360968666f1facb294ad58ab26bf0e5f57fb2fcc859170e82e19c
 
 ## 用途
 実行時のUIDと回収台帳を照合し、成果物の回収・確定済み・削除間際を区別します。
@@ -44,12 +44,13 @@ Runtime: universal; SSR: compatible
 
 ## 導入先での確認
 - 対象プロジェクトの型チェック・ビルドを実行する。
+- 同梱のテスト（kubernetesJobOutputBeforeTtl.test.ts）を利用先のvitestで実行する。
 - 使用例（example.ts）の入出力を確認する。
 - 本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。
 
 ## 検証記録
 状態: current
-- typecheck: Node v22.23.4; TypeScript 5.9; React 19.2 types; all implementation and example files; npm run check:snippets
+- unit: Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行; npm run catalog:test-snippets
 
 ## 出典
 {
