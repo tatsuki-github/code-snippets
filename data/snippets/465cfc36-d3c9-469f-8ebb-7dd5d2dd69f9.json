@@ -1,0 +1,189 @@
+{
+  "schemaVersion": 2,
+  "id": "465cfc36-d3c9-469f-8ebb-7dd5d2dd69f9",
+  "title": "TLS 証明書の有効期限の監視（期限までの日数・警告と危険の段階・複数ホストの一括確認・自動更新の停止の検知）",
+  "description": "ホストへ TLS で接続して証明書の期限・発行者・SAN を読み、期限までの日数と段階（ok・warning・critical・expired）を返す。期限切れや自己署名でも読める。複数のホストをまとめて調べ、接続できないホストは error に入れて全体は止めない。Let's Encrypt の自動更新が止まっていないかの確認に使う。\n前提・注意: Node.js 標準の node:tls が必要（Workers では使えない）。証明書の検証（信頼できる発行元か・ホスト名が合うか）は authorized と authorizationError で返すだけで、接続は止めない。通知（メール・Slack）は呼び出し側で行う。SNI が必要なホストは servername を指定する。\n動作環境: Node.js 20 以上（node:crypto を使用）。外部ライブラリ不要。\n検証: 段階の境界・直前の日数・文字列の日時・ローカルの TLS サーバーへの接続（自己署名・SAN・期限）・タイムアウト・接続不能ホストの扱いを、同梱テストで確認。\n出典: 本リポジトリで作成（scripts/catalog/biz-library）。",
+  "technologies": [
+    "TypeScript"
+  ],
+  "category": "Utilities",
+  "tags": [
+    "typescript",
+    "インフラ",
+    "証明書",
+    "TLS",
+    "監視",
+    "Let's Encrypt",
+    "運用",
+    "authored"
+  ],
+  "files": [
+    {
+      "name": "certExpiry.ts",
+      "language": "typescript",
+      "code": "/**\n * TLS 証明書の有効期限の監視（Let's Encrypt の自動更新が止まっていないかの確認など）。Node.js 標準の node:tls だけで動く。\n * - fetchCertificateInfo: ホストへ TLS で接続し、証明書の期限・発行者・SAN を読む。期限切れや自己署名でも読めるよう、検証に失敗しても接続は続け、authorized で結果を返す\n * - assessCertificateExpiry: 期限までの日数と、段階（ok・warning・critical・expired）を返す\n * - checkHosts: 複数のホストをまとめて調べる。接続できないホストは error に入れて、全体は止めない\n */\nimport { connect } from 'node:tls';\n\nexport class CertificateError extends Error {}\nconst fail = (m: string): never => { throw new CertificateError(m); };\n\nexport type CertificateInfo = { host: string; subject: string; issuer: string; notBefore: string; notAfter: string; san: string[]; authorized: boolean; authorizationError: string | null };\nexport type ExpiryLevel = 'ok' | 'warning' | 'critical' | 'expired';\n\nconst DAY = 86_400_000;\n\n/** 期限までの日数（切り捨て）と段階。warningDays 以内なら warning、criticalDays 以内なら critical、過ぎていれば expired。 */\nexport function assessCertificateExpiry(notAfter: string | Date, now: Date = new Date(), o: { warningDays?: number; criticalDays?: number } = {}) {\n  const warning = o.warningDays ?? 30, critical = o.criticalDays ?? 14;\n  if (!(critical >= 0) || !(warning >= critical)) fail('criticalDays は 0 以上、warningDays は criticalDays 以上で指定してください');\n  const end = new Date(notAfter).getTime();\n  if (Number.isNaN(end)) fail(`期限の日時を読み取れません: ${String(notAfter)}`);\n  const daysLeft = Math.floor((end - now.getTime()) / DAY);\n  const level: ExpiryLevel = end <= now.getTime() ? 'expired' : daysLeft <= critical ? 'critical' : daysLeft <= warning ? 'warning' : 'ok';\n  return { daysLeft, level, notAfter: new Date(end).toISOString() };\n}\n\nexport async function fetchCertificateInfo(host: string, o: { port?: number; timeoutMs?: number; servername?: string; /** テストや内部 CA 向けに、接続先の IP を直接指定する。 */ address?: string } = {}): Promise<CertificateInfo> {\n  if (!/^[A-Za-z0-9.-]+$/.test(host) || host.length > 253) fail('ホスト名の形式が不正です');\n  const port = o.port ?? 443, timeoutMs = o.timeoutMs ?? 5000;\n  if (!Number.isInteger(port) || port < 1 || port > 65535 || !(timeoutMs > 0)) fail('ポートまたはタイムアウトが不正です');\n  return new Promise((resolve, reject) => {\n    const socket = connect({ host: o.address ?? host, port, servername: o.servername ?? host, rejectUnauthorized: false });\n    const timer = setTimeout(() => { socket.destroy(); reject(new CertificateError(`${host}:${port} への接続が ${timeoutMs}ms でタイムアウトしました`)); }, timeoutMs);\n    socket.once('error', (e) => { clearTimeout(timer); reject(new CertificateError(`${host}:${port} に接続できません: ${e.message}`)); });\n    socket.once('secureConnect', () => {\n      clearTimeout(timer);\n      const cert = socket.getPeerCertificate();\n      const san = (cert.subjectaltname ?? '').split(',').map((s) => s.trim().replace(/^(DNS|IP Address):/, '')).filter(Boolean);\n      const first = (v: string | string[] | undefined) => (Array.isArray(v) ? v[0] : v);\n      const name = (x: { CN?: string | string[]; O?: string | string[] } | undefined) => first(x?.CN) ?? first(x?.O) ?? '';\n      const info: CertificateInfo = {\n        host, subject: name(cert.subject), issuer: name(cert.issuer), notBefore: new Date(cert.valid_from).toISOString(), notAfter: new Date(cert.valid_to).toISOString(),\n        san, authorized: socket.authorized, authorizationError: socket.authorized ? null : String(socket.authorizationError),\n      };\n      socket.end();\n      resolve(info);\n    });\n  });\n}\n\nexport type HostCheck = { host: string; ok: true; info: CertificateInfo; daysLeft: number; level: ExpiryLevel } | { host: string; ok: false; error: string };\n\n/** 複数のホストの期限をまとめて確認する（concurrency 件ずつ並列）。接続できないホストは ok:false で返す。 */\nexport async function checkHosts(hosts: readonly string[], o: { port?: number; timeoutMs?: number; concurrency?: number; now?: Date; warningDays?: number; criticalDays?: number } = {}): Promise<HostCheck[]> {\n  const limit = o.concurrency ?? 5;\n  if (!Number.isInteger(limit) || limit < 1) fail('concurrency は 1 以上の整数で指定してください');\n  const out: HostCheck[] = new Array(hosts.length);\n  let next = 0;\n  await Promise.all(Array.from({ length: Math.min(limit, hosts.length) }, async () => {\n    while (next < hosts.length) {\n      const i = next++;\n      const host = hosts[i]!;\n      try {\n        const info = await fetchCertificateInfo(host, o);\n        out[i] = { host, ok: true, info, ...assessCertificateExpiry(info.notAfter, o.now, o) };\n      } catch (e) { out[i] = { host, ok: false, error: e instanceof Error ? e.message : String(e) }; }\n    }\n  }));\n  return out;\n}\n",
+      "role": "implementation"
+    },
+    {
+      "name": "example.ts",
+      "language": "typescript",
+      "code": "import { checkHosts } from './certExpiry';\n\n// 監視対象のホストを調べて、期限が近いものを知らせる（cron や GitHub Actions のスケジュールで毎日実行）\nconst results = await checkHosts(['example.com', 'www.example.org']);\nfor (const r of results) {\n  if (!r.ok) console.log(`NG ${r.host}: ${r.error}`);\n  else if (r.level !== 'ok') console.log(`${r.level} ${r.host}: あと ${r.daysLeft} 日（${r.info.notAfter}）`);\n  else console.log(`ok ${r.host}: あと ${r.daysLeft} 日`);\n}\n",
+      "role": "example"
+    },
+    {
+      "name": "certExpiry.test.ts",
+      "language": "typescript",
+      "code": "import { createServer, type Server } from 'node:net';\nimport { createServer as createTlsServer } from 'node:tls';\nimport { afterAll, beforeAll, describe, expect, it } from 'vitest';\nimport { CertificateError, assessCertificateExpiry, checkHosts, fetchCertificateInfo } from './certExpiry';\n\n// テスト用の自己署名証明書（CN=localhost・SAN に localhost と 127.0.0.1・2126 年まで有効）。本番の鍵ではない\nconst KEY = `-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcBcbsbb5Yu/VtJBH\nxFOdV4OFua2+TI+5nvvh++FG82GhRANCAASeNX2BL91RP8ou7gJ6wF1G7bwh01gx\nmqsoSGqjqkdP3yuD4Cnj9sTktv8jEKt/rsLGtSrG+/kqvjHLJgxOZJhg\n-----END PRIVATE KEY-----\n`;\nconst CERT = `-----BEGIN CERTIFICATE-----\nMIIBmzCCAUGgAwIBAgIUR8slVRU2DFmETdqSvIzorjXS1d4wCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTEyOTA3MDYxMVoYDzIxMjYxMTA1\nMDcwNjExWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAASeNX2BL91RP8ou7gJ6wF1G7bwh01gxmqsoSGqjqkdP3yuD4Cnj9sTk\ntv8jEKt/rsLGtSrG+/kqvjHLJgxOZJhgo28wbTAdBgNVHQ4EFgQUIeg4h97kkxxX\nyggXRkJvIWrl4BQwHwYDVR0jBBgwFoAUIeg4h97kkxxXyggXRkJvIWrl4BQwDwYD\nVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI\nzj0EAwIDSAAwRQIgPPlHYRcRhbXGSATOicFBzVG7zW+WFd23C3/NSQcNmcgCIQDV\neQaLLjdGIlZCnrKhDWc9comqGUMVcjd1I4DJYCyMRA==\n-----END CERTIFICATE-----\n`;\n\nlet tlsServer: ReturnType<typeof createTlsServer>;\nlet tlsPort = 0;\nlet silent: Server;\nlet silentPort = 0;\nbeforeAll(async () => {\n  tlsServer = createTlsServer({ key: KEY, cert: CERT }, (s) => { s.on('error', () => {}); s.end(); });\n  await new Promise<void>((r) => tlsServer.listen(0, '127.0.0.1', r));\n  tlsPort = (tlsServer.address() as { port: number }).port;\n  silent = createServer(() => {}); // 接続は受けるが TLS の応答をしない\n  await new Promise<void>((r) => silent.listen(0, '127.0.0.1', r));\n  silentPort = (silent.address() as { port: number }).port;\n});\nafterAll(() => { tlsServer.close(); silent.close(); });\n\nconst day = 86_400_000;\nconst now = new Date('2026-06-01T00:00:00Z');\n\ndescribe('certExpiry', () => {\n  it('期限までの日数（切り捨て）と段階: ok・warning（30 日以内）・critical（14 日以内）・expired', () => {\n    const at = (days: number) => assessCertificateExpiry(new Date(now.getTime() + days * day), now);\n    expect(at(90)).toMatchObject({ daysLeft: 90, level: 'ok' });\n    expect(at(31).level).toBe('ok');\n    expect(at(30).level).toBe('warning');\n    expect(at(15).level).toBe('warning');\n    expect(at(14).level).toBe('critical');\n    expect(at(1).level).toBe('critical');\n    expect(at(-1)).toMatchObject({ daysLeft: -1, level: 'expired' });\n  });\n  it('期限ちょうど・期限の直前（1 日未満）の扱い', () => {\n    expect(assessCertificateExpiry(now, now)).toMatchObject({ daysLeft: 0, level: 'expired' });\n    expect(assessCertificateExpiry(new Date(now.getTime() + day / 2), now)).toMatchObject({ daysLeft: 0, level: 'critical' });\n  });\n  it('文字列の日時も読める。しきい値は変更できる。不正な日時・しきい値は拒否する', () => {\n    expect(assessCertificateExpiry('2026-07-01T00:00:00Z', now).daysLeft).toBe(30);\n    expect(assessCertificateExpiry('2026-07-01T00:00:00Z', now, { warningDays: 60, criticalDays: 45 }).level).toBe('critical');\n    expect(() => assessCertificateExpiry('not a date', now)).toThrow(CertificateError);\n    expect(() => assessCertificateExpiry(now, now, { warningDays: 5, criticalDays: 10 })).toThrow(CertificateError);\n  });\n  it('TLS で接続して、証明書の期限・発行者・SAN を読む（自己署名は authorized=false だが読める）', async () => {\n    const info = await fetchCertificateInfo('localhost', { port: tlsPort, address: '127.0.0.1' });\n    expect(info).toMatchObject({ host: 'localhost', subject: 'localhost', issuer: 'localhost', authorized: false });\n    expect(info.authorizationError).toBeTruthy();\n    expect(info.san).toEqual(expect.arrayContaining(['localhost', '127.0.0.1']));\n    expect(new Date(info.notAfter).getUTCFullYear()).toBe(2126);\n  });\n  it('複数ホストをまとめて確認する。接続できないホストは error に入れて、全体は止めない', async () => {\n    const bad = await checkHosts(['localhost', 'no-such-host.invalid'], { port: 1, timeoutMs: 1500 });\n    expect(bad.map((x) => x.ok)).toEqual([false, false]);\n    expect(bad.map((x) => x.host)).toEqual(['localhost', 'no-such-host.invalid']);\n    expect((bad[0] as { error: string }).error).toContain('localhost:1');\n  });\n  it('応答しないサーバーは、タイムアウトで失敗にする', async () => {\n    await expect(fetchCertificateInfo('localhost', { port: silentPort, address: '127.0.0.1', timeoutMs: 200 })).rejects.toThrow('タイムアウト');\n  });\n  it('ホスト名・ポート・タイムアウトの形式違いは、接続前に拒否する', async () => {\n    await expect(fetchCertificateInfo('bad host')).rejects.toThrow('ホスト名');\n    await expect(fetchCertificateInfo('example.com', { port: 0 })).rejects.toThrow(CertificateError);\n    await expect(fetchCertificateInfo('example.com', { timeoutMs: 0 })).rejects.toThrow(CertificateError);\n    await expect(checkHosts(['a'], { concurrency: 0 })).rejects.toThrow(CertificateError);\n  });\n});\n",
+      "role": "test"
+    }
+  ],
+  "favorite": false,
+  "createdAt": "2026-11-29T07:07:11.664Z",
+  "updatedAt": "2026-11-29T07:08:08.052Z",
+  "revision": 2,
+  "reuse": {
+    "status": "ready",
+    "purpose": "ホストへ TLS で接続して証明書の期限・発行者・SAN を読み、期限までの日数と段階（ok・warning・critical・expired）を返す。期限切れや自己署名でも読める。複数のホストをまとめて調べ、接続できないホストは error に入れて全体は止めない。Let's Encrypt の自動更新が止まっていないかの確認に使う。",
+    "useCases": [
+      "TLS 証明書の有効期限の監視（期限までの日数・警告と危険の段階・複数ホストの一括確認・自動更新の停止の検知）が必要な案件の実装で。",
+      "ホストへ TLS で接続して証明書の期限・発行者・SAN を読み、期限までの日数と段階（ok・warning・critical・expired）を返す。期限切れや自己署名でも読める。複数のホストをまとめて調べ、接続できないホストは error に入れて全体は止めない。Let's Encrypt の自動更新が止まっていないかの確認に使う。"
+    ],
+    "notFor": [
+      "実績のある専用ライブラリ／公式 SDK が使える場合の無条件な置き換え",
+      "法令・税務・セキュリティの最終判断（利用先で確認する）"
+    ],
+    "aliases": [
+      "certExpiry",
+      "インフラ",
+      "Let's Encrypt 証明書 自動更新 監視",
+      "SSL 証明書 期限 チェック",
+      "証明書 有効期限 通知",
+      "証明書 期限切れ 防止",
+      "TLS 期限 監視 スクリプト",
+      "HTTPS 証明書 残り日数",
+      "証明書 更新 忘れ",
+      "証明書",
+      "TLS",
+      "監視",
+      "Let's Encrypt",
+      "運用"
+    ],
+    "runtime": "node",
+    "ssr": "compatible",
+    "dependencies": [
+      {
+        "name": "tls",
+        "range": null,
+        "kind": "builtin",
+        "notes": "標準ライブラリ。"
+      }
+    ],
+    "requirements": [
+      "Node.js 20 以上。"
+    ],
+    "exports": [
+      {
+        "file": "certExpiry.ts",
+        "name": "CertificateError",
+        "declaration": "export class CertificateError"
+      },
+      {
+        "file": "certExpiry.ts",
+        "name": "CertificateInfo",
+        "declaration": "export type CertificateInfo = { host: string; subject: string; issuer: string; notBefore: string; notAfter: string; san: string[]; authorized: boolean; authorizationError: string | null };"
+      },
+      {
+        "file": "certExpiry.ts",
+        "name": "ExpiryLevel",
+        "declaration": "export type ExpiryLevel = 'ok' | 'warning' | 'critical' | 'expired';"
+      },
+      {
+        "file": "certExpiry.ts",
+        "name": "assessCertificateExpiry",
+        "declaration": "export function assessCertificateExpiry(notAfter: string | Date, now: Date = new Date(), o: { warningDays?: number; criticalDays?: number } = {});"
+      },
+      {
+        "file": "certExpiry.ts",
+        "name": "fetchCertificateInfo",
+        "declaration": "export async function fetchCertificateInfo(host: string, o: { port?: number; timeoutMs?: number; servername?: string; /** テストや内部 CA 向けに、接続先の IP を直接指定する。 */ address?: string } = {}): Promise<CertificateInfo>;"
+      },
+      {
+        "file": "certExpiry.ts",
+        "name": "HostCheck",
+        "declaration": "export type HostCheck = { host: string; ok: true; info: CertificateInfo; daysLeft: number; level: ExpiryLevel } | { host: string; ok: false; error: string };"
+      },
+      {
+        "file": "certExpiry.ts",
+        "name": "checkHosts",
+        "declaration": "export async function checkHosts(hosts: readonly string[], o: { port?: number; timeoutMs?: number; concurrency?: number; now?: Date; warningDays?: number; criticalDays?: number } = {}): Promise<HostCheck[]>;"
+      }
+    ],
+    "exampleFiles": [
+      "example.ts"
+    ],
+    "steps": [
+      "対象プロジェクトの設計・規約・既存の認証/ログ方針を確認する。",
+      "実装ファイル certExpiry.ts を同じフォルダへ配置し、import パスを調整する。",
+      "example.ts を参考に呼び出しを組み込む。",
+      "前提・注意に書かれた制約（保存先・上限・外部サービス設定）を満たす。"
+    ],
+    "adaptations": [
+      "配置先・import パス・エラー型を対象プロジェクトの規約に合わせる。",
+      "ログ出力・環境変数の取得方法を対象環境に合わせる。"
+    ],
+    "invariants": [
+      "セキュリティ上の検証（署名・有効期限・許可リスト・エスケープ）を弱めない。",
+      "入力が不正な場合は黙って成功させず、例外または明示的な失敗を返す。"
+    ],
+    "limitations": [
+      "Node.js 標準の node:tls が必要（Workers では使えない）。証明書の検証（信頼できる発行元か・ホスト名が合うか）は authorized と authorizationError で返すだけで、接続は止めない。通知（メール・Slack）は呼び出し側で行う。SNI が必要なホストは servername を指定する。",
+      "外部サービスとの実接続・負荷条件は利用先で確認する。"
+    ],
+    "checks": [
+      "対象プロジェクトの型チェック・ビルドを実行する。",
+      "同梱のテスト（certExpiry.test.ts）を利用先のvitestで実行する。",
+      "使用例（example.ts）の入出力を確認する。",
+      "本番相当の設定値（鍵・URL・上限）で、異常系（不正入力・期限切れ・外部障害）を確認する。"
+    ]
+  },
+  "source": {
+    "path": "scripts/catalog/biz-library/certExpiry.ts",
+    "commit": null,
+    "sha256": "28901fd70da2dde0893df9a2b3cb8f08e1e82a36a7cdfba4c2777f554bb8b773",
+    "modified": false
+  },
+  "provenance": [
+    {
+      "file": "certExpiry.ts",
+      "path": "scripts/catalog/biz-library/certExpiry.ts",
+      "commit": null,
+      "note": "本リポジトリで作成。"
+    }
+  ],
+  "verification": {
+    "fingerprint": "c43613eb437047bd0e2edd15fac8af0cfaed3c5a0e92c3352e45e0ad8890f8b3",
+    "checkedAt": "2026-11-29T07:08:32.470Z",
+    "checks": [
+      {
+        "kind": "unit",
+        "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+        "command": "npm run catalog:test-snippets",
+        "checkedAt": "2026-11-29T07:08:32.470Z"
+      }
+    ]
+  },
+  "verificationHistory": [
+    {
+      "fingerprint": "47fbb85fae3b4c087c98fa53dbf47212c528160ff0ca676033dcb9b16b21f022",
+      "checkedAt": "2026-11-29T07:07:29.840Z",
+      "checks": [
+        {
+          "kind": "unit",
+          "environment": "Node v24.12.0; vitest; 同梱テストを実装と同じ階層へ展開して実行",
+          "command": "npm run catalog:test-snippets",
+          "checkedAt": "2026-11-29T07:07:29.840Z"
+        }
+      ]
+    }
+  ]
+}
