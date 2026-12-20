@@ -1,4 +1,6 @@
 import json
+import os
+import time
 
 import pytest
 
@@ -13,9 +15,12 @@ from stream_merge import StreamError, append_batch, dedupe_events, run_to_comple
 SCHEMA = "id BIGINT, status STRING, amount BIGINT, op STRING, seq BIGINT"
 
 
-def put(folder, name, rows):
+def put(folder, name, rows, mtime=None):
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / name).write_text("".join(json.dumps(dict(zip(["id", "status", "amount", "op", "seq"], r))) + "\n" for r in rows), encoding="utf-8")
+    path = folder / name
+    path.write_text("".join(json.dumps(dict(zip(["id", "status", "amount", "op", "seq"], r))) + "\n" for r in rows), encoding="utf-8")
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
 
 
 def source(spark, folder):
@@ -25,13 +30,14 @@ def source(spark, folder):
 def test_upsert_stream_merges_each_batch_and_resumes(spark, schema, tmp_path):
     target, landing, ckpt = f"{schema}.orders", tmp_path / "in", str(tmp_path / "ckpt")
     kw = dict(keys=["id"], checkpoint=ckpt, order_by="seq", delete_when="op = 'D'", drop_cols=["op"])
-    put(landing, "1.json", [(1, "new", 100, "I", 1), (2, "new", 200, "I", 2), (1, "paid", 100, "U", 3)])  # 同じバッチに同じキー
-    put(landing, "2.json", [(2, "x", 0, "D", 4), (3, "new", 300, "I", 5)])
+    base_mtime = time.time() - 60
+    put(landing, "1.json", [(1, "new", 100, "I", 1), (2, "new", 200, "I", 2), (1, "paid", 100, "U", 3)], mtime=base_mtime)  # 同じバッチに同じキー
+    put(landing, "2.json", [(2, "x", 0, "D", 4), (3, "new", 300, "I", 5)], mtime=base_mtime + 10)
     result = run_to_completion(upsert_stream(source(spark, landing), target, **kw), timeout_seconds=120)
     assert result["batches"] == 2 and result["last_batch_id"] is not None
     assert_df_equal(spark.table(target), [(1, "paid", 100, 3), (3, "new", 300, 5)])
     # 新しいファイルだけが処理される
-    put(landing, "3.json", [(3, "shipped", 300, "U", 6), (4, "new", 400, "I", 7)])
+    put(landing, "3.json", [(3, "shipped", 300, "U", 6), (4, "new", 400, "I", 7)], mtime=base_mtime + 20)
     result = run_to_completion(upsert_stream(source(spark, landing), target, **kw), timeout_seconds=120)
     assert result["batches"] == 1
     assert_df_equal(spark.table(target), [(1, "paid", 100, 3), (3, "shipped", 300, 6), (4, "new", 400, 7)])
