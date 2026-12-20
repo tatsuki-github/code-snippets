@@ -2,7 +2,7 @@
 
 ID: bfc5ddd9-1aae-4b8a-b6e8-9bd409be0bd0
 Revision: 1
-Fingerprint: e8b9ddc29d09da65d90e083dbadda9212e833a3de0d059088b6687f2a7775e0a
+Fingerprint: eb80fff1c85f1adfeb2bf12918f914b793e849b7018a636f16102351861f68a4
 
 ## 用途
 ストリームをマイクロバッチごとに Delta テーブルへ upsert する。同じバッチが再度流れても結果が変わらないようにし、1 つのバッチから複数の表へ書く追記をアプリ ID とバッチ ID で冪等にし、再送されたイベントをウォーターマークの範囲で除き、ストリームの失敗を例外として伝える。
